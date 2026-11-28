@@ -5,13 +5,14 @@
 //! question.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use binbun::profile::{self, Profile};
 use binbun::queries::evidence::{NameSource, Source};
 use binbun::queries::origin::{Kind as StepKind, Start, Step};
 use binbun::queries::verify::{Difference, Verdict};
-use binbun::run::{ExampleState, Stop};
+use binbun::run::{self, ExampleState, Stop};
 use binbun::stages::Level;
 use binbun_ast::ir::Node;
 use binbun_protocol::Viewed;
@@ -19,11 +20,13 @@ use binbun_protocol::talk::{EvidenceRefData, VariableData};
 use binbun_session::{Answer, Question, Unanswered, View};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 
-use crate::database::view_object;
-use crate::document::{CToken, CVariable};
+use crate::database::{decompile, view_object};
+use crate::document::{CDocument, CToken, CVariable};
 use crate::errors::{Raise, named};
 use crate::functions::Function;
+use crate::ir;
 use crate::remote::cited;
 use crate::wait::wait_for;
 
@@ -501,29 +504,52 @@ pub(crate) fn origins(
 
 /// A function's C and its machine code run from an example state
 /// (`binbun run`).
-#[pyclass(frozen, get_all, module = "binbun._native")]
-#[derive(Debug)]
+#[pyclass(frozen, module = "binbun._native")]
 pub(crate) struct Run {
     /// Where both returned, whether the machine's result is the C's; where
     /// both stopped at a call needing a stub, whether the same callee;
     /// else `None`.
+    #[pyo3(get)]
     agree: Option<bool>,
     /// How the C's run stopped: `returned`, `needs_stub`, `fault`, `trap`,
     /// `undetermined`, `escape`, `unreachable`, `out_of_steps`,
     /// `cancelled` or `malformed`.
+    #[pyo3(get)]
     stop: &'static str,
     /// How it stopped, in words (the value returned, the access that
     /// faulted, the callee needing a stub).
+    #[pyo3(get)]
     detail: String,
     /// The statements the C's run executed.
+    #[pyo3(get)]
     statements: usize,
     /// The calls it made.
+    #[pyo3(get)]
     calls: usize,
     /// Whether the machine code ran too.
+    #[pyo3(get)]
     machine: bool,
     /// The processor it ran on: a profile's label (`intel-raptor-cove
     /// r1`), or `None` for the architecture.
+    #[pyo3(get)]
     profile: Option<String>,
+    /// The run.
+    ran: Arc<run::Run>,
+    /// The C of the decompilation it ran, if the function was not
+    /// decompiled anew meanwhile.
+    document: Option<Py<CDocument>>,
+    /// Its recording as `binbun.ir` records, once asked for.
+    recording: PyOnceLock<Py<PyAny>>,
+}
+
+impl fmt::Debug for Run {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Run")
+            .field("agree", &self.agree)
+            .field("stop", &self.stop)
+            .field("detail", &self.detail)
+            .finish_non_exhaustive()
+    }
 }
 
 #[pymethods]
@@ -536,10 +562,32 @@ impl Run {
         };
         format!("Run(agree={agree}, stop={}, {:?})", self.stop, self.detail)
     }
+
+    /// Unstable: what the C's run did, as `binbun.ir` records (a
+    /// `binbun.ir.Recording`): each statement's occurrences, the calls
+    /// (a callee's run within), how it stopped, the stores it made, and
+    /// the L2 it ran.
+    #[getter]
+    fn recording(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let this = slf.get();
+        this.recording
+            .get_or_try_init(py, || {
+                let payload = ir::recording(py, &this.ran)?;
+                let document = this.document.as_ref().map(|d| d.clone_ref(py));
+                Ok::<_, PyErr>(
+                    py.import("binbun.ir")?
+                        .getattr("_recording")?
+                        .call1((document, payload))?
+                        .unbind(),
+                )
+            })
+            .map(|recording| recording.clone_ref(py))
+    }
 }
 
 /// `stop`'s word.
-const fn stop_word(stop: &Stop) -> &'static str {
+pub(crate) const fn stop_word(stop: &Stop) -> &'static str {
     match stop {
         Stop::Returned(_) => "returned",
         Stop::NeedsStub { .. } => "needs_stub",
@@ -570,11 +618,18 @@ pub(crate) fn run(
     };
     let profile = processor(profile)?;
     let label = profile.as_ref().map(|profile| profile.label());
+    // The run is of the session's kept decompilation; the one printed
+    // before and after it, held meanwhile, is that one if it is the same.
+    let before = decompile(py, &function.db, function.entry, view, timeout)?;
     let question = Question::Run(Arc::new(state), profile);
     let Answer::Ran(ran) = ask(py, function, view, question, timeout)? else {
         return Err(mismatched(py));
     };
     let ran = ran.map_err(|message| Raise::Decompile.err(py, message))?;
+    let after = decompile(py, &function.db, function.entry, view, timeout)?;
+    let document = Arc::ptr_eq(&before.document.decompiled, &after.document.decompiled)
+        .then(|| Py::new(py, after))
+        .transpose()?;
     Ok(Run {
         agree: ran.agree,
         stop: stop_word(&ran.c.stop),
@@ -583,6 +638,9 @@ pub(crate) fn run(
         calls: ran.c.calls.len(),
         machine: ran.machine.is_some(),
         profile: label,
+        ran,
+        document,
+        recording: PyOnceLock::new(),
     })
 }
 

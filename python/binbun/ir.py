@@ -1661,6 +1661,222 @@ def _snapshot(document: CDocument, payload: dict[str, Any]) -> L2:
     return l2
 
 
+class RunValue(NamedTuple):
+    """Unstable. A value in a run: ``width`` bits; ``bits`` its value,
+    unsigned, if every bit is known (else ``None``); ``text`` as ``binbun
+    run`` prints it."""
+
+    width: int
+    bits: int | None
+    text: str
+
+
+class Occurrence(NamedTuple):
+    """Unstable. One run of a statement: ``iteration`` of the innermost
+    loop around it (from 1); ``values`` what it wrote (an assignment's
+    value, a call's result, the value returned; a decision's: what its
+    condition's assignments wrote); ``decided`` the way it went (an
+    ``if``: 0 then, 1 else; a loop: 0 entering its body, 1 ending; a
+    ``switch``'s arm); ``profile``: whether a value the processor profile
+    gave went into it."""
+
+    iteration: int | None
+    values: tuple[RunValue, ...]
+    decided: int | None
+    profile: bool
+
+
+class Trace(NamedTuple):
+    """Unstable. A statement's runs: how many ``times`` it ran, and the
+    first runs, kept (``occurrences``)."""
+
+    times: int
+    occurrences: tuple[Occurrence, ...]
+
+
+class Callee(NamedTuple):
+    """Unstable. What a call in a run called: its ``address``, ``name``
+    and ``kind`` (``"function"``, ``"import"``, ``"system_call"`` or
+    ``"unresolved"``)."""
+
+    address: int
+    name: str | None
+    kind: str
+
+
+def _node_of(l2: L2 | None, ref: str) -> Node | None:
+    """Node `ref` of `l2`, if it is known and has it."""
+    if l2 is None:
+        return None
+    found = l2._uses.get(ref)
+    return found[0] if found else None
+
+
+@dataclass(frozen=True, eq=False)
+class RunStop:
+    """Unstable. How a run ended: ``kind`` as ``Run.stop`` says it,
+    ``detail`` in words; the statement it ended at (``statement_id``); a
+    fault's ``address`` and whether it was a store (``write``); a call
+    needing a stub's ``callee`` and why (``need``: ``"import"``,
+    ``"system_call"``, ``"unresolved"``, ``"depth"`` or
+    ``"interface"``); the value returned."""
+
+    kind: str
+    detail: str
+    statement_id: int | None
+    address: int | None
+    write: bool | None
+    callee: Callee | None
+    need: str | None
+    value: RunValue | None
+    _l2: L2 | None = field(repr=False)
+
+    @property
+    def statement(self) -> Node | None:
+        """The statement it ended at, where the run's L2 is known."""
+        if self.statement_id is None:
+            return None
+        return _node_of(self._l2, f"stmt {self.statement_id}")
+
+
+@dataclass(frozen=True, eq=False)
+class RunCall:
+    """Unstable. A call a run made: at ``site`` (``"stmt 3"``, ``"expr
+    12"`` of its function's L2), to ``callee``, with ``arguments``,
+    giving ``result``; ``how``: ``"stepped"`` (into: ``recording`` is the
+    callee's run), ``"stubbed"`` (the state's stub) or ``"stopped"`` (the
+    run stopped there)."""
+
+    site: str
+    callee: Callee
+    arguments: tuple[RunValue, ...]
+    result: RunValue | None
+    how: str
+    recording: Recording | None
+    _l2: L2 | None = field(repr=False)
+
+    @property
+    def node(self) -> Node | None:
+        """The call's node, where its function's L2 is known."""
+        return _node_of(self._l2, self.site)
+
+
+@dataclass(frozen=True, eq=False)
+class Write:
+    """Unstable. A store the C's run made: ``value`` at ``address``, by
+    statement ``statement_id`` of the function at ``function`` (the one
+    run, or a callee stepped into; a stub's copy: its call's)."""
+
+    function: int
+    statement_id: int | None
+    address: int
+    value: RunValue
+    _l2: L2 | None = field(repr=False)
+
+    @property
+    def size(self) -> int:
+        """How many bytes it stored."""
+        return self.value.width // 8
+
+    @property
+    def statement(self) -> Node | None:
+        """The statement that made it, where it is the function run's and
+        its L2 is known."""
+        if self.statement_id is None:
+            return None
+        return _node_of(self._l2, f"stmt {self.statement_id}")
+
+
+@dataclass(frozen=True, eq=False)
+class Recording:
+    """Unstable. What a function's C did in a run (``run.recording``; a
+    callee's stepped into, in its call's ``recording``): each statement's
+    runs by id (``statements``), each loop's iterations, the calls made,
+    how it ended; the run's stores (``writes``, the first kept of
+    ``writes_count``: its own and its callees'; none in a callee's
+    recording); and ``l2``, the L2 it ran (``None`` for a callee, or if
+    the function was decompiled anew while it ran)."""
+
+    entry: int
+    stop: RunStop
+    statements: dict[int, Trace]
+    iterations: dict[int, int]
+    calls: tuple[RunCall, ...]
+    writes: tuple[Write, ...]
+    writes_count: int
+    l2: L2 | None = field(repr=False)
+
+    def trace(self, statement: Stmt | int) -> Trace:
+        """Statement ``statement``'s runs (a node of ``l2``, or an id); an
+        empty trace if it did not run. :class:`StaleNodeError` for a node
+        of another decompilation."""
+        if isinstance(statement, Node):
+            if self.l2 is None or statement._l2._stamp != self.l2._stamp:
+                raise StaleNodeError(f"{statement.ref} is not of the L2 this run ran")
+            statement = statement.id
+        return self.statements.get(statement, Trace(0, ()))
+
+
+def _recording(document: CDocument | None, payload: dict[str, Any]) -> Recording:
+    """The :class:`Recording` of a run from the extension's `payload`
+    (``Run.recording``), `document` the C of the decompilation it ran."""
+    count, writes = payload["writes"]
+    return _recorded(payload, None if document is None else document.l2, (count, writes))
+
+
+def _recorded(
+    payload: dict[str, Any], l2: L2 | None, writes: tuple[int, list[Any]] | None
+) -> Recording:
+    """One function's :class:`Recording` from `payload`."""
+
+    def value(record: tuple[int, int | None, str]) -> RunValue:
+        return RunValue(*record)
+
+    entry = payload["entry"]
+    kind, detail, at, address, write, callee, need, returned = payload["stop"]
+    stop = RunStop(
+        kind,
+        detail,
+        at,
+        address,
+        write,
+        None if callee is None else Callee(*callee),
+        need,
+        None if returned is None else value(returned),
+        l2,
+    )
+    statements = {
+        stmt: Trace(
+            count,
+            tuple(
+                Occurrence(iteration, tuple(value(v) for v in values), decided, profile)
+                for iteration, values, decided, profile in shown
+            ),
+        )
+        for stmt, (count, shown) in payload["statements"].items()
+    }
+    calls = tuple(
+        RunCall(
+            site,
+            Callee(*target),
+            tuple(value(a) for a in arguments),
+            None if result is None else value(result),
+            how,
+            None if inner is None else _recorded(inner, None, None),
+            l2,
+        )
+        for site, target, arguments, result, how, inner in payload["calls"]
+    )
+    count, kept = writes if writes is not None else (0, [])
+    stores = tuple(
+        Write(function, stmt, at_address, value(stored), l2 if function == entry else None)
+        for function, stmt, at_address, stored in kept
+    )
+    return Recording(
+        entry, stop, statements, dict(payload["iterations"]), calls, stores, count, l2
+    )
+
+
 __all__ = [
     "IR_SCHEMA",
     "IR_VERSION",
@@ -1676,6 +1892,7 @@ __all__ = [
     "Call",
     "CallExpr",
     "CallInfo",
+    "Callee",
     "Cast",
     "Concat",
     "Const",
@@ -1701,18 +1918,24 @@ __all__ = [
     "Logical",
     "Memory",
     "Node",
+    "Occurrence",
     "Other",
     "OtherExpr",
     "Place",
     "PointsTo",
+    "Recording",
     "Reference",
     "Return",
+    "RunCall",
+    "RunStop",
+    "RunValue",
     "Select",
     "StageText",
     "Stages",
     "StaleNodeError",
     "Stmt",
     "Switch",
+    "Trace",
     "Trap",
     "Try",
     "Type",
@@ -1723,4 +1946,5 @@ __all__ = [
     "Var",
     "Variable",
     "While",
+    "Write",
 ]

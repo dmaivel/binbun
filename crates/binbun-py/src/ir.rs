@@ -27,19 +27,27 @@
 //! - `assumptions`: the reading view's assumed checks, `(kind, address)`.
 //!
 //! A call's record ends with its callee's name, where it has one.
+//!
+//! A run's recording ([`recording`]) is a dict too: `entry`, `stop`,
+//! `statements` (id → `(count, occurrences)`), `iterations`, `calls`;
+//! the run's own also `writes` (`(count, writes)`). A value is `(width,
+//! bits, text)`, `bits` `None` where any bit is unknown.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use binbun::run::{self as running, CalleeKind, How, Need, Recording, Stop, show};
 use binbun_ast::ir::{
-    Arm, Call, Callee, CatchType, Escape, ExceptionValue, Expr, ExprId, Function as Ast, Handler,
-    HandlerKind, Logical, Node, Origin, Place, SehFilter, Stmt, StmtId, Update, VarId, VarKind,
+    Arm, Call, CallSite, Callee, CatchType, Escape, ExceptionValue, Expr, ExprId, Function as Ast,
+    Handler, HandlerKind, Logical, Node, Origin, Place, SehFilter, Stmt, StmtId, Update, VarId,
+    VarKind,
 };
 use binbun_ast::types::{Evidence, Type};
 use binbun_ast::verify::expr_width;
 use binbun_print::document::TokenKind;
 use binbun_semantics::Declarations;
 use binbun_semantics::bits::Bits;
+use binbun_semantics::interpret::Value;
 use binbun_semantics::ir::{
     Binary, Flag, FloatOp, FloatOutput, Format, LaneOp, RegisterId, Trap, Unary,
 };
@@ -49,6 +57,8 @@ use binbun_ssa::ir::Unknown;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt};
+
+use crate::facts::stop_word;
 
 /// What the export reads besides the document: the architecture's names
 /// of registers and intrinsics, each type's C name, each variable's name
@@ -292,6 +302,154 @@ fn provenance(
 /// Variable ids as numbers.
 fn ids(vars: &[VarId]) -> Vec<u32> {
     vars.iter().map(|v| v.0).collect()
+}
+
+/// `run`'s recording as `binbun.ir`'s payload: the C's, with the run's
+/// writes.
+pub(crate) fn recording<'py>(py: Python<'py>, run: &running::Run) -> PyResult<Bound<'py, PyDict>> {
+    let out = recorded(py, &run.c)?;
+    let writes = run
+        .writes
+        .shown
+        .iter()
+        .map(|write| {
+            (
+                write.function,
+                write.statement.map(|s| s.0),
+                write.address,
+                run_value(py, &write.value)?,
+            )
+                .into_bound_py_any(py)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    out.set_item("writes", (run.writes.count, writes))?;
+    Ok(out)
+}
+
+/// One function's `recording` as a payload (a callee's stepped into too).
+fn recorded<'py>(py: Python<'py>, recording: &Recording) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("entry", recording.entry)?;
+    out.set_item("stop", stop_record(py, &recording.stop, recording.at)?)?;
+    let statements = PyDict::new(py);
+    for (id, trace) in &recording.statements {
+        let shown = trace
+            .shown
+            .iter()
+            .map(|occurrence| {
+                let values = occurrence
+                    .values
+                    .iter()
+                    .map(|v| run_value(py, v))
+                    .collect::<PyResult<Vec<_>>>()?;
+                (
+                    occurrence.iteration,
+                    values,
+                    occurrence.decided,
+                    occurrence.profile,
+                )
+                    .into_bound_py_any(py)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        statements.set_item(id.0, (trace.count, shown))?;
+    }
+    out.set_item("statements", statements)?;
+    let iterations = PyDict::new(py);
+    for (id, count) in &recording.iterations {
+        iterations.set_item(id.0, count)?;
+    }
+    out.set_item("iterations", iterations)?;
+    let calls = recording
+        .calls
+        .iter()
+        .map(|call| {
+            let site = match call.at {
+                CallSite::Stmt(s) => format!("stmt {}", s.0),
+                CallSite::Expr(e) => format!("expr {}", e.0),
+            };
+            let arguments = call
+                .arguments
+                .iter()
+                .map(|v| run_value(py, v))
+                .collect::<PyResult<Vec<_>>>()?;
+            let result = call.result.as_ref().map(|v| run_value(py, v)).transpose()?;
+            let (how, inner) = match &call.how {
+                How::Stepped(inner) => ("stepped", Some(recorded(py, inner)?)),
+                How::Stubbed => ("stubbed", None),
+                How::Stopped => ("stopped", None),
+            };
+            (
+                site,
+                callee_record(&call.callee),
+                arguments,
+                result,
+                how,
+                inner,
+            )
+                .into_bound_py_any(py)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    out.set_item("calls", calls)?;
+    Ok(out)
+}
+
+/// A run's `value`: `(width, bits, text)`.
+fn run_value<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
+    let bits = value.known().map(|bits| int(py, &bits)).transpose()?;
+    (value.width(), bits, show(value)).into_bound_py_any(py)
+}
+
+/// A call's target: `(address, name, kind)`.
+fn callee_record(callee: &running::Callee) -> (u64, Option<String>, &'static str) {
+    let kind = match callee.kind {
+        CalleeKind::Function(_) => "function",
+        CalleeKind::Import => "import",
+        CalleeKind::SystemCall => "system_call",
+        CalleeKind::Unresolved => "unresolved",
+    };
+    (callee.address, callee.name.clone(), kind)
+}
+
+/// How a run ended, at statement `at`: `(kind, detail, statement, address,
+/// write, callee, need, value)`.
+fn stop_record<'py>(
+    py: Python<'py>,
+    stop: &Stop,
+    at: Option<StmtId>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (address, write) = if let Stop::Fault { address, write, .. } = *stop {
+        (Some(address), Some(write))
+    } else {
+        (None, None)
+    };
+    let (callee, need) = if let Stop::NeedsStub { callee, need } = stop {
+        let need = match need {
+            Need::Import => "import",
+            Need::SystemCall => "system_call",
+            Need::Unresolved => "unresolved",
+            Need::Depth => "depth",
+            Need::Interface => "interface",
+        };
+        (Some(callee_record(callee)), Some(need))
+    } else {
+        (None, None)
+    };
+    let value = if let Stop::Returned(Some(value)) = stop {
+        Some(run_value(py, value)?)
+    } else {
+        None
+    };
+    (
+        stop_word(stop),
+        stop.to_string(),
+        at.map(|s| s.0),
+        address,
+        write,
+        callee,
+        need,
+        value,
+    )
+        .into_bound_py_any(py)
 }
 
 /// The text of node `node` (`"expr 12"`, `"stmt 3"`) of `document`'s L2,

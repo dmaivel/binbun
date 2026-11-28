@@ -21,7 +21,7 @@ from binbun._enums import (
 )
 from binbun._errors import DecompileError
 from binbun import AddressLike, FunctionLike
-from binbun.ir import L2
+from binbun.ir import L2, Recording
 from binbun._remote import RemoteFunction
 from binbun._results import (
     CComment,
@@ -931,6 +931,8 @@ class Run:
     def machine(self) -> bool: ...
     @property
     def profile(self) -> str | None: ...
+    @property
+    def recording(self) -> Recording: ...
 
 @final
 class Stages:

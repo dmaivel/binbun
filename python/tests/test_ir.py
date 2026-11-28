@@ -187,3 +187,52 @@ def test_the_reading_view_says_which_checks_it_assumed(cycles_db: binbun.Databas
     assumed = scan.l2(view="reading").assumptions
     assert "dereferenced" in {a.kind for a in assumed}
     assert all(any(s <= a.address < e for s, e in scan.ranges) for a in assumed)
+
+
+def test_a_runs_recording_says_what_each_statement_and_call_did(fixture_db: binbun.Database) -> None:
+    loop_sum = fixture_db.functions.get_by_name("loop_sum")
+    checked = fixture_db.functions.get_by_name("checked")
+    run = loop_sum.run('format = 1\nname = "five"\narguments = ["5"]\n')
+    recording = run.recording
+    assert recording is run.recording and recording.l2 is not None
+    # The sum of checked(i % 7) = classify(i) * 2 for i in 0..5.
+    assert recording.stop.kind == "returned" and recording.stop.value is not None
+    assert recording.stop.value.bits == 20 + 42 + 64 + 86 + 108
+    loop = next(s for s in recording.l2.statements() if isinstance(s, ir.For))
+    decisions = recording.trace(loop).occurrences
+    assert [(o.iteration, o.decided) for o in decisions] == [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (5, 1)]
+    assert [c.callee.address for c in recording.calls] == [checked.entry] * 5
+    assert [c.arguments[0].bits for c in recording.calls] == [0, 1, 2, 3, 4]
+    assert [c.result.bits for c in recording.calls if c.result] == [20, 42, 64, 86, 108]
+    call = recording.calls[0]
+    assert call.how == "stepped" and call.recording is not None
+    assert call.recording.entry == checked.entry and call.recording.stop.kind == "returned"
+    assert isinstance(call.node, ir.CallExpr) and call.node.call.target == checked.entry
+    with pytest.raises(ir.StaleNodeError):
+        recording.trace(checked.l2().body[0])
+
+
+@pytest.mark.parametrize("view", ["exact", "reading"])
+def test_a_run_logs_its_stores_with_the_statement_that_made_them(
+    cycles_db: binbun.Database, view: str
+) -> None:
+    scan = cycles_db.functions.get_by_name("scan")
+    state = (
+        'format = 1\nname = "abc"\narguments = ["0x10000", "0x20000"]\n'
+        '[[region]]\naddress = "0x10000"\nstring = "abc"\n'
+        '[[region]]\naddress = "0x20000"\nvalues = ['
+        + ", ".join(['"u64:0"'] * 8)
+        + "]\n"
+    )
+    recording = scan.run(state, view=view).recording
+    assert recording.stop.kind == "returned" and recording.writes_count == len(recording.writes)
+    assert recording.l2 is not None
+    [store] = [a for a in recording.l2.accesses() if a.kind == "store" and a.index is not None]
+    # `buf[i++ & 63] = *s++` for each of "abc": one byte each, one after another.
+    copied = [w for w in recording.writes if w.statement is store.node]
+    assert [(w.size, w.value.bits) for w in copied] == [(1, ord("a")), (1, ord("b")), (1, ord("c"))]
+    assert [w.address - copied[0].address for w in copied] == [0, 1, 2]
+    # Then `memcpy(out, buf, 64)`, as four 16-byte stores to `out`.
+    out = [w for w in recording.writes if 0x20000 <= w.address < 0x20040]
+    assert [(w.address, w.size) for w in out] == [(0x20000 + 16 * k, 16) for k in range(4)]
+    assert out[0].value.text.endswith("636261")

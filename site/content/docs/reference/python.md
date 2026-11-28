@@ -1111,6 +1111,9 @@ A function's C and its machine code run from an example state (`binbun run`).
 `profile: str | None`
 : The processor it ran on: a profile's label (`intel-raptor-cove r1`), or `None` for the architecture.
 
+`recording: Recording`
+: Unstable: what the C's run did, as `binbun.ir` records (a `binbun.ir.Recording`): each statement's occurrences, the calls (a callee's run within), how it stopped, the stores it made, and the L2 it ran.
+
 ### Stages {#binbun.Stages}
 
 A function through every stage of decompilation (`binbun stages`), as text. Unstable: the stages and their text change with the engine.
@@ -4157,6 +4160,21 @@ Unstable. A call: to `target` (an address), through an import `slot`, or to a `c
 `name: str | None`
 :
 
+### Callee {#binbun.ir.Callee}
+
+`class Callee(NamedTuple)`
+
+Unstable. What a call in a run called: its `address`, `name` and `kind` (`"function"`, `"import"`, `"system_call"` or `"unresolved"`).
+
+`address: int`
+:
+
+`name: str | None`
+:
+
+`kind: str`
+:
+
 ### Cast {#binbun.ir.Cast}
 
 `class Cast(Expr)`
@@ -4511,6 +4529,24 @@ Unstable. A statement or expression of the function's L2, where it is used: `par
 `walk() -> Iterator[Node]`
 : Itself and every node below it, in order (a node before what it uses).
 
+### Occurrence {#binbun.ir.Occurrence}
+
+`class Occurrence(NamedTuple)`
+
+Unstable. One run of a statement: `iteration` of the innermost loop around it (from 1); `values` what it wrote (an assignment's value, a call's result, the value returned; a decision's: what its condition's assignments wrote); `decided` the way it went (an `if`: 0 then, 1 else; a loop: 0 entering its body, 1 ending; a `switch`'s arm); `profile`: whether a value the processor profile gave went into it.
+
+`iteration: int | None`
+:
+
+`values: tuple[RunValue, ...]`
+:
+
+`decided: int | None`
+:
+
+`profile: bool`
+:
+
 ### Other {#binbun.ir.Other}
 
 `class Other(Stmt)`
@@ -4556,6 +4592,37 @@ Where an address points: into `variable` (a frame object or a global), `offset` 
 `room: int | None`
 : The bytes from there to the variable's end, if its size is known.
 
+### Recording {#binbun.ir.Recording}
+
+Unstable. What a function's C did in a run (`run.recording`; a callee's stepped into, in its call's `recording`): each statement's runs by id (`statements`), each loop's iterations, the calls made, how it ended; the run's stores (`writes`, the first kept of `writes_count`: its own and its callees'; none in a callee's recording); and `l2`, the L2 it ran (`None` for a callee, or if the function was decompiled anew while it ran).
+
+`entry: int`
+:
+
+`stop: RunStop`
+:
+
+`statements: dict[int, Trace]`
+:
+
+`iterations: dict[int, int]`
+:
+
+`calls: tuple[RunCall, ...]`
+:
+
+`writes: tuple[Write, ...]`
+:
+
+`writes_count: int`
+:
+
+`l2: L2 | None`
+:
+
+`trace(statement: Stmt | int) -> Trace`
+: Statement `statement`'s runs (a node of `l2`, or an id); an empty trace if it did not run. `StaleNodeError` for a node of another decompilation.
+
 ### Reference {#binbun.ir.Reference}
 
 Unstable. A use of a variable: `access` `"read"`, `"write"` or `"address"` (its address taken); `node` the expression using it (a `Var`, `AddressOf` or `AssignExpr`) or the statement writing it; `context` what the use is for:
@@ -4598,6 +4665,77 @@ Unstable. A use of a variable: `access` `"read"`, `"write"` or `"address"` (its 
 `value: Expr | None`
 :
 
+### RunCall {#binbun.ir.RunCall}
+
+Unstable. A call a run made: at `site` (`"stmt 3"`, `"expr 12"` of its function's L2), to `callee`, with `arguments`, giving `result`; `how`: `"stepped"` (into: `recording` is the callee's run), `"stubbed"` (the state's stub) or `"stopped"` (the run stopped there).
+
+`site: str`
+:
+
+`callee: Callee`
+:
+
+`arguments: tuple[RunValue, ...]`
+:
+
+`result: RunValue | None`
+:
+
+`how: str`
+:
+
+`recording: Recording | None`
+:
+
+`node: Node | None`
+: The call's node, where its function's L2 is known.
+
+### RunStop {#binbun.ir.RunStop}
+
+Unstable. How a run ended: `kind` as `Run.stop` says it, `detail` in words; the statement it ended at (`statement_id`); a fault's `address` and whether it was a store (`write`); a call needing a stub's `callee` and why (`need`: `"import"`, `"system_call"`, `"unresolved"`, `"depth"` or `"interface"`); the value returned.
+
+`kind: str`
+:
+
+`detail: str`
+:
+
+`statement_id: int | None`
+:
+
+`address: int | None`
+:
+
+`write: bool | None`
+:
+
+`callee: Callee | None`
+:
+
+`need: str | None`
+:
+
+`value: RunValue | None`
+:
+
+`statement: Node | None`
+: The statement it ended at, where the run's L2 is known.
+
+### RunValue {#binbun.ir.RunValue}
+
+`class RunValue(NamedTuple)`
+
+Unstable. A value in a run: `width` bits; `bits` its value, unsigned, if every bit is known (else `None`); `text` as `binbun run` prints it.
+
+`width: int`
+:
+
+`bits: int | None`
+:
+
+`text: str`
+:
+
 ### Select {#binbun.ir.Select}
 
 `class Select(Expr)`
@@ -4635,6 +4773,18 @@ Unstable. A statement: an effect (an assignment, a call), or control (`if`, loop
 :
 
 `arms: tuple[Arm, ...]`
+:
+
+### Trace {#binbun.ir.Trace}
+
+`class Trace(NamedTuple)`
+
+Unstable. A statement's runs: how many `times` it ran, and the first runs, kept (`occurrences`).
+
+`times: int`
+:
+
+`occurrences: tuple[Occurrence, ...]`
 :
 
 ### Trap {#binbun.ir.Trap}
@@ -4815,3 +4965,25 @@ Unstable. A variable of the function's L2. `kind` is `"parameter"` (`position`),
 
 `body: tuple[Stmt, ...]`
 :
+
+### Write {#binbun.ir.Write}
+
+Unstable. A store the C's run made: `value` at `address`, by statement `statement_id` of the function at `function` (the one run, or a callee stepped into; a stub's copy: its call's).
+
+`function: int`
+:
+
+`statement_id: int | None`
+:
+
+`address: int`
+:
+
+`value: RunValue`
+:
+
+`size: int`
+: How many bytes it stored.
+
+`statement: Node | None`
+: The statement that made it, where it is the function run's and its L2 is known.

@@ -48,7 +48,7 @@ use binbun_decompile::mapping::{Mapping, Source};
 use binbun_decompile::validate::{Link, Setup};
 use binbun_print::layout::Span;
 use binbun_semantics::interpret::{self as l0, Fault, Machine, Value};
-use binbun_semantics::ir::{SiteId, Trap};
+use binbun_semantics::ir::{IntrinsicId, RegisterId, SiteId, Trap};
 
 use crate::Database;
 use crate::cfg::{Destination, Exit, FunctionId};
@@ -72,6 +72,8 @@ pub struct Options {
     pub depth: usize,
     /// Occurrences kept per statement and instruction (the count goes on).
     pub cap: usize,
+    /// The C's stores kept ([`Run::writes`]; the count goes on).
+    pub writes: usize,
     /// Whether the machine code runs too.
     pub instructions: bool,
     /// The processor run on, if one: its profile's values at the sites
@@ -89,6 +91,7 @@ impl Default for Options {
             steps: 100_000,
             depth: 4,
             cap: 64,
+            writes: 4096,
             instructions: true,
             profile: None,
         }
@@ -345,6 +348,23 @@ pub struct Run {
     /// L2's value; where both stopped at a call needing a stub: whether
     /// it is the same callee.
     pub agree: Option<bool>,
+    /// The C's stores to memory, in order: its own, its callees' stepped
+    /// into, and stubs' copies.
+    pub writes: Trace<Write>,
+}
+
+/// A store the C's run made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Write {
+    /// The function whose statement made it, by its entry: the one run, or
+    /// a callee stepped into.
+    pub function: u64,
+    /// That statement (a stub's copy: its call's), if one was running.
+    pub statement: Option<StmtId>,
+    /// Where.
+    pub address: u64,
+    /// What: a whole number of bytes, little-endian.
+    pub value: Value,
 }
 
 /// The line (from 0) of each statement's first token in `text`.
@@ -500,6 +520,10 @@ pub(crate) struct Context<'d, 'a> {
     steps: Cell<u64>,
     /// The callees decompiled, in the run's view.
     decompiled: RefCell<BTreeMap<FunctionId, Option<Arc<Decompiled>>>>,
+    /// The function and statement running, which a store is of.
+    at: Cell<(u64, Option<StmtId>)>,
+    /// The stores made ([`Run::writes`]).
+    writes: RefCell<Trace<Write>>,
 }
 
 impl Context<'_, '_> {
@@ -582,6 +606,60 @@ impl Context<'_, '_> {
     }
 }
 
+/// L2's memory, each store kept ([`Run::writes`]) with the statement
+/// running ([`Context::at`]); all else as `memory` does it.
+struct Logged<'m, 'c, 'd, 'a> {
+    memory: &'m mut dyn Machine,
+    context: &'c Context<'d, 'a>,
+}
+
+impl Machine for Logged<'_, '_, '_, '_> {
+    fn read(&mut self, register: RegisterId) -> Value {
+        self.memory.read(register)
+    }
+
+    fn write(&mut self, register: RegisterId, value: Value) {
+        self.memory.write(register, value);
+    }
+
+    fn load(&mut self, address: u64, bytes: u16) -> Result<Value, Fault> {
+        self.memory.load(address, bytes)
+    }
+
+    fn store(&mut self, address: u64, value: Value) -> Result<(), Fault> {
+        self.memory.store(address, value)?;
+        let context = self.context;
+        let (function, statement) = context.at.get();
+        context.writes.borrow_mut().push(
+            Write {
+                function,
+                statement,
+                address,
+                value,
+            },
+            context.options.writes,
+        );
+        Ok(())
+    }
+
+    fn intrinsic(
+        &mut self,
+        intrinsic: IntrinsicId,
+        inputs: &[Value],
+        outputs: &[u16],
+    ) -> Vec<Value> {
+        self.memory.intrinsic(intrinsic, inputs, outputs)
+    }
+
+    fn undefined(&mut self, site: SiteId, inputs: &[Value], width: u16) -> Value {
+        self.memory.undefined(site, inputs, width)
+    }
+
+    fn undefined_at(&mut self, address: u64, site: SiteId, inputs: &[Value], width: u16) -> Value {
+        self.memory.undefined_at(address, site, inputs, width)
+    }
+}
+
 /// The L2 observer of one function's run.
 struct Observe<'c, 'd, 'a> {
     context: &'c Context<'d, 'a>,
@@ -655,6 +733,7 @@ impl Observer for Observe<'_, '_, '_> {
         }
         self.chosen = false;
         self.recording.at = Some(id);
+        context.at.set((self.function.address, Some(id)));
         if is_loop(self.function, id) {
             self.counters.insert(id, 0);
             self.open = None;
@@ -769,7 +848,11 @@ impl Observer for Observe<'_, '_, '_> {
             result: None,
             how: How::Stopped,
         };
+        // A callee stepped into runs statements of its own; what this
+        // call's statement stores after it (its results) is this one's.
+        let running = context.at.get();
         let outcome = self.run_call(machine, &mut call, width);
+        context.at.set(running);
         self.recording.calls.push(call);
         outcome
     }
@@ -1080,6 +1163,8 @@ pub fn run_decompiled(
             .collect::<Result<_, _>>()?,
         steps: Cell::new(0),
         decompiled: RefCell::new(BTreeMap::new()),
+        at: Cell::new((entry_address, None)),
+        writes: RefCell::new(Trace::default()),
     };
     let names = |name: &str| {
         database
@@ -1104,9 +1189,13 @@ pub fn run_decompiled(
     let l2 = &decompiled.l2;
     let arguments = arguments(l2, &decompiled.mapping, &mut entry)?;
     let mut observe = Observe::new(&context, l2, entry.stack, 0);
+    let mut logged = Logged {
+        memory: &mut entry.memory,
+        context: &context,
+    };
     let outcome = l2::run_observed(
         l2,
-        &mut entry.memory,
+        &mut logged,
         &arguments,
         entry.stack,
         options.steps.saturating_mul(4),
@@ -1116,7 +1205,12 @@ pub fn run_decompiled(
     let agree = machine
         .as_ref()
         .and_then(|machine| agreement(&decompiled.mapping, &c.stop, machine));
-    Ok(Run { c, machine, agree })
+    Ok(Run {
+        c,
+        machine,
+        agree,
+        writes: context.writes.take(),
+    })
 }
 
 /// Whether the L2 run's `stop` and the machine's agree ([`Run::agree`]).
