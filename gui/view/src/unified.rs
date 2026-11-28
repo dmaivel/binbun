@@ -213,6 +213,10 @@ pub struct Flat {
     pub rows: Vec<Row>,
     /// Each item's rows.
     items: Vec<Range<usize>>,
+    /// A function's later part across padding from its own earlier one
+    /// (its card and the padding rows before it), by the row of the
+    /// function's first card, which holds them as it holds its lines.
+    continued: HashMap<usize, usize>,
     /// The rows in [`OVERVIEW`] equal parts (or a part a row): each
     /// part's kind of most rows (`None`: rows of no kind, cards).
     pub overview: Vec<Option<Kind>>,
@@ -239,6 +243,13 @@ impl Flat {
     /// card, its piece's, its block's (a function's lines are its block's
     /// as deep as its header).
     pub fn sticky(&self, first: usize) -> Vec<usize> {
+        // A function's later part (its card, the padding before it): the
+        // function's first card holds it.
+        if let Some(&card) = self.continued.get(&first) {
+            let mut chain = self.sticky(card);
+            chain.push(card);
+            return chain;
+        }
         let mut chain = Vec::new();
         let Some(row) = self.rows.get(first) else {
             return chain;
@@ -262,7 +273,7 @@ impl Flat {
                 | RowKind::Spacer => false,
             };
             if holds {
-                chain.push(j);
+                chain.push(self.continued.get(&j).copied().unwrap_or(j));
                 depth = r.depth;
                 block = false;
                 if depth == 0 {
@@ -701,12 +712,72 @@ impl Document {
             items.push(first..out.len());
         }
         let mut flat = Flat {
+            continued: self.continued(&out),
             rows: out,
             items,
             overview: Vec::new(),
         };
         flat.overview = self.overview(&flat, inputs.listing);
         flat
+    }
+
+    /// The function parts in `rows` that follow their own function's
+    /// earlier part across padding (untyped or uninitialised bytes between
+    /// them): each one's card and the padding rows before it, by the row
+    /// of the function's first card.
+    fn continued(&self, rows: &[Row]) -> HashMap<usize, usize> {
+        let mut continued = HashMap::new();
+        // The function the rows are in (item, entry, its first card's row),
+        // and the padding since its last part.
+        let mut function: Option<(usize, u64, usize)> = None;
+        let mut padding: Vec<usize> = Vec::new();
+        for (k, row) in rows.iter().enumerate() {
+            match row.kind {
+                RowKind::Card {
+                    item,
+                    piece: Some(p),
+                    ..
+                } => {
+                    let entry = match self.items.get(item).and_then(|it| it.pieces.get(p)) {
+                        Some(Piece::Function { entry, .. }) => Some(*entry),
+                        Some(_) | None => None,
+                    };
+                    function = match (entry, function) {
+                        (Some(entry), Some((i, e, first))) if i == item && e == entry => {
+                            continued.insert(k, first);
+                            continued.extend(padding.iter().map(|&pad| (pad, first)));
+                            Some((i, e, first))
+                        }
+                        (Some(entry), _) => Some((item, entry, k)),
+                        (None, _) => None,
+                    };
+                    padding.clear();
+                }
+                // The function's own lines.
+                RowKind::Line(_) | RowKind::Block { .. } if row.depth >= 2 => padding.clear(),
+                RowKind::Hex(_)
+                | RowKind::Run { .. }
+                | RowKind::Bytes(_)
+                | RowKind::Uninitialised(_)
+                    if function.is_some() =>
+                {
+                    padding.push(k);
+                }
+                RowKind::Card { .. }
+                | RowKind::Line(_)
+                | RowKind::Block { .. }
+                | RowKind::Field(_)
+                | RowKind::Hex(_)
+                | RowKind::Run { .. }
+                | RowKind::Bytes(_)
+                | RowKind::Uninitialised(_)
+                | RowKind::Spacer => {
+                    function = None;
+                    padding.clear();
+                }
+            }
+        }
+        continued
     }
 
     /// The overview of `flat`: its rows in [`OVERVIEW`] parts, each
@@ -2076,6 +2147,37 @@ mod tests {
         let section = flat.sticky(card)[0];
         assert_eq!(flat.pinned(card - 2), vec![section]);
         assert_eq!(flat.pinned(card + 1).get(..2), Some(&[section, card][..]));
+    }
+
+    /// A function's part past its own alignment padding stays under the
+    /// function's first card: scrolled from its last line over the padding
+    /// and onto the part, the function's header stays pinned, and the
+    /// part's lines are held by it rather than by the part's card.
+    #[test]
+    fn a_function_stays_pinned_over_its_own_padding() {
+        let data = fixture("program-x86_64.elf");
+        let (doc, listing, _, overlays) = document(&data);
+        let flat = doc.flatten(&UnifiedPane::default(), &inputs(&overlays, &listing, &data));
+        let (part, card) = flat
+            .continued
+            .iter()
+            .map(|(&k, &card)| (k, card))
+            .filter(|&(k, _)| matches!(flat.rows[k].kind, RowKind::Card { .. }))
+            .min()
+            .unwrap();
+        let last_line = (card..part)
+            .rev()
+            .find(|&k| matches!(flat.rows[k].kind, RowKind::Line(_)))
+            .unwrap();
+        assert!(last_line + 1 < part, "padding between the parts");
+        for first in last_line..=part {
+            assert!(
+                flat.pinned(first).contains(&card),
+                "row {first}: {:?}",
+                flat.pinned(first)
+            );
+        }
+        assert_eq!(flat.sticky(part + 1).get(1), Some(&card));
     }
 
     /// With the spacers between functions, an address still finds its

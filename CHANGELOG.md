@@ -94,6 +94,7 @@ always read by later versions.
 - GUI: the graph's taken and not-taken edges are green and red in every bundled theme. Taken edges took the theme's string colour (orange in Dark Modern, blue in the GitHub themes, yellow in Dracula and Monokai, cyan in Solarized), and Solarized Dark's not-taken edges were near white. A theme sets them with `--branch-taken` and `--branch-not-taken`, else its `--success` and `--error`.
 - GUI: a thread's posts wrap in the Threads panel instead of running off its right edge, and a thread opened without a quote (as agents open them) shows no empty bar over its posts. Their text selects as the chat's does, and a right-click on any post offers Copy (the selection, else the whole post). The reply box is the chat's message box, with a Send button.
 - GUI: a right-click in the unified view opens the listing's menu for what is under the pointer (the cursor moved there, or the rows selected kept); it opened nothing.
+- GUI: in the unified view, a function's signature stays pinned at the top while its alignment padding scrolls by and through the part of the function past it. The padding ended the function there, so the signature went and the part's own `name+offset` header took its place.
 
 ## v0.1.0 (2026-11-23)
 
