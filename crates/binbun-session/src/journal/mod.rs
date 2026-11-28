@@ -2106,24 +2106,16 @@ impl Journal {
 
     /// Shows `key` in `edits` as the journal has it.
     fn show(&self, key: &Key, edits: &mut Edits) {
+        if print_value(key, self.shown(key), edits) {
+            return;
+        }
         let text = || self.shown(key).and_then(Value::text);
         match key {
-            Key::FunctionName(entry) => edits.set_function(*entry, text()),
-            Key::GlobalName(address) => edits.set_global(*address, text()),
-            Key::VariableName(variable) => edits.set_variable(variable.clone(), text()),
-            Key::Slot(function, offset) => edits.set_slot(*function, *offset, text()),
-            Key::Comment(address) => edits.set_comment(*address, text()),
             Key::Bookmark(author, address) => {
                 if *author == self.author() {
                     edits.set_bookmark(*address, text());
                 }
             }
-            Key::Number(address, canon) => match self.shown(key) {
-                Some(Value::Number(Some(stated))) => {
-                    edits.set_number(*address, stated.value, Some(stated.form.clone()));
-                }
-                _ => edits.set_number(*address, *canon, None),
-            },
             Key::Type(typed) => edits.set_type(typed.clone(), text()),
             Key::Definition(name) => edits.set_definition(name.clone(), text()),
             Key::Item(_) | Key::Bounds(_) => edits.set_corrections(self.corrections()),
@@ -2134,7 +2126,13 @@ impl Journal {
                 };
                 edits.set_signature(*entry, identified);
             }
-            Key::DebugFile
+            Key::FunctionName(_)
+            | Key::GlobalName(_)
+            | Key::VariableName(_)
+            | Key::Slot(..)
+            | Key::Comment(_)
+            | Key::Number(..)
+            | Key::DebugFile
             | Key::Thread(_)
             | Key::Post(_)
             | Key::Suggestion(_)
@@ -2782,6 +2780,39 @@ pub(crate) fn open_in(
 /// Whether `key`'s winner is add-wins (a bookmark).
 fn adds(key: &Key) -> bool {
     matches!(key, Key::Bookmark(..))
+}
+
+/// Sets `key`'s value `value` in `edits` if the C prints it as it is
+/// (a name, a comment, a number's form), not through the analysis;
+/// whether it does.
+pub(crate) fn print_value(key: &Key, value: Option<&Value>, edits: &mut Edits) -> bool {
+    let text = || value.and_then(Value::text);
+    match key {
+        Key::FunctionName(entry) => edits.set_function(*entry, text()),
+        Key::GlobalName(address) => edits.set_global(*address, text()),
+        Key::VariableName(variable) => edits.set_variable(variable.clone(), text()),
+        Key::Slot(function, offset) => edits.set_slot(*function, *offset, text()),
+        Key::Comment(address) => edits.set_comment(*address, text()),
+        Key::Number(address, canon) => match value {
+            Some(Value::Number(Some(stated))) => {
+                edits.set_number(*address, stated.value, Some(stated.form.clone()));
+            }
+            _ => edits.set_number(*address, *canon, None),
+        },
+        Key::Bookmark(..)
+        | Key::Type(_)
+        | Key::Definition(_)
+        | Key::Item(_)
+        | Key::Bounds(_)
+        | Key::Signature(_)
+        | Key::DebugFile
+        | Key::Thread(_)
+        | Key::Post(_)
+        | Key::Suggestion(_)
+        | Key::Finding(_)
+        | Key::Reviewed(..) => return false,
+    }
+    true
 }
 
 /// Whether `author` may write `key`: anything but another's bookmark or

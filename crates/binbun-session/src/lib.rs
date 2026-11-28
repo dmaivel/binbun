@@ -1257,6 +1257,40 @@ impl Session {
         worker::document(&self.shared, database, function, view)
     }
 
+    /// Function `function`'s C in `view` before change `id`, and now:
+    /// its kept decompilation printed with the edits as they are but each
+    /// name, comment and number form `id` wrote as it was before `id`,
+    /// and as it prints. `None` if `id` wrote none of those (a type, a
+    /// definition or a correction changes the decompilation itself, which
+    /// is not kept from before). Made on the calling thread, as
+    /// [`Session::document_here`].
+    ///
+    /// # Errors
+    ///
+    /// The functions are not recovered yet, or the function does not
+    /// decompile or print in `view`.
+    pub fn document_before(
+        &self,
+        function: FunctionId,
+        view: View,
+        id: journal::ChangeId,
+    ) -> Result<Option<(Document, Arc<Document>)>, String> {
+        let database = self
+            .database()
+            .ok_or_else(|| Error::NotAnalysed.to_string())?;
+        let mut before = self.edits();
+        let mut printed = false;
+        for (key, _, prior) in self.edits_of(id) {
+            printed |= journal::print_value(&key, Some(&prior), &mut before);
+        }
+        if !printed {
+            return Ok(None);
+        }
+        let now = worker::document(&self.shared, database, function, view)?;
+        let then = worker::print_with(&self.shared, database, function, view, &before)?;
+        Ok(Some((then, now)))
+    }
+
     /// Asks `question` of function `function` in `view`; what cancels it.
     /// The [`Event::Answer`] with its number answers it: at once, on this
     /// thread, if the answer is kept ([`Session::answer`]); else from a

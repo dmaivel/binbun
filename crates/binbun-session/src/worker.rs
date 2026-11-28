@@ -1042,3 +1042,34 @@ pub(crate) fn document(
         return Ok(printed);
     }
 }
+
+/// Function `function`'s C in `view` printed with `edits` from its kept
+/// decompilation (decompiled first if it is not yet, as [`document`]),
+/// kept nowhere.
+///
+/// # Errors
+///
+/// The function does not decompile or print in `view`.
+pub(crate) fn print_with(
+    shared: &Shared,
+    database: &Database<'_>,
+    function: FunctionId,
+    view: View,
+    edits: &Edits,
+) -> Result<Document, String> {
+    document(shared, database, function, view)?;
+    let decompiled = shared
+        .state()
+        .decompiled
+        .get(&(function, slot(view)))
+        .cloned()
+        .ok_or_else(|| "the function is being analysed again".to_owned())??;
+    document::print(
+        database,
+        function,
+        view,
+        &decompiled,
+        edits,
+        &shared.style(),
+    )
+}
