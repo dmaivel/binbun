@@ -45,15 +45,16 @@ use binbun_session::journal::{OpId, PublicKey};
 use binbun_session::talk::{Anchor, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread};
 use binbun_session::{HistoryEntry, Located, Rechecked};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Textarea;
+use gpui_kit::base::{TextSelection, Textarea};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, Focusable, FontWeight, Hsla,
-    Keystroke, MouseButton, MouseDownEvent, SharedString, Stateful, Subscription, Window, div, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
+    FontWeight, Hsla, Keystroke, MouseButton, MouseDownEvent, SharedString, Stateful, StyledText,
+    Subscription, Window, div, px,
 };
 use jiff::tz::TimeZone;
 
@@ -61,6 +62,7 @@ use crate::collab::avatar_color;
 use crate::context_menu::OwnItem;
 use crate::icons::icon;
 use crate::right_dock::Panel;
+use crate::selectable_text::SelectableText;
 use crate::start_page::unix_now;
 use crate::theme::hsla;
 use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace};
@@ -660,19 +662,38 @@ impl Workspace {
         self.refresh_talk();
     }
 
-    /// A right click on a post: Edit and Delete one's own, the owner's
+    /// A right click on post `post` (`whole` as shown): Copy (its text
+    /// selected, else all of it), Edit and Delete one's own, the owner's
     /// Remove on another's.
     fn post_menu(
         &mut self,
         post: OpId,
         mine: bool,
-        body: String,
+        whole: &str,
         e: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut items = Vec::new();
+        // The selection as it is now: the press on the menu clears it
+        // before the item runs.
+        let selected = TextSelection::selected_text(window, cx);
+        let copied = if selected.is_empty() {
+            whole.to_owned()
+        } else {
+            selected
+        };
+        let mut items = vec![OwnItem::new("Copy", move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+        })];
         if mine {
+            let body = self
+                .threads
+                .all
+                .iter()
+                .flat_map(|t| &t.posts)
+                .find(|p| p.id == post)
+                .map(|p| p.body.clone())
+                .unwrap_or_default();
             items.push(OwnItem::new("Edit", move |this, window, cx| {
                 this.edit_post(post, body.clone(), window, cx);
             }));
@@ -684,9 +705,7 @@ impl Workspace {
                 this.delete_post(post);
             }));
         }
-        if !items.is_empty() {
-            self.open_own_menu(e.position, items, window, cx);
-        }
+        self.open_own_menu(e.position, items, window, cx);
     }
 
     /// Goes where `goes` says: an address, or a C line (its first
@@ -1279,20 +1298,14 @@ impl Workspace {
                 groups
                     .iter()
                     .enumerate()
-                    .map(|(i, group)| self.render_group(i, group, thread, cx)),
+                    .map(|(i, group)| self.render_group(i, group, cx)),
             )
             .into_any_element()
     }
 
-    /// An author's posts under their header; each post's menu on a right
-    /// click; the one being edited as its box.
-    fn render_group(
-        &self,
-        i: usize,
-        group: &PostGroup,
-        thread: &Thread,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// An author's posts under their header, their text selectable; each
+    /// post's menu on a right click; the one being edited as its box.
+    fn render_group(&self, i: usize, group: &PostGroup, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let (face, header) = self.author_header(
             ("post-time", i),
@@ -1300,7 +1313,6 @@ impl Workspace {
             group.agent.as_deref(),
             group.time,
         );
-        let owner = self.collab.owner();
         let posts = group.posts.iter().enumerate().map(|(j, line)| {
             if let Some((editing, input)) = &self.threads.editing
                 && *editing == line.id
@@ -1317,13 +1329,8 @@ impl Workspace {
             let post = line.id;
             let mine = line.mine;
             let gone = line.text.gone();
-            let body = thread
-                .posts
-                .iter()
-                .find(|p| p.id == post)
-                .map(|p| p.body.clone())
-                .unwrap_or_default();
-            let menu = !gone && (mine || owner);
+            let shown = SharedString::from(line.text.shown().to_owned());
+            let whole = shown.to_string();
             let marks = (line.edited || line.evidence > 0).then(|| {
                 div()
                     .flex()
@@ -1345,22 +1352,29 @@ impl Workspace {
                         ))
                     })
             });
-            // The text wraps; its marks under it.
+            // The text wraps, selected as the chat's is; its marks under it.
+            let text = SelectableText::new(
+                ("post-text", i * 1000 + j),
+                shown.clone(),
+                StyledText::new(shown),
+                hsla(theme.selection),
+                |text| text,
+            );
             div()
                 .id(("post", i * 1000 + j))
                 .flex()
                 .flex_col()
                 .gap(self.z(2.0))
                 .when(gone, |d| d.italic().text_color(hsla(theme.text_muted)))
-                .when(menu, |d| {
+                .when(!gone, |d| {
                     d.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            this.post_menu(post, mine, body.clone(), e, window, cx);
+                            this.post_menu(post, mine, &whole, e, window, cx);
                         }),
                     )
                 })
-                .child(div().child(line.text.shown().to_owned()))
+                .child(text)
                 .children(marks)
                 .into_any_element()
         });

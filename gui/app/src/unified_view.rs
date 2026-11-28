@@ -18,6 +18,7 @@ use binbun::references::{Kind as RefKind, Reference};
 use binbun_gui_view::CTokenKind;
 use binbun_gui_view::cdoc::CDocument;
 use binbun_gui_view::commands::Command;
+use binbun_gui_view::context::Surface;
 use binbun_gui_view::hex::{CopyFormat, HexImage, Kind, Mode, Overlay, Source};
 use binbun_gui_view::hex_tree::{self, Key};
 use binbun_gui_view::layout::PaneId;
@@ -1154,6 +1155,45 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A right press in pane `id`: the listing's menu for what is under
+    /// it, the cursor moved there first (as a press) unless the press is on
+    /// the rows selected, which stay for Copy. None on the scrollbar.
+    fn unified_right(
+        &mut self,
+        id: PaneId,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row_h = self.row(self.settings.listing_line_height);
+        let Some(state) = self.panes.get(&id) else {
+            return;
+        };
+        let b = state.bounds.get();
+        if f32::from(e.position.x - b.origin.x) > f32::from(b.size.width - self.z(SCROLLBAR)) {
+            return;
+        }
+        let y = f32::from(e.position.y - b.origin.y).max(0.0);
+        let pane = &state.unified;
+        let row = (pane.scroll.anchor.line + rows_in(y + pane.scroll.anchor.offset + 1.0, row_h))
+            .saturating_sub(1);
+        let selected = pane
+            .selection
+            .range(pane.cursor as u64)
+            .is_some_and(|rows| rows.contains(&row));
+        if selected {
+            window.focus(&state.focus, cx);
+            self.layout.focus(id);
+        } else {
+            let press = MouseDownEvent {
+                click_count: 1,
+                ..e.clone()
+            };
+            self.unified_down(id, &press, window, cx);
+        }
+        self.open_context_menu(Surface::Listing, e.position, window, cx);
+    }
+
     /// A drag from a press in pane `id` onto a row: the cursor follows it,
     /// the rows from the one pressed selected; whether it was such a drag.
     fn unified_drag(&mut self, id: PaneId, e: &MouseMoveEvent) -> bool {
@@ -1816,6 +1856,12 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.unified_down(id, e, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.unified_right(id, e, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
