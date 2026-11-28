@@ -21,6 +21,12 @@
 //! - `addresses` and `origins`: `"expr N"` or `"stmt N"` → the
 //!   instructions it came from, its origins as text.
 //! - `lines`: statement id → the lines of the C its own tokens are on.
+//! - `indices`: expression id → the signed values the engine proved for it
+//!   as an index of an access (`Function::indices`), `(lo, hi)`.
+//! - `strings`: expression id → the string literal the C prints for it.
+//! - `assumptions`: the reading view's assumed checks, `(kind, address)`.
+//!
+//! A call's record ends with its callee's name, where it has one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,6 +37,7 @@ use binbun_ast::ir::{
 };
 use binbun_ast::types::{Evidence, Type};
 use binbun_ast::verify::expr_width;
+use binbun_print::document::TokenKind;
 use binbun_semantics::Declarations;
 use binbun_semantics::bits::Bits;
 use binbun_semantics::ir::{
@@ -53,6 +60,9 @@ pub(crate) struct Names<'a> {
     pub(crate) types: &'a [Option<String>],
     /// Each variable's name as the C prints it.
     pub(crate) printed: &'a BTreeMap<VarId, String>,
+    /// The name of a function at an address (`(address, false)`) or of the
+    /// import whose slot is at one (`(slot, true)`), if it has one.
+    pub(crate) callee: &'a dyn Fn(u64, bool) -> Option<String>,
 }
 
 /// The nodes the function's body reaches.
@@ -115,7 +125,6 @@ pub(crate) fn export<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let decompiled = &document.decompiled;
     let l2 = &decompiled.l2;
-    let l1 = &decompiled.l1;
     let live = Live::of(l2);
     let out = PyDict::new(py);
     out.set_item("stamp", Arc::as_ptr(decompiled) as usize)?;
@@ -157,7 +166,7 @@ pub(crate) fn export<'py>(
             known.insert(id, width);
             widths.set_item(id.0, width)?;
         }
-        exprs.set_item(id.0, expr_record(py, l2, expr, names.declarations)?)?;
+        exprs.set_item(id.0, expr_record(py, l2, expr, names)?)?;
     }
     out.set_item("exprs", exprs)?;
     out.set_item("widths", widths)?;
@@ -165,11 +174,73 @@ pub(crate) fn export<'py>(
     let stmts = PyDict::new(py);
     for &id in &live.stmts {
         if let Some(stmt) = l2.stmt(id) {
-            stmts.set_item(id.0, stmt_record(py, stmt, names.declarations)?)?;
+            stmts.set_item(id.0, stmt_record(py, stmt, names)?)?;
         }
     }
     out.set_item("stmts", stmts)?;
 
+    facts(py, &out, document, &live)?;
+    provenance(py, &out, document, &live, names)?;
+    Ok(out)
+}
+
+/// What the engine proved and assumed of the nodes of `live`, into `out`:
+/// `indices`, `strings`, `assumptions`.
+fn facts(
+    py: Python<'_>,
+    out: &Bound<'_, PyDict>,
+    document: &Document,
+    live: &Live,
+) -> PyResult<()> {
+    let decompiled = &document.decompiled;
+    let l2 = &decompiled.l2;
+    let indices = PyDict::new(py);
+    for (id, values) in &l2.indices {
+        if live.exprs.contains(id) {
+            indices.set_item(id.0, *values)?;
+        }
+    }
+    out.set_item("indices", indices)?;
+
+    let strings = PyDict::new(py);
+    for span in &document.spans {
+        if span.kind == TokenKind::String
+            && let Some(Node::Expr(id)) = span.node
+            && let Some(text) = document.text.get(span.range.clone())
+        {
+            strings.set_item(id.0, text)?;
+        }
+    }
+    out.set_item("strings", strings)?;
+
+    let assumed = &decompiled.stats.assumed;
+    let kinds = [
+        "dereferenced",
+        "aligned",
+        "authenticated",
+        "float_controls",
+        "float_results",
+        "empty_x87",
+    ];
+    let mut sites = assumed.sites.iter();
+    let mut assumptions = Vec::new();
+    for (kind, &count) in kinds.iter().zip(&assumed.kinds) {
+        assumptions.extend(sites.by_ref().take(count).map(|&site| (*kind, site)));
+    }
+    out.set_item("assumptions", assumptions)
+}
+
+/// Where the nodes of `live` came from and where the C prints them, into
+/// `out`: `addresses`, `origins`, `lines`.
+fn provenance(
+    py: Python<'_>,
+    out: &Bound<'_, PyDict>,
+    document: &Document,
+    live: &Live,
+    names: &Names<'_>,
+) -> PyResult<()> {
+    let l2 = &document.decompiled.l2;
+    let l1 = &document.decompiled.l1;
     let addresses = PyDict::new(py);
     let origins = PyDict::new(py);
     let nodes = live
@@ -215,13 +286,37 @@ pub(crate) fn export<'py>(
     for (id, on) in lines {
         by_stmt.set_item(id, on.into_iter().collect::<Vec<_>>())?;
     }
-    out.set_item("lines", by_stmt)?;
-    Ok(out)
+    out.set_item("lines", by_stmt)
 }
 
 /// Variable ids as numbers.
 fn ids(vars: &[VarId]) -> Vec<u32> {
     vars.iter().map(|v| v.0).collect()
+}
+
+/// The text of node `node` (`"expr 12"`, `"stmt 3"`) of `document`'s L2,
+/// in L2's own form (`binbun_ast::text`), if it has that node.
+pub(crate) fn l2_node_text(
+    document: &Document,
+    declarations: &Declarations,
+    node: &str,
+) -> Option<String> {
+    let l2 = &document.decompiled.l2;
+    let (kind, number) = node.split_once(' ')?;
+    let number: u32 = number.parse().ok()?;
+    match kind {
+        "expr" => {
+            let id = ExprId(number);
+            l2.expr(id)?;
+            Some(binbun_ast::text::print_expr(l2, declarations, id))
+        }
+        "stmt" => {
+            let id = StmtId(number);
+            l2.stmt(id)?;
+            Some(binbun_ast::text::print_stmt(l2, declarations, id))
+        }
+        _ => None,
+    }
 }
 
 /// Statement ids as numbers.
@@ -530,19 +625,30 @@ const fn exception(value: ExceptionValue) -> &'static str {
     }
 }
 
-/// `call`: `(callee, arguments, signature, variadic)`, the callee
+/// `call`: `(callee, arguments, signature, variadic, name)`, the callee
 /// `("address", a)`, `("import", slot)` or `("computed", expr)`.
-fn call_record<'py>(py: Python<'py>, call: &Call) -> PyResult<Bound<'py, PyAny>> {
-    let callee = match call.callee {
-        Callee::Address(address) => ("address", address).into_bound_py_any(py)?,
-        Callee::Import(slot) => ("import", slot).into_bound_py_any(py)?,
-        Callee::Expr(id) => ("computed", id.0).into_bound_py_any(py)?,
+fn call_record<'py>(
+    py: Python<'py>,
+    call: &Call,
+    names: &Names<'_>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (callee, name) = match call.callee {
+        Callee::Address(address) => (
+            ("address", address).into_bound_py_any(py)?,
+            (names.callee)(address, false),
+        ),
+        Callee::Import(slot) => (
+            ("import", slot).into_bound_py_any(py)?,
+            (names.callee)(slot, true),
+        ),
+        Callee::Expr(id) => (("computed", id.0).into_bound_py_any(py)?, None),
     };
     (
         callee,
         expr_ids(&call.arguments),
         call.signature.0,
         call.variadic.iter().map(|t| t.0).collect::<Vec<_>>(),
+        name,
     )
         .into_bound_py_any(py)
 }
@@ -565,12 +671,12 @@ fn expr_record<'py>(
     py: Python<'py>,
     l2: &Ast,
     expr: &Expr,
-    declarations: Option<&Declarations>,
+    names: &Names<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     match *expr {
         Expr::Const(bits) => ("const", int(py, &bits)?).into_bound_py_any(py),
         Expr::Undefined(width, why, _) => {
-            ("undefined", width, unknown(why, declarations)).into_bound_py_any(py)
+            ("undefined", width, unknown(why, names.declarations)).into_bound_py_any(py)
         }
         Expr::Var(var) => ("var", var.0).into_bound_py_any(py),
         Expr::AddressOf(var) => ("address_of", var.0).into_bound_py_any(py),
@@ -634,7 +740,7 @@ fn expr_record<'py>(
         Expr::Cast { value, ty } => ("cast", value.0, ty.0).into_bound_py_any(py),
         Expr::Load { address, ty } => ("load", address.0, ty.0).into_bound_py_any(py),
         Expr::Call(id) => match l2.call(id) {
-            Some(call) => ("call", call_record(py, call)?).into_bound_py_any(py),
+            Some(call) => ("call", call_record(py, call, names)?).into_bound_py_any(py),
             None => ("other", "call").into_bound_py_any(py),
         },
         Expr::Assign { var, value } => ("assign", var.0, value.0).into_bound_py_any(py),
@@ -730,21 +836,22 @@ fn handler_record<'py>(py: Python<'py>, handler: &Handler) -> PyResult<Bound<'py
 fn stmt_record<'py>(
     py: Python<'py>,
     stmt: &Stmt,
-    declarations: Option<&Declarations>,
+    names: &Names<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     match stmt {
         Stmt::Assign { place, value } => {
             ("assign", place_record(py, place)?, value.0).into_bound_py_any(py)
         }
         Stmt::Call { results, call } => {
-            ("call", places(py, results)?, call_record(py, call)?).into_bound_py_any(py)
+            ("call", places(py, results)?, call_record(py, call, names)?).into_bound_py_any(py)
         }
         Stmt::Intrinsic {
             results,
             intrinsic,
             inputs,
         } => {
-            let name = declarations
+            let name = names
+                .declarations
                 .and_then(|d| d.intrinsic(*intrinsic))
                 .map_or_else(|| format!("#{}", intrinsic.0), |i| i.name.to_owned());
             ("intrinsic", places(py, results)?, name, expr_ids(inputs)).into_bound_py_any(py)

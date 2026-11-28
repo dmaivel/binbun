@@ -9,7 +9,18 @@ import pytest
 
 import binbun
 from binbun import ir
-from conftest import FIXTURE
+from conftest import FIXTURE, ROOT
+
+CYCLES = ROOT / "tests" / "fixtures" / "cycles-x86_64.elf"
+
+
+@pytest.fixture(scope="module")
+def cycles_db() -> Iterator[binbun.Database]:
+    """The cycles fixture: `scan` copies bytes into a 64-byte stack buffer
+    at `i++ & 63`."""
+    with binbun.open(CYCLES, project=False, debug="none") as db:
+        db.wait(binbun.Stage.CALLERS)
+        yield db
 
 
 @pytest.fixture
@@ -117,3 +128,62 @@ def test_a_rename_keeps_the_nodes_and_a_type_makes_another_decompilation(
     # Variables are found again by what they were made from.
     assert retyped.variable(l2.parameters[0]).name == "limit"
     assert retyped.variable(counter).type.signed is False
+
+
+@pytest.mark.parametrize("view", ["exact", "reading"])
+def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_left(
+    cycles_db: binbun.Database, view: str
+) -> None:
+    l2 = cycles_db.functions.get_by_name("scan").l2(view=view)
+    [frame] = l2.frames
+    # `buf[i++ & 63] = *s++`: in the exact view through a pointer the code
+    # computes first (`v11 = &frame + (result & 0x3f); *v11 = ...`).
+    [store] = [a for a in l2.accesses() if a.kind == "store" and a.index is not None]
+    assert store.points_to == ir.PointsTo(frame, 0)
+    assert store.points_to.room == frame.type.size == 88
+    assert (store.scale, store.width) == (1, 8)
+    assert store.index is not None
+    read = {n.var.name for n in store.index.walk() if isinstance(n, ir.Var)}
+    assert read == {"result"}
+    masks = [n for n in store.index.walk() if isinstance(n, ir.Binary) and n.op == "and"]
+    assert [m.right.constant for m in masks] == [63]
+
+
+def test_references_say_what_each_use_of_a_variable_is_for(cycles_db: binbun.Database) -> None:
+    l2 = cycles_db.functions.get_by_name("scan").l2(view="reading")
+    counter = {(r.access, r.context) for r in l2.references("result")}
+    assert {("read", "index"), ("read", "return"), ("write", "assignment")} <= counter
+    s = l2.references(l2.parameters[0])
+    assert any(r.context == "dereference" for r in s) and any(r.access == "write" for r in s)
+    [frame] = l2.frames
+    assert {r.access for r in l2.references(frame)} == {"address"}
+
+
+def test_calls_are_found_by_name_function_or_address(fixture_db: binbun.Database) -> None:
+    checked = fixture_db.functions.get_by_name("checked")
+    fail = fixture_db.functions.get_by_name("fail")
+    l2 = checked.l2()
+    [call] = l2.calls(target="fail")
+    assert l2.calls(target=fail) == (call,) == l2.calls(target=fail.entry)
+    assert (call.call.name, call.call.target) == ("fail", fail.entry)
+    [message] = call.call.arguments
+    assert message.string == '"negative"'
+    assert len(l2.calls()) == 2  # fail("negative"), classify(x)
+
+
+def test_nodes_print_in_l2s_own_form_and_say_their_constants(fixture_db: binbun.Database) -> None:
+    l2 = fixture_db.functions.get_by_name("loop_sum").l2()
+    guard = l2.body[0]
+    assert isinstance(guard, ir.If) and isinstance(guard.condition, ir.Binary)
+    n = l2.parameters[0].id
+    assert guard.condition.text == f"sle(v{n}, 0x0:32)"
+    assert guard.text is not None and guard.text.startswith(f"s{guard.id}: if sle(")
+    assert (guard.condition.right.constant, guard.condition.left.constant) == (0, None)
+
+
+def test_the_reading_view_says_which_checks_it_assumed(cycles_db: binbun.Database) -> None:
+    scan = cycles_db.functions.get_by_name("scan")
+    assert scan.l2().assumptions == ()
+    assumed = scan.l2(view="reading").assumptions
+    assert "dereferenced" in {a.kind for a in assumed}
+    assert all(any(s <= a.address < e for s, e in scan.ranges) for a in assumed)

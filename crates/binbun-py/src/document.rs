@@ -28,7 +28,7 @@ use pyo3::types::PyDict;
 use crate::database::{Address, Db, Revision, revision, view_object};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
-use crate::ir::{Names, export};
+use crate::ir::{Names, export, l2_node_text};
 use crate::remote::cited;
 use crate::wait::wait_for;
 use crate::writes::write;
@@ -360,10 +360,22 @@ impl CDocument {
                 let database = engine(py, &session)?;
                 let types = this.type_names(py)?;
                 let (printed, _) = this.printed();
+                let callee = |address: u64, import: bool| {
+                    session.name(address).or_else(|| {
+                        if import {
+                            database.data().import(address)
+                        } else {
+                            database
+                                .function_at(address)
+                                .map(|_| format!("sub_{address:X}"))
+                        }
+                    })
+                };
                 let names = Names {
                     declarations: database.declarations(),
                     types: &types,
                     printed: &printed,
+                    callee: &callee,
                 };
                 let payload = export(py, &this.document, &names)?;
                 Ok::<_, PyErr>(
@@ -374,6 +386,17 @@ impl CDocument {
                 )
             })
             .map(|l2| l2.clone_ref(py))
+    }
+
+    /// The text of node `node` of its L2 (`"expr 12"`, `"stmt 3"`) in L2's
+    /// own form, for `binbun.ir`'s `Node.text`.
+    #[pyo3(name = "_l2_text")]
+    fn l2_text(&self, py: Python<'_>, node: &str) -> PyResult<Option<String>> {
+        let session = self.db.session(py)?;
+        let database = engine(py, &session)?;
+        Ok(database
+            .declarations()
+            .and_then(|declarations| l2_node_text(&self.document, declarations, node)))
     }
 }
 

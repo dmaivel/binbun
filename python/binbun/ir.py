@@ -235,6 +235,21 @@ class Variable:
         return self._where if self.kind == "environment" else None  # type: ignore[no-any-return]
 
 
+class PointsTo(NamedTuple):
+    """Where an address points: into ``variable`` (a frame object or a
+    global), ``offset`` bytes from its start."""
+
+    variable: Variable
+    offset: int
+
+    @property
+    def room(self) -> int | None:
+        """The bytes from there to the variable's end, if its size is
+        known."""
+        size = self.variable.type.size
+        return None if size is None else size - self.offset
+
+
 @dataclass(frozen=True, eq=False)
 class Node:
     """Unstable. A statement or expression of the function's L2, where it
@@ -296,6 +311,14 @@ class Node:
             node = node.parent
         return ()
 
+    @property
+    def text(self) -> str | None:
+        """It in L2's own text form: an expression as ``add(v1, 0x1:32)``, a
+        statement with its number, the blocks it holds and its provenance
+        (``s5: v1 = add(v1, 0x1:32)  ; @0x401010``); variables by number
+        (``v1``: :attr:`Variable.id`)."""
+        return self._l2._text(self.ref)
+
     def children(self) -> tuple[Node, ...]:
         """The nodes it uses directly, in order (a block's statements, an
         operand, a call's arguments)."""
@@ -336,6 +359,67 @@ class Expr(Node):
     _prefix: ClassVar[str] = "expr"
     width: int | None = field(kw_only=True, default=None)
 
+    @property
+    def constant(self) -> int | None:
+        """Its value, if it is a constant (through casts and extensions),
+        unsigned at its width."""
+        if isinstance(self, Const):
+            return self.value
+        if isinstance(self, Cast):
+            return self.value.constant
+        if isinstance(self, Extend):
+            value, inner = self.value.constant, self.value.width
+            if value is None or inner is None or self.width is None:
+                return None
+            if self.signed and value >> (inner - 1):
+                value = (value - (1 << inner)) & ((1 << self.width) - 1)
+            return value
+        return None
+
+    @property
+    def points_to(self) -> PointsTo | None:
+        """The frame object or global this address points into, if it is
+        one's address (``&buf``, ``&buf + 8``, through casts) or a
+        constant within a global the function uses."""
+        node: Expr = self
+        offset = 0
+        while True:
+            if isinstance(node, Cast):
+                node = node.value
+            elif isinstance(node, AddressOf):
+                return PointsTo(node.var, offset)
+            elif isinstance(node, Binary) and node.op in ("add", "sub"):
+                left, right = node.left.constant, node.right.constant
+                if right is not None:
+                    step = _signed(right, node.right.width)
+                    offset += step if node.op == "add" else -step
+                    node = node.left
+                elif left is not None and node.op == "add":
+                    offset += _signed(left, node.left.width)
+                    node = node.right
+                else:
+                    return None
+            else:
+                break
+        address = node.constant
+        if address is None:
+            return None
+        found = self._l2._global_at(address + offset)
+        return None if found is None else PointsTo(found, address + offset - (found.address or 0))
+
+    @property
+    def string(self) -> str | None:
+        """The string literal the C prints for it (``"negative"``, quoted
+        and escaped as C writes it), if it prints one."""
+        return self._l2._strings.get(self.id)
+
+
+def _signed(value: int, width: int | None) -> int:
+    """`value` (unsigned, `width` bits) read as signed."""
+    if width and value >> (width - 1):
+        return value - (1 << width)
+    return value
+
 
 @dataclass(frozen=True, eq=False, repr=False)
 class Stmt(Node):
@@ -359,7 +443,8 @@ class CallInfo:
     ``slot``, or to a ``computed`` address; its ``arguments``; its
     ``signature`` (a ``"code"`` type); ``variadic``: the types of the
     arguments past the signature's parameters, where a format string
-    states them."""
+    states them; ``name``: the callee's (the function's or the import's),
+    where it has one."""
 
     target: int | None
     slot: int | None
@@ -367,6 +452,7 @@ class CallInfo:
     arguments: tuple[Expr, ...]
     signature: Type
     variadic: tuple[Type, ...]
+    name: str | None
 
 
 @dataclass(frozen=True, eq=False)
@@ -804,6 +890,242 @@ class Other(Stmt):
         return self.name
 
 
+class Assumption(NamedTuple):
+    """A check the reading view assumed away, by the instruction it guards
+    or is part of: ``kind`` ``"dereferenced"`` (an address is canonical),
+    ``"aligned"`` (the stack is), ``"authenticated"`` (a return address
+    is), ``"float_controls"``, ``"float_results"`` or ``"empty_x87"``."""
+
+    kind: str
+    address: int
+
+
+@dataclass(frozen=True, eq=False)
+class Access:
+    """Unstable. A memory access: ``kind`` ``"load"``, ``"store"`` or
+    ``"update"`` (an atomic read-modify-write); ``node`` the expression
+    that loads (a :class:`Load`, or a :class:`Var` of a variable in
+    memory) or the statement that stores or updates; ``address`` the
+    address (``None`` for a variable in memory, ``variable``); ``type``
+    and ``width`` (bits) what is accessed, where known.
+
+    The address read as ``base + index * scale + offset``: ``index`` the
+    scaled side of a sum (``i`` of ``p + i * 4``), else the side that is
+    not a pointer (``i`` of ``p + i``); ``index_values`` the signed values
+    the engine proved the index has there (``None``: none proved). An
+    address that is no such sum is all ``base``. A local the function
+    assigns once is read through its value (``p = buf + i; *p = c``: base
+    ``buf``, index ``i``)."""
+
+    kind: str
+    node: Node
+    address: Expr | None
+    variable: Variable | None
+    type: Type | None
+    width: int | None
+    base: Expr | None
+    index: Expr | None
+    scale: int | None
+    offset: int
+    index_values: tuple[int, int] | None
+
+    @property
+    def statement(self) -> Stmt:
+        """The statement making it."""
+        return self.node.statement
+
+    @property
+    def points_to(self) -> PointsTo | None:
+        """The frame object or global it accesses, where its base is one's
+        address (or it is a variable in memory), and where in it the
+        access starts (the index aside)."""
+        if self.variable is not None:
+            return PointsTo(self.variable, 0)
+        if self.base is None:
+            return None
+        target = self.base.points_to
+        if target is None:
+            return None
+        return PointsTo(target.variable, target.offset + self.offset)
+
+
+@dataclass(frozen=True, eq=False)
+class Reference:
+    """Unstable. A use of a variable: ``access`` ``"read"``, ``"write"``
+    or ``"address"`` (its address taken); ``node`` the expression using it
+    (a :class:`Var`, :class:`AddressOf` or :class:`AssignExpr`) or the
+    statement writing it; ``context`` what the use is for:
+
+    - ``"dereference"``: it is in an access's address, not its index (a
+      pointer read through);
+    - ``"index"``: it is in an access's index;
+    - ``"call argument"``: in an argument of ``call``;
+    - otherwise by what uses it, casts and extensions aside:
+      ``"comparison"``, ``"condition"`` (a branch's, a loop's, a
+      ``switch``'s, ``&&``'s or ``||``'s), ``"return"``, ``"assignment"``
+      (the value assigned), ``"arithmetic"``, or ``"other"``;
+    - a write: ``"assignment"``, ``"call result"`` or ``"other"``.
+
+    ``assigned``: the value a write assigns, where one does."""
+
+    access: str
+    context: str
+    node: Node
+    call: Call | CallExpr | None
+    assigned: Expr | None
+
+    @property
+    def statement(self) -> Stmt:
+        """The statement it is in."""
+        return self.node.statement
+
+    @property
+    def c_lines(self) -> tuple[int, ...]:
+        """Its statement's lines of the C."""
+        return self.node.c_lines
+
+
+_COMPARISONS = frozenset(("eq", "ne", "ult", "ule", "slt", "sle"))
+
+
+def _scaled(side: Expr) -> tuple[Expr, int] | None:
+    """`i` and `s` of `side` if it is `i * s` or `i << c` (`s` = 2^c), a
+    constant `s`."""
+    if isinstance(side, Binary):
+        right, left = side.right.constant, side.left.constant
+        if side.op == "mul" and right is not None:
+            return side.left, right
+        if side.op == "mul" and left is not None:
+            return side.right, left
+        if side.op == "shl" and right is not None:
+            return side.left, 1 << right
+    return None
+
+
+def _pointer_like(side: Expr) -> bool:
+    """Whether `side` is an address: of a variable, a pointer-typed
+    variable, load or cast, or one into a global."""
+    if isinstance(side, AddressOf):
+        return True
+    if isinstance(side, Var):
+        return side.var.type.kind in ("pointer", "code")
+    if isinstance(side, (Load, Cast)):
+        return side.type.kind in ("pointer", "code")
+    return side.points_to is not None
+
+
+def _shape(address: Expr) -> tuple[Expr, Expr | None, int | None, int]:
+    """`address` as `(base, index, scale, offset)`: `base + index * scale +
+    offset` (see :class:`Access`), through casts and up to four locals
+    assigned once."""
+    node = address
+    for _ in range(4):
+        while isinstance(node, Cast):
+            node = node.value
+        value = node._l2._only_value(node.var) if isinstance(node, Var) else None
+        if value is None:
+            break
+        node = value
+    offset = 0
+    if isinstance(node, Binary) and node.op in ("add", "sub"):
+        right, left = node.right.constant, node.left.constant
+        if right is not None:
+            step = _signed(right, node.right.width)
+            offset, node = (step if node.op == "add" else -step), node.left
+        elif left is not None and node.op == "add":
+            offset, node = _signed(left, node.left.width), node.right
+    if isinstance(node, Binary) and node.op == "add":
+        sides = (node.left, node.right)
+        for at, side in enumerate(sides):
+            scaled = _scaled(side)
+            if scaled is not None:
+                return sides[1 - at], scaled[0], scaled[1], offset
+        for at, side in enumerate(sides):
+            if _pointer_like(side) and not _pointer_like(sides[1 - at]):
+                return side, sides[1 - at], 1, offset
+    return node, None, None, offset
+
+
+def _places(stmt: Stmt) -> tuple[Place, ...]:
+    """Where `stmt` writes."""
+    if isinstance(stmt, Assign):
+        return (stmt.place,)
+    if isinstance(stmt, (Call, Intrinsic, Escape)):
+        return stmt.results
+    if isinstance(stmt, VaStart):
+        return (stmt.list,)
+    return ()
+
+
+def _is_address(child: Node, parent: Node | None) -> bool:
+    """Whether `child` is the address `parent` accesses: a load's, a
+    statement's place's, an atomic escape's."""
+    if isinstance(parent, Load):
+        return child is parent.address
+    if isinstance(parent, Stmt):
+        if any(isinstance(p, Memory) and p.address is child for p in _places(parent)):
+            return True
+        return (
+            isinstance(parent, Escape)
+            and (parent.escape == "atomic" or parent.escape.startswith("update"))
+            and bool(parent.operands)
+            and parent.operands[0] is child
+        )
+    return False
+
+
+def _computes_address(child: Node, parent: Node | None) -> bool:
+    """Whether `child` is the value `parent` assigns to a local the
+    function then accesses memory through (`t = p + i * 4; *t = c`)."""
+    return (
+        isinstance(parent, Assign)
+        and isinstance(parent.place, Variable)
+        and child is parent.value
+        and parent.place.id in parent._l2._address_locals()
+    )
+
+
+def _context(node: Expr) -> tuple[str, Call | CallExpr | None]:
+    """What the read of a variable at `node` is for (:class:`Reference`),
+    and the call it is an argument of."""
+    path: list[Node] = [node]
+    child: Node = node
+    parent = node.parent
+    while parent is not None:
+        if isinstance(child, Expr) and (
+            _is_address(child, parent) or _computes_address(child, parent)
+        ):
+            _, index, _, _ = _shape(child)
+            inside = index is not None and any(n is index for n in path)
+            return ("index" if inside else "dereference"), None
+        if isinstance(parent, (Call, CallExpr)) and any(
+            a is child for a in parent.call.arguments
+        ):
+            return "call argument", parent
+        if isinstance(parent, Stmt):
+            break
+        path.append(parent)
+        child, parent = parent, parent.parent
+    child, parent = node, node.parent
+    while isinstance(parent, (Cast, Extend, Extract)):
+        child, parent = parent, parent.parent
+    if isinstance(parent, Binary) and parent.op in _COMPARISONS:
+        return "comparison", None
+    if isinstance(parent, Logical) or (
+        isinstance(parent, (If, While, DoWhile, For, Select)) and child is parent.condition
+    ):
+        return "condition", None
+    if isinstance(parent, Switch) and child is parent.scrutinee:
+        return "condition", None
+    if isinstance(parent, Return):
+        return "return", None
+    if isinstance(parent, (Assign, AssignExpr)) and child is parent.value:
+        return "assignment", None
+    if isinstance(parent, (Binary, Unary, Flag, Lanes, Float)):
+        return "arithmetic", None
+    return "other", None
+
+
 class L2:
     """Unstable. A function's L2, as the C of ``document`` was printed from
     it: read-only records of one decompilation (``doc.l2``,
@@ -821,6 +1143,8 @@ class L2:
     """Whether it takes more arguments than its parameters (C's ``...``)."""
     body: tuple[Stmt, ...]
     """Its statements."""
+    assumptions: tuple[Assumption, ...]
+    """The checks the reading view assumed away (none in the exact view)."""
 
     def _load(self, document: CDocument, payload: dict[str, Any]) -> None:
         """Itself from `document` and the extension's `payload` (its
@@ -866,6 +1190,19 @@ class L2:
         self._uses: dict[str, list[Node]] = {}
         self.body = self._block(payload["body"])
         self._at: dict[int, list[Node]] | None = None
+        self._indices: dict[int, tuple[int, int]] = {
+            expr: (lo, hi) for expr, (lo, hi) in payload["indices"].items()
+        }
+        self._strings: dict[int, str] = payload["strings"]
+        self.assumptions = tuple(
+            Assumption(kind, address) for kind, address in payload["assumptions"]
+        )
+        self._texts: dict[str, str | None] = {}
+        self._values: dict[int, list[Expr | None]] | None = None
+        self._accesses: tuple[Access, ...] | None = None
+        self._through: frozenset[int] | None = None
+        self._references: dict[int, list[Reference]] | None = None
+        self._globals: list[tuple[int, int, Variable]] | None = None
 
     def __repr__(self) -> str:
         return f"<binbun.ir.L2 {self.document.function.entry:#x}, {len(self._stmts)} statements>"
@@ -964,6 +1301,174 @@ class L2:
                 return variable
         raise LookupError(f"no variable made from {', '.join(identity)} in this function")
 
+    @property
+    def frames(self) -> tuple[Variable, ...]:
+        """The objects of its stack frame it uses (its ``"frame"``
+        variables), by offset."""
+        frame = [v for v in self._variables.values() if v.kind == "frame"]
+        return tuple(sorted(frame, key=lambda v: v.offset or 0))
+
+    def accesses(self) -> tuple[Access, ...]:
+        """Every memory access, in the order of :meth:`walk`: loads (of
+        addresses, of variables in memory), and the stores of statements
+        (assignments, call, intrinsic and escape results to memory) and
+        atomic escapes."""
+        if self._accesses is not None:
+            return self._accesses
+        out: list[Access] = []
+
+        def through(
+            kind: str, node: Node, address: Expr, ty: Type | None, width: int | None
+        ) -> None:
+            base, index, scale, offset = _shape(address)
+            values = None if index is None else self._indices.get(index.id)
+            out.append(
+                Access(kind, node, address, None, ty, width, base, index, scale, offset, values)
+            )
+
+        def held(kind: str, node: Node, var: Variable, width: int | None) -> None:
+            out.append(Access(kind, node, None, var, var.type, width, None, None, None, 0, None))
+
+        for node in self.walk():
+            if isinstance(node, Load):
+                through("load", node, node.address, node.type, node.width)
+            elif isinstance(node, Var) and node.var.in_memory:
+                held("load", node, node.var, node.width)
+            elif isinstance(node, Stmt):
+                for place in _places(node):
+                    if isinstance(place, Memory):
+                        through("store", node, place.address, place.type, place.type.width)
+                    elif place.in_memory:
+                        held("store", node, place, place.type.width)
+                if isinstance(node, Escape) and node.operands:
+                    width = node.operands[1].width if len(node.operands) > 1 else None
+                    if node.escape.startswith("update"):
+                        through("update", node, node.operands[0], None, width)
+                    elif node.escape == "atomic":
+                        kind = "store" if len(node.operands) > 1 else "load"
+                        through(kind, node, node.operands[0], None, width)
+        self._accesses = tuple(out)
+        return self._accesses
+
+    def _address_locals(self) -> frozenset[int]:
+        """The locals, each assigned once, whose value an access's address
+        is read through."""
+        if self._through is None:
+            through: set[int] = set()
+            for access in self.accesses():
+                node = access.address
+                for _ in range(4):
+                    while isinstance(node, Cast):
+                        node = node.value
+                    if not isinstance(node, Var):
+                        break
+                    value = self._only_value(node.var)
+                    if value is None:
+                        break
+                    through.add(node.var.id)
+                    node = value
+            self._through = frozenset(through)
+        return self._through
+
+    def calls(self, target: int | str | Function | None = None) -> tuple[Call | CallExpr, ...]:
+        """Every call, in order: call statements, and calls whose value is
+        used; with ``target``, those of the function or import slot at an
+        address, of a ``Function``, or by name (``"memcpy"``)."""
+        if target is not None and not isinstance(target, (int, str)):
+            target = target.entry
+        out: list[Call | CallExpr] = []
+        for node in self.walk():
+            if isinstance(node, (Call, CallExpr)):
+                info = node.call
+                if (
+                    target is None
+                    or (isinstance(target, str) and info.name == target)
+                    or (isinstance(target, int) and target in (info.target, info.slot))
+                ):
+                    out.append(node)
+        return tuple(out)
+
+    def references(self, of: Variable | CVariable | str) -> tuple[Reference, ...]:
+        """Every use of a variable (one of this snapshot's, one found again
+        by its identity, or by its name), in order, each with what it is
+        for (:class:`Reference`)."""
+        if isinstance(of, str):
+            named = [v for v in self._variables.values() if v.name == of]
+            if not named:
+                raise LookupError(f"no variable {of} in this function")
+            var = named[0]
+        elif isinstance(of, Variable) and self._variables.get(of.id) is of:
+            var = of
+        else:
+            var = self.variable(of)
+        if self._references is None:
+            self._references = self._index_references()
+        return tuple(self._references.get(var.id, ()))
+
+    def _index_references(self) -> dict[int, list[Reference]]:
+        """Every variable's references, by its id, in one walk."""
+        index: dict[int, list[Reference]] = {}
+        for node in self.walk():
+            if isinstance(node, (Var, AddressOf)):
+                context, call = _context(node)
+                access = "read" if isinstance(node, Var) else "address"
+                index.setdefault(node.var.id, []).append(
+                    Reference(access, context, node, call, None)
+                )
+            elif isinstance(node, AssignExpr):
+                index.setdefault(node.var.id, []).append(
+                    Reference("write", "assignment", node, None, node.value)
+                )
+            elif isinstance(node, Stmt):
+                for place in _places(node):
+                    if not isinstance(place, Variable):
+                        continue
+                    if isinstance(node, Assign):
+                        ref = Reference("write", "assignment", node, None, node.value)
+                    elif isinstance(node, Call):
+                        ref = Reference("write", "call result", node, node, None)
+                    else:
+                        ref = Reference("write", "other", node, None, None)
+                    index.setdefault(place.id, []).append(ref)
+        return index
+
+    def _text(self, ref: str) -> str | None:
+        if ref not in self._texts:
+            self._texts[ref] = self.document._l2_text(ref)
+        return self._texts[ref]
+
+    def _only_value(self, var: Variable) -> Expr | None:
+        """The value assigned to local `var`, if one assignment is all
+        that writes it."""
+        if self._values is None:
+            values: dict[int, list[Expr | None]] = {}
+            for node in self.walk():
+                if isinstance(node, AssignExpr):
+                    values.setdefault(node.var.id, []).append(node.value)
+                elif isinstance(node, Stmt):
+                    for place in _places(node):
+                        if isinstance(place, Variable):
+                            value = node.value if isinstance(node, Assign) else None
+                            values.setdefault(place.id, []).append(value)
+            self._values = values
+        written = self._values.get(var.id, [])
+        if var.kind != "local" or len(written) != 1:
+            return None
+        return written[0]
+
+    def _global_at(self, address: int) -> Variable | None:
+        """The global it uses that holds `address`."""
+        if self._globals is None:
+            self._globals = [
+                (v.address, v.address + v.type.size, v)
+                for v in self._variables.values()
+                if v.address is not None and v.type.size is not None
+            ]
+        for start, end, var in self._globals:
+            if start <= address < end:
+                return var
+        return None
+
     def _ref(self, ref: str | CToken | Node) -> str:
         """`ref` as text, a node checked to be of this decompilation."""
         if isinstance(ref, Node):
@@ -1000,7 +1505,7 @@ class L2:
         return Memory(self._expr(record[1]), self._type(record[2]))
 
     def _call(self, record: tuple[Any, ...]) -> CallInfo:
-        (callee_kind, callee), arguments, signature, variadic = record
+        (callee_kind, callee), arguments, signature, variadic, name = record
         return CallInfo(
             callee if callee_kind == "address" else None,
             callee if callee_kind == "import" else None,
@@ -1008,6 +1513,7 @@ class L2:
             tuple(self._expr(a) for a in arguments),
             self._type(signature),
             tuple(self._type(t) for t in variadic),
+            name,
         )
 
     def _expr(self, eid: int) -> Expr:
@@ -1159,10 +1665,12 @@ __all__ = [
     "IR_SCHEMA",
     "IR_VERSION",
     "L2",
+    "Access",
     "AddressOf",
     "Arm",
     "Assign",
     "AssignExpr",
+    "Assumption",
     "Binary",
     "Break",
     "Call",
@@ -1196,6 +1704,8 @@ __all__ = [
     "Other",
     "OtherExpr",
     "Place",
+    "PointsTo",
+    "Reference",
     "Return",
     "Select",
     "StageText",

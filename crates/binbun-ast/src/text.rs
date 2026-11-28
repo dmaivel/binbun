@@ -116,6 +116,34 @@ pub fn print(function: &Function, declarations: &Declarations) -> String {
     out
 }
 
+/// The text of expression `id` of `function` (`add(v1, 0x1:32)`), as
+/// [`print`] writes it where it is used.
+pub fn print_expr(function: &Function, declarations: &Declarations, id: ExprId) -> String {
+    piece_text(function, declarations, Piece::Expr(id))
+}
+
+/// The text of statement `id` of `function` and of the blocks it holds,
+/// as [`print`] writes it at the body's first level of indentation less
+/// one: its number first, its provenance after `;`, each line ending in a
+/// newline.
+pub fn print_stmt(function: &Function, declarations: &Declarations, id: StmtId) -> String {
+    piece_text(function, declarations, Piece::Stmt(id, 0))
+}
+
+/// The text of `piece` of `function`.
+fn piece_text(function: &Function, declarations: &Declarations, piece: Piece<'_>) -> String {
+    let mut out = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = Printer {
+        out: &mut out,
+        function,
+        declarations,
+        work: Vec::new(),
+    }
+    .print(vec![piece]);
+    out
+}
+
 /// The name of an escape.
 fn escape(kind: Escape) -> &'static str {
     match kind {

@@ -3930,6 +3930,9 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 `body: tuple[Stmt, ...]`
 : Its statements.
 
+`assumptions: tuple[Assumption, ...]`
+: The checks the reading view assumed away (none in the exact view).
+
 `function: Function`
 : The function.
 
@@ -3962,6 +3965,63 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 
 `variable(of: CVariable | Variable) -> Variable`
 : This function's variable that `of` is (a `CVariable`, or a variable of another snapshot, of this decompilation or another), by its identity. `LookupError` if none is.
+
+`frames: tuple[Variable, ...]`
+: The objects of its stack frame it uses (its `"frame"` variables), by offset.
+
+`accesses() -> tuple[Access, ...]`
+: Every memory access, in the order of `walk`: loads (of addresses, of variables in memory), and the stores of statements (assignments, call, intrinsic and escape results to memory) and atomic escapes.
+
+`calls(target: int | str | Function | None = None) -> tuple[Call | CallExpr, ...]`
+: Every call, in order: call statements, and calls whose value is used; with `target`, those of the function or import slot at an address, of a `Function`, or by name (`"memcpy"`).
+
+`references(of: Variable | CVariable | str) -> tuple[Reference, ...]`
+: Every use of a variable (one of this snapshot's, one found again by its identity, or by its name), in order, each with what it is for (`Reference`).
+
+### Access {#binbun.ir.Access}
+
+Unstable. A memory access: `kind` `"load"`, `"store"` or `"update"` (an atomic read-modify-write); `node` the expression that loads (a `Load`, or a `Var` of a variable in memory) or the statement that stores or updates; `address` the address (`None` for a variable in memory, `variable`); `type` and `width` (bits) what is accessed, where known.
+
+The address read as `base + index * scale + offset`: `index` the scaled side of a sum (`i` of `p + i * 4`), else the side that is not a pointer (`i` of `p + i`); `index_values` the signed values the engine proved the index has there (`None`: none proved). An address that is no such sum is all `base`. A local the function assigns once is read through its value (`p = buf + i; *p = c`: base `buf`, index `i`).
+
+`kind: str`
+:
+
+`node: Node`
+:
+
+`address: Expr | None`
+:
+
+`variable: Variable | None`
+:
+
+`type: Type | None`
+:
+
+`width: int | None`
+:
+
+`base: Expr | None`
+:
+
+`index: Expr | None`
+:
+
+`scale: int | None`
+:
+
+`offset: int`
+:
+
+`index_values: tuple[int, int] | None`
+:
+
+`statement: Stmt`
+: The statement making it.
+
+`points_to: PointsTo | None`
+: The frame object or global it accesses, where its base is one's address (or it is a variable in memory), and where in it the access starts (the index aside).
 
 ### AddressOf {#binbun.ir.AddressOf}
 
@@ -4010,6 +4070,18 @@ C's assignment expression `var = value` (in a condition).
 :
 
 `value: Expr`
+:
+
+### Assumption {#binbun.ir.Assumption}
+
+`class Assumption(NamedTuple)`
+
+A check the reading view assumed away, by the instruction it guards or is part of: `kind` `"dereferenced"` (an address is canonical), `"aligned"` (the stack is), `"authenticated"` (a return address is), `"float_controls"`, `"float_results"` or `"empty_x87"`.
+
+`kind: str`
+:
+
+`address: int`
 :
 
 ### Binary {#binbun.ir.Binary}
@@ -4062,7 +4134,7 @@ A call whose return value is used.
 
 ### CallInfo {#binbun.ir.CallInfo}
 
-Unstable. A call: to `target` (an address), through an import `slot`, or to a `computed` address; its `arguments`; its `signature` (a `"code"` type); `variadic`: the types of the arguments past the signature's parameters, where a format string states them.
+Unstable. A call: to `target` (an address), through an import `slot`, or to a `computed` address; its `arguments`; its `signature` (a `"code"` type); `variadic`: the types of the arguments past the signature's parameters, where a format string states them; `name`: the callee's (the function's or the import's), where it has one.
 
 `target: int | None`
 :
@@ -4080,6 +4152,9 @@ Unstable. A call: to `target` (an address), through an import `slot`, or to a `c
 :
 
 `variadic: tuple[Type, ...]`
+:
+
+`name: str | None`
 :
 
 ### Cast {#binbun.ir.Cast}
@@ -4174,6 +4249,15 @@ Unstable. An expression: pure but for loads (which may fault) and calls; `width`
 
 `width: int | None`
 :
+
+`constant: int | None`
+: Its value, if it is a constant (through casts and extensions), unsigned at its width.
+
+`points_to: PointsTo | None`
+: The frame object or global this address points into, if it is one's address (`&buf`, `&buf + 8`, through casts) or a constant within a global the function uses.
+
+`string: str | None`
+: The string literal the C prints for it (`"negative"`, quoted and escaped as C writes it), if it prints one.
 
 ### ExprStmt {#binbun.ir.ExprStmt}
 
@@ -4418,6 +4502,9 @@ Unstable. A statement or expression of the function's L2, where it is used: `par
 `c_lines: tuple[int, ...]`
 : The lines of the C (numbers, from 0) its statement is printed on: those its own tokens are on (its keywords, its `;`), not those of the blocks it holds; for a statement with no tokens of its own (a `for`'s step, `i++`), its enclosing statement's.
 
+`text: str | None`
+: It in L2's own text form: an expression as `add(v1, 0x1:32)`, a statement with its number, the blocks it holds and its provenance (`s5: v1 = add(v1, 0x1:32)  ; @0x401010`); variables by number (`v1`: `Variable.id`).
+
 `children() -> tuple[Node, ...]`
 : The nodes it uses directly, in order (a block's statements, an operand, a call's arguments).
 
@@ -4453,6 +4540,54 @@ An expression of a kind this version of `binbun.ir` does not know: its `name` an
 
 `kind: str`
 : The engine's name for its kind.
+
+### PointsTo {#binbun.ir.PointsTo}
+
+`class PointsTo(NamedTuple)`
+
+Where an address points: into `variable` (a frame object or a global), `offset` bytes from its start.
+
+`variable: Variable`
+:
+
+`offset: int`
+:
+
+`room: int | None`
+: The bytes from there to the variable's end, if its size is known.
+
+### Reference {#binbun.ir.Reference}
+
+Unstable. A use of a variable: `access` `"read"`, `"write"` or `"address"` (its address taken); `node` the expression using it (a `Var`, `AddressOf` or `AssignExpr`) or the statement writing it; `context` what the use is for:
+
+- `"dereference"`: it is in an access's address, not its index (a pointer read through);
+- `"index"`: it is in an access's index;
+- `"call argument"`: in an argument of `call`;
+- otherwise by what uses it, casts and extensions aside: `"comparison"`, `"condition"` (a branch's, a loop's, a `switch`'s, `&&`'s or `||`'s), `"return"`, `"assignment"` (the value assigned), `"arithmetic"`, or `"other"`;
+- a write: `"assignment"`, `"call result"` or `"other"`.
+
+`assigned`: the value a write assigns, where one does.
+
+`access: str`
+:
+
+`context: str`
+:
+
+`node: Node`
+:
+
+`call: Call | CallExpr | None`
+:
+
+`assigned: Expr | None`
+:
+
+`statement: Stmt`
+: The statement it is in.
+
+`c_lines: tuple[int, ...]`
+: Its statement's lines of the C.
 
 ### Return {#binbun.ir.Return}
 
