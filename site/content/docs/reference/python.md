@@ -3972,7 +3972,7 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 `frames: tuple[Variable, ...]`
 : The objects of its stack frame it uses (its `"frame"` variables), by offset.
 
-`accesses() -> tuple[Access, ...]`
+`accesses() -> tuple[MemoryAccess, ...]`
 : Every memory access, in the order of `walk`: loads (of addresses, of variables in memory), and the stores of statements (assignments, call, intrinsic and escape results to memory) and atomic escapes.
 
 `calls(target: int | str | Function | None = None) -> tuple[Call | CallExpr, ...]`
@@ -3986,51 +3986,6 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 
 `ranges_at(statement: Stmt) -> dict[Variable, Bounds]`
 : What is known of each variable not in memory that the function reads, where `statement` runs (as `range_at` says it); variables nothing is known of are left out.
-
-### Access {#binbun.ir.Access}
-
-Unstable. A memory access: `kind` `"load"`, `"store"` or `"update"` (an atomic read-modify-write); `node` the expression that loads (a `Load`, or a `Var` of a variable in memory) or the statement that stores or updates; `address` the address (`None` for a variable in memory, `variable`); `type` and `width` (bits) what is accessed, where known.
-
-The address read as `base + index * scale + offset`: `index` the scaled side of a sum (`i` of `p + i * 4`), else the side that is not a pointer (`i` of `p + i`); `index_values` the signed values the engine proved the index has there (`None`: none proved). An address that is no such sum is all `base`. A local the function assigns once is read through its value (`p = buf + i; *p = c`: base `buf`, index `i`).
-
-`kind: str`
-:
-
-`node: Node`
-:
-
-`address: Expr | None`
-:
-
-`variable: Variable | None`
-:
-
-`type: Type | None`
-:
-
-`width: int | None`
-:
-
-`base: Expr | None`
-:
-
-`index: Expr | None`
-:
-
-`scale: int | None`
-:
-
-`offset: int`
-:
-
-`index_values: tuple[int, int] | None`
-:
-
-`statement: Stmt`
-: The statement making it.
-
-`points_to: PointsTo | None`
-: The frame object or global it accesses, where its base is one's address (or it is a variable in memory), and where in it the access starts (the index aside).
 
 ### AddressOf {#binbun.ir.AddressOf}
 
@@ -4515,6 +4470,51 @@ Unstable. A place in memory: the bytes at `address`, as `type`.
 
 `type: Type`
 :
+
+### MemoryAccess {#binbun.ir.MemoryAccess}
+
+Unstable. A memory access: `kind` `"load"`, `"store"` or `"update"` (an atomic read-modify-write); `node` the expression that loads (a `Load`, or a `Var` of a variable in memory) or the statement that stores or updates; `address` the address (`None` for a variable in memory, `variable`); `type` and `width` (bits) what is accessed, where known.
+
+The address read as `base + index * scale + offset`: `index` the scaled side of a sum (`i` of `p + i * 4`), else the side that is not a pointer (`i` of `p + i`); `index_values` the signed values the engine proved the index has there (`None`: none proved). An address that is no such sum is all `base`. A local the function assigns once is read through its value (`p = buf + i; *p = c`: base `buf`, index `i`).
+
+`kind: str`
+: What kind of access: a `MemoryKind`.
+
+`node: Node`
+:
+
+`address: Expr | None`
+:
+
+`variable: Variable | None`
+:
+
+`type: Type | None`
+:
+
+`width: int | None`
+:
+
+`base: Expr | None`
+:
+
+`index: Expr | None`
+:
+
+`scale: int | None`
+:
+
+`offset: int`
+:
+
+`index_values: tuple[int, int] | None`
+:
+
+`statement: Stmt`
+: The statement making it.
+
+`points_to: PointsTo | None`
+: The frame object or global it accesses, where its base is one's address (or it is a variable in memory), and where in it the access starts (the index aside).
 
 ### Node {#binbun.ir.Node}
 

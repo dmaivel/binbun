@@ -100,6 +100,8 @@ const INSTRUCTIONS: &str = "binbun is a disassembler and decompiler. These tools
 (the binbun window focused last; each result names it; db = binbun.connect(\"libc.so.6\") switches to another \
 open binary). python runs code in a persistent interpreter with db (the database), here (the user's cursor), \
 current_function and selection predefined; api describes binbun's Python API: call api() first. \
+Where the C does not answer a question (which object a store reaches, what bounds an index, what a run \
+wrote), read the function's L2 as records: doc.l2 (binbun.ir; api(\"L2\")). \
 You are a participant in the user's binbun session: your cursor follows the addresses your code touches. \
 Rules: (1) each python call's writes (names, types, comments, prototypes) are made in binbun as one \
 undo step attributed to you; give each call an intent (its undo step's label). (2) To talk to people, \

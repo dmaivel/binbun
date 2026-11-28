@@ -267,8 +267,9 @@ def test_open_works_on_a_file_without_a_window() -> None:
 def test_every_name_the_digest_mentions_exists() -> None:
     for name in _digest.NAMES:
         assert _digest._resolve(name, None) is not None, name
-    # Out[n].result is the python tool's own (binbun.console.CellOutput).
-    known = {part for name in _digest.NAMES for part in name.split(".")} | {"result"}
+    # Out[n].result is the python tool's own (binbun.console.CellOutput);
+    # binbun.ir is the module.
+    known = {part for name in _digest.NAMES for part in name.split(".")} | {"result", "ir"}
     # String literals ("Name.member", ".text") aside.
     code = re.sub(r'"[^"\n]*"', '""', _digest.DIGEST)
     for attribute in re.findall(r"\.([A-Za-z_]\w*)", code):

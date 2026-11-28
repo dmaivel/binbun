@@ -917,7 +917,7 @@ class Bounds(NamedTuple):
 
 
 @dataclass(frozen=True, eq=False)
-class Access:
+class MemoryAccess:
     """Unstable. A memory access: ``kind`` ``"load"``, ``"store"`` or
     ``"update"`` (an atomic read-modify-write); ``node`` the expression
     that loads (a :class:`Load`, or a :class:`Var` of a variable in
@@ -1032,7 +1032,7 @@ def _pointer_like(side: Expr) -> bool:
 
 def _shape(address: Expr) -> tuple[Expr, Expr | None, int | None, int]:
     """`address` as `(base, index, scale, offset)`: `base + index * scale +
-    offset` (see :class:`Access`), through casts and up to four locals
+    offset` (see :class:`MemoryAccess`), through casts and up to four locals
     assigned once."""
     node = address
     for _ in range(4):
@@ -1215,7 +1215,7 @@ class L2:
         )
         self._texts: dict[str, str | None] = {}
         self._values: dict[int, list[Expr | None]] | None = None
-        self._accesses: tuple[Access, ...] | None = None
+        self._accesses: tuple[MemoryAccess, ...] | None = None
         self._through: frozenset[int] | None = None
         self._references: dict[int, list[Reference]] | None = None
         self._globals: list[tuple[int, int, Variable]] | None = None
@@ -1325,14 +1325,14 @@ class L2:
         frame = [v for v in self._variables.values() if v.kind == "frame"]
         return tuple(sorted(frame, key=lambda v: v.offset or 0))
 
-    def accesses(self) -> tuple[Access, ...]:
+    def accesses(self) -> tuple[MemoryAccess, ...]:
         """Every memory access, in the order of :meth:`walk`: loads (of
         addresses, of variables in memory), and the stores of statements
         (assignments, call, intrinsic and escape results to memory) and
         atomic escapes."""
         if self._accesses is not None:
             return self._accesses
-        out: list[Access] = []
+        out: list[MemoryAccess] = []
 
         def through(
             kind: str, node: Node, address: Expr, ty: Type | None, width: int | None
@@ -1340,11 +1340,15 @@ class L2:
             base, index, scale, offset = _shape(address)
             values = None if index is None else self._indices.get(index.id)
             out.append(
-                Access(kind, node, address, None, ty, width, base, index, scale, offset, values)
+                MemoryAccess(
+                    kind, node, address, None, ty, width, base, index, scale, offset, values
+                )
             )
 
         def held(kind: str, node: Node, var: Variable, width: int | None) -> None:
-            out.append(Access(kind, node, None, var, var.type, width, None, None, None, 0, None))
+            out.append(
+                MemoryAccess(kind, node, None, var, var.type, width, None, None, None, 0, None)
+            )
 
         for node in self.walk():
             if isinstance(node, Load):
@@ -1927,7 +1931,6 @@ __all__ = [
     "IR_SCHEMA",
     "IR_VERSION",
     "L2",
-    "Access",
     "AddressOf",
     "Arm",
     "Assign",
@@ -1964,6 +1967,7 @@ __all__ = [
     "Load",
     "Logical",
     "Memory",
+    "MemoryAccess",
     "Node",
     "Occurrence",
     "Other",

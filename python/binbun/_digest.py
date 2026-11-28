@@ -14,6 +14,7 @@ names.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import difflib
 import enum
 import importlib
@@ -48,6 +49,8 @@ Idioms:
   with db.suggestion("Name parse_args", rationale="walks argv, sets flags",
                      evidence=[db.xrefs.to_ea(f), f.verify()]):
       db.functions.set_name(f, "parse_args")    # recorded, not written: a suggestion to review
+  l2 = f.l2(view="reading")                     # its L2 as records (binbun.ir), for what the C does not say
+  [(a.points_to, a.index) for a in l2.accesses() if a.kind == "store"]  # each store's object, its index
 
 Functions: db.functions (len, iterate, [entry]) .get_at(ea) \
 .get_containing(ea) .get_by_name(name) .entries() .set_name(f, name) \
@@ -61,6 +64,18 @@ doc.variable("v1").rename("count"), .set_type("size_t"), \
 doc.lines_of(ea) (the CLines made from ea).
 Why and checks: f.why().items (ExplanationItem: .name .type .source .clues), \
 f.verify().verdict ("agreed", "differs", "not_checkable").
+IR (binbun.ir, unstable: it changes with the engine): l2 = doc.l2, or \
+f.l2(view=...). l2.walk() .statements() .expressions(); match nodes on \
+their classes (ir.Assign, ir.If, ir.Load, ir.CallExpr, ...); a node's .kind \
+.parent .addresses .c_lines .text; an expression's .constant .points_to \
+(PointsTo: .variable .offset .room) .string; l2.node(token) is a CToken's \
+node, l2.at(ea) an instruction's. l2.accesses() (MemoryAccess: .kind .base \
+.index .scale .offset .index_values .points_to); l2.calls(target="memcpy") \
+(each .call: CallInfo .name .target .arguments); l2.references(v) \
+(Reference: .access .context .node); l2.frames; l2.range_at(stmt, expr), \
+l2.ranges_at(stmt) (Bounds: .signed .unsigned). What a run did: \
+f.run(state).recording (Recording: .stop .calls .writes .trace(stmt) .l2; \
+Write: .address .value .statement).
 References: db.xrefs.to_ea(ea) .from_ea(ea) .calls_to_ea(ea) -> Xref \
 (.from_ea .to_ea .kind .function .is_call); db.xrefs.table() for many.
 Names and notes: db.names.get_at(ea) .get_ea(name) .set_name(ea, name) \
@@ -186,6 +201,62 @@ NAMES = (
     "ExplanationItem.source",
     "ExplanationItem.clues",
     "Verification.verdict",
+    "CDocument.l2",
+    "Function.l2",
+    "Function.run",
+    "Run.recording",
+    "L2",
+    "L2.walk",
+    "L2.statements",
+    "L2.expressions",
+    "L2.node",
+    "L2.at",
+    "L2.accesses",
+    "L2.calls",
+    "L2.references",
+    "L2.frames",
+    "L2.range_at",
+    "L2.ranges_at",
+    "Assign",
+    "If",
+    "Load",
+    "CallExpr",
+    "CallExpr.call",
+    "Node.kind",
+    "Node.parent",
+    "Node.addresses",
+    "Node.c_lines",
+    "Node.text",
+    "Expr.constant",
+    "Expr.points_to",
+    "Expr.string",
+    "PointsTo.variable",
+    "PointsTo.offset",
+    "PointsTo.room",
+    "MemoryAccess",
+    "MemoryAccess.kind",
+    "MemoryAccess.base",
+    "MemoryAccess.index",
+    "MemoryAccess.scale",
+    "MemoryAccess.offset",
+    "MemoryAccess.index_values",
+    "MemoryAccess.points_to",
+    "CallInfo.name",
+    "CallInfo.target",
+    "CallInfo.arguments",
+    "Reference.access",
+    "Reference.context",
+    "Reference.node",
+    "Bounds.signed",
+    "Bounds.unsigned",
+    "Recording.stop",
+    "Recording.calls",
+    "Recording.writes",
+    "Recording.trace",
+    "Recording.l2",
+    "Write.address",
+    "Write.value",
+    "Write.statement",
     "Xrefs.to_ea",
     "Xrefs.from_ea",
     "Xrefs.calls_to_ea",
@@ -312,7 +383,8 @@ are answered on threads of their own)."""
 
 def _public_classes() -> dict[str, Any]:
     """binbun's public classes and functions, by name (the remote mode's
-    own classes left out: the python tool's ``db`` is a ``Database``)."""
+    own classes left out: the python tool's ``db`` is a ``Database``), and
+    ``binbun.ir``'s classes where no class of ``binbun`` has their name."""
     module = _binbun()
     found = {}
     for name in getattr(module, "__all__", ()):
@@ -321,6 +393,11 @@ def _public_classes() -> dict[str, Any]:
         value = getattr(module, name, None)
         if inspect.isclass(value) or inspect.isroutine(value):
             found[name] = value
+    ir = importlib.import_module("binbun.ir")
+    for name in ir.__all__:
+        value = getattr(ir, name, None)
+        if inspect.isclass(value):
+            found.setdefault(name, value)
     return found
 
 
@@ -376,6 +453,10 @@ def _signature(owner: str, name: str, value: Any) -> tuple[str, str | None]:
     if isinstance(stub, ast.AnnAssign):
         returns = ast.unparse(stub.annotation)
         return f"{qualified}: {returns}", returns
+    if isinstance(value, dataclasses.Field):
+        annotation = value.type
+        returns = annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
+        return f"{qualified}: {returns}", returns
     if isinstance(value, property):
         returns = (value.fget.__annotations__ if value.fget else {}).get("return")
         return (f"{qualified}: {returns}" if returns else qualified), returns
@@ -415,7 +496,7 @@ class _Shown:
 def _doc(value: Any) -> str:
     if isinstance(value, (staticmethod, classmethod)):
         value = value.__func__
-    if isinstance(value, enum.Enum):
+    if isinstance(value, (enum.Enum, dataclasses.Field)):
         return ""
     return inspect.cleandoc(getattr(value, "__doc__", None) or "")
 
@@ -431,6 +512,8 @@ def _resolve(query: str, namespace: dict[str, Any] | None) -> tuple[str, str, An
     object), following properties through the stubs' types."""
     parts = query.split(".")
     if parts[0] == "binbun" and len(parts) > 1:
+        parts = parts[1:]
+    if parts[0] == "ir" and len(parts) > 1:
         parts = parts[1:]
     classes = _public_classes()
     head = parts[0]
@@ -454,7 +537,11 @@ def _resolve(query: str, namespace: dict[str, Any] | None) -> tuple[str, str, An
         try:
             value = inspect.getattr_static(cls, part)
         except AttributeError:
-            return None
+            # A dataclass's field without a default is no class attribute.
+            fields = dataclasses.fields(cls) if dataclasses.is_dataclass(cls) else ()
+            value = next((f for f in fields if f.name == part), None)
+            if value is None:
+                return None
         if index == len(parts) - 1:
             return owner, part, value
         _, returns = _signature(owner, part, value)
