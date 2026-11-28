@@ -97,7 +97,14 @@ you (an agent: your name in the history), labelled with the call's intent. \
 Your cursor in binbun follows the addresses your code touches; db.cursor is \
 the user's. Several binaries open: db is the window focused last; \
 db = binbun.connect("libc.so.6") switches (db.name says which).
-Talking to people: there is no chat. Open or reply to a thread at the \
+Findings: record what you learn as findings, with evidence; the user \
+reviews them. f = db.findings.create(about, title, kind="claim" | \
+"structure" | "vulnerability", body=..., severity=..., evidence=[...]) \
+(filing the same open title at the same place again returns it); \
+db.findings.list(status=, kind=) .at(ea) .in_function(f); f.comment(text), \
+f.add_evidence([...]), f.recheck(), f.close(reason).
+Talking to people: use threads only to reach a person; there is no chat. \
+Open or reply to a thread at the \
 relevant place, attach evidence, mention members: \
 db.threads.create(f, text, evidence=[...], mentions=[alice]) (about a \
 Function, a CLine, a CVariable, a StringItem or an address). \
@@ -140,6 +147,7 @@ NAMES = (
     "Database.corrections",
     "Database.signatures",
     "Database.threads",
+    "Database.findings",
     "Database.suggestions",
     "Database.suggestion",
     "Database.session",
@@ -320,6 +328,15 @@ NAMES = (
     "Threads.post",
     "Thread.reply",
     "Thread.resolve",
+    "Findings.create",
+    "Findings.list",
+    "Findings.at",
+    "Findings.in_function",
+    "Finding",
+    "Finding.comment",
+    "Finding.add_evidence",
+    "Finding.recheck",
+    "Finding.close",
     "Events.subscribe",
     "EventQueue.get",
     "Changed",

@@ -18,6 +18,13 @@
 //!   edits), dismissed, superseded by its author's next version
 //!   ([`SuggestionOp::State`]; superseded by anyone else counts for
 //!   nothing).
+//! - a finding's ([`Key::Finding`], filed with [`FindingOp::Open`], which
+//!   names the thread its body and comments are posts of): its status,
+//!   last writer wins, anyone's ([`FindingOp::Status`]; who may write one
+//!   is a share's rule); its title, kind and severity, last writer wins
+//!   among its author's own ([`FindingOp::Title`], [`FindingOp::Kind`],
+//!   [`FindingOp::Severity`]: anyone else's counts for nothing); its
+//!   evidence, every item anyone adds ([`FindingOp::Evidence`]).
 //!
 //! A rule about another change (a post's thread, a post's or a
 //! suggestion's author) never refuses a change: the op that breaks it is
@@ -236,10 +243,11 @@ pub enum EditValue {
 }
 
 impl EditValue {
-    /// Whether a suggestion may propose it for `key`: `key` is an edit's
-    /// other than a bookmark (each author's are their own), and takes it.
+    /// Whether a suggestion may propose it for `key`: `key` is an edit of
+    /// the program other than a bookmark (each author's are their own),
+    /// and takes it.
     pub fn fits(&self, key: &Key) -> bool {
-        if !key.is_edit() || matches!(key, Key::Bookmark(..)) {
+        if !key.is_program() || matches!(key, Key::Bookmark(..)) {
             return false;
         }
         match (key, self) {
@@ -278,7 +286,11 @@ impl TryFrom<Value> for EditValue {
             Value::Bounds(bounds) => Ok(Self::Bounds(bounds)),
             Value::DebugFile(debug) => Ok(Self::DebugFile(debug)),
             Value::Signature(identified) => Ok(Self::Signature(identified)),
-            Value::Thread(_) | Value::Post(_) | Value::Suggestion(_) => Err(value),
+            Value::Thread(_)
+            | Value::Post(_)
+            | Value::Suggestion(_)
+            | Value::Finding(_)
+            | Value::Reviewed(_) => Err(value),
         }
     }
 }
@@ -294,6 +306,80 @@ pub enum SuggestionState {
     Dismissed(#[serde(deserialize_with = "wire::text")] String),
     /// Superseded by its author's next version.
     Superseded(OpId),
+}
+
+/// An op on a finding.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FindingOp {
+    /// Filed.
+    Open(Box<Filing>),
+    /// Where it stands now.
+    Status(FindingStatus),
+    /// Its title now (its author's only).
+    Title(#[serde(deserialize_with = "wire::text")] String),
+    /// Its kind now (its author's only).
+    Kind(FindingKind),
+    /// Its severity now (its author's only).
+    Severity(Option<Severity>),
+    /// More evidence (anyone's).
+    Evidence(Evidence),
+}
+
+/// A finding as filed: a claim about the program, the thread whose posts
+/// say it (the first) and discuss it, and what it rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Filing {
+    /// Its thread (opened in the same change, anchored where the finding
+    /// is).
+    pub thread: OpId,
+    /// What it claims.
+    pub kind: FindingKind,
+    /// Its title, at most [`MAX_LABEL`] bytes.
+    #[serde(deserialize_with = "wire::text")]
+    pub title: String,
+    /// How bad, if a vulnerability.
+    pub severity: Option<Severity>,
+    /// What it rests on.
+    pub evidence: Evidence,
+}
+
+/// What a finding claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FindingKind {
+    /// What code does.
+    Claim,
+    /// A type, a layout.
+    Structure,
+    /// A vulnerability.
+    Vulnerability,
+}
+
+/// How bad a vulnerability is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Severity {
+    /// Worth knowing.
+    Info,
+    /// Low.
+    Low,
+    /// Medium.
+    Medium,
+    /// High.
+    High,
+    /// Critical.
+    Critical,
+}
+
+/// Where a finding stands.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FindingStatus {
+    /// Claimed, not shown yet (again, if reopened).
+    Open,
+    /// Shown: by a run, the debugger, a person's reading.
+    Confirmed,
+    /// Wrong: why.
+    Rejected(#[serde(deserialize_with = "wire::text")] String),
+    /// Acted on (reported, fixed, done): how.
+    Closed(#[serde(deserialize_with = "wire::text")] String),
 }
 
 /// What a post or suggestion cites: items any peer can ask again (the
@@ -361,6 +447,17 @@ pub enum EvidenceRef {
     },
     /// Its author's own words.
     Text(#[serde(deserialize_with = "wire::text")] String),
+    /// A line of a function's C by the first instruction it was made from
+    /// (found again wherever that instruction prints, as
+    /// [`Anchor::Line`]).
+    Line {
+        /// The function's entry.
+        function: u64,
+        /// The reading view (else the exact one).
+        reading: bool,
+        /// The line's first instruction.
+        address: u64,
+    },
 }
 
 /// Who made something: an identity, and as whom (the person, a script,
@@ -497,6 +594,48 @@ pub struct Proposal {
     pub moved: bool,
 }
 
+/// A finding as it is now.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Finding {
+    /// Its id.
+    pub id: OpId,
+    /// The thread its body and comments are posts of.
+    pub thread: OpId,
+    /// Who filed it.
+    pub author: Author,
+    /// When.
+    pub time: Hlc,
+    /// What it claims.
+    pub kind: FindingKind,
+    /// Its title.
+    pub title: String,
+    /// How bad, if a vulnerability.
+    pub severity: Option<Severity>,
+    /// Where it stands.
+    pub status: FindingStatus,
+    /// Who set that, if anyone did since it was filed.
+    pub status_by: Option<Author>,
+    /// What it rests on: as filed, then each addition.
+    pub evidence: Evidence,
+    /// Every op since it was filed, in order: who, when, what, and whether
+    /// it counts (a title, kind or severity by anyone but its author does
+    /// not).
+    pub activity: Vec<Activity>,
+}
+
+/// An op on a finding since it was filed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Activity {
+    /// Who.
+    pub by: Author,
+    /// When.
+    pub time: Hlc,
+    /// What.
+    pub op: FindingOp,
+    /// Whether it counts.
+    pub counts: bool,
+}
+
 /// What conversation came (made here or taken from elsewhere).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Talked {
@@ -505,6 +644,8 @@ pub struct Talked {
     pub threads: Vec<OpId>,
     /// The suggestions made or decided, by id.
     pub suggestions: Vec<OpId>,
+    /// The findings filed or changed, by id.
+    pub findings: Vec<OpId>,
 }
 
 /// A post mentioning this identity (or one it answers for), as
@@ -524,10 +665,13 @@ pub struct Mentioned {
 }
 
 impl Key {
-    /// The thread, post or suggestion it names, if a conversation key.
+    /// The thread, post, suggestion or finding it names, if a conversation
+    /// key.
     pub fn talk(&self) -> Option<OpId> {
         match self {
-            Self::Thread(id) | Self::Post(id) | Self::Suggestion(id) => Some(*id),
+            Self::Thread(id) | Self::Post(id) | Self::Suggestion(id) | Self::Finding(id) => {
+                Some(*id)
+            }
             Self::FunctionName(_)
             | Self::GlobalName(_)
             | Self::VariableName(_)
@@ -540,13 +684,22 @@ impl Key {
             | Self::Item(_)
             | Self::Bounds(_)
             | Self::DebugFile
-            | Self::Signature(_) => None,
+            | Self::Signature(_)
+            | Self::Reviewed(..) => None,
         }
     }
 
     /// Whether it is an edit's (what a suggestion may propose).
     pub fn is_edit(&self) -> bool {
         self.talk().is_none()
+    }
+
+    /// Whether it is an edit of the program: not conversation, not a
+    /// review mark (what a review of changes lists; concurrent writes to
+    /// it are a conflict to settle, while two devices of one reviewer
+    /// marking a change agree).
+    pub fn is_program(&self) -> bool {
+        self.is_edit() && !matches!(self, Self::Reviewed(..))
     }
 }
 
@@ -558,6 +711,7 @@ impl Value {
             Self::Thread(ThreadOp::Open(_))
                 | Self::Post(PostOp::New(_))
                 | Self::Suggestion(SuggestionOp::New(_))
+                | Self::Finding(FindingOp::Open(_))
         )
     }
 
@@ -582,6 +736,7 @@ impl Value {
                 .chain(suggest.supersedes)
                 .collect(),
             Self::Suggestion(SuggestionOp::State(SuggestionState::Superseded(by))) => vec![*by],
+            Self::Finding(FindingOp::Open(filing)) => vec![filing.thread],
             Self::Thread(ThreadOp::Resolve(_))
             | Self::Post(PostOp::Edit(_) | PostOp::Delete)
             | Self::Suggestion(SuggestionOp::State(
@@ -589,12 +744,20 @@ impl Value {
                 | SuggestionState::Accepted(_)
                 | SuggestionState::Dismissed(_),
             ))
+            | Self::Finding(
+                FindingOp::Status(_)
+                | FindingOp::Title(_)
+                | FindingOp::Kind(_)
+                | FindingOp::Severity(_)
+                | FindingOp::Evidence(_),
+            )
             | Self::Text(_)
             | Self::Number(_)
             | Self::Item(_)
             | Self::Bounds(_)
             | Self::DebugFile(_)
-            | Self::Signature(_) => Vec::new(),
+            | Self::Signature(_)
+            | Self::Reviewed(_) => Vec::new(),
         }
     }
 
@@ -617,6 +780,14 @@ impl Value {
             Self::Suggestion(SuggestionOp::State(SuggestionState::Dismissed(why))) => {
                 long("a reason", why, MAX_TEXT)
             }
+            Self::Finding(FindingOp::Open(filing)) => {
+                long("a title", &filing.title, MAX_LABEL).or_else(|| filing.evidence.oversized())
+            }
+            Self::Finding(FindingOp::Title(title)) => long("a title", title, MAX_LABEL),
+            Self::Finding(FindingOp::Status(
+                FindingStatus::Rejected(why) | FindingStatus::Closed(why),
+            )) => long("a reason", why, MAX_TEXT),
+            Self::Finding(FindingOp::Evidence(evidence)) => evidence.oversized(),
             Self::Thread(ThreadOp::Resolve(_))
             | Self::Post(PostOp::Delete)
             | Self::Suggestion(SuggestionOp::State(
@@ -624,12 +795,18 @@ impl Value {
                 | SuggestionState::Accepted(_)
                 | SuggestionState::Superseded(_),
             ))
+            | Self::Finding(
+                FindingOp::Status(FindingStatus::Open | FindingStatus::Confirmed)
+                | FindingOp::Kind(_)
+                | FindingOp::Severity(_),
+            )
             | Self::Text(_)
             | Self::Number(_)
             | Self::Item(_)
             | Self::Bounds(_)
             | Self::DebugFile(_)
-            | Self::Signature(_) => None,
+            | Self::Signature(_)
+            | Self::Reviewed(_) => None,
         }
     }
 }
@@ -648,7 +825,8 @@ impl Evidence {
                 | EvidenceRef::Why { .. }
                 | EvidenceRef::Xrefs { .. }
                 | EvidenceRef::String { .. }
-                | EvidenceRef::Call { .. } => 0,
+                | EvidenceRef::Call { .. }
+                | EvidenceRef::Line { .. } => 0,
             };
             let quote = item.quote.as_ref().map_or(0, String::len);
             (text > MAX_TEXT || quote > MAX_TEXT)
@@ -1030,6 +1208,109 @@ impl Journal {
         self.suggestion(id, self.registers.get(&Key::Suggestion(id))?)
     }
 
+    /// Every finding, in the order filed.
+    pub(crate) fn findings(&self) -> Vec<Finding> {
+        let mut findings: Vec<Finding> = self
+            .kind(Key::Finding)
+            .filter_map(|(id, register)| self.finding(id, register))
+            .collect();
+        findings.sort_by_key(|finding| (finding.time, finding.id));
+        findings
+    }
+
+    /// Finding `id`, if filed.
+    pub(crate) fn find_finding(&self, id: OpId) -> Option<Finding> {
+        self.finding(id, self.registers.get(&Key::Finding(id))?)
+    }
+
+    /// Finding `id` as its register says; none if its thread is not opened
+    /// (an inert finding). Its title, kind and severity are its author's
+    /// last; its status anyone's last; its evidence, every item added.
+    fn finding(&self, id: OpId, register: &Register) -> Option<Finding> {
+        let (op, Value::Finding(FindingOp::Open(filing)), time) = making_of(register)? else {
+            return None;
+        };
+        let Some((_, Value::Thread(ThreadOp::Open(_)))) = self.making(&Key::Thread(filing.thread))
+        else {
+            return None;
+        };
+        let author = self.author_of_op(op)?;
+        let by = |id: &OpId| self.chains.get(&id.change.chain).map(|chain| chain.author);
+        let own = |id: &OpId| by(id) == Some(author.key);
+        // The field op `field` picks, among its author's own if `own_only`.
+        let last = |field: fn(&FindingOp) -> bool, own_only: bool| {
+            counted_winner(register, |id, entry| {
+                matches!(&entry.value, Value::Finding(finding) if field(finding))
+                    && (!own_only || own(id))
+            })
+        };
+        let mut title = filing.title.clone();
+        if let Some((_, entry)) = last(|op| matches!(op, FindingOp::Title(_)), true)
+            && let Value::Finding(FindingOp::Title(text)) = &entry.value
+        {
+            title.clone_from(text);
+        }
+        let mut kind = filing.kind;
+        if let Some((_, entry)) = last(|op| matches!(op, FindingOp::Kind(_)), true)
+            && let Value::Finding(FindingOp::Kind(now)) = entry.value
+        {
+            kind = now;
+        }
+        let mut severity = filing.severity;
+        if let Some((_, entry)) = last(|op| matches!(op, FindingOp::Severity(_)), true)
+            && let Value::Finding(FindingOp::Severity(now)) = entry.value
+        {
+            severity = now;
+        }
+        let mut status = FindingStatus::Open;
+        let mut status_by = None;
+        if let Some((setter, entry)) = last(|op| matches!(op, FindingOp::Status(_)), false)
+            && let Value::Finding(FindingOp::Status(now)) = &entry.value
+        {
+            status.clone_from(now);
+            status_by = self.author_of_op(*setter);
+        }
+        let mut ops: Vec<(&OpId, &Entry)> = register
+            .ops()
+            .filter(|(_, entry)| !entry.value.creates())
+            .collect();
+        ops.sort_by_key(|(_, entry)| entry.stamp);
+        let mut evidence = filing.evidence.clone();
+        let mut activity = Vec::new();
+        for (other, entry) in ops {
+            let (Value::Finding(finding), Some(by)) = (&entry.value, self.author_of_op(*other))
+            else {
+                continue;
+            };
+            if let FindingOp::Evidence(added) = finding {
+                evidence.items.extend(added.items.iter().cloned());
+            }
+            let counts = match finding {
+                FindingOp::Title(_) | FindingOp::Kind(_) | FindingOp::Severity(_) => own(other),
+                FindingOp::Open(_) | FindingOp::Status(_) | FindingOp::Evidence(_) => true,
+            };
+            activity.push(Activity {
+                by,
+                time: entry.stamp.hlc,
+                op: finding.clone(),
+                counts,
+            });
+        }
+        Some(Finding {
+            id,
+            thread: filing.thread,
+            author,
+            time,
+            kind,
+            title,
+            severity,
+            status,
+            status_by,
+            evidence,
+            activity,
+        })
+    }
+
     /// The leaves of `key` now.
     pub(crate) fn leaves_of(&self, key: &Key) -> Vec<OpId> {
         self.registers
@@ -1058,6 +1339,7 @@ impl Journal {
         let heard = std::mem::take(&mut self.heard);
         let mut threads = BTreeSet::new();
         let mut suggestions = BTreeSet::new();
+        let mut findings = BTreeSet::new();
         let mut mentions = Vec::new();
         for (key, op) in heard {
             match &key {
@@ -1084,6 +1366,9 @@ impl Journal {
                         threads.insert(thread);
                     }
                 }
+                Key::Finding(id) => {
+                    findings.insert(*id);
+                }
                 Key::FunctionName(_)
                 | Key::GlobalName(_)
                 | Key::VariableName(_)
@@ -1096,13 +1381,15 @@ impl Journal {
                 | Key::Item(_)
                 | Key::Bounds(_)
                 | Key::DebugFile
-                | Key::Signature(_) => {}
+                | Key::Signature(_)
+                | Key::Reviewed(..) => {}
             }
         }
         Some((
             Talked {
                 threads: threads.into_iter().collect(),
                 suggestions: suggestions.into_iter().collect(),
+                findings: findings.into_iter().collect(),
             },
             mentions,
         ))

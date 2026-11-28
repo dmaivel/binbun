@@ -639,7 +639,9 @@ fn row_value(value: &Value) -> Option<String> {
         | Value::Signature(Some(_))
         | Value::Thread(_)
         | Value::Post(_)
-        | Value::Suggestion(_) => Some(value_text(value)),
+        | Value::Suggestion(_)
+        | Value::Finding(_)
+        | Value::Reviewed(_) => Some(value_text(value)),
     }
 }
 
@@ -803,6 +805,12 @@ pub fn evidence_rows(
                     (format!("The call at {site:X}"), Some(Goes::Address(*site)))
                 }
                 EvidenceRef::Text(text) => (text.clone(), None),
+                EvidenceRef::Line {
+                    function, address, ..
+                } => (
+                    format!("The line of {} at {address:X}", name(*function)),
+                    Some(Goes::Address(*address)),
+                ),
             };
             let stale = rechecked
                 .and_then(|r| r.get(i))
@@ -1416,6 +1424,7 @@ mod tests {
                 label: label.to_owned(),
                 time: Hlc::new(0, 0),
                 edits: 1,
+                program: 1,
                 mine: true,
                 suggested_by: by,
             };

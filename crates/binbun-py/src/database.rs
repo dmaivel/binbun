@@ -30,7 +30,7 @@ use pyo3::{Borrowed, FromPyObject};
 use crate::aarch64::Instruction as Aarch64Instruction;
 use crate::disasm::Invalid;
 use crate::document::{CDocument, CLine, CToken, DecompileAll};
-use crate::errors::{Raise, fault, member};
+use crate::errors::{Raise, fault, member, named};
 use crate::events::Events;
 use crate::facts::Verification;
 use crate::functions::{Block, Function, Functions};
@@ -1061,8 +1061,9 @@ impl Database {
     }
 
     /// Calls conversation method `method` (`threads.*`, `suggestions.*`,
-    /// `session.members`) with `params` (JSON-able): answered here, or
-    /// connected by the server; its result. What `binbun._talk` calls.
+    /// `findings.*`, `session.members`) with `params` (JSON-able):
+    /// answered here, or connected by the server; its result. What
+    /// `binbun._talk` calls.
     #[pyo3(signature = (method, params = None))]
     fn _talk(
         &self,
@@ -1072,6 +1073,7 @@ impl Database {
     ) -> PyResult<Py<PyAny>> {
         if !method.starts_with("threads.")
             && !method.starts_with("suggestions.")
+            && !method.starts_with("findings.")
             && method != method::MEMBERS
         {
             return Err(Raise::Protocol.err(py, format!("no method {method:?}")));
@@ -1102,6 +1104,12 @@ impl Database {
     #[getter]
     fn suggestions(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         talking(slf, "Suggestions")
+    }
+
+    /// The findings (`binbun._talk.Findings`).
+    #[getter]
+    fn findings(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        talking(slf, "Findings")
     }
 
     /// The session: who is in it (`binbun._talk.Session`).
@@ -1213,6 +1221,72 @@ impl Database {
     #[getter]
     fn history(&self, py: Python<'_>) -> PyResult<Vec<HistoryEntry>> {
         writes::history(py, &self.db)
+    }
+
+    /// Reverts `change` (a `HistoryEntry` or its id), anyone's, as an
+    /// undo: of its edits (numbered as `edits_of` lists them) those
+    /// `edits` (all if `None`), each key's value before it back where the
+    /// key is still as the change left it (a key changed since is kept:
+    /// `HistoryEntry.skipped`); redo makes it again. The change written,
+    /// `None` if nothing was left to revert (or `change` is an undo or a
+    /// redo). With `wait`, a reverted correction's new analysis is waited
+    /// for.
+    #[pyo3(signature = (change, *, edits = None, wait = true))]
+    fn revert(
+        &self,
+        py: Python<'_>,
+        change: &Bound<'_, PyAny>,
+        edits: Option<Vec<usize>>,
+        wait: bool,
+    ) -> PyResult<Option<HistoryEntry>> {
+        writes::revert(py, &self.db, &writes::change_id(change)?, edits, wait)
+    }
+
+    /// Marks `changes` (`HistoryEntry`s or ids, or one) reviewed by this
+    /// identity, or not (`reviewed=False`): one change (in this thread's
+    /// transaction, if one is open).
+    #[pyo3(signature = (changes, reviewed = true))]
+    fn mark_reviewed(
+        &self,
+        py: Python<'_>,
+        changes: &Bound<'_, PyAny>,
+        reviewed: bool,
+    ) -> PyResult<()> {
+        writes::mark_reviewed(py, &self.db, writes::change_ids(changes)?, reviewed)
+    }
+
+    /// The edits `change` (a `HistoryEntry` or its id) made, in order
+    /// (numbered as `revert(edits=...)` chooses them): `binbun.ChangeEdit`
+    /// records (`kind`, `address`, `key`, `before`, `after`); none if no
+    /// such change is known.
+    fn edits_of<'py>(
+        &self,
+        py: Python<'py>,
+        change: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        writes::change(py, &self.db, &writes::change_id(change)?)?
+            .edits
+            .into_iter()
+            .map(|edit| {
+                named(
+                    py,
+                    "ChangeEdit",
+                    (edit.kind, edit.address, edit.key, edit.before, edit.after),
+                )
+            })
+            .collect()
+    }
+
+    /// The functions `change` (a `HistoryEntry` or its id) edited: a
+    /// function's name, bounds, signature or variables, or a comment,
+    /// number form, item or bookmark in it (a type or a global's name
+    /// names none), by entry.
+    fn functions_of(&self, py: Python<'_>, change: &Bound<'_, PyAny>) -> PyResult<Vec<Function>> {
+        Ok(writes::change(py, &self.db, &writes::change_id(change)?)?
+            .functions
+            .into_iter()
+            .map(|entry| Function::new(&self.db, entry))
+            .collect())
     }
 
     /// Connected (`binbun.connect(mode="local")`): commits the run group

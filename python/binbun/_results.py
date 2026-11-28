@@ -107,8 +107,23 @@ class Definition(NamedTuple):
     c: str
 
 
+class ChangeEdit(NamedTuple):
+    """An edit a change made (``db.edits_of(change)``): what it changes
+    (``kind``: ``function_name``, ``comment``, ``variable_name``,
+    ``type``...), its ``address`` (``None`` for a type's), the ``key`` in
+    full, the value ``before`` it and the value written (``after``), as
+    text (``None``: none)."""
+
+    kind: str
+    address: int | None
+    key: str
+    before: str | None
+    after: str | None
+
+
 __all__ = [
     "CComment",
+    "ChangeEdit",
     "Comment",
     "CorrectedFunction",
     "CorrectedItem",

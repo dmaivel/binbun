@@ -169,7 +169,8 @@ impl Reanalysed {
 
 /// Conversation came, made here or taken from elsewhere: threads opened,
 /// posted to, resolved; posts edited or deleted; suggestions made or
-/// decided (`db.threads.get(id)`, `db.suggestions.get(id)`).
+/// decided; findings filed or changed (`db.threads.get(id)`,
+/// `db.suggestions.get(id)`, `db.findings.get(id)`).
 #[pyclass(frozen, get_all, module = "binbun._native")]
 #[derive(Debug)]
 pub(crate) struct ThreadChanged {
@@ -177,6 +178,8 @@ pub(crate) struct ThreadChanged {
     threads: Vec<String>,
     /// The suggestions made or decided, by id.
     suggestions: Vec<String>,
+    /// The findings filed or changed, by id.
+    findings: Vec<String>,
 }
 
 #[pymethods]
@@ -429,6 +432,7 @@ impl EventQueue {
                 ThreadChanged {
                     threads: talked.threads.iter().copied().map(id_text).collect(),
                     suggestions: talked.suggestions.iter().copied().map(id_text).collect(),
+                    findings: talked.findings.iter().copied().map(id_text).collect(),
                 },
             )?
             .into_any(),
@@ -530,6 +534,7 @@ pub(crate) fn _event(
                 ThreadChanged {
                     threads: thread.threads,
                     suggestions: thread.suggestions,
+                    findings: thread.findings,
                 },
             )?
             .into_any()

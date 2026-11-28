@@ -40,6 +40,8 @@
 
 mod authority;
 pub mod change;
+#[cfg(test)]
+mod findings_tests;
 mod private;
 mod register;
 pub mod remote;
@@ -86,7 +88,7 @@ pub use remote::{
 pub use shared::{Bringable, LocalEdit};
 pub use store::Intent;
 use store::Store;
-use talk::{Author, PostOp, SuggestionOp, SuggestionState, ThreadOp};
+use talk::{Author, FindingOp, FindingStatus, PostOp, SuggestionOp, SuggestionState, ThreadOp};
 
 /// A hybrid logical clock's time (Kulkarni et al. 2014): 48 bits of Unix
 /// milliseconds, then 16 bits of counter; ordered as a number.
@@ -377,6 +379,11 @@ pub enum Key {
     /// What a library signature says of the function at this entry
     /// ([`Identified`]).
     Signature(u64),
+    /// A finding: the op filing it ([`talk::FindingOp`]).
+    Finding(OpId),
+    /// Whether this reviewer (each reviewer's marks are their own) has
+    /// reviewed this change.
+    Reviewed(PublicKey, ChangeId),
 }
 
 /// A number as an instruction uses it, and its form.
@@ -424,6 +431,10 @@ pub enum Value {
     Suggestion(SuggestionOp),
     /// What a signature says of a function.
     Signature(Option<Box<Identified>>),
+    /// An op on a finding.
+    Finding(FindingOp),
+    /// Reviewed (`true`), or not.
+    Reviewed(bool),
 }
 
 impl Value {
@@ -437,12 +448,14 @@ impl Value {
             Self::Bounds(bounds) => bounds.is_some(),
             Self::DebugFile(debug) => debug.is_some(),
             Self::Signature(identified) => identified.is_some(),
-            Self::Thread(_) | Self::Post(_) | Self::Suggestion(_) => true,
+            Self::Reviewed(reviewed) => *reviewed,
+            Self::Thread(_) | Self::Post(_) | Self::Suggestion(_) | Self::Finding(_) => true,
         }
     }
 
     /// The tombstone of `key`'s kind (a conversation key's: a thread
-    /// opened again, a post deleted, a suggestion pending).
+    /// opened again, a post deleted, a suggestion pending, a finding
+    /// open).
     pub fn none(key: &Key) -> Self {
         match key {
             Key::FunctionName(_)
@@ -461,6 +474,8 @@ impl Value {
             Key::Post(_) => Self::Post(PostOp::Delete),
             Key::Suggestion(_) => Self::Suggestion(SuggestionOp::State(SuggestionState::Pending)),
             Key::Signature(_) => Self::Signature(None),
+            Key::Finding(_) => Self::Finding(FindingOp::Status(FindingStatus::Open)),
+            Key::Reviewed(..) => Self::Reviewed(false),
         }
     }
 
@@ -488,7 +503,9 @@ impl Value {
             | Self::Thread(_)
             | Self::Post(_)
             | Self::Suggestion(_)
-            | Self::Signature(_) => None,
+            | Self::Signature(_)
+            | Self::Finding(_)
+            | Self::Reviewed(_) => None,
         }
     }
 }
@@ -642,6 +659,9 @@ pub struct HistoryEntry {
     pub time: Hlc,
     /// The edits it made.
     pub edits: usize,
+    /// Of those, the edits of the program (not of conversation nor of
+    /// review marks): what a review of changes lists.
+    pub program: usize,
     /// Whether this install's identity made it.
     pub mine: bool,
     /// Who made the suggestion it accepted, if it accepted one
@@ -1769,6 +1789,41 @@ impl Journal {
         Some(plan)
     }
 
+    /// Undoing change `id` (any author's, wherever it is in the undo
+    /// stack, as [`Self::plan_undo`] its last): of its edits (in the order
+    /// of [`Self::edits_of`]) those `chosen` (none: all), each key's value
+    /// before it where the key is still as it left it. None if `id` is no
+    /// step known, or an undo or a redo (made again by redo or undo).
+    pub(crate) fn plan_undo_change(
+        &mut self,
+        id: ChangeId,
+        chosen: Option<&BTreeSet<usize>>,
+    ) -> Option<Plan> {
+        let origin = &self.records.get(&id)?.body.origin;
+        if matches!(origin, Origin::Undo(_) | Origin::Redo(_)) {
+            return None;
+        }
+        self.settle_step_keys(id);
+        let label = format!("Undo: {}", self.records.get(&id)?.body.label);
+        let parts = self.parts(id);
+        let mut position = 0;
+        let mut kept: BTreeSet<OpId> = BTreeSet::new();
+        for part in &parts {
+            for index in 0..part.body.ops.len() {
+                if chosen.is_none_or(|chosen| chosen.contains(&position))
+                    && let Ok(index) = u16::try_from(index)
+                {
+                    kept.insert(OpId {
+                        change: part.id,
+                        index,
+                    });
+                }
+                position += 1;
+            }
+        }
+        Some(self.inverse_of(&parts, Origin::Undo(id), label, &|op| kept.contains(&op)))
+    }
+
     /// Making the last undone change again: undoing its undo (and its
     /// private bookmark's edit made again). None if the last undone is a
     /// private bookmark's edit alone ([`Self::redo_private`]). Its keys'
@@ -1791,6 +1846,17 @@ impl Journal {
     /// suggestion's state is undone (accepted: pending again); another's
     /// bookmark (an agent's) is skipped.
     fn inverse(&self, parts: &[&Arc<Record>], origin: Origin, label: String) -> Plan {
+        self.inverse_of(parts, origin, label, &|_| true)
+    }
+
+    /// [`Self::inverse`] of the ops `keep` keeps.
+    fn inverse_of(
+        &self,
+        parts: &[&Arc<Record>],
+        origin: Origin,
+        label: String,
+        keep: &dyn Fn(OpId) -> bool,
+    ) -> Plan {
         let first = parts.first().map_or(
             ChangeId {
                 chain: self.chain,
@@ -1834,6 +1900,9 @@ impl Journal {
                 continue;
             }
             let id = OpId { change, index };
+            if !keep(id) {
+                continue;
+            }
             let Some(register) = self.registers.get(&op.key) else {
                 continue;
             };
@@ -1933,6 +2002,12 @@ impl Journal {
                 .iter()
                 .map(|part| part.body.ops.len())
                 .sum(),
+            program: self
+                .parts(record.id)
+                .iter()
+                .flat_map(|part| part.body.ops.iter())
+                .filter(|op| op.key.is_program())
+                .count(),
             mine: record.author == self.author(),
             suggested_by: self.suggested_by(&record.body.origin),
         }
@@ -1943,14 +2018,35 @@ impl Journal {
     pub(crate) fn conflicts(&self) -> Vec<Conflict> {
         self.registers
             .iter()
-            .filter(|(key, register)| register.width() > 1 && key.talk().is_none())
+            .filter(|(key, register)| register.width() > 1 && key.is_program())
             .filter_map(|(key, register)| self.conflict(key, register))
             .collect()
     }
 
+    /// Who marked each change reviewed (each reviewer's own mark), by
+    /// change.
+    pub(crate) fn reviews(&self) -> BTreeMap<ChangeId, Vec<PublicKey>> {
+        let first = Key::Reviewed(
+            PublicKey([0; 32]),
+            ChangeId {
+                chain: ChainId([0; 16]),
+                seq: 0,
+            },
+        );
+        let mut reviews: BTreeMap<ChangeId, Vec<PublicKey>> = BTreeMap::new();
+        for key in self.registers.range(first..).map(|(key, _)| key) {
+            if let Key::Reviewed(by, change) = key
+                && self.shown(key) == Some(&Value::Reviewed(true))
+            {
+                reviews.entry(*change).or_default().push(*by);
+            }
+        }
+        reviews
+    }
+
     /// `key`'s conflict, if it has more than one leaf.
     fn conflict(&self, key: &Key, register: &Register) -> Option<Conflict> {
-        if register.width() < 2 || key.talk().is_some() {
+        if register.width() < 2 || !key.is_program() {
             return None;
         }
         let mut leaves: Vec<LeafInfo> = register
@@ -2038,7 +2134,12 @@ impl Journal {
                 };
                 edits.set_signature(*entry, identified);
             }
-            Key::DebugFile | Key::Thread(_) | Key::Post(_) | Key::Suggestion(_) => {}
+            Key::DebugFile
+            | Key::Thread(_)
+            | Key::Post(_)
+            | Key::Suggestion(_)
+            | Key::Finding(_)
+            | Key::Reviewed(..) => {}
         }
     }
 
@@ -2683,9 +2784,10 @@ fn adds(key: &Key) -> bool {
     matches!(key, Key::Bookmark(..))
 }
 
-/// Whether `author` may write `key`: anything but another's bookmark.
+/// Whether `author` may write `key`: anything but another's bookmark or
+/// review mark.
 fn owns(key: &Key, author: PublicKey) -> bool {
-    !matches!(key, Key::Bookmark(owner, _) if *owner != author)
+    !matches!(key, Key::Bookmark(owner, _) | Key::Reviewed(owner, _) if *owner != author)
 }
 
 /// The chain of `author` in `project` salted with `salt`.

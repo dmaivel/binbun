@@ -30,6 +30,15 @@ pub mod method {
     pub const REDO: &str = "edits.redo";
     /// The history, newest first (→ `Vec<HistoryItem>`).
     pub const HISTORY: &str = "edits.history";
+    /// Reverts a change, anyone's, some of its edits or all, as an undo
+    /// does ([`super::Revert`] → `Option<HistoryItem>`).
+    pub const REVERT: &str = "edits.revert";
+    /// Marks changes reviewed by the server's identity, or not
+    /// ([`super::Reviewed`] → `null`).
+    pub const REVIEWED: &str = "edits.reviewed";
+    /// A change's edits and the functions they are in
+    /// ([`super::OfChange`] → `crate::types::ChangeData`).
+    pub const CHANGE: &str = "edits.change";
     /// Waits for a new analysis to be swapped in ([`super::Settle`] →
     /// whether none is under way).
     pub const SETTLE: &str = "edits.settle";
@@ -107,6 +116,38 @@ pub struct CommitResult {
 pub struct Apply {
     /// The write.
     pub write: Write,
+}
+
+/// `edits.revert`'s parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revert {
+    /// The change (a history item's id).
+    pub id: String,
+    /// Its edits reverted, by number (as `edits.change` lists them); all
+    /// if none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<usize>>,
+}
+
+/// `edits.reviewed`'s parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reviewed {
+    /// The changes (history items' ids).
+    pub ids: Vec<String>,
+    /// Reviewed (else not).
+    #[serde(default = "yes")]
+    pub reviewed: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// `edits.change`'s parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfChange {
+    /// The change (a history item's id).
+    pub id: String,
 }
 
 /// `presence.set`'s parameters: the address an agent's code works at.

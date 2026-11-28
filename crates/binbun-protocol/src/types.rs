@@ -1,11 +1,14 @@
 //! Values the protocol carries besides writes: the view, the revision, a
-//! history entry.
+//! history entry, a change's edits.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use binbun_session::journal::{HistoryEntry, PublicKey, Skipped};
-use binbun_session::{Revision, Stage, View};
+use binbun_session::journal::{ChangeId, HistoryEntry, PublicKey, Skipped};
+use binbun_session::{Revision, Session, Stage, View};
 use serde::{Deserialize, Serialize};
+
+use crate::hex;
+use crate::talk::{kind_of, value_text};
 
 /// `stage` as `binbun.Stage`'s value (as the wire and Python number the
 /// stages).
@@ -87,6 +90,10 @@ pub struct HistoryItem {
     pub millis: u64,
     /// How many edits it made.
     pub edits: usize,
+    /// Of those, the edits of the program (not of conversation nor of
+    /// review marks): what a review of changes lists.
+    #[serde(default)]
+    pub program: usize,
     /// Whether this install made it.
     pub mine: bool,
     /// The keys an undo or redo left alone (changed by someone since),
@@ -97,6 +104,9 @@ pub struct HistoryItem {
     /// is then `accept`, `key` the person who accepted it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_by: Option<AuthorData>,
+    /// Who marked it reviewed, by identity key (hexadecimal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewed_by: Vec<String>,
 }
 
 /// Who made something: an identity key and as whom.
@@ -118,13 +128,22 @@ impl HistoryItem {
             key: entry.author.to_string(),
             millis: entry.time.millis(),
             edits: entry.edits,
+            program: entry.program,
             mine: entry.mine,
             skipped: skipped
                 .iter()
                 .map(|skipped| format!("{:?}", skipped.key))
                 .collect(),
             suggested_by: entry.suggested_by.as_ref().map(AuthorData::of),
+            reviewed_by: Vec::new(),
         }
+    }
+
+    /// It, marked reviewed by `by`.
+    #[must_use]
+    pub fn reviewed(mut self, by: &[PublicKey]) -> Self {
+        self.reviewed_by = by.iter().map(ToString::to_string).collect();
+        self
     }
 
     /// A private bookmark's edit alone (the GUI's, never sent) undone, or
@@ -143,9 +162,66 @@ impl HistoryItem {
             key: key.to_string(),
             millis,
             edits: 0,
+            program: 0,
             mine: true,
             skipped: Vec::new(),
             suggested_by: None,
+            reviewed_by: Vec::new(),
+        }
+    }
+}
+
+/// An edit a change made (`edits.change`): its key, the value it showed
+/// before for the change's author and the value written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditData {
+    /// What it changes (`function_name`, `comment`, `variable_name`,
+    /// `type`…).
+    pub kind: String,
+    /// Its address, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex::option")]
+    pub address: Option<u64>,
+    /// The key, in full (as the log names it).
+    pub key: String,
+    /// The value before, as text (none: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The value written, as text (none: removed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// `edits.change`'s result: a change's edits, in order (numbered as
+/// `edits.revert` chooses them), and the functions they are in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeData {
+    /// Its edits.
+    pub edits: Vec<EditData>,
+    /// The functions its edits are in, by entry.
+    #[serde(with = "hex::list")]
+    pub functions: Vec<u64>,
+}
+
+impl ChangeData {
+    /// Change `id` of `session` (empty if no such change is known).
+    pub fn of(session: &Session, id: ChangeId) -> Self {
+        let edits = session
+            .edits_of(id)
+            .iter()
+            .map(|(key, written, prior)| {
+                let (kind, address) = kind_of(key);
+                EditData {
+                    kind: kind.to_owned(),
+                    address,
+                    key: format!("{key:?}"),
+                    before: value_text(prior),
+                    after: value_text(written),
+                }
+            })
+            .collect();
+        Self {
+            edits,
+            functions: session.functions_of(id),
         }
     }
 }

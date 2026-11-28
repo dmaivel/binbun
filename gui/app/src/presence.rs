@@ -497,7 +497,9 @@ impl Workspace {
             | Key::Thread(_)
             | Key::Post(_)
             | Key::Suggestion(_)
-            | Key::Signature(_) => None,
+            | Key::Signature(_)
+            | Key::Finding(_)
+            | Key::Reviewed(..) => None,
         }
     }
 

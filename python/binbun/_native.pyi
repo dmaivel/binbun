@@ -1,5 +1,5 @@
 import builtins
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from os import PathLike
 from types import ModuleType
 from typing import Any, Literal, TypedDict, final, type_check_only
@@ -25,6 +25,7 @@ from binbun.ir import L2, Recording
 from binbun._remote import RemoteFunction
 from binbun._results import (
     CComment,
+    ChangeEdit,
     Comment,
     CorrectedFunction,
     CorrectedItem,
@@ -37,6 +38,7 @@ from binbun._results import (
 )
 from binbun._talk import (
     Author,
+    Findings,
     Mention,
     Session,
     Suggestion,
@@ -312,6 +314,8 @@ class Database:
     @property
     def suggestions(self) -> Suggestions: ...
     @property
+    def findings(self) -> Findings: ...
+    @property
     def session(self) -> Session: ...
     def suggestion(
         self,
@@ -337,6 +341,20 @@ class Database:
     def redo(self, *, wait: bool = ...) -> HistoryEntry | None: ...
     @property
     def history(self) -> list[HistoryEntry]: ...
+    def revert(
+        self,
+        change: HistoryEntry | str,
+        *,
+        edits: Sequence[int] | None = ...,
+        wait: bool = ...,
+    ) -> HistoryEntry | None: ...
+    def mark_reviewed(
+        self,
+        changes: Iterable[HistoryEntry | str] | HistoryEntry | str,
+        reviewed: bool = ...,
+    ) -> None: ...
+    def edits_of(self, change: HistoryEntry | str) -> list[ChangeEdit]: ...
+    def functions_of(self, change: HistoryEntry | str) -> list[Function]: ...
     def commit(self) -> HistoryEntry | None: ...
     def serve(self, *, ui: bool = ...) -> Server: ...
     def _follow(self, connection: Connection) -> None: ...
@@ -1022,6 +1040,8 @@ class ThreadChanged:
     def threads(self) -> list[str]: ...
     @property
     def suggestions(self) -> list[str]: ...
+    @property
+    def findings(self) -> list[str]: ...
 
 @final
 class Mentioned:
@@ -1072,6 +1092,8 @@ class HistoryEntry:
     @property
     def edits(self) -> int: ...
     @property
+    def program(self) -> int: ...
+    @property
     def mine(self) -> bool: ...
     @property
     def skipped(self) -> list[str]: ...
@@ -1079,6 +1101,8 @@ class HistoryEntry:
     def author(self) -> Author: ...
     @property
     def suggested_by(self) -> Author | None: ...
+    @property
+    def reviewed_by(self) -> list[Author]: ...
 
 @final
 class StructMember:

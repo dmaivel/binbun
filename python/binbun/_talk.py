@@ -1,5 +1,5 @@
-"""Threads, suggestions and who is in the session:
-``db.threads``, ``db.suggestions``, ``db.suggestion()`` and
+"""Threads, suggestions, findings and who is in the session:
+``db.threads``, ``db.suggestions``, ``db.suggestion()``, ``db.findings`` and
 ``db.session.members`` of a database open
 in process (``binbun.open``), connected (``binbun.connect()``, either
 mode: they are the server's) or remote.
@@ -23,6 +23,15 @@ mode: they are the server's) or remote.
   theirs, the suggestion's author named in the history); its author may
   supersede it with a new version (``db.suggestion(supersedes=s)``); its
   evidence can be asked again (stale items marked).
+- A **finding** is what is learnt about the program, with what it rests
+  on (``db.findings.create(about, title, kind=..., body=...,
+  evidence=[...])``): a ``claim`` about what code does, a ``structure``
+  (a type, a layout) or a ``vulnerability`` (with a ``severity``). Its
+  body and comments are the posts of a thread on ``about`` made with it
+  (:class:`Finding`'s ``thread``); anyone who may edit sets its status
+  (``open``, ``confirmed``, ``rejected``, ``closed``), its author alone
+  its title, kind and severity. Filing the same open finding again (same
+  place, same title) gives the one filed.
 - **Evidence** (``evidence=``, of a suggestion or a post) is the query
   results it rests on, as they were got: C lines (a ``binbun.CLine``, or
   a list of one document's; a ``binbun.RemoteCLine`` likewise),
@@ -44,6 +53,7 @@ since the Unix epoch.
 
 from __future__ import annotations
 
+import builtins
 import dataclasses
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, Union, overload
@@ -53,8 +63,20 @@ if TYPE_CHECKING:
     from binbun._remote import RemoteCLine
     from binbun._results import XrefsTo
 
+    # Names for typing only: at runtime a Literal is no union.
+    _FindingKind: TypeAlias = Literal["claim", "structure", "vulnerability"]
+    """What a finding claims: what code does, a type or layout, a
+    vulnerability."""
+
+    _Severity: TypeAlias = Literal["info", "low", "medium", "high", "critical"]
+    """How bad a vulnerability is."""
+
+    _FindingStatus: TypeAlias = Literal["open", "confirmed", "rejected", "closed"]
+    """Where a finding stands: claimed, shown, wrong, acted on."""
+
 Caller = Callable[[str, Any], Any]
-"""Calls a ``threads.*`` or ``suggestions.*`` method: its result."""
+"""Calls a ``threads.*``, ``suggestions.*`` or ``findings.*`` method: its
+result."""
 
 # A Union of forward references: its classes are imported only for typing
 # (binbun._remote imports this module).
@@ -711,6 +733,226 @@ class SuggestionDraft:
 
 
 @dataclasses.dataclass(frozen=True)
+class FindingActivity:
+    """Something done to a finding since it was filed: ``by`` whom, when
+    (``time``), ``what`` in a few words (``status confirmed``,
+    ``rejected: <reason>``, ``title``, ``kind vulnerability``, ``severity
+    high``, ``evidence added``), and whether it ``counts`` (a title, kind
+    or severity set by anyone but its author does not)."""
+
+    by: Author
+    time: float
+    what: str
+    counts: bool
+
+    @staticmethod
+    def _of(data: dict[str, Any]) -> FindingActivity:
+        return FindingActivity(Author._of(data["by"]), data["millis"] / 1000.0, data["what"], bool(data["counts"]))
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+    """A finding as it was read: its ``title``, ``kind``, ``severity``
+    (``None`` unless given), ``status`` (``reason``: a rejection's or
+    closing's; ``status_by``: who set it, ``None`` if no one did since it
+    was filed), who filed it (``author``) and when (``time``), what it
+    rests on (``evidence``: as filed, then each addition), where it is
+    (``anchor``), its ``body`` (its thread's first post; ``None`` if filed
+    without one), how many ``comments`` its thread has besides, and
+    ``activity``: every change to it since it was filed, in order."""
+
+    id: str
+    thread_id: str
+    anchor: Anchor
+    title: str
+    kind: _FindingKind
+    severity: _Severity | None
+    status: _FindingStatus
+    reason: str | None
+    status_by: Author | None
+    author: Author
+    time: float
+    evidence: tuple[Evidence, ...]
+    body: str | None
+    comments: int
+    activity: tuple[FindingActivity, ...]
+    _call: Caller = dataclasses.field(repr=False, compare=False)
+
+    @staticmethod
+    def _of(call: Caller, data: dict[str, Any]) -> Finding:
+        status_by = data.get("status_by")
+        return Finding(
+            id=data["id"],
+            thread_id=data["thread"],
+            anchor=Anchor(data["anchor"]),
+            title=data["title"],
+            kind=data["kind"],
+            severity=data.get("severity"),
+            status=data["status"],
+            reason=data.get("reason"),
+            status_by=None if status_by is None else Author._of(status_by),
+            author=Author._of(data["author"]),
+            time=data["millis"] / 1000.0,
+            evidence=tuple(Evidence._of(item) for item in data["evidence"]),
+            body=data.get("body"),
+            comments=int(data["comments"]),
+            activity=tuple(FindingActivity._of(item) for item in data["activity"]),
+            _call=call,
+        )
+
+    @property
+    def thread(self) -> Thread:
+        """Its thread as it is now: its body and comments are its posts."""
+        found = Threads(self._call).get(self.thread_id)
+        if found is None:
+            from binbun._errors import ConversationError
+
+            raise ConversationError(f"no thread {self.thread_id}")
+        return found
+
+    def _update(self, **params: Any) -> Finding:
+        return Finding._of(self._call, self._call("findings.update", {"id": self.id, **params}))
+
+    def set_status(self, status: _FindingStatus, reason: str = "") -> Finding:
+        """Sets its status (anyone's who may edit), saying why (``reason``:
+        a rejection's or closing's): it as it is now."""
+        data = self._call("findings.status", {"id": self.id, "status": status, "reason": reason})
+        return Finding._of(self._call, data)
+
+    def confirm(self) -> Finding:
+        """Confirms it (shown by a run, the debugger, a reading)."""
+        return self.set_status("confirmed")
+
+    def reject(self, reason: str) -> Finding:
+        """Rejects it as wrong, saying why."""
+        return self.set_status("rejected", reason)
+
+    def close(self, reason: str) -> Finding:
+        """Closes it (reported, fixed, done), saying how."""
+        return self.set_status("closed", reason)
+
+    def reopen(self) -> Finding:
+        """Opens it again."""
+        return self.set_status("open")
+
+    def retitle(self, title: str) -> Finding:
+        """Gives it title ``title`` (its author only)."""
+        return self._update(title=title)
+
+    def set_kind(self, kind: _FindingKind) -> Finding:
+        """Makes it of kind ``kind`` (its author only)."""
+        return self._update(kind=kind)
+
+    def set_severity(self, severity: _Severity | None) -> Finding:
+        """Gives it severity ``severity`` (``None``: none; its author
+        only)."""
+        return self._update(severity=severity)
+
+    def add_evidence(self, evidence: Iterable[_Citable]) -> Finding:
+        """Adds ``evidence`` (query results, see the module) to what it
+        rests on (anyone)."""
+        return self._update(evidence=_evidence(evidence))
+
+    def comment(
+        self,
+        text: str,
+        *,
+        evidence: Iterable[_Citable] = (),
+        mentions: Iterable[Member] = (),
+    ) -> Post:
+        """Comments ``text`` on it: a post in its thread (``mentions``:
+        :class:`Member`\\ s; ``evidence``: query results)."""
+        return Threads(self._call).post(self.thread_id, text, mentions=mentions, evidence=evidence)
+
+    def recheck(self) -> list[Rechecked]:
+        """Its evidence asked again against the analysis now, stale items
+        marked."""
+        return [
+            Rechecked(Evidence._of(item["item"]), item.get("now"), item.get("error"), bool(item["stale"]))
+            for item in self._call("findings.recheck", {"id": self.id})
+        ]
+
+    def refresh(self) -> Finding:
+        """It as it is now."""
+        found = Findings(self._call).get(self.id)
+        if found is None:
+            from binbun._errors import ConversationError
+
+            raise ConversationError(f"no finding {self.id}")
+        return found
+
+
+class Findings:
+    """``db.findings``: every finding (iterating, in the order filed), by
+    status and kind, at an address, in a function, by id; filing one."""
+
+    def __init__(self, call: Caller) -> None:
+        self._call = call
+
+    def _list(self, method: str, params: dict[str, Any] | None = None) -> builtins.list[Finding]:
+        return [Finding._of(self._call, data) for data in self._call(method, params)]
+
+    def __iter__(self) -> Iterator[Finding]:
+        return iter(self.list())
+
+    def __len__(self) -> int:
+        return len(self.list())
+
+    def list(
+        self, status: _FindingStatus | None = None, kind: _FindingKind | None = None
+    ) -> builtins.list[Finding]:
+        """The findings, those of ``status`` and ``kind`` if given."""
+        return self._list("findings.list", {"status": status, "kind": kind})
+
+    def at(self, ea: object) -> builtins.list[Finding]:
+        """The findings at ``ea`` (a function's entry, an instruction, a
+        data item, a C line's first instruction)."""
+        return self._list("findings.at", {"address": _hex(_ea(ea))})
+
+    def in_function(self, function: object) -> builtins.list[Finding]:
+        """The findings in ``function`` (a ``Function`` or its entry):
+        about it, a line or variable of it, an instruction it holds."""
+        return self._list("findings.of", {"entry": _hex(_entry(function))})
+
+    def get(self, id: str) -> Finding | None:
+        """Finding ``id``, if filed."""
+        data = self._call("findings.get", {"id": id})
+        return None if data is None else Finding._of(self._call, data)
+
+    def create(
+        self,
+        about: object,
+        title: str,
+        *,
+        kind: _FindingKind = "claim",
+        body: str = "",
+        severity: _Severity | None = None,
+        evidence: Iterable[_Citable] = (),
+        mentions: Iterable[Member] = (),
+    ) -> Finding:
+        """Files a finding about ``about`` (as ``db.threads.create`` takes
+        it: a ``Function``, a ``CLine``, a ``CVariable``, a ``StringItem``,
+        an address; ``Anchor.type(key)``) titled ``title``: a thread there,
+        ``body`` its first post (``mentions``: :class:`Member`\\ s),
+        resting on ``evidence`` (query results, see the module); one
+        change. The same open finding of this identity's (same place, same
+        title) is given back instead of filed again."""
+        data = self._call(
+            "findings.create",
+            {
+                "anchor": _anchor(about),
+                "kind": kind,
+                "title": title,
+                "severity": severity,
+                "body": body,
+                "mentions": _mentions(mentions),
+                "evidence": _evidence(evidence),
+            },
+        )
+        return Finding._of(self._call, data)
+
+
+@dataclasses.dataclass(frozen=True)
 class Member:
     """Someone in the session: a person or an agent (``kind``), their
     ``name``, their ``role`` in the shared project (``owner``, ``editor``,
@@ -797,6 +1039,9 @@ __all__ = [
     "Author",
     "Caller",
     "Evidence",
+    "Finding",
+    "FindingActivity",
+    "Findings",
     "Member",
     "Members",
     "Mention",

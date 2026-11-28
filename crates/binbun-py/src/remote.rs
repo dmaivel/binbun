@@ -36,10 +36,11 @@ use binbun_protocol::handshake::{
     AgentHello, DatabaseInfo, Initialize, PROTOCOL_VERSION, capability,
 };
 use binbun_protocol::messages::{
-    Apply, Begin, Changes, ChangesSince, CommitResult, Cursor, Entries, Member, Presence, Settle,
-    Span, Subscribe, method, notification,
+    Apply, Begin, Changes, ChangesSince, CommitResult, Cursor, Entries, Member, OfChange, Presence,
+    Revert, Reviewed, Settle, Span, Subscribe, method, notification,
 };
 use binbun_protocol::server::{ConnectedAgent, Server as Serving, Ui};
+use binbun_protocol::types::ChangeData;
 use binbun_protocol::{Applied, Fault, HistoryItem, Host, Owner, Write, sync, talk};
 use binbun_session::journal::Origin;
 use pyo3::exceptions::PyValueError;
@@ -63,7 +64,12 @@ fn needed(method: &str) -> Option<&'static str> {
         method::BEGIN | method::COMMIT | method::ROLLBACK | method::APPLY | method::SETTLE => {
             capability::WRITES
         }
-        method::UNDO | method::REDO | method::HISTORY => capability::UNDO,
+        method::UNDO
+        | method::REDO
+        | method::HISTORY
+        | method::REVERT
+        | method::REVIEWED
+        | method::CHANGE => capability::UNDO,
         method::SUBSCRIBE => capability::EVENTS,
         method::CURSOR | method::SELECTION => capability::UI,
         method::FUNCTIONS
@@ -79,6 +85,7 @@ fn needed(method: &str) -> Option<&'static str> {
         _ if method.starts_with("ir.") => capability::IR,
         _ if method.starts_with("threads.") => capability::THREADS,
         _ if method.starts_with("suggestions.") => capability::SUGGESTIONS,
+        _ if method.starts_with("findings.") => capability::FINDINGS,
         _ => return None,
     })
 }
@@ -379,6 +386,53 @@ impl Link {
     /// The connection.
     pub(crate) fn history(&self, py: Python<'_>) -> PyResult<Vec<HistoryItem>> {
         self.call_as(py, method::HISTORY, ())
+    }
+
+    /// Reverts change `id` in the server, its edits `edits` (all if none);
+    /// the mirror takes what it wrote.
+    ///
+    /// # Errors
+    ///
+    /// A group is open; the connection.
+    pub(crate) fn revert(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        edits: Option<Vec<usize>>,
+    ) -> PyResult<Option<HistoryItem>> {
+        let revert = Revert {
+            id: id.to_owned(),
+            edits,
+        };
+        let done: Option<HistoryItem> = self.call_as(py, method::REVERT, revert)?;
+        self.pull(py)?;
+        Ok(done)
+    }
+
+    /// Marks changes `ids` reviewed in the server (or not); the mirror
+    /// takes the marks.
+    ///
+    /// # Errors
+    ///
+    /// The server refuses; the connection.
+    pub(crate) fn mark_reviewed(
+        &self,
+        py: Python<'_>,
+        ids: Vec<String>,
+        reviewed: bool,
+    ) -> PyResult<()> {
+        self.call(py, method::REVIEWED, Reviewed { ids, reviewed })?;
+        self.pull(py)
+    }
+
+    /// Change `id`'s edits and the functions they are in, as the server
+    /// has them.
+    ///
+    /// # Errors
+    ///
+    /// The connection.
+    pub(crate) fn change(&self, py: Python<'_>, id: &str) -> PyResult<ChangeData> {
+        self.call_as(py, method::CHANGE, OfChange { id: id.to_owned() })
     }
 
     /// Waits until no new analysis is under way in the server (then in

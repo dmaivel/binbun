@@ -37,8 +37,9 @@ use crate::handshake::{DatabaseInfo, Initialize, Initialized, capability, negoti
 use crate::host::{Host, Owner};
 use crate::messages::{
     Apply, At, Begin, ChangedNote, Changes, ChangesSince, CommitResult, Cursor, Entries,
-    FunctionInfo, FunctionPage, HistoryNote, ListFunctions, Member, Note, Presence, ReanalysedNote,
-    Settle, Span, StageNote, Subscribe, Text, method, notification,
+    FunctionInfo, FunctionPage, HistoryNote, ListFunctions, Member, Note, OfChange, Presence,
+    ReanalysedNote, Revert, Reviewed, Settle, Span, StageNote, Subscribe, Text, method,
+    notification,
 };
 use crate::rpc::{INVALID_REQUEST, METHOD_NOT_FOUND, Message, RpcError};
 use crate::socket::{Listener, Stream};
@@ -493,6 +494,7 @@ impl Connection {
             || method == method::MEMBERS
             || method.starts_with("threads.")
             || method.starts_with("suggestions.")
+            || method.starts_with("findings.")
         {
             return self.session_method(&served, method, params);
         }
@@ -618,6 +620,27 @@ impl Connection {
             method::UNDO => result(&host.undo().map_err(faulted)?),
             method::REDO => result(&host.redo().map_err(faulted)?),
             method::HISTORY => result(&host.history()),
+            method::REVERT => {
+                let revert: Revert = self::params(params)?;
+                let id = talk::parse_change(&revert.id).map_err(faulted)?;
+                result(&host.revert(id, revert.edits.as_deref()).map_err(faulted)?)
+            }
+            method::REVIEWED => {
+                let reviewed: Reviewed = self::params(params)?;
+                let ids = reviewed
+                    .ids
+                    .iter()
+                    .map(|id| talk::parse_change(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(faulted)?;
+                host.mark_reviewed(owner, &self.origin, &ids, reviewed.reviewed)
+                    .map_err(faulted)?;
+                Ok(Value::Null)
+            }
+            method::CHANGE => {
+                let change: OfChange = self::params(params)?;
+                result(&host.change(talk::parse_change(&change.id).map_err(faulted)?))
+            }
             method::SETTLE => {
                 let settle: Settle = self::params(params)?;
                 result(
@@ -726,8 +749,9 @@ impl Connection {
         self.agent.as_ref().map(|agent| agent.key)
     }
 
-    /// The answer to `threads.*`, `suggestions.*`, `presence.set` (an
-    /// agent's place, to the window) or `session.members`.
+    /// The answer to `threads.*`, `suggestions.*`, `findings.*`,
+    /// `presence.set` (an agent's place, to the window) or
+    /// `session.members`.
     fn session_method(
         &self,
         served: &Served,

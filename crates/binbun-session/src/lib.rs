@@ -219,7 +219,7 @@ pub use members::{MemberAt, MemberEdit, member_at};
 pub use project::{Key, Project};
 pub use provenance::Provenance;
 pub use symbols::{Download, SymbolState, Symbols};
-pub use talk::{Located, Rechecked, Say, Suggesting};
+pub use talk::{Located, NewFinding, Rechecked, Say, Suggesting};
 pub use types::{
     EnumLayout, GlobalTable, GlobalTyped, StructLayout, StructMember, Synthesised, TypeLayout,
     definition_in,

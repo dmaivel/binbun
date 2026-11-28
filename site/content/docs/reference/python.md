@@ -212,6 +212,9 @@ One binary opened (`binbun.open(path)`): analysed on threads of its own, its edi
 `suggestions: Suggestions`
 : The suggestions (`binbun._talk.Suggestions`).
 
+`findings: Findings`
+: The findings (`binbun._talk.Findings`).
+
 `session: Session`
 : The session: who is in it (`binbun._talk.Session`).
 
@@ -235,6 +238,18 @@ One binary opened (`binbun.open(path)`): analysed on threads of its own, its edi
 
 `history: list[HistoryEntry]`
 : The changes, newest first: every author's.
+
+`revert(change: HistoryEntry | str, *, edits: Sequence[int] | None = ..., wait: bool = ...) -> HistoryEntry | None`
+: Reverts `change` (a `HistoryEntry` or its id), anyone's, as an undo: of its edits (numbered as `edits_of` lists them) those `edits` (all if `None`), each key's value before it back where the key is still as the change left it (a key changed since is kept: `HistoryEntry.skipped`); redo makes it again. The change written, `None` if nothing was left to revert (or `change` is an undo or a redo). With `wait`, a reverted correction's new analysis is waited for.
+
+`mark_reviewed(changes: Iterable[HistoryEntry | str] | HistoryEntry | str, reviewed: bool = ...) -> None`
+: Marks `changes` (`HistoryEntry`s or ids, or one) reviewed by this identity, or not (`reviewed=False`): one change (in this thread's transaction, if one is open).
+
+`edits_of(change: HistoryEntry | str) -> list[ChangeEdit]`
+: The edits `change` (a `HistoryEntry` or its id) made, in order (numbered as `revert(edits=...)` chooses them): `binbun.ChangeEdit` records (`kind`, `address`, `key`, `before`, `after`); none if no such change is known.
+
+`functions_of(change: HistoryEntry | str) -> list[Function]`
+: The functions `change` (a `HistoryEntry` or its id) edited: a function's name, bounds, signature or variables, or a comment, number form, item or bookmark in it (a type or a global's name names none), by entry.
 
 `commit() -> HistoryEntry | None`
 : Connected (`binbun.connect(mode="local")`): commits the run group (the writes made outside a transaction so far, one undo step in the GUI); the change it made. In process: `None` (each write is a step of its own).
@@ -1238,13 +1253,16 @@ The binary analysed anew (corrections, debug information fetched) took the place
 
 ### ThreadChanged {#binbun.ThreadChanged}
 
-Conversation came, made here or taken from elsewhere: threads opened, posted to, resolved; posts edited or deleted; suggestions made or decided (`db.threads.get(id)`, `db.suggestions.get(id)`).
+Conversation came, made here or taken from elsewhere: threads opened, posted to, resolved; posts edited or deleted; suggestions made or decided; findings filed or changed (`db.threads.get(id)`, `db.suggestions.get(id)`, `db.findings.get(id)`).
 
 `threads: list[str]`
 : The threads with something new, by id.
 
 `suggestions: list[str]`
 : The suggestions made or decided, by id.
+
+`findings: list[str]`
+: The findings filed or changed, by id.
 
 ### Mentioned {#binbun.Mentioned}
 
@@ -1300,6 +1318,9 @@ A change in the history: what it did, who made it, when.
 `edits: int`
 : How many edits it made.
 
+`program: int`
+: Of those, the edits of the program (not of conversation nor of review marks): what a review of changes lists.
+
 `mine: bool`
 : Whether this install made it.
 
@@ -1311,6 +1332,9 @@ A change in the history: what it did, who made it, when.
 
 `suggested_by: Author | None`
 : Who made the suggestion it accepted, if it accepted one (a `binbun.Author`; `author` is then the person who accepted it, via `accept`).
+
+`reviewed_by: list[Author]`
+: Who marked it reviewed: `binbun.Author`s (`via`: `user`; a mark is its reviewer's own).
 
 ### StructMember {#binbun.StructMember}
 
@@ -1849,6 +1873,27 @@ A type the user defined (`db.types.definitions()`): the key it defines (`struct 
 :
 
 `c: str`
+:
+
+### ChangeEdit {#binbun.ChangeEdit}
+
+`class ChangeEdit(NamedTuple)`
+
+An edit a change made (`db.edits_of(change)`): what it changes (`kind`: `function_name`, `comment`, `variable_name`, `type`...), its `address` (`None` for a type's), the `key` in full, the value `before` it and the value written (`after`), as text (`None`: none).
+
+`kind: str`
+:
+
+`address: int | None`
+:
+
+`key: str`
+:
+
+`before: str | None`
+:
+
+`after: str | None`
 :
 
 ## Enumerations {#binbun-enums}
@@ -2493,11 +2538,12 @@ A database open in a binbun GUI (or a script's `db.serve()`), read and written o
 
 ## Threads and suggestions {#binbun-talk}
 
-Threads, suggestions and who is in the session: `db.threads`, `db.suggestions`, `db.suggestion()` and `db.session.members` of a database open in process (`binbun.open`), connected (`binbun.connect()`, either mode: they are the server's) or remote.
+Threads, suggestions, findings and who is in the session: `db.threads`, `db.suggestions`, `db.suggestion()`, `db.findings` and `db.session.members` of a database open in process (`binbun.open`), connected (`binbun.connect()`, either mode: they are the server's) or remote.
 
 - A **thread** is discussion about something in the binary (`db.threads.create(about, text)`: a `binbun.Function`, a `binbun.CLine` by the first instruction it was made from, a `binbun.CVariable`, a `Suggestion`, a `binbun.StringItem`, an address: the instruction or data item there; a type by `Anchor.type(key)`): it follows them across re-analysis, never printed into the C. Read back, what it is about is its `Anchor`.
 - A **post** is edited by its author only and deleted by its author or the project's owner (shown "removed by the owner"); `mentions` name whom it is for (`Member`\ s of `db.session.members`), told to them as `binbun.Mentioned`.
 - A **suggestion** proposes writes with what they rest on: `with db.suggestion("Name parse_args", rationale=..., evidence=[...]):` records the ordinary write calls made in its block (`db.functions.set_name`, `CVariable.rename`...) instead of making them. Nothing is written until a person accepts it, in whole or in part (one undo step of theirs, the suggestion's author named in the history); its author may supersede it with a new version (`db.suggestion(supersedes=s)`); its evidence can be asked again (stale items marked).
+- A **finding** is what is learnt about the program, with what it rests on (`db.findings.create(about, title, kind=..., body=..., evidence=[...])`): a `claim` about what code does, a `structure` (a type, a layout) or a `vulnerability` (with a `severity`). Its body and comments are the posts of a thread on `about` made with it (`Finding`'s `thread`); anyone who may edit sets its status (`open`, `confirmed`, `rejected`, `closed`), its author alone its title, kind and severity. Filing the same open finding again (same place, same title) gives the one filed.
 - **Evidence** (`evidence=`, of a suggestion or a post) is the query results it rests on, as they were got: C lines (a `binbun.CLine`, or a list of one document's; a `binbun.RemoteCLine` likewise), `db.xrefs.to_ea(ea)` (a `binbun.XrefsTo`: what refers to `ea`), a call's `binbun.Xref` (the call at its site), `f.verify()` (its verdict), an item of `f.why().items` (why its variable has its type and name), `db.strings.get_at(ea)` (the string there), a `str` (its author's own words), or an `Evidence` read back. Each is recorded as what it points at and quoted by the database when the post or suggestion is made; read back, it is an `Evidence`.
 - A **member** is someone in the session (`Member`): a person or an agent (an agent connected with `binbun.connect(agent=...)` or through `binbun mcp` has an identity of its own). Talk to people in threads, mentioning them (`mentions=[member]`); there is no chat from Python.
 
@@ -2804,6 +2850,138 @@ A suggestion as it was read: `state` is `pending`, `accepted`, `dismissed` or `s
 
 `__exit__(exc_type: object, _exc: object = None, _traceback: object = None) -> Literal[False]`
 :
+
+### FindingActivity {#binbun.FindingActivity}
+
+Something done to a finding since it was filed: `by` whom, when (`time`), `what` in a few words (`status confirmed`, `rejected: <reason>`, `title`, `kind vulnerability`, `severity high`, `evidence added`), and whether it `counts` (a title, kind or severity set by anyone but its author does not).
+
+`by: Author`
+:
+
+`time: float`
+:
+
+`what: str`
+:
+
+`counts: bool`
+:
+
+### Finding {#binbun.Finding}
+
+A finding as it was read: its `title`, `kind`, `severity` (`None` unless given), `status` (`reason`: a rejection's or closing's; `status_by`: who set it, `None` if no one did since it was filed), who filed it (`author`) and when (`time`), what it rests on (`evidence`: as filed, then each addition), where it is (`anchor`), its `body` (its thread's first post; `None` if filed without one), how many `comments` its thread has besides, and `activity`: every change to it since it was filed, in order.
+
+`id: str`
+:
+
+`thread_id: str`
+:
+
+`anchor: Anchor`
+:
+
+`title: str`
+:
+
+`kind: _FindingKind`
+:
+
+`severity: _Severity | None`
+:
+
+`status: _FindingStatus`
+:
+
+`reason: str | None`
+:
+
+`status_by: Author | None`
+:
+
+`author: Author`
+:
+
+`time: float`
+:
+
+`evidence: tuple[Evidence, ...]`
+:
+
+`body: str | None`
+:
+
+`comments: int`
+:
+
+`activity: tuple[FindingActivity, ...]`
+:
+
+`thread: Thread`
+: Its thread as it is now: its body and comments are its posts.
+
+`set_status(status: _FindingStatus, reason: str = '') -> Finding`
+: Sets its status (anyone's who may edit), saying why (`reason`: a rejection's or closing's): it as it is now.
+
+`confirm() -> Finding`
+: Confirms it (shown by a run, the debugger, a reading).
+
+`reject(reason: str) -> Finding`
+: Rejects it as wrong, saying why.
+
+`close(reason: str) -> Finding`
+: Closes it (reported, fixed, done), saying how.
+
+`reopen() -> Finding`
+: Opens it again.
+
+`retitle(title: str) -> Finding`
+: Gives it title `title` (its author only).
+
+`set_kind(kind: _FindingKind) -> Finding`
+: Makes it of kind `kind` (its author only).
+
+`set_severity(severity: _Severity | None) -> Finding`
+: Gives it severity `severity` (`None`: none; its author only).
+
+`add_evidence(evidence: Iterable[_Citable]) -> Finding`
+: Adds `evidence` (query results, see the module) to what it rests on (anyone).
+
+`comment(text: str, *, evidence: Iterable[_Citable] = (), mentions: Iterable[Member] = ()) -> Post`
+: Comments `text` on it: a post in its thread (`mentions`: `Member`\ s; `evidence`: query results).
+
+`recheck() -> list[Rechecked]`
+: Its evidence asked again against the analysis now, stale items marked.
+
+`refresh() -> Finding`
+: It as it is now.
+
+### Findings {#binbun.Findings}
+
+`db.findings`: every finding (iterating, in the order filed), by status and kind, at an address, in a function, by id; filing one.
+
+`Findings(call: Caller)`
+:
+
+`__iter__() -> Iterator[Finding]`
+:
+
+`__len__() -> int`
+:
+
+`list(status: _FindingStatus | None = None, kind: _FindingKind | None = None) -> builtins.list[Finding]`
+: The findings, those of `status` and `kind` if given.
+
+`at(ea: object) -> builtins.list[Finding]`
+: The findings at `ea` (a function's entry, an instruction, a data item, a C line's first instruction).
+
+`in_function(function: object) -> builtins.list[Finding]`
+: The findings in `function` (a `Function` or its entry): about it, a line or variable of it, an instruction it holds.
+
+`get(id: str) -> Finding | None`
+: Finding `id`, if filed.
+
+`create(about: object, title: str, *, kind: _FindingKind = 'claim', body: str = '', severity: _Severity | None = None, evidence: Iterable[_Citable] = (), mentions: Iterable[Member] = ()) -> Finding`
+: Files a finding about `about` (as `db.threads.create` takes it: a `Function`, a `CLine`, a `CVariable`, a `StringItem`, an address; `Anchor.type(key)`) titled `title`: a thread there, `body` its first post (`mentions`: `Member`\ s), resting on `evidence` (query results, see the module); one change. The same open finding of this identity's (same place, same title) is given back instead of filed again.
 
 ### Member {#binbun.Member}
 

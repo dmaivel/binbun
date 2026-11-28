@@ -1093,7 +1093,9 @@ pub fn change_text(
         | Key::Thread(_)
         | Key::Post(_)
         | Key::Suggestion(_)
-        | Key::Signature(_) => format!("{who}: {label}"),
+        | Key::Signature(_)
+        | Key::Finding(_)
+        | Key::Reviewed(..) => format!("{who}: {label}"),
     }
 }
 
@@ -1314,6 +1316,8 @@ pub fn key_text(key: &Key) -> (String, Option<u64>) {
         Key::Post(_) => ("Post".to_owned(), None),
         Key::Suggestion(_) => ("Suggestion".to_owned(), None),
         Key::Signature(a) => (format!("Signature match at {a:X}"), Some(*a)),
+        Key::Finding(_) => ("Finding".to_owned(), None),
+        Key::Reviewed(..) => ("Review mark".to_owned(), None),
     }
 }
 
@@ -1343,7 +1347,11 @@ pub fn value_text(value: &Value) -> String {
                 ""
             }
         ),
-        Value::Thread(_) | Value::Post(_) | Value::Suggestion(_) => "conversation".to_owned(),
+        Value::Thread(_) | Value::Post(_) | Value::Suggestion(_) | Value::Finding(_) => {
+            "conversation".to_owned()
+        }
+        Value::Reviewed(true) => "reviewed".to_owned(),
+        Value::Reviewed(false) => "not reviewed".to_owned(),
     }
 }
 
@@ -1688,24 +1696,7 @@ mod tests {
             "loopback 1.3 ms"
         );
         assert_eq!(link_text("no path"), "connecting");
-        let named = |key: &Key| match key {
-            Key::VariableName(_) => Some("v15".to_owned()),
-            Key::FunctionName(_)
-            | Key::GlobalName(_)
-            | Key::Slot(..)
-            | Key::Comment(_)
-            | Key::Bookmark(..)
-            | Key::Number(..)
-            | Key::Type(_)
-            | Key::Definition(_)
-            | Key::Item(_)
-            | Key::Bounds(_)
-            | Key::DebugFile
-            | Key::Thread(_)
-            | Key::Post(_)
-            | Key::Suggestion(_)
-            | Key::Signature(_) => None,
-        };
+        let named = |key: &Key| matches!(key, Key::VariableName(_)).then(|| "v15".to_owned());
         let var = Key::VariableName(binbun_session::Variable {
             function: 0x1e680,
             origins: Vec::new(),

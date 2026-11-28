@@ -23,11 +23,11 @@ use binbun::cfg::FunctionId;
 use binbun::queries::verify::Verdict;
 
 pub use crate::journal::talk::{
-    Anchor, Author, Deleted, EditValue, Evidence, EvidenceItem, EvidenceRef, MAX_ITEMS, MAX_LABEL,
-    MAX_QUOTE, MAX_TEXT, Mention, Mentioned, Post, Proposal, Proposed, Suggestion, SuggestionState,
-    Talked, Thread,
+    Activity, Anchor, Author, Deleted, EditValue, Evidence, EvidenceItem, EvidenceRef, Finding,
+    FindingKind, FindingOp, FindingStatus, MAX_ITEMS, MAX_LABEL, MAX_QUOTE, MAX_TEXT, Mention,
+    Mentioned, Post, Proposal, Proposed, Severity, Suggestion, SuggestionState, Talked, Thread,
 };
-use crate::journal::talk::{Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp};
+use crate::journal::talk::{Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp};
 use crate::journal::{HistoryEntry, Journal, Key, OpId, Origin, PublicKey, Value};
 use crate::worker::State;
 use crate::{Answer, Edits, Error, Event, Question, Session, Variable, View};
@@ -95,6 +95,29 @@ pub struct Rechecked {
     pub now: Result<String, String>,
     /// Whether it no longer says what was quoted.
     pub stale: bool,
+}
+
+/// A finding to file ([`Session::file_finding`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewFinding {
+    /// Where it is: a function, an instruction, a C line, a variable, a
+    /// type.
+    pub anchor: Anchor,
+    /// The anchor's text now (cut to [`MAX_QUOTE`] characters): shown if
+    /// the anchor no longer resolves.
+    pub quote: String,
+    /// What it claims.
+    pub kind: FindingKind,
+    /// Its title.
+    pub title: String,
+    /// How bad, if a vulnerability.
+    pub severity: Option<Severity>,
+    /// What it says (Markdown): its thread's first post (none if empty).
+    pub body: String,
+    /// Who the body mentions.
+    pub mentions: Vec<Mention>,
+    /// What it rests on.
+    pub evidence: Evidence,
 }
 
 /// `text`, refused if longer than `most` bytes.
@@ -311,6 +334,170 @@ impl Session {
             );
             Ok(())
         })
+    }
+
+    /// Files `new` in the group open, else as a change of its own: a
+    /// thread on its anchor, its body as the thread's first post, and the
+    /// finding naming them. Filing what this identity filed already and
+    /// has not settled (open, on the same anchor, the same title) files
+    /// nothing: that one is the finding. Its id.
+    ///
+    /// # Errors
+    ///
+    /// No title, a title, body or evidence too large, an anchor on a
+    /// suggestion ([`Error::Conversation`]); the change cannot be made.
+    pub fn file_finding(&self, new: NewFinding) -> Result<OpId, Error> {
+        if new.title.trim().is_empty() {
+            return Err(refuse("a finding has a title"));
+        }
+        bounded("a title", &new.title, MAX_LABEL)?;
+        bounded("a finding's body", &new.body, MAX_TEXT)?;
+        if new.mentions.len() > MAX_ITEMS {
+            return Err(refuse(format!("a post mentions at most {MAX_ITEMS}")));
+        }
+        if matches!(new.anchor, Anchor::Suggestion(_)) {
+            return Err(refuse("a finding is about the program, not a suggestion"));
+        }
+        let me = self.shared.state().journal.writing_as();
+        let threads = self.threads();
+        let filed = self.findings().into_iter().find(|finding| {
+            finding.author.key == me
+                && finding.status == FindingStatus::Open
+                && finding.title == new.title
+                && threads
+                    .iter()
+                    .any(|thread| thread.id == finding.thread && thread.anchor == new.anchor)
+        });
+        if let Some(filed) = filed {
+            return Ok(filed.id);
+        }
+        let quote: String = new.quote.chars().take(MAX_QUOTE).collect();
+        self.talk("File finding", |journal, edits| {
+            let next = |journal: &mut Journal| {
+                journal
+                    .next_talk()
+                    .ok_or_else(|| refuse("too many threads, posts and suggestions in one change"))
+            };
+            let thread = next(journal)?;
+            let opening = Opening {
+                anchor: new.anchor,
+                quote,
+            };
+            journal.write(
+                &Key::Thread(thread),
+                Value::Thread(ThreadOp::Open(Box::new(opening))),
+                edits,
+            );
+            if !new.body.is_empty() {
+                let post = next(journal)?;
+                let posting = Posting {
+                    thread,
+                    reply_to: None,
+                    body: new.body,
+                    mentions: new.mentions,
+                    evidence: None,
+                };
+                journal.write(
+                    &Key::Post(post),
+                    Value::Post(PostOp::New(Box::new(posting))),
+                    edits,
+                );
+            }
+            let id = next(journal)?;
+            let filing = Filing {
+                thread,
+                kind: new.kind,
+                title: new.title,
+                severity: new.severity,
+                evidence: new.evidence,
+            };
+            journal.write(
+                &Key::Finding(id),
+                Value::Finding(FindingOp::Open(Box::new(filing))),
+                edits,
+            );
+            Ok(id)
+        })
+    }
+
+    /// Sets finding `id`'s status (anyone's who may edit, in a share).
+    ///
+    /// # Errors
+    ///
+    /// No such finding, a reason too large ([`Error::Conversation`]); the
+    /// change cannot be made.
+    pub fn set_finding_status(&self, id: OpId, status: FindingStatus) -> Result<(), Error> {
+        let label = match &status {
+            FindingStatus::Open => "Reopen finding",
+            FindingStatus::Confirmed => "Confirm finding",
+            FindingStatus::Rejected(why) => {
+                bounded("a reason", why, MAX_TEXT)?;
+                "Reject finding"
+            }
+            FindingStatus::Closed(why) => {
+                bounded("a reason", why, MAX_TEXT)?;
+                "Close finding"
+            }
+        };
+        self.finding_op(id, label, false, FindingOp::Status(status))
+    }
+
+    /// Changes finding `id`'s title, kind or severity, or adds to its
+    /// evidence (`op`): a title, kind or severity its author's own only.
+    ///
+    /// # Errors
+    ///
+    /// No such finding, another's title, kind or severity, a title or
+    /// evidence too large ([`Error::Conversation`]); the change cannot be
+    /// made.
+    pub fn change_finding(&self, id: OpId, op: FindingOp) -> Result<(), Error> {
+        let (label, own) = match &op {
+            FindingOp::Title(title) => {
+                if title.trim().is_empty() {
+                    return Err(refuse("a finding has a title"));
+                }
+                bounded("a title", title, MAX_LABEL)?;
+                ("Retitle finding", true)
+            }
+            FindingOp::Kind(_) => ("Change finding's kind", true),
+            FindingOp::Severity(_) => ("Change finding's severity", true),
+            FindingOp::Evidence(evidence) => {
+                if evidence.items.len() > MAX_ITEMS {
+                    return Err(refuse(format!("at most {MAX_ITEMS} items of evidence")));
+                }
+                ("Add evidence to finding", false)
+            }
+            FindingOp::Open(_) | FindingOp::Status(_) => {
+                return Err(refuse("a finding is filed or given a status otherwise"));
+            }
+        };
+        self.finding_op(id, label, own, op)
+    }
+
+    /// Writes `op` on finding `id` (its author's own only, if `own`).
+    fn finding_op(&self, id: OpId, label: &str, own: bool, op: FindingOp) -> Result<(), Error> {
+        self.talk(label, |journal, edits| {
+            let found = journal
+                .find_finding(id)
+                .ok_or_else(|| refuse("no such finding"))?;
+            if own && found.author.key != journal.writing_as() {
+                return Err(refuse(
+                    "only its author changes a finding's title, kind or severity",
+                ));
+            }
+            journal.write(&Key::Finding(id), Value::Finding(op), edits);
+            Ok(())
+        })
+    }
+
+    /// Every finding, in the order filed.
+    pub fn findings(&self) -> Vec<Finding> {
+        self.shared.state().journal.findings()
+    }
+
+    /// Finding `id`, if filed.
+    pub fn finding(&self, id: OpId) -> Option<Finding> {
+        self.shared.state().journal.find_finding(id)
     }
 
     /// The suggestion `suggesting` as written: each edit with its key's
@@ -589,6 +776,7 @@ impl Session {
             self.shared.emit(&Event::Thread(Arc::new(Talked {
                 threads,
                 suggestions: Vec::new(),
+                findings: Vec::new(),
             })));
         }
     }
@@ -735,6 +923,19 @@ impl Session {
                 .map(|literal| literal.text)
                 .ok_or_else(|| format!("no string at {address:#x}")),
             EvidenceRef::Call { site } => self.call_line(*site, timeout),
+            EvidenceRef::Line {
+                function,
+                reading,
+                address,
+            } => {
+                let id = self.function_in(*function)?;
+                let document = self.document_view(id, view_of(*reading))?;
+                let line = document
+                    .lines_of(*address)
+                    .next()
+                    .ok_or_else(|| format!("no line prints {address:#x}"))?;
+                Ok(format!("{}\n", document.line_text(line)))
+            }
         }
     }
 

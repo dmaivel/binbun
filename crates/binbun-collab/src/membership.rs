@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use binbun_bounded::{self as bounded, Bounded, Bounds, Bytes, Exact, Map, Text};
-use binbun_session::journal::talk::{SuggestionOp, SuggestionState};
+use binbun_session::journal::talk::{FindingOp, SuggestionOp, SuggestionState};
 use binbun_session::journal::{
     Body, ChainId, ChangeHash, Key, ProjectId, PublicKey, Value, Verdict, Why,
 };
@@ -141,12 +141,15 @@ impl Role {
 pub enum Writes {
     /// Nothing (a store's).
     Nothing,
-    /// Threads and posts: open, post, edit and delete one's own, resolve.
+    /// Threads and posts: open, post, edit and delete one's own, resolve;
+    /// findings filed, changed and given evidence (not given a status);
+    /// one's own review marks.
     Talk,
     /// Suggestions: made, superseded by their author.
     Suggest,
-    /// Edits, and decisions on suggestions (accepted, dismissed, pending
-    /// again).
+    /// Edits, decisions on suggestions (accepted, dismissed, pending
+    /// again), and findings' statuses (confirmed, rejected, closed,
+    /// reopened).
     Edit,
 }
 
@@ -156,7 +159,10 @@ impl Writes {
         body.ops
             .iter()
             .map(|op| match (&op.key, &op.value) {
-                (Key::Thread(_) | Key::Post(_), _) => Self::Talk,
+                (Key::Finding(_), Value::Finding(FindingOp::Status(_))) => Self::Edit,
+                (Key::Thread(_) | Key::Post(_) | Key::Finding(_) | Key::Reviewed(..), _) => {
+                    Self::Talk
+                }
                 (
                     Key::Suggestion(_),
                     Value::Suggestion(
@@ -2258,5 +2264,57 @@ mod tests {
         let mut elsewhere = Membership::expecting(ProjectId([9; 16]), owner.public());
         elsewhere.take(first).unwrap();
         assert_eq!(elsewhere.genesis(), chain.genesis());
+    }
+
+    #[test]
+    fn a_viewer_files_and_comments_on_findings_but_sets_no_status() {
+        use binbun_session::journal::talk::{FindingOp, FindingStatus};
+        use binbun_session::journal::{
+            ChangeId, EngineVersion, Hlc, Key as JournalKey, Op as JournalOp, OpId, Origin, Value,
+        };
+        let finding = OpId {
+            change: ChangeId {
+                chain: CHAIN,
+                seq: 2,
+            },
+            index: 0,
+        };
+        let writes = |key: JournalKey, value: Value| {
+            Writes::of(&Body {
+                bound: None,
+                hlc: Hlc::new(0, 0),
+                membership: 0,
+                engine: EngineVersion::this(),
+                origin: Origin::User,
+                label: String::new(),
+                undoes: None,
+                group: None,
+                ops: vec![JournalOp {
+                    key,
+                    value,
+                    prev: Vec::new(),
+                }],
+                blind: [0; 16],
+            })
+        };
+        let status = writes(
+            JournalKey::Finding(finding),
+            Value::Finding(FindingOp::Status(FindingStatus::Confirmed)),
+        );
+        let title = writes(
+            JournalKey::Finding(finding),
+            Value::Finding(FindingOp::Title("Overflows buf".to_owned())),
+        );
+        let mark = writes(
+            JournalKey::Reviewed(PublicKey([5; 32]), finding.change),
+            Value::Reviewed(true),
+        );
+        assert_eq!(
+            (status, title, mark),
+            (Writes::Edit, Writes::Talk, Writes::Talk)
+        );
+        assert!(!Role::Viewer.may(status));
+        assert!(Role::Viewer.may(title) && Role::Viewer.may(mark));
+        assert!(Role::Agent.may(status));
     }
 }

@@ -20,7 +20,8 @@ pub mod capability {
     /// `edits.rollback`, `edits.apply`, `edits.settle`.
     pub const WRITES: &str = "writes";
     /// Undo, redo and the history: `edits.undo`, `edits.redo`,
-    /// `edits.history`.
+    /// `edits.history`; a change reverted, marked reviewed, its edits:
+    /// `edits.revert`, `edits.reviewed`, `edits.change`.
     pub const UNDO: &str = "undo";
     /// Notifications: `events.subscribe`.
     pub const EVENTS: &str = "events";
@@ -43,12 +44,15 @@ pub mod capability {
     /// Suggestions, made, superseded, accepted, dismissed, their evidence
     /// asked again: `suggestions.*`.
     pub const SUGGESTIONS: &str = "suggestions";
+    /// Findings, filed, given a status, changed, their evidence asked
+    /// again: `findings.*`.
+    pub const FINDINGS: &str = "findings";
     /// Who is in the session: `session.members`; and an agent's place:
     /// `presence.set`.
     pub const MEMBERS: &str = "session.members";
 
     /// What every server of this crate has; a GUI adds [`UI`].
-    pub const SERVED: [&str; 9] = [
+    pub const SERVED: [&str; 10] = [
         WRITES,
         UNDO,
         EVENTS,
@@ -57,6 +61,7 @@ pub mod capability {
         SYNC,
         THREADS,
         SUGGESTIONS,
+        FINDINGS,
         MEMBERS,
     ];
 }

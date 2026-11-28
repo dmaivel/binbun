@@ -877,7 +877,9 @@ pub(crate) fn key(key: &Key) -> String {
         | Key::DebugFile
         | Key::Thread(_)
         | Key::Post(_)
-        | Key::Suggestion(_)) => shown(&format!("{other:?}")),
+        | Key::Suggestion(_)
+        | Key::Finding(_)
+        | Key::Reviewed(..)) => shown(&format!("{other:?}")),
     }
 }
 
@@ -893,7 +895,9 @@ pub(crate) fn value(value: &Value) -> String {
         | Value::Thread(_)
         | Value::Post(_)
         | Value::Suggestion(_)
-        | Value::Signature(_)) => shown(&format!("{other:?}")),
+        | Value::Signature(_)
+        | Value::Finding(_)
+        | Value::Reviewed(_)) => shown(&format!("{other:?}")),
     }
 }
 

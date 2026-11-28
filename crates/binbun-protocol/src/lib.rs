@@ -18,11 +18,13 @@
 //!   [`client`], over a Unix socket (`socket`; on Windows a named pipe).
 //! - [`talk`]: threads, posts and suggestions (`threads.*`,
 //!   `suggestions.*`), answered alike by a server and in process.
+//! - [`findings`]: findings (`findings.*`), answered as [`talk`]'s.
 
 pub mod base64;
 pub mod client;
 pub mod discovery;
 pub mod fault;
+pub mod findings;
 pub mod framing;
 pub mod handshake;
 pub mod hex;

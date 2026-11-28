@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use binbun_session::journal::{Key, OpId, Origin, PublicKey, Value};
-use binbun_session::{Lineage, Session, Stage, Swapped, Waited};
+use binbun_session::journal::{ChangeId, Key, OpId, Origin, PublicKey, Undone, Value};
+use binbun_session::{Error, Lineage, Session, Stage, Swapped, Waited};
 
 use crate::fault::{Fault, FaultKind};
-use crate::types::HistoryItem;
+use crate::types::{ChangeData, HistoryItem};
 use crate::write::{Applied, Write};
 
 /// Who writes: a thread of a process, a connection of a server.
@@ -392,6 +392,39 @@ impl Host {
 
     /// An undo, or a redo if `redo`.
     fn replay(&self, redo: bool) -> Result<Option<HistoryItem>, Fault> {
+        self.step(
+            redo,
+            |session| {
+                if redo { session.redo() } else { session.undo() }
+            },
+        )
+    }
+
+    /// Reverts change `id`, anyone's, as an undo (by compare-and-set):
+    /// of its edits (numbered as [`Session::edits_of`] lists them) those
+    /// `chosen` (all if none). The change written, with the keys skipped
+    /// (changed by someone since); `None` if `id` is no step known, an
+    /// undo or a redo, or nothing chosen is left to revert. The binary is
+    /// analysed anew if a correction was reverted.
+    ///
+    /// # Errors
+    ///
+    /// A transaction is open ([`FaultKind::Transaction`]).
+    pub fn revert(
+        &self,
+        id: ChangeId,
+        chosen: Option<&[usize]>,
+    ) -> Result<Option<HistoryItem>, Fault> {
+        self.step(false, |session| session.undo_change(id, chosen))
+    }
+
+    /// Makes `step` (an undo, a redo if `redo`, a revert), analysed anew
+    /// if it changed a correction; the change written.
+    fn step(
+        &self,
+        redo: bool,
+        step: impl FnOnce(&Session) -> Result<Option<Undone>, Error>,
+    ) -> Result<Option<HistoryItem>, Fault> {
         let (done, key) = {
             let group = self.group();
             if group.is_some() {
@@ -401,8 +434,7 @@ impl Host {
                 ));
             }
             let session = self.lineage.session();
-            let done = if redo { session.redo() } else { session.undo() };
-            let done = done.map_err(|error| Fault::session(&error, None))?;
+            let done = step(&session).map_err(|error| Fault::session(&error, None))?;
             (done, session.identity())
         };
         self.reanalyse()?;
@@ -413,13 +445,52 @@ impl Host {
         }))
     }
 
-    /// The changes, newest first.
+    /// Marks changes `ids` reviewed by this install's identity
+    /// (`reviewed`), or not, for `owner` as made by `origin`: in its
+    /// transaction if one is open, else a change of its own. A mark is its
+    /// reviewer's own key, so it is signed by the install (never by an
+    /// agent's key).
+    ///
+    /// # Errors
+    ///
+    /// Another's transaction is open, or one of `owner`'s was rolled back
+    /// ([`FaultKind::Transaction`]); the session refuses.
+    pub fn mark_reviewed(
+        &self,
+        owner: Owner,
+        origin: &Origin,
+        ids: &[ChangeId],
+        reviewed: bool,
+    ) -> Result<(), Fault> {
+        let label = if reviewed {
+            "Mark reviewed"
+        } else {
+            "Mark not reviewed"
+        };
+        self.converse(owner, origin, None, label, |session| {
+            session
+                .mark_reviewed(ids, reviewed)
+                .map_err(|error| Fault::session(&error, None))
+        })
+    }
+
+    /// Change `id`'s edits and the functions they are in (none if no such
+    /// change is known).
+    pub fn change(&self, id: ChangeId) -> ChangeData {
+        ChangeData::of(&self.session(), id)
+    }
+
+    /// The changes, newest first, each with who marked it reviewed.
     pub fn history(&self) -> Vec<HistoryItem> {
-        self.lineage
-            .session()
+        let session = self.lineage.session();
+        let reviews = session.reviews();
+        session
             .history()
             .iter()
-            .map(|entry| HistoryItem::of(entry, &[]))
+            .map(|entry| {
+                HistoryItem::of(entry, &[])
+                    .reviewed(reviews.get(&entry.id).map_or(&[], Vec::as_slice))
+            })
             .collect()
     }
 

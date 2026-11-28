@@ -51,6 +51,7 @@ from binbun._native import (
 from binbun._native import open as _open
 from binbun._results import Comment, Named
 from binbun._talk import (
+    Findings,
     Session,
     Suggestion,
     SuggestionDraft,
@@ -469,6 +470,7 @@ class RemoteDatabase:
         self.events = RemoteEvents(self)
         self.threads = Threads(connection.call)
         self.suggestions = Suggestions(connection.call)
+        self.findings = Findings(connection.call)
         self.session = Session(connection.call)
 
     @property

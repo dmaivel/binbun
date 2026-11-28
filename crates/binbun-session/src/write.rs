@@ -6,6 +6,7 @@
 //! ([`Session::undo`], [`Session::redo`]), in order with this install's
 //! private bookmarks' edits ([`Session::bookmark_private`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::slice;
 use std::sync::Arc;
 
@@ -416,7 +417,9 @@ impl Session {
             | Key::Thread(_)
             | Key::Post(_)
             | Key::Suggestion(_)
-            | Key::Signature(_) => (Change::default(), false),
+            | Key::Signature(_)
+            | Key::Finding(_)
+            | Key::Reviewed(..) => (Change::default(), false),
         }
     }
 
@@ -470,6 +473,97 @@ impl Session {
             return Ok(Some(undone));
         }
         self.planned(Journal::plan_redo)
+    }
+
+    /// Undoes change `id`: anyone's step (one of [`Self::history`]),
+    /// wherever it is, as [`Self::undo`] its author's last: of its edits
+    /// (numbered as [`Self::edits_of`] lists them) those `chosen` (none:
+    /// all), each key's value before it back where the key is still as
+    /// the change left it; a key changed since is kept and reported. Redo
+    /// makes it again. What it did; `None` if `id` is no step known, an
+    /// undo or a redo, or nothing chosen is left to undo. A correction
+    /// undone is not recovered with here ([`Self::recovered_as_corrected`]).
+    ///
+    /// # Errors
+    ///
+    /// A group is open ([`Error::Transaction`]).
+    pub fn undo_change(
+        &self,
+        id: ChangeId,
+        chosen: Option<&[usize]>,
+    ) -> Result<Option<Undone>, Error> {
+        let chosen: Option<BTreeSet<usize>> = chosen.map(|chosen| chosen.iter().copied().collect());
+        self.planned(|journal| journal.plan_undo_change(id, chosen.as_ref()))
+    }
+
+    /// Marks changes `changes` reviewed by this identity (`reviewed`), or
+    /// not: one edit (each reviewer's marks are their own).
+    ///
+    /// # Errors
+    ///
+    /// The change cannot be made, or the share does not take it
+    /// ([`Error::Refused`]).
+    pub fn mark_reviewed(&self, changes: &[ChangeId], reviewed: bool) -> Result<(), Error> {
+        let me = self.identity();
+        let ops = changes
+            .iter()
+            .map(|&change| (Key::Reviewed(me, change), Value::Reviewed(reviewed)))
+            .collect();
+        let label = if reviewed {
+            "Mark reviewed"
+        } else {
+            "Mark not reviewed"
+        };
+        self.write(label, ops, Change::default(), false).map(|_| ())
+    }
+
+    /// Who marked each change reviewed, by change.
+    pub fn reviews(&self) -> BTreeMap<ChangeId, Vec<PublicKey>> {
+        self.shared.state().journal.reviews()
+    }
+
+    /// The functions change `id`'s edits are in, by entry, in order: a
+    /// function's name, bounds, signature, slots and variables; the
+    /// functions holding a comment's, number form's, correction's or
+    /// bookmark's address. A type, definition or global's name names none
+    /// (it reaches every function using it).
+    pub fn functions_of(&self, id: ChangeId) -> Vec<u64> {
+        let database = self.database();
+        let entry = |function: FunctionId| {
+            database
+                .and_then(|database| database.function(function))
+                .map(|function| function.entry)
+        };
+        let mut entries = BTreeSet::new();
+        for (key, _, _) in self.edits_of(id) {
+            match key {
+                Key::FunctionName(entry)
+                | Key::Bounds(entry)
+                | Key::Signature(entry)
+                | Key::Slot(entry, _) => {
+                    entries.insert(entry);
+                }
+                Key::VariableName(variable) => {
+                    entries.insert(variable.function);
+                }
+                Key::Comment(address)
+                | Key::Number(address, _)
+                | Key::Item(address)
+                | Key::Bookmark(_, address) => {
+                    entries.extend(self.holding(address).into_iter().filter_map(entry));
+                }
+                Key::GlobalName(_)
+                | Key::Type(_)
+                | Key::Definition(_)
+                | Key::DebugFile
+                | Key::Thread(_)
+                | Key::Post(_)
+                | Key::Suggestion(_)
+                | Key::Finding(_)
+                | Key::Reviewed(..) => {}
+            }
+        }
+        entries.into_iter().collect()
     }
 
     /// Writes the step `plan` makes of the journal, planned again while a

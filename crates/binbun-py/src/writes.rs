@@ -14,11 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun::corrections::{Bounds, Item};
+use binbun_protocol::talk::parse_change;
+use binbun_protocol::types::ChangeData;
 use binbun_protocol::{Applied, Correction, Fault, HistoryItem, Host, Member, Owner, Write};
 use binbun_session::journal::Origin;
 use binbun_session::{Error, Session, StructLayout as Layout, Typed};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 
 use crate::database::{Address, Db, Entry};
 use crate::document::CVariable;
@@ -228,6 +231,10 @@ pub(crate) struct HistoryEntry {
     /// How many edits it made.
     #[pyo3(get)]
     edits: usize,
+    /// Of those, the edits of the program (not of conversation nor of
+    /// review marks): what a review of changes lists.
+    #[pyo3(get)]
+    program: usize,
     /// Whether this install made it.
     #[pyo3(get)]
     mine: bool,
@@ -237,6 +244,8 @@ pub(crate) struct HistoryEntry {
     /// Who made the suggestion it accepted, if it accepted one: key and
     /// as whom.
     suggested_by: Option<(String, String)>,
+    /// Who marked it reviewed, by identity key (hexadecimal).
+    reviewed_by: Vec<String>,
 }
 
 impl From<HistoryItem> for HistoryEntry {
@@ -250,9 +259,11 @@ impl From<HistoryItem> for HistoryEntry {
             key: item.key,
             time,
             edits: item.edits,
+            program: item.program,
             mine: item.mine,
             skipped: item.skipped,
             suggested_by: item.suggested_by.map(|by| (by.key, by.author)),
+            reviewed_by: item.reviewed_by,
         }
     }
 }
@@ -283,6 +294,127 @@ impl HistoryEntry {
             .map(|(key, via)| author(py, key, via))
             .transpose()
     }
+
+    /// Who marked it reviewed: `binbun.Author`s (`via`: `user`; a mark is
+    /// its reviewer's own).
+    #[getter]
+    fn reviewed_by<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        self.reviewed_by
+            .iter()
+            .map(|key| author(py, key, "user"))
+            .collect()
+    }
+}
+
+/// The id of change `change`: a [`HistoryEntry`] or its id (a `str`).
+///
+/// # Errors
+///
+/// It is neither ([`PyTypeError`]).
+pub(crate) fn change_id(change: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(entry) = change.cast::<HistoryEntry>() {
+        return Ok(entry.get().id.clone());
+    }
+    change.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "a change is a HistoryEntry or its id (a str), not {}",
+            change
+                .get_type()
+                .name()
+                .map_or_else(|_| "?".to_owned(), |name| name.to_string())
+        ))
+    })
+}
+
+/// The ids of changes `changes`: an iterable of [`HistoryEntry`]s or ids,
+/// or one of them.
+///
+/// # Errors
+///
+/// One is neither; `changes` is not iterable.
+pub(crate) fn change_ids(changes: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if changes.is_instance_of::<PyString>() || changes.cast::<HistoryEntry>().is_ok() {
+        return Ok(vec![change_id(changes)?]);
+    }
+    changes
+        .try_iter()?
+        .map(|change| change_id(&change?))
+        .collect()
+}
+
+/// Reverts change `id` of `db`, anyone's: its edits `edits` (all if
+/// none), waiting for a new analysis if a correction was reverted.
+///
+/// # Errors
+///
+/// Not a change's id; a transaction is open; Ctrl-C while waiting.
+pub(crate) fn revert(
+    py: Python<'_>,
+    db: &Arc<Db>,
+    id: &str,
+    edits: Option<Vec<usize>>,
+    wait: bool,
+) -> PyResult<Option<HistoryEntry>> {
+    if recording(db) {
+        return Err(drafting(py, "a revert"));
+    }
+    if let Some(link) = db.link() {
+        let done = link.revert(py, id, edits)?;
+        if wait {
+            link.settle(py)?;
+        }
+        return Ok(done.map(HistoryEntry::from));
+    }
+    let id = parse_change(id).map_err(|f| fault(py, f))?;
+    let host = db.host(py)?;
+    let done = py
+        .detach(|| host.revert(id, edits.as_deref()))
+        .map_err(|f| fault(py, f))?;
+    if wait {
+        settle(py, &host)?;
+    }
+    Ok(done.map(HistoryEntry::from))
+}
+
+/// Marks changes `ids` of `db` reviewed by its identity (`reviewed`), or
+/// not: in the calling thread's transaction if one is open, else one
+/// change.
+///
+/// # Errors
+///
+/// Not a change's id; another's transaction is open; the session refuses.
+pub(crate) fn mark_reviewed(
+    py: Python<'_>,
+    db: &Arc<Db>,
+    ids: Vec<String>,
+    reviewed: bool,
+) -> PyResult<()> {
+    if let Some(link) = db.link() {
+        return link.mark_reviewed(py, ids, reviewed);
+    }
+    let ids = ids
+        .iter()
+        .map(|id| parse_change(id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|f| fault(py, f))?;
+    let host = db.host(py)?;
+    let (owner, origin) = (owner(), script(py));
+    py.detach(|| host.mark_reviewed(owner, &origin, &ids, reviewed))
+        .map_err(|f| fault(py, f))
+}
+
+/// Change `id` of `db`: its edits and the functions they are in.
+///
+/// # Errors
+///
+/// Not a change's id; the database is closed; the connection.
+pub(crate) fn change(py: Python<'_>, db: &Arc<Db>, id: &str) -> PyResult<ChangeData> {
+    if let Some(link) = db.link() {
+        return link.change(py, id);
+    }
+    let id = parse_change(id).map_err(|f| fault(py, f))?;
+    let host = db.host(py)?;
+    Ok(py.detach(|| host.change(id)))
 }
 
 /// A change as the protocol states it (`suggestions.accept`'s `entry`), as

@@ -7,7 +7,8 @@
 //!
 //! Ids are `"<chain hex>:<seq>:<n>"` (a thread, post or suggestion: the
 //! change that made it and its number among those the change made);
-//! identity keys hexadecimal; addresses `"0x…"`.
+//! identity keys hexadecimal; addresses `"0x…"`. Findings (`findings.*`)
+//! are answered here too ([`crate::findings`]).
 
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::fault::{Fault, FaultKind};
+use crate::findings;
 use crate::hex;
 use crate::host::{Host, Owner};
 use crate::messages::CommitResult;
@@ -81,7 +83,7 @@ pub mod notification {
 }
 
 /// How long the evidence of a suggestion made is waited for when quoted.
-const QUOTING: Duration = Duration::from_secs(120);
+pub(crate) const QUOTING: Duration = Duration::from_secs(120);
 
 /// An id as text.
 pub fn id_text(id: OpId) -> String {
@@ -112,6 +114,22 @@ pub fn parse_id(text: &str) -> Result<OpId, Fault> {
     })
 }
 
+/// The change `text` names: `"<chain hex>:<seq>"`, a history item's id.
+///
+/// # Errors
+///
+/// It names none ([`FaultKind::Protocol`]).
+pub fn parse_change(text: &str) -> Result<ChangeId, Fault> {
+    let bad = || Fault::new(FaultKind::Protocol, format!("not a change: {text:?}"));
+    let (chain, seq) = text.split_once(':').ok_or_else(bad)?;
+    let chain =
+        <[u8; 16]>::try_from(bytes_of(chain).ok_or_else(bad)?.as_slice()).map_err(|_| bad())?;
+    Ok(ChangeId {
+        chain: ChainId(chain),
+        seq: seq.parse().map_err(|_| bad())?,
+    })
+}
+
 /// The bytes hexadecimal `text` spells.
 fn bytes_of(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
@@ -136,7 +154,7 @@ pub fn parse_key(text: &str) -> Result<PublicKey, Fault> {
 }
 
 /// Milliseconds since the Unix epoch of `time`.
-fn millis(time: Hlc) -> u64 {
+pub(crate) fn millis(time: Hlc) -> u64 {
     time.millis()
 }
 
@@ -320,7 +338,8 @@ impl MentionData {
         }
     }
 
-    fn mention(&self, me: PublicKey) -> Result<Mention, Fault> {
+    /// The mention it names; of none named, `me`'s.
+    pub(crate) fn mention(&self, me: PublicKey) -> Result<Mention, Fault> {
         Ok(Mention {
             key: self
                 .key
@@ -388,6 +407,18 @@ pub enum EvidenceRefData {
         /// The words.
         text: String,
     },
+    /// A line of a function's C by its first instruction.
+    Line {
+        /// The function's entry.
+        #[serde(with = "hex")]
+        function: u64,
+        /// The view.
+        #[serde(default)]
+        view: Viewed,
+        /// The line's first instruction.
+        #[serde(with = "hex")]
+        address: u64,
+    },
 }
 
 impl EvidenceRefData {
@@ -416,6 +447,15 @@ impl EvidenceRefData {
             EvidenceRef::String { address } => Self::String { address: *address },
             EvidenceRef::Call { site } => Self::Call { site: *site },
             EvidenceRef::Text(text) => Self::Text { text: text.clone() },
+            EvidenceRef::Line {
+                function,
+                reading,
+                address,
+            } => Self::Line {
+                function: *function,
+                view: viewed(*reading),
+                address: *address,
+            },
         }
     }
 
@@ -443,6 +483,15 @@ impl EvidenceRefData {
             Self::String { address } => EvidenceRef::String { address: *address },
             Self::Call { site } => EvidenceRef::Call { site: *site },
             Self::Text { text } => EvidenceRef::Text(text.clone()),
+            Self::Line {
+                function,
+                view,
+                address,
+            } => EvidenceRef::Line {
+                function: *function,
+                reading: *view == Viewed::Reading,
+                address: *address,
+            },
         }
     }
 }
@@ -459,7 +508,7 @@ pub struct EvidenceData {
 }
 
 /// `evidence` as sent.
-fn evidence_data(evidence: &Evidence) -> Vec<EvidenceData> {
+pub(crate) fn evidence_data(evidence: &Evidence) -> Vec<EvidenceData> {
     evidence
         .items
         .iter()
@@ -471,7 +520,7 @@ fn evidence_data(evidence: &Evidence) -> Vec<EvidenceData> {
 }
 
 /// The evidence `items` name.
-fn evidence(items: &[EvidenceData]) -> Evidence {
+pub(crate) fn evidence(items: &[EvidenceData]) -> Evidence {
     Evidence {
         items: items
             .iter()
@@ -617,7 +666,7 @@ pub struct ProposalData {
 }
 
 /// What `key` changes, and its address.
-fn kind_of(key: &Key) -> (&'static str, Option<u64>) {
+pub(crate) fn kind_of(key: &Key) -> (&'static str, Option<u64>) {
     match key {
         Key::FunctionName(entry) => ("function_name", Some(*entry)),
         Key::GlobalName(address) => ("global_name", Some(*address)),
@@ -635,12 +684,14 @@ fn kind_of(key: &Key) -> (&'static str, Option<u64>) {
         Key::Post(_) => ("post", None),
         Key::Suggestion(_) => ("suggestion", None),
         Key::Signature(entry) => ("signature", Some(*entry)),
+        Key::Finding(_) => ("finding", None),
+        Key::Reviewed(..) => ("reviewed", None),
     }
 }
 
 /// `value` as text: a name's, comment's, type's text; else as the log
 /// has it.
-fn value_text(value: &Value) -> Option<String> {
+pub(crate) fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => text.clone(),
         other @ (Value::Number(_)
@@ -650,7 +701,9 @@ fn value_text(value: &Value) -> Option<String> {
         | Value::Thread(_)
         | Value::Post(_)
         | Value::Suggestion(_)
-        | Value::Signature(_)) => other.is_some().then(|| format!("{other:?}")),
+        | Value::Signature(_)
+        | Value::Finding(_)
+        | Value::Reviewed(_)) => other.is_some().then(|| format!("{other:?}")),
     }
 }
 
@@ -752,7 +805,8 @@ pub struct RecheckedData {
 }
 
 impl RecheckedData {
-    fn of(rechecked: &Rechecked) -> Self {
+    /// `rechecked` as sent.
+    pub(crate) fn of(rechecked: &Rechecked) -> Self {
         Self {
             item: EvidenceData {
                 reference: EvidenceRefData::of(&rechecked.item.reference),
@@ -772,6 +826,9 @@ pub struct ThreadNote {
     pub threads: Vec<String>,
     /// The suggestions made or decided, by id.
     pub suggestions: Vec<String>,
+    /// The findings filed or changed, by id.
+    #[serde(default)]
+    pub findings: Vec<String>,
 }
 
 impl ThreadNote {
@@ -780,6 +837,7 @@ impl ThreadNote {
         Self {
             threads: talked.threads.iter().copied().map(id_text).collect(),
             suggestions: talked.suggestions.iter().copied().map(id_text).collect(),
+            findings: talked.findings.iter().copied().map(id_text).collect(),
         }
     }
 }
@@ -958,28 +1016,29 @@ pub struct Dismiss {
 }
 
 /// `params` read as `T`.
-fn read<T: DeserializeOwned>(params: Json) -> Result<T, Fault> {
+pub(crate) fn read<T: DeserializeOwned>(params: Json) -> Result<T, Fault> {
     serde_json::from_value(params)
         .map_err(|error| Fault::new(FaultKind::Protocol, format!("bad parameters: {error}")))
 }
 
 /// `value` as JSON.
-fn json<T: Serialize>(value: &T) -> Result<Json, Fault> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Result<Json, Fault> {
     serde_json::to_value(value).map_err(|error| Fault::new(FaultKind::Protocol, error.to_string()))
 }
 
 /// A session's refusal as a fault.
-fn refused(error: &Error) -> Fault {
+pub(crate) fn refused(error: &Error) -> Fault {
     Fault::session(error, None)
 }
 
-/// No such thread, post or suggestion.
-fn none_such(what: &str) -> Fault {
+/// No such thread, post, suggestion or finding.
+pub(crate) fn none_such(what: &str) -> Fault {
     Fault::new(FaultKind::Conversation, format!("no such {what}"))
 }
 
-/// The answer to `method` (`threads.*`, `suggestions.*`) with `params`,
-/// for `owner` (a connection, a thread in process) writing as `origin`.
+/// The answer to `method` (`threads.*`, `suggestions.*`, `findings.*`)
+/// with `params`, for `owner` (a connection, a thread in process) writing
+/// as `origin`.
 ///
 /// # Errors
 ///
@@ -994,6 +1053,9 @@ pub fn answer(
 ) -> Result<Json, Fault> {
     if method.starts_with("suggestions.") {
         return suggestions(host, owner, origin, by, method, params);
+    }
+    if method.starts_with("findings.") {
+        return findings::answer(host, owner, origin, by, method, params);
     }
     let session = host.session();
     let threads = |found: Vec<Thread>| json(&found.iter().map(ThreadData::of).collect::<Vec<_>>());

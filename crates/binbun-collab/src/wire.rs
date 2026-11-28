@@ -30,8 +30,11 @@ pub const ALPN: &[u8] = b"binbun/collab/1";
 /// The messages' version.
 pub const PROTOCOL: u32 = 1;
 
-/// The change log's major version.
-pub const LOG: u32 = 1;
+/// The change log's major version: 2 since findings, review marks and a
+/// C line cited by its instruction (a peer of log 1 cannot read a change
+/// carrying one, and is refused at the hello rather than freezing its
+/// author's chain).
+pub const LOG: u32 = 2;
 
 /// The features this build has, told in a hello and a welcome: none in
 /// 0.1 (bit 0 will say sets, bit 1 stores).
