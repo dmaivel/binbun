@@ -601,6 +601,7 @@ dependencies = [
  "binbun-aarch64",
  "binbun-ast",
  "binbun-capi",
+ "binbun-decompile",
  "binbun-demangle",
  "binbun-disasm",
  "binbun-isa",

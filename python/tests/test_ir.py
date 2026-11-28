@@ -189,6 +189,25 @@ def test_the_reading_view_says_which_checks_it_assumed(cycles_db: binbun.Databas
     assert all(any(s <= a.address < e for s, e in scan.ranges) for a in assumed)
 
 
+def test_ranges_say_what_the_code_before_a_statement_proved(fixture_db: binbun.Database) -> None:
+    l2 = fixture_db.functions.get_by_name("loop_sum").l2()
+    [n] = l2.parameters
+    # `if (n <= 0) return 0;`: n is at most 0 in the branch, at least 1 after.
+    guard = l2.body[0]
+    assert isinstance(guard, ir.If) and isinstance(guard.condition, ir.Binary)
+    [early] = guard.then
+    found = l2.range_at(early, guard.condition.left)
+    assert found is not None and found.signed == (-(2**31), 0)
+    assert l2.ranges_at(l2.body[1])[n].signed == (1, 2**31 - 1)
+    # A comparison is no variable: nothing is said of it.
+    assert l2.range_at(early, guard.condition) is None
+    # The counter's last write before its loop: 0.
+    loop = next(s for s in l2.statements() if isinstance(s, ir.For))
+    [init] = loop.init
+    assert isinstance(init, ir.Assign) and isinstance(init.place, ir.Variable)
+    assert l2.ranges_at(loop)[init.place].constant == 0
+
+
 def test_a_runs_recording_says_what_each_statement_and_call_did(fixture_db: binbun.Database) -> None:
     loop_sum = fixture_db.functions.get_by_name("loop_sum")
     checked = fixture_db.functions.get_by_name("checked")

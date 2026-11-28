@@ -21,6 +21,8 @@ doctest = false
 binbun.workspace = true
 binbun-aarch64.workspace = true
 binbun-ast.workspace = true
+# The range facts `binbun.ir`'s `range_at` reads.
+binbun-decompile.workspace = true
 binbun-print.workspace = true
 binbun-demangle.workspace = true
 binbun-paths.workspace = true

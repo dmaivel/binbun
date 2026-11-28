@@ -3981,6 +3981,12 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 `references(of: Variable | CVariable | str) -> tuple[Reference, ...]`
 : Every use of a variable (one of this snapshot's, one found again by its identity, or by its name), in order, each with what it is for (`Reference`).
 
+`range_at(statement: Stmt, expr: Expr) -> Bounds | None`
+: What the code before `statement` says of `expr` where the statement runs (the engine's range facts: the comparisons of the branches and loops it is in and of the `if` before it that leave, a variable's last write if it writes a constant), for a constant, a variable not in memory, or an extension or cast of one. `None` for anything else (arithmetic, a load: `i & 63` too) or where nothing is known. `StaleNodeError` for a node of another decompilation.
+
+`ranges_at(statement: Stmt) -> dict[Variable, Bounds]`
+: What is known of each variable not in memory that the function reads, where `statement` runs (as `range_at` says it); variables nothing is known of are left out.
+
 ### Access {#binbun.ir.Access}
 
 Unstable. A memory access: `kind` `"load"`, `"store"` or `"update"` (an atomic read-modify-write); `node` the expression that loads (a `Load`, or a `Var` of a variable in memory) or the statement that stores or updates; `address` the address (`None` for a variable in memory, `variable`); `type` and `width` (bits) what is accessed, where known.
@@ -4101,6 +4107,24 @@ An operation of two operands of one width: `op` is `"add"`, `"sub"`, `"mul"`, `"
 
 `right: Expr`
 :
+
+### Bounds {#binbun.ir.Bounds}
+
+`class Bounds(NamedTuple)`
+
+Unstable. What the code before a statement says of a value where the statement runs: its `width`, and the values it may have read `signed` and `unsigned`, each `(lo, hi)`, inclusive.
+
+`width: int`
+:
+
+`signed: tuple[int, int]`
+:
+
+`unsigned: tuple[int, int]`
+:
+
+`constant: int | None`
+: The one value it can have (unsigned), if one.
 
 ### Break {#binbun.ir.Break}
 

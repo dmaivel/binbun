@@ -730,6 +730,9 @@ class CDocument:
     @property
     def l2(self) -> L2: ...
     def _l2_text(self, node: str) -> str | None: ...
+    def _l2_ranges(
+        self, stmt: int, exprs: list[int]
+    ) -> list[tuple[int, tuple[int, int], tuple[int, int]] | None]: ...
 
 @final
 class CLine:

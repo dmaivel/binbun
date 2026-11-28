@@ -44,6 +44,7 @@ use binbun_ast::ir::{
 };
 use binbun_ast::types::{Evidence, Type};
 use binbun_ast::verify::expr_width;
+use binbun_decompile::range::Values;
 use binbun_print::document::TokenKind;
 use binbun_semantics::Declarations;
 use binbun_semantics::bits::Bits;
@@ -302,6 +303,33 @@ fn provenance(
 /// Variable ids as numbers.
 fn ids(vars: &[VarId]) -> Vec<u32> {
     vars.iter().map(|v| v.0).collect()
+}
+
+/// What is known of an expression where a statement runs: its width, and
+/// its values read signed and unsigned, `(lo, hi)` each; `None` where
+/// nothing is.
+pub(crate) type Known = Option<(u16, (i128, i128), (i128, i128))>;
+
+/// [`Known`] of each of `exprs` where statement `stmt` of `document`'s L2
+/// runs (`binbun_decompile::range::Values::at`).
+pub(crate) fn ranges(document: &Document, stmt: u32, exprs: &[u32]) -> Vec<Known> {
+    let l2 = &document.decompiled.l2;
+    let values = Values::new(l2);
+    exprs
+        .iter()
+        .map(|&expr| {
+            values
+                .at(StmtId(stmt), ExprId(expr))
+                .filter(binbun_decompile::range::Bounds::known)
+                .map(|b| {
+                    (
+                        b.width,
+                        (b.signed.lo, b.signed.hi),
+                        (b.unsigned.lo, b.unsigned.hi),
+                    )
+                })
+        })
+        .collect()
 }
 
 /// `run`'s recording as `binbun.ir`'s payload: the C's, with the run's

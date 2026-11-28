@@ -28,7 +28,7 @@ use pyo3::types::PyDict;
 use crate::database::{Address, Db, Revision, revision, view_object};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
-use crate::ir::{Names, export, l2_node_text};
+use crate::ir::{Known, Names, export, l2_node_text, ranges};
 use crate::remote::cited;
 use crate::wait::wait_for;
 use crate::writes::write;
@@ -397,6 +397,15 @@ impl CDocument {
         Ok(database
             .declarations()
             .and_then(|declarations| l2_node_text(&self.document, declarations, node)))
+    }
+
+    /// What is known of each of `exprs` (ids) of its L2 where statement
+    /// `stmt` runs, for `binbun.ir`'s `range_at`: `(width, (signed lo,
+    /// hi), (unsigned lo, hi))`, `None` where nothing is.
+    #[pyo3(name = "_l2_ranges")]
+    fn l2_ranges(&self, py: Python<'_>, stmt: u32, exprs: Vec<u32>) -> Vec<Known> {
+        let document = Arc::clone(&self.document);
+        py.detach(move || ranges(&document, stmt, &exprs))
     }
 }
 

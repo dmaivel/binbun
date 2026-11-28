@@ -900,6 +900,22 @@ class Assumption(NamedTuple):
     address: int
 
 
+class Bounds(NamedTuple):
+    """Unstable. What the code before a statement says of a value where
+    the statement runs: its ``width``, and the values it may have read
+    ``signed`` and ``unsigned``, each ``(lo, hi)``, inclusive."""
+
+    width: int
+    signed: tuple[int, int]
+    unsigned: tuple[int, int]
+
+    @property
+    def constant(self) -> int | None:
+        """The one value it can have (unsigned), if one."""
+        lo, hi = self.unsigned
+        return lo if lo == hi else None
+
+
 @dataclass(frozen=True, eq=False)
 class Access:
     """Unstable. A memory access: ``kind`` ``"load"``, ``"store"`` or
@@ -1203,6 +1219,7 @@ class L2:
         self._through: frozenset[int] | None = None
         self._references: dict[int, list[Reference]] | None = None
         self._globals: list[tuple[int, int, Variable]] | None = None
+        self._reads: dict[int, int] | None = None
 
     def __repr__(self) -> str:
         return f"<binbun.ir.L2 {self.document.function.entry:#x}, {len(self._stmts)} statements>"
@@ -1436,6 +1453,35 @@ class L2:
         if ref not in self._texts:
             self._texts[ref] = self.document._l2_text(ref)
         return self._texts[ref]
+
+    def range_at(self, statement: Stmt, expr: Expr) -> Bounds | None:
+        """What the code before ``statement`` says of ``expr`` where the
+        statement runs (the engine's range facts: the comparisons of the
+        branches and loops it is in and of the ``if`` before it that
+        leave, a variable's last write if it writes a constant), for a
+        constant, a variable not in memory, or an extension or cast of
+        one. ``None`` for anything else (arithmetic, a load: ``i & 63``
+        too) or where nothing is known. :class:`StaleNodeError` for a
+        node of another decompilation."""
+        self._ref(statement)
+        self._ref(expr)
+        [found] = self.document._l2_ranges(statement.id, [expr.id])
+        return None if found is None else Bounds(*found)
+
+    def ranges_at(self, statement: Stmt) -> dict[Variable, Bounds]:
+        """What is known of each variable not in memory that the function
+        reads, where ``statement`` runs (as :meth:`range_at` says it);
+        variables nothing is known of are left out."""
+        self._ref(statement)
+        if self._reads is None:
+            reads: dict[int, int] = {}
+            for node in self.walk():
+                if isinstance(node, Var) and not node.var.in_memory:
+                    reads.setdefault(node.var.id, node.id)
+            self._reads = reads
+        variables = [self._variables[v] for v in self._reads]
+        found = self.document._l2_ranges(statement.id, list(self._reads.values()))
+        return {var: Bounds(*known) for var, known in zip(variables, found) if known is not None}
 
     def _only_value(self, var: Variable) -> Expr | None:
         """The value assigned to local `var`, if one assignment is all
@@ -1888,6 +1934,7 @@ __all__ = [
     "AssignExpr",
     "Assumption",
     "Binary",
+    "Bounds",
     "Break",
     "Call",
     "CallExpr",
