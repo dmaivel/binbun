@@ -21,6 +21,7 @@ from binbun._enums import (
 )
 from binbun._errors import DecompileError
 from binbun import AddressLike, FunctionLike
+from binbun.ir import L2
 from binbun._remote import RemoteFunction
 from binbun._results import (
     CComment,
@@ -417,6 +418,7 @@ class Function:
     def decompile(
         self, *, view: _ViewLike | None = ..., timeout: float | None = ...
     ) -> CDocument: ...
+    def l2(self, *, view: _ViewLike | None = ..., timeout: float | None = ...) -> L2: ...
     def verify(
         self,
         *,
@@ -725,6 +727,8 @@ class CDocument:
     def lines_of(self, ea: AddressLike) -> list[CLine]: ...
     def token_at(self, line: int, column: int) -> CToken | None: ...
     def variable(self, name: str) -> CVariable: ...
+    @property
+    def l2(self) -> L2: ...
 
 @final
 class CLine:

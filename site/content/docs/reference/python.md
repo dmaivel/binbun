@@ -383,6 +383,9 @@ A function, by its entry: found again on each use (a function gone after a re-an
 `decompile(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> CDocument`
 : Its C in `view` (default: as opened): a `CDocument`.
 
+`l2(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> L2`
+: Unstable: its L2 in `view`, as `decompile(view=view).l2` (a `binbun.ir.L2`).
+
 `verify(*, view: View | Literal['exact', 'reading'] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Verification`
 : Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`. On a processor's `profile` (a shipped profile's name or a file) if given.
 
@@ -860,6 +863,9 @@ One function's C as printed, a value of the revision it was printed at: its text
 
 `variable(name: str) -> CVariable`
 : The variable printed as `name`; `NoVariableError` if none is.
+
+`l2: L2`
+: Unstable: the L2 this C was printed from, as read-only records (a `binbun.ir.L2`), made once per document.
 
 ### CLine {#binbun.CLine}
 
@@ -3878,13 +3884,799 @@ TILES = 2
 
 ## binbun.ir {#binbun.ir}
 
-Unstable: binbun's intermediate representations, as text.
+Unstable: binbun's intermediate representations.
 
-A function through every stage of its decompilation (`f.stages()`): the machine code, L1 after each pass, L2 after each pass, the C. Excluded from `binbun.API_VERSION`: the stages, their names and their text change with the engine (`IR_VERSION`).
+- `doc.l2` (or `f.l2()`): the L2 a function's C was printed from, as read-only records (`L2`). Its statements, expressions, variables and types, each node with the instructions it came from and its lines of the C.
+- `f.stages()`: the function through every stage of its decompilation, as text (`Stages`): the machine code, L1 after each pass, L2 after each pass, the C.
+
+Excluded from `binbun.API_VERSION`: the records, their kinds, the stages and their text change with the engine (`IR_VERSION`); `IR_SCHEMA` changes when a record changes shape. A script should accept kinds it does not know (`Other`).
+
+A snapshot is of one decompilation, the same for every document printed from it (renames and comments reprint it; a type set or a re-analysis makes another). Its node ids (`"expr 12"`, `"stmt 3"`, as a `CToken`'s `node` names them) mean something within that decompilation only: a node of another one given to a snapshot raises `StaleNodeError`. Across decompilations, find nodes again by instruction (`L2.at`) and variables by their identity (`L2.variable`).
+
+Only what the function does is there: the statements of its body and the blocks they hold, and what those use. An expression the code uses twice (an id may be) is a record per use, each with its own `parent`.
 
 Also here, as in `binbun`: [`StageText`](#binbun.StageText), [`Stages`](#binbun.Stages).
 
 ### Module constants and types {#binbun.ir-constants}
 
+`IR_SCHEMA: int`
+: The shape of the records: changes when one changes shape.
+
 `IR_VERSION: str`
-: The engine version the text forms are of.
+: The engine version the records and text forms are of.
+
+`Place = Variable | Memory`
+: Where an assignment or a result goes: a whole variable, or memory.
+
+### L2 {#binbun.ir.L2}
+
+Unstable. A function's L2, as the C of `document` was printed from it: read-only records of one decompilation (`doc.l2`, `f.l2()`).
+
+`document: CDocument`
+: The C printed from it.
+
+`types: tuple[Type, ...]`
+: Its types, by id.
+
+`parameters: tuple[Variable, ...]`
+: The parameters, in order.
+
+`returns: Type | None`
+: The return type (`None`: no value).
+
+`variadic: bool`
+: Whether it takes more arguments than its parameters (C's `...`).
+
+`body: tuple[Stmt, ...]`
+: Its statements.
+
+`function: Function`
+: The function.
+
+`view: View`
+: The view it was decompiled in.
+
+`revision: Revision`
+: The revision its document was printed at.
+
+`variables: tuple[Variable, ...]`
+: The variables it uses (and its parameters), by id.
+
+`statements() -> Iterator[Stmt]`
+: Every statement, in order (one before the blocks it holds).
+
+`expressions() -> Iterator[Expr]`
+: Every expression where it is used, in order.
+
+`walk() -> Iterator[Node]`
+: Every statement and expression, in order: a node before what it uses.
+
+`node(ref: str | CToken | Node) -> Node | Variable | Type`
+: The node `ref` names (`"expr 12"`, `"stmt 3"`, `"var 5"`, `"type 7"`, a `CToken`'s, or a node of another snapshot of this decompilation): for an expression used more than once, its first use (`uses`). `LookupError` if it is not in the function; `StaleNodeError` for a node of another decompilation.
+
+`uses(ref: str | CToken | Node) -> tuple[Node, ...]`
+: Every use of the statement or expression `ref` names, in order (a statement has one).
+
+`at(address: int) -> tuple[Node, ...]`
+: The statements and expressions made from the instruction at `address`, in order.
+
+`variable(of: CVariable | Variable) -> Variable`
+: This function's variable that `of` is (a `CVariable`, or a variable of another snapshot, of this decompilation or another), by its identity. `LookupError` if none is.
+
+### AddressOf {#binbun.ir.AddressOf}
+
+`class AddressOf(Expr)`
+
+The address of a variable in memory.
+
+`var: Variable`
+:
+
+### Arm {#binbun.ir.Arm}
+
+Unstable. An arm of a `switch`: the `values` that select it, whether it is also the `default`, its `body`, and whether control falls through into the next arm.
+
+`values: tuple[int, ...]`
+:
+
+`default: bool`
+:
+
+`body: tuple[Stmt, ...]`
+:
+
+`fallthrough: bool`
+:
+
+### Assign {#binbun.ir.Assign}
+
+`class Assign(Stmt)`
+
+`place = value`.
+
+`place: Place`
+:
+
+`value: Expr`
+:
+
+### AssignExpr {#binbun.ir.AssignExpr}
+
+`class AssignExpr(Expr)`
+
+C's assignment expression `var = value` (in a condition).
+
+`var: Variable`
+:
+
+`value: Expr`
+:
+
+### Binary {#binbun.ir.Binary}
+
+`class Binary(Expr)`
+
+An operation of two operands of one width: `op` is `"add"`, `"sub"`, `"mul"`, `"udiv"`, `"urem"`, `"sdiv"`, `"srem"`, `"and"`, `"or"`, `"xor"`, `"shl"`, `"lshr"`, `"ashr"`, `"rol"`, `"ror"`, or a comparison (1 bit): `"eq"`, `"ne"`, `"ult"`, `"ule"`, `"slt"`, `"sle"`.
+
+`op: str`
+:
+
+`left: Expr`
+:
+
+`right: Expr`
+:
+
+### Break {#binbun.ir.Break}
+
+`class Break(Stmt)`
+
+Leaves the enclosing loop or switch `target` (by id).
+
+`target_id: int`
+:
+
+`target: Stmt | None`
+: The loop or switch it leaves.
+
+### Call {#binbun.ir.Call}
+
+`class Call(Stmt)`
+
+A call; its return value goes to `results` (none: dropped).
+
+`results: tuple[Place, ...]`
+:
+
+`call: CallInfo`
+:
+
+### CallExpr {#binbun.ir.CallExpr}
+
+`class CallExpr(Expr)`
+
+A call whose return value is used.
+
+`call: CallInfo`
+:
+
+### CallInfo {#binbun.ir.CallInfo}
+
+Unstable. A call: to `target` (an address), through an import `slot`, or to a `computed` address; its `arguments`; its `signature` (a `"code"` type); `variadic`: the types of the arguments past the signature's parameters, where a format string states them.
+
+`target: int | None`
+:
+
+`slot: int | None`
+:
+
+`computed: Expr | None`
+:
+
+`arguments: tuple[Expr, ...]`
+:
+
+`signature: Type`
+:
+
+`variadic: tuple[Type, ...]`
+:
+
+### Cast {#binbun.ir.Cast}
+
+`class Cast(Expr)`
+
+`value`'s bits, unchanged, read as `type`.
+
+`value: Expr`
+:
+
+`type: Type`
+:
+
+### Concat {#binbun.ir.Concat}
+
+`class Concat(Expr)`
+
+`high` above `low`.
+
+`high: Expr`
+:
+
+`low: Expr`
+:
+
+### Const {#binbun.ir.Const}
+
+`class Const(Expr)`
+
+A constant: `value` unsigned, `signed_value` read as signed.
+
+`value: int`
+:
+
+`signed_value: int`
+: The value read as a signed number of its width.
+
+### Continue {#binbun.ir.Continue}
+
+`class Continue(Stmt)`
+
+Goes on with the next iteration of the enclosing loop `target`.
+
+`target_id: int`
+:
+
+`target: Stmt | None`
+: The loop it goes on with.
+
+### DoWhile {#binbun.ir.DoWhile}
+
+`class DoWhile(Stmt)`
+
+`do body while (condition)`.
+
+`body: tuple[Stmt, ...]`
+:
+
+`condition: Expr`
+:
+
+### Escape {#binbun.ir.Escape}
+
+`class Escape(Stmt)`
+
+What C cannot say: `escape` is `"unresolved_jump"`, `"foreign_jump"`, `"overlapping_code"`, `"non_standard_call"`, `"stack_trick"`, `"system_call"`, `"atomic"` or an atomic update (`"update add"`); its `operands`, its `results`.
+
+`escape: str`
+:
+
+`operands: tuple[Expr, ...]`
+:
+
+`results: tuple[Place, ...]`
+:
+
+### ExceptionValue {#binbun.ir.ExceptionValue}
+
+`class ExceptionValue(Expr)`
+
+What the runtime handed the exception handler entered last: `"object"`, `"selector"`, `"code"` or `"abnormal"`.
+
+`value: str`
+:
+
+### Expr {#binbun.ir.Expr}
+
+`class Expr(Node)`
+
+Unstable. An expression: pure but for loads (which may fault) and calls; `width` in bits.
+
+`width: int | None`
+:
+
+### ExprStmt {#binbun.ir.ExprStmt}
+
+`class ExprStmt(Stmt)`
+
+An expression evaluated and dropped (a load kept for its fault).
+
+`expr: Expr`
+:
+
+### Extend {#binbun.ir.Extend}
+
+`class Extend(Expr)`
+
+`value` sign- or zero-extended to `width` bits.
+
+`signed: bool`
+:
+
+`value: Expr`
+:
+
+### Extract {#binbun.ir.Extract}
+
+`class Extract(Expr)`
+
+`width` bits of `value` from bit `offset` (a truncation, at 0).
+
+`value: Expr`
+:
+
+`offset: int`
+:
+
+### Field {#binbun.ir.Field}
+
+`class Field(NamedTuple)`
+
+A field of a struct or union: its first byte, type and name.
+
+`offset: int`
+:
+
+`type: Type`
+:
+
+`name: str | None`
+:
+
+### Flag {#binbun.ir.Flag}
+
+`class Flag(Expr)`
+
+A flag (1 bit) of three operands: `op` is `"add_carry"`, `"add_overflow"`, `"sub_borrow"`, `"sub_overflow"` or `"nibble_carry"`.
+
+`op: str`
+:
+
+`operands: tuple[Expr, ...]`
+:
+
+### Float {#binbun.ir.Float}
+
+`class Float(Expr)`
+
+An IEEE 754 operation (`"add"`, `"sqrt"`, `"compare"`, `"convert double"`, `"to_int signed 32"`) on `lanes` lanes of `format`; `output` `"value"` or `"status"` (the exceptions); `rounding` the 2-bit rounding mode.
+
+`op: str`
+:
+
+`format: str`
+:
+
+`lanes: int`
+:
+
+`output: str`
+:
+
+`rounding: Expr`
+:
+
+`operands: tuple[Expr, ...]`
+:
+
+### For {#binbun.ir.For}
+
+`class For(Stmt)`
+
+`for (init; condition; step) body`.
+
+`init: tuple[Stmt, ...]`
+:
+
+`condition: Expr`
+:
+
+`step: tuple[Stmt, ...]`
+:
+
+`body: tuple[Stmt, ...]`
+:
+
+### Goto {#binbun.ir.Goto}
+
+`class Goto(Stmt)`
+
+`goto` `label`.
+
+`label: int`
+:
+
+### Handler {#binbun.ir.Handler}
+
+Unstable. A handler of a `try`: `kind` is `"landing"` (a landing pad at `detail`, an address), `"catch"` (`detail`: the C++ type's `(name, symbol, address)`), `"catch_all"`, `"cleanup"`, `"unexpected"` (`detail`: the types), `"except"` (`detail`: `("constant", n)` or `("funclet", address)`) or `"finally"`.
+
+`kind: str`
+:
+
+`detail: Any`
+:
+
+`body: tuple[Stmt, ...]`
+:
+
+### If {#binbun.ir.If}
+
+`class If(Stmt)`
+
+`if (condition) then else otherwise`.
+
+`condition: Expr`
+:
+
+`then: tuple[Stmt, ...]`
+:
+
+`otherwise: tuple[Stmt, ...]`
+:
+
+### Intrinsic {#binbun.ir.Intrinsic}
+
+`class Intrinsic(Stmt)`
+
+An intrinsic of the architecture, by `name`: its `inputs`, its outputs to `results`.
+
+`results: tuple[Place, ...]`
+:
+
+`name: str`
+:
+
+`inputs: tuple[Expr, ...]`
+:
+
+### Label {#binbun.ir.Label}
+
+`class Label(Stmt)`
+
+Where a `goto` of `label` goes.
+
+`label: int`
+:
+
+### Lanes {#binbun.ir.Lanes}
+
+`class Lanes(Expr)`
+
+`op` lane by lane over `lanes` lanes (`"add"`, `"extract 0 8"`, `"sext 32"`, `"select"`).
+
+`op: str`
+:
+
+`lanes: int`
+:
+
+`operands: tuple[Expr, ...]`
+:
+
+### Load {#binbun.ir.Load}
+
+`class Load(Expr)`
+
+The bytes at `address`, as `type`.
+
+`address: Expr`
+:
+
+`type: Type`
+:
+
+### Logical {#binbun.ir.Logical}
+
+`class Logical(Expr)`
+
+C's `&&` (`op` `"and"`) or `||` (`"or"`): the right operand only if the left does not decide.
+
+`op: str`
+:
+
+`left: Expr`
+:
+
+`right: Expr`
+:
+
+### Memory {#binbun.ir.Memory}
+
+Unstable. A place in memory: the bytes at `address`, as `type`.
+
+`address: Expr`
+:
+
+`type: Type`
+:
+
+### Node {#binbun.ir.Node}
+
+Unstable. A statement or expression of the function's L2, where it is used: `parent` is the node using it (`None` for a statement of the body).
+
+`id: int`
+:
+
+`parent: Node | None`
+:
+
+`kind: str`
+: What it is, by the engine's name: `"binary"`, `"load"`, `"if"`, `"call"` (an expression's or a statement's).
+
+`ref: str`
+: Its node, as a `CToken` names it: `"expr 12"`, `"stmt 3"`.
+
+`addresses: tuple[int, ...]`
+: The instructions it came from, sorted.
+
+`origins: tuple[str, ...]`
+: What it stands for in the code it was lowered from: instructions (`"instruction 0x401000"`), L1 values (`"value 12"`), L1 blocks (`"block 3"`).
+
+`statement: Stmt`
+: The statement it is in (itself, for a statement).
+
+`c_lines: tuple[int, ...]`
+: The lines of the C (numbers, from 0) its statement is printed on: those its own tokens are on (its keywords, its `;`), not those of the blocks it holds; for a statement with no tokens of its own (a `for`'s step, `i++`), its enclosing statement's.
+
+`children() -> tuple[Node, ...]`
+: The nodes it uses directly, in order (a block's statements, an operand, a call's arguments).
+
+`walk() -> Iterator[Node]`
+: Itself and every node below it, in order (a node before what it uses).
+
+### Other {#binbun.ir.Other}
+
+`class Other(Stmt)`
+
+A node of a kind this version of `binbun.ir` does not know: its `name` and its `fields` as the engine exported them.
+
+`name: str`
+:
+
+`fields: tuple[Any, ...]`
+:
+
+`kind: str`
+: The engine's name for its kind.
+
+### OtherExpr {#binbun.ir.OtherExpr}
+
+`class OtherExpr(Expr)`
+
+An expression of a kind this version of `binbun.ir` does not know: its `name` and its `fields` as the engine exported them.
+
+`name: str`
+:
+
+`fields: tuple[Any, ...]`
+:
+
+`kind: str`
+: The engine's name for its kind.
+
+### Return {#binbun.ir.Return}
+
+`class Return(Stmt)`
+
+`return value` (`None`: no value).
+
+`value: Expr | None`
+:
+
+### Select {#binbun.ir.Select}
+
+`class Select(Expr)`
+
+`then` if the 1-bit `condition` is 1, else `otherwise`.
+
+`condition: Expr`
+:
+
+`then: Expr`
+:
+
+`otherwise: Expr`
+:
+
+### StaleNodeError {#binbun.ir.StaleNodeError}
+
+`class StaleNodeError(StaleError, ValueError)`
+
+A node of one decompilation given to a snapshot of another.
+
+### Stmt {#binbun.ir.Stmt}
+
+`class Stmt(Node)`
+
+Unstable. A statement: an effect (an assignment, a call), or control (`if`, loops, `switch`, `goto`).
+
+### Switch {#binbun.ir.Switch}
+
+`class Switch(Stmt)`
+
+`switch (scrutinee)` with its `arms`.
+
+`scrutinee: Expr`
+:
+
+`arms: tuple[Arm, ...]`
+:
+
+### Trap {#binbun.ir.Trap}
+
+`class Trap(Stmt)`
+
+The machine traps: `trap` is `"divide"`, `"breakpoint"`, `"invalid_instruction"`, `"interrupt 3"`, …
+
+`trap: str`
+:
+
+### Try {#binbun.ir.Try}
+
+`class Try(Stmt)`
+
+`body`, with `handlers` for exceptions unwinding out of its calls.
+
+`body: tuple[Stmt, ...]`
+:
+
+`handlers: tuple[Handler, ...]`
+:
+
+### Type {#binbun.ir.Type}
+
+Unstable. A type of the function's L2: `kind` is `"bits"` (nothing known but the width), `"int"`, `"uint"`, `"char"`, `"bool"`, `"float"`, `"pointer"`, `"code"` (a pointer to code), `"struct"`, `"union"`, `"array"`, `"vector"` or `"enum"`; `name` as the C names it; `width` in bits (`None` for an unbounded array).
+
+`id: int`
+:
+
+`kind: str`
+:
+
+`name: str | None`
+:
+
+`width: int | None`
+:
+
+`ref: str`
+: Its node, as a `CToken` names it: `"type 7"`.
+
+`size: int | None`
+: Its size in bytes, if it is a whole number of them.
+
+`signed: bool | None`
+: Whether an integer, `char` or enumeration is signed.
+
+`format: str | None`
+: A float's format: `"half"`, `"single"`, `"double"` or `"extended"`.
+
+`pointee: Type | None`
+: What a pointer points to (`None`: nothing known, C's `void *`).
+
+`element: Type | None`
+: An array's or vector's element type.
+
+`length: int | None`
+: An array's length (`None`: unbounded), a vector's lanes.
+
+`tag: str | None`
+: A struct's, union's or enumeration's own name, if it has one.
+
+`fields: tuple[Field, ...]`
+: A struct's or union's fields, in order.
+
+`parameters: tuple[Type, ...]`
+: The parameters' types of a pointer to code.
+
+`returns: Type | None`
+: The return type of a pointer to code (`None`: none).
+
+`variadic: bool`
+: Whether a pointer to code takes more arguments (C's `...`).
+
+`constants: tuple[tuple[str, int], ...]`
+: An enumeration's constants: each name and value, in order.
+
+### Unary {#binbun.ir.Unary}
+
+`class Unary(Expr)`
+
+An operation of one operand: `op` is `"not"`, `"neg"`, `"popcount"`, `"leading_zeros"`, `"trailing_zeros"`, `"byte_swap"` or `"even_parity8"`.
+
+`op: str`
+:
+
+`operand: Expr`
+:
+
+### Undefined {#binbun.ir.Undefined}
+
+`class Undefined(Expr)`
+
+An unknown value, and what made it (`"architecture 0x401000 rax"`: bits the architecture leaves undefined; `"call 0x401010 rcx"`: a register a call may change).
+
+`why: str`
+:
+
+### Unreachable {#binbun.ir.Unreachable}
+
+`class Unreachable(Stmt)`
+
+Control never gets here (after a call that does not return).
+
+### VaStart {#binbun.ir.VaStart}
+
+`class VaStart(Stmt)`
+
+C's `va_start(list, …)` in a variadic function.
+
+`list: Place`
+:
+
+### Var {#binbun.ir.Var}
+
+`class Var(Expr)`
+
+The value of a variable (a load, for one in memory).
+
+`var: Variable`
+:
+
+### Variable {#binbun.ir.Variable}
+
+Unstable. A variable of the function's L2. `kind` is `"parameter"` (`position`), `"local"`, `"global"` (memory at `address`), `"frame"` (memory at the entry stack pointer plus `offset`) or `"environment"` (a thread register's value, `register`). `name` as the C prints it; `evidence` for its type: `"default"`, `"deduced"`, `"declared_pointer"` or `"declared"`; `origins` what it was made from (`"register rdi"`, `"slot -24"`, `"value 12"`); `identity` and `ordinal` what survives re-analysis, as a `CVariable`'s `origins` and `ordinal`.
+
+`id: int`
+:
+
+`kind: str`
+:
+
+`name: str | None`
+:
+
+`type: Type`
+:
+
+`evidence: str`
+:
+
+`origins: tuple[str, ...]`
+:
+
+`identity: tuple[str, ...] | None`
+:
+
+`ordinal: int | None`
+:
+
+`ref: str`
+: Its node, as a `CToken` names it: `"var 5"`.
+
+`in_memory: bool`
+: Whether it lives in memory (a global, or in the frame).
+
+`position: int | None`
+: A parameter's position, from 0.
+
+`address: int | None`
+: A global's address.
+
+`offset: int | None`
+: A frame variable's offset from the stack pointer on entry.
+
+`register: str | None`
+: An environment variable's register.
+
+### While {#binbun.ir.While}
+
+`class While(Stmt)`
+
+`while (condition) body`.
+
+`condition: Expr`
+:
+
+`body: tuple[Stmt, ...]`
+:

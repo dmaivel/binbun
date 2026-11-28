@@ -3,6 +3,7 @@
 //! variables; and every function's C made on threads ([`DecompileAll`]).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -21,11 +22,13 @@ use binbun_protocol::{VariableRef, Viewed, Write};
 use binbun_session::{Document, Revision as SessionRevision, View};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 
 use crate::database::{Address, Db, Revision, revision, view_object};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
+use crate::ir::{Names, export};
 use crate::remote::cited;
 use crate::wait::wait_for;
 use crate::writes::write;
@@ -87,13 +90,24 @@ fn node_text(node: Node) -> String {
 /// at: its text, lines and tokens, each with the machine instructions it
 /// came from.
 #[pyclass(frozen, module = "binbun._native")]
-#[derive(Debug)]
 pub(crate) struct CDocument {
     db: Arc<Db>,
     pub(crate) document: Arc<Document>,
     /// The revision it was printed at.
     #[pyo3(get)]
     revision: Revision,
+    /// Its L2 as `binbun.ir` records, once asked for.
+    l2: PyOnceLock<Py<PyAny>>,
+}
+
+impl fmt::Debug for CDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CDocument")
+            .field("db", &self.db)
+            .field("document", &self.document)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CDocument {
@@ -102,7 +116,54 @@ impl CDocument {
             db: Arc::clone(db),
             document,
             revision: revision(printed),
+            l2: PyOnceLock::new(),
         }
+    }
+
+    /// Each type's C name as the session prints it, by id (`None` where it
+    /// has none, or the architecture is not known).
+    fn type_names(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
+        let session = self.db.session(py)?;
+        let database = engine(py, &session)?;
+        let style = session.style();
+        let long = database.data().long_width();
+        Ok(database
+            .declarations()
+            .and_then(|declarations| {
+                let documents = type_names(
+                    &self.document.decompiled.l2.types,
+                    declarations,
+                    &style,
+                    long,
+                )
+                .ok()?;
+                Some(
+                    documents
+                        .iter()
+                        .map(|d| d.as_ref().map(|d| render(d, &style).trim().to_owned()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default())
+    }
+
+    /// Each variable's name as the C prints it, and the variables in order
+    /// of first use.
+    fn printed(&self) -> (BTreeMap<VarId, String>, Vec<VarId>) {
+        let document = &self.document;
+        let mut printed: BTreeMap<VarId, String> = BTreeMap::new();
+        let mut order = Vec::new();
+        for span in &document.spans {
+            if let Some(Node::Var(var)) = span.node
+                && span.kind.is_variable()
+                && !printed.contains_key(&var)
+                && let Some(name) = document.text.get(span.range.clone())
+            {
+                printed.insert(var, name.to_owned());
+                order.push(var);
+            }
+        }
+        (printed, order)
     }
 
     /// Token `s`.
@@ -219,35 +280,10 @@ impl CDocument {
     #[getter]
     fn variables(&self, py: Python<'_>) -> PyResult<Vec<CVariable>> {
         let session = self.db.session(py)?;
-        let database = engine(py, &session)?;
         let document = &self.document;
         let l2 = &document.decompiled.l2;
-        let style = session.style();
-        let long = database.data().long_width();
-        let names = database
-            .declarations()
-            .and_then(|declarations| {
-                let documents = type_names(&l2.types, declarations, &style, long).ok()?;
-                Some(
-                    documents
-                        .iter()
-                        .map(|d| d.as_ref().map(|d| render(d, &style).trim().to_owned()))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .unwrap_or_default();
-        let mut printed: BTreeMap<VarId, String> = BTreeMap::new();
-        let mut order = Vec::new();
-        for span in &document.spans {
-            if let Some(Node::Var(var)) = span.node
-                && span.kind.is_variable()
-                && !printed.contains_key(&var)
-                && let Some(name) = document.text.get(span.range.clone())
-            {
-                printed.insert(var, name.to_owned());
-                order.push(var);
-            }
-        }
+        let names = self.type_names(py)?;
+        let (printed, order) = self.printed();
         let function = document.function;
         Ok(order
             .into_iter()
@@ -310,6 +346,34 @@ impl CDocument {
             .into_iter()
             .find(|v| v.name == name)
             .ok_or_else(|| Raise::NoVariable.err(py, format!("no variable {name}")))
+    }
+
+    /// Unstable: the L2 this C was printed from, as read-only records (a
+    /// `binbun.ir.L2`), made once per document.
+    #[getter]
+    fn l2(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let this = slf.get();
+        this.l2
+            .get_or_try_init(py, || {
+                let session = this.db.session(py)?;
+                let database = engine(py, &session)?;
+                let types = this.type_names(py)?;
+                let (printed, _) = this.printed();
+                let names = Names {
+                    declarations: database.declarations(),
+                    types: &types,
+                    printed: &printed,
+                };
+                let payload = export(py, &this.document, &names)?;
+                Ok::<_, PyErr>(
+                    py.import("binbun.ir")?
+                        .getattr("_snapshot")?
+                        .call1((slf, payload))?
+                        .unbind(),
+                )
+            })
+            .map(|l2| l2.clone_ref(py))
     }
 }
 

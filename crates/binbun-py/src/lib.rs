@@ -39,6 +39,7 @@ mod facts;
 mod functions;
 mod generic;
 mod image;
+mod ir;
 mod listing;
 mod paths;
 mod remote;

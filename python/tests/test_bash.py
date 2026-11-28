@@ -123,6 +123,19 @@ def test_every_line_is_made_from_its_functions_instructions(
     assert checked > 10_000
 
 
+def test_every_functions_l2_holds_every_node_its_c_prints(documents: dict) -> None:
+    read = 0
+    for entry, doc in documents.items():
+        if not isinstance(doc, binbun.CDocument):
+            continue
+        l2 = doc.l2
+        for token in doc.tokens:
+            if token.node is not None:
+                assert l2.node(token).ref == token.node, (hex(entry), token)
+        read += 1
+    assert read > 1000
+
+
 def xref_kind(x: binbun.Xref) -> str:
     """How the CLI names `x`'s kind."""
     if x.kind is binbun.XrefKind.POINTER:

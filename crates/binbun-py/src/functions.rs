@@ -567,6 +567,19 @@ impl Function {
         decompile(py, &self.db, self.entry, view, timeout)
     }
 
+    /// Unstable: its L2 in `view`, as `decompile(view=view).l2` (a
+    /// `binbun.ir.L2`).
+    #[pyo3(signature = (*, view = None, timeout = None))]
+    fn l2(
+        &self,
+        py: Python<'_>,
+        view: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let document = Bound::new(py, self.decompile(py, view, timeout)?)?;
+        Ok(document.getattr("l2")?.unbind())
+    }
+
     /// Whether its C does what its machine code does (`binbun verify`,
     /// the interactive check's fuel): a `Verification`. On a processor's
     /// `profile` (a shipped profile's name or a file) if given.
