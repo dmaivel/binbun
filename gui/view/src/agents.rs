@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::collab::{AVATAR_INK, avatar_rgb, luminance};
+use crate::collab::{AVATAR_INK, avatar_rgb, hue_slot, luminance};
 use crate::settings::Settings;
 
 /// A harness's official mark as an avatar shows it: large on the
@@ -115,10 +115,21 @@ pub struct Harness {
     pub aliases: &'static [&'static str],
     /// Its mark; `None`: the Bot glyph.
     pub mark: Option<Mark>,
+    /// Its brand colour (`0xRRGGBB`), whose hue its agents' avatars take
+    /// ([`Harness::slot`]): only a colour of its own mark or app icon
+    /// (`None`: a single-colour mark; its agents' hue is their key's).
+    pub brand: Option<u32>,
     /// How it starts `binbun mcp`, if the Connect dialog says it.
     pub setup: Option<Setup>,
     /// What starts it in a terminal (`claude`), if known: the robot's.
     pub command: Option<&'static str>,
+}
+
+impl Harness {
+    /// The palette slot of its brand hue ([`hue_slot`]), if it has one.
+    pub fn slot(&self) -> Option<usize> {
+        self.brand.map(hue_slot)
+    }
 }
 
 /// The `mcpServers` entry of Cursor's and omp's config files.
@@ -160,6 +171,9 @@ pub const HARNESSES: &[Harness] = &[
             [105.24, 105.24, 400.52, 400.52],
             66
         )),
+        // The Codex app icon's (com.openai.codex) blue-violet cloud, its
+        // dominant hue about 225°; the OpenAI mark itself is monochrome.
+        brand: Some(0x003d_5cf5),
         setup: Some(Setup::Shell("codex mcp add binbun -- {bin} mcp")),
     },
     Harness {
@@ -170,6 +184,8 @@ pub const HARNESSES: &[Harness] = &[
             colours: Some(("agents/claude-code.svg", &[0x00d9_7757])),
             ..mono!("claude-code.svg", [0.0, 0.0, 256.0, 256.19], 66)
         }),
+        // Its mark's (`agents/claude-code.svg`).
+        brand: Some(0x00d9_7757),
         setup: Some(Setup::Shell(
             "claude mcp add --scope user binbun -- {bin} mcp",
         )),
@@ -179,6 +195,9 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("cursor-agent"),
         aliases: &["cursor-vscode"],
         mark: Some(mono!("cursor-light.svg", [0.0, 0.0, 466.73, 532.09], 64)),
+        // Its site's accent (#F54E00) is in neither its mark nor its app
+        // icon.
+        brand: None,
         setup: Some(Setup::Json {
             file: "~/.cursor/mcp.json",
             entry: MCP_SERVERS,
@@ -189,6 +208,7 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("grok"),
         aliases: &[],
         mark: Some(mono!("grok-light.svg", [0.0, 0.43, 24.0, 23.15], 66)),
+        brand: None,
         setup: Some(Setup::Shell("grok mcp add binbun -- {bin} mcp")),
     },
     Harness {
@@ -196,6 +216,7 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("fx"),
         aliases: &["fx"],
         mark: Some(mono!("fx-light.svg", [166.241, 0.0, 155.861, 155.78], 64)),
+        brand: None,
         setup: Some(Setup::Shell("fx mcp add binbun -- {bin} mcp")),
     },
     Harness {
@@ -203,6 +224,7 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("opencode"),
         aliases: &[],
         mark: Some(mono!("opencode-mono.svg", [0.0, 0.0, 32.0, 40.0], 60)),
+        brand: None,
         setup: Some(Setup::Shell(
             "opencode mcp add binbun --global -- {bin} mcp",
         )),
@@ -226,6 +248,8 @@ pub const HARNESSES: &[Harness] = &[
             )),
             ..mono!("antigravity.svg", [0.0, 1.0, 24.0, 22.12], 68)
         }),
+        // Its mark's blue (`agents/antigravity.svg`).
+        brand: Some(0x0031_86ff),
         setup: Some(Setup::Shell("agy mcp add binbun {bin} mcp")),
     },
     Harness {
@@ -233,6 +257,8 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("kiro-cli"),
         aliases: &["Q DEV CLI"],
         mark: Some(mono!("kiro-mono.svg", [272.86, 202.54, 653.91, 795.36], 64)),
+        // Its mark's (`agents/kiro.svg`), kiro.dev's stylesheet's too.
+        brand: Some(0x0090_46ff),
         setup: Some(Setup::Shell(
             "kiro-cli mcp add --name binbun --scope global --command {bin} --args mcp",
         )),
@@ -242,6 +268,8 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("muse"),
         aliases: &["tbh"],
         mark: Some(mono!("muse.svg", [0.0, 0.0, 287.56, 191.0], 72)),
+        // Meta's blue, its mark's (`agents/muse.svg`).
+        brand: Some(0x0000_82fb),
         setup: Some(Setup::Json {
             file: "~/.config/muse/settings.json",
             entry: MCP_SERVERS,
@@ -252,6 +280,7 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("pi"),
         aliases: &[],
         mark: Some(mono!("pi-light.svg", [165.29, 165.29, 469.43, 469.43], 56)),
+        brand: None,
         setup: Some(Setup::Shell("pi mcp add binbun -- {bin} mcp")),
     },
     Harness {
@@ -259,6 +288,7 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("omp"),
         aliases: &["omp-coding-agent"],
         mark: Some(mono!("omp.svg", [0.0, 0.0, 12.0, 10.0], 66)),
+        brand: None,
         setup: Some(Setup::Json {
             file: "~/.omp/agent/mcp.json",
             entry: MCP_SERVERS,
@@ -270,6 +300,9 @@ pub const HARNESSES: &[Harness] = &[
         command: Some("gemini"),
         aliases: &["gemini-cli-mcp-client", "gemini"],
         mark: None,
+        // Its brand kit icon's gradient's first stop
+        // (geminicli.com/brandassets/gemini-cli-icon_full-color.svg).
+        brand: Some(0x0007_8efb),
         setup: Some(Setup::Shell("gemini mcp add -s user binbun {bin} mcp")),
     },
 ];

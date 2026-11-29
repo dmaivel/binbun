@@ -6,7 +6,8 @@
 
 use std::sync::LazyLock;
 
-use binbun_gui_view::collab::Avatar;
+use binbun_gui_view::agents::HARNESSES;
+use binbun_gui_view::collab::{Avatar, Colours};
 use binbun_session::journal::PublicKey;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
@@ -78,17 +79,24 @@ fn noted(label: &'static str) -> OwnItem {
     })
 }
 
-/// Sample avatars: people and agents, by made-up keys.
-fn faces(this: &Workspace) -> [Avatar; 6] {
-    let colours = &this.collab.colours;
-    let key = |n: u8| PublicKey([n; 32]);
+/// A made-up key.
+fn key(n: u8) -> PublicKey {
+    PublicKey([n; 32])
+}
+
+/// Sample avatars: people and agents, by made-up keys, coloured as in one
+/// session (the people's keys asking for green, purple, red and cyan, so
+/// Codex and Claude Code keep their blue and orange).
+fn faces() -> [Avatar; 6] {
+    let colours = Colours::of(&[key(8), key(39), key(22), key(1)])
+        .with_agents(&[(key(2), "Codex"), (key(4), "Claude Code")]);
     [
-        colours.avatar(key(1), "Ann Lee"),
+        colours.avatar(key(8), "Ann Lee"),
         colours.agent_avatar(key(2), "Codex"),
-        colours.avatar(key(3), "Bob"),
-        colours.agent_avatar(key(4), "Claude"),
-        colours.avatar(key(5), "Quinn Ortiz"),
-        colours.avatar(key(6), "Dee"),
+        colours.avatar(key(39), "Bob"),
+        colours.agent_avatar(key(4), "Claude Code"),
+        colours.avatar(key(22), "Quinn Ortiz"),
+        colours.avatar(key(1), "Dee"),
     ]
 }
 
@@ -314,7 +322,7 @@ impl Workspace {
     #[expect(clippy::too_many_lines, reason = "every state of the rows")]
     fn gallery_rows(&self) -> Div {
         let ui = self.ui();
-        let [ann, codex, bob, claude, ..] = faces(self);
+        let [ann, codex, bob, claude, ..] = faces();
         let glyph = |name| icon(name, ui.z(ICON), hsla(self.theme.text_muted));
         let meta = |who: &Avatar, name: &str| {
             div()
@@ -464,7 +472,7 @@ impl Workspace {
     /// Statuses, tags, avatars and a facepile.
     fn gallery_marks(&self) -> Div {
         let ui = self.ui();
-        let faces = faces(self);
+        let faces = faces();
         let [ann, _, _, claude, ..] = &faces;
         let statuses = div().flex().flex_wrap().gap(ui.z(space::S12)).children(
             Status::ALL
@@ -490,6 +498,23 @@ impl Workspace {
                     .map(|size| ui.avatar(ann, size)),
             )
             .children(faces.iter().skip(1).map(|f| ui.avatar(f, face::ROW)));
+        // Each harness with a brand hue alone, then two of one harness in
+        // a session: hues apart.
+        let together =
+            Colours::default().with_agents(&[(key(20), "Claude Code"), (key(21), "Claude Code")]);
+        let brands =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(ui.z(space::S12))
+                .children(HARNESSES.iter().filter(|h| h.slot().is_some()).map(|h| {
+                    ui.avatar(&Colours::default().agent_avatar(key(10), h.name), face::ROW)
+                }))
+                .children(
+                    [key(20), key(21)]
+                        .map(|k| ui.avatar(&together.agent_avatar(k, "Claude Code"), face::ROW)),
+                );
         let named = div()
             .flex()
             .items_center()
@@ -515,6 +540,7 @@ impl Workspace {
             .child(statuses)
             .child(tags)
             .child(sizes)
+            .child(brands)
             .child(named)
             .child(piles);
         self.gallery_section("Statuses, tags, avatars", body)
@@ -561,7 +587,7 @@ impl Workspace {
     /// A card, a popover, a composer.
     fn gallery_surfaces(&self, gallery: &Gallery, cx: &mut Context<Self>) -> Div {
         let ui = self.ui();
-        let [ann, codex, ..] = faces(self);
+        let [ann, codex, ..] = faces();
         let card = ui
             .card_padded(space::S6)
             .child(

@@ -226,15 +226,40 @@ mod tests {
     }
 
     #[test]
-    fn a_keys_colour_is_the_same_whatever_its_name_or_face() {
+    fn a_persons_colour_is_their_keys_and_an_agents_its_harnesss_whatever_the_name() {
         let keys: Vec<PublicKey> = (0..24).map(|n| PublicKey([n; 32])).collect();
         for members in [&keys[..0], &keys[..3], &keys[..12]] {
-            let colours = Colours::of(members);
-            for &key in &keys {
-                for dark in [true, false] {
-                    let person = rgba(&colours.avatar(key, "Ann Lee"), dark);
-                    assert_eq!(person, rgba(&colours.avatar(key, "Zed"), dark));
-                    assert_eq!(person, rgba(&colours.agent_avatar(key, "Codex"), dark));
+            let agents = [(keys[20], "Codex"), (keys[21], "claude-code")];
+            for colours in [
+                Colours::of(members),
+                Colours::of(members).with_agents(&agents),
+            ] {
+                for &key in &keys {
+                    for dark in [true, false] {
+                        // A person's, however they are named.
+                        let person = rgba(&colours.avatar(key, "Ann Lee"), dark);
+                        assert_eq!(person, rgba(&colours.avatar(key, "Zed"), dark));
+                        // And whatever agents there are.
+                        if agents.iter().all(|&(agent, _)| agent != key) {
+                            let bare = Colours::of(members).avatar(key, "Ann Lee");
+                            assert_eq!(person, rgba(&bare, dark));
+                        }
+                        // An agent's, however its harness is spelled.
+                        let codex = rgba(&colours.agent_avatar(key, "Codex"), dark);
+                        for alias in ["codex", "codex-mcp-client", "Codex (via mcp-remote 0.1)"] {
+                            assert_eq!(codex, rgba(&colours.agent_avatar(key, alias), dark));
+                        }
+                        let claude = rgba(&colours.agent_avatar(key, "Claude Code"), dark);
+                        assert_eq!(
+                            claude,
+                            rgba(&colours.agent_avatar(key, "claude_code"), dark)
+                        );
+                        // An unknown harness's: its key's, whatever it says.
+                        assert_eq!(
+                            rgba(&colours.agent_avatar(key, "my-bot"), dark),
+                            rgba(&colours.agent_avatar(key, "Other Bot"), dark)
+                        );
+                    }
                 }
             }
         }

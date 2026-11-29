@@ -49,7 +49,7 @@
 //! removed. File › Connect an Agent… shows how each harness starts
 //! `binbun mcp`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -280,7 +280,7 @@ pub struct CollabUi {
     /// last).
     pub(crate) order: Vec<PublicKey>,
     /// Who has which avatar colour: from the membership chain, alike on
-    /// every peer.
+    /// every peer, then the agents' ([`CollabUi::recolour`]).
     pub(crate) colours: Colours,
     /// The last frame's places showing the others' cursors.
     pub(crate) drawn: presence::Drawn,
@@ -414,6 +414,42 @@ impl CollabUi {
         self.net.is_some()
     }
 
+    /// Everyone's avatar colours, shared or not: the members' of a
+    /// person's role (as the membership chain admitted them, alike on
+    /// every peer), then the agents': those this install signs for, those
+    /// connected or in the session, and the members of the agent's role,
+    /// each by the name it said (one of those members not in the session
+    /// by none: its key's hue).
+    fn recolour(&mut self) {
+        let agent = |key: &PublicKey| {
+            self.members
+                .iter()
+                .any(|&(k, role)| k == *key && role == Role::Agent)
+        };
+        let people: Vec<PublicKey> = self
+            .net
+            .as_ref()
+            .map(Net::admitted)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|key| !agent(key))
+            .collect();
+        let mut agents: BTreeMap<PublicKey, &str> = BTreeMap::new();
+        for (key, name) in &self.local_agents {
+            agents.insert(*key, name);
+        }
+        for person in self.people.iter().filter(|p| p.agent.is_some()) {
+            agents.entry(person.key).or_insert(&person.name);
+        }
+        for &(key, role) in &self.members {
+            if role == Role::Agent {
+                agents.entry(key).or_insert("");
+            }
+        }
+        let agents: Vec<(PublicKey, &str)> = agents.into_iter().collect();
+        self.colours = Colours::of(&people).with_agents(&agents);
+    }
+
     /// Why this window is view-only in the session, if it is: its edits
     /// are off, since every peer would refuse them.
     pub fn read_only(&self) -> Option<String> {
@@ -494,7 +530,7 @@ impl CollabUi {
         // The agents connected stay.
         self.people.clone_from(&self.agents);
         self.added_agents.clear();
-        self.colours = Colours::default();
+        self.recolour();
         self.asked.clear();
         self.follow.stop();
         self.followed_host = false;
@@ -1304,12 +1340,10 @@ impl Workspace {
                 });
             }
         }
-        if let Some(net) = net {
-            self.collab.colours = Colours::of(&net.admitted());
-        }
         let hosting = net.is_none_or(Net::hosting);
         let before = std::mem::replace(&mut self.collab.people, people);
         self.collab.members = members;
+        self.collab.recolour();
         self.note_comings_and_goings(&before);
         if self.collab.live() && self.collab.known.is_none() {
             self.load_known();
@@ -1392,6 +1426,7 @@ impl Workspace {
             .as_ref()
             .map(Session::agents)
             .unwrap_or_default();
+        self.collab.recolour();
     }
 
     /// Whether `key` is an agent's: one this install signs for, one

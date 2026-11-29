@@ -16,7 +16,9 @@
 //!   never admitted without asking ([`admits_unasked`]).
 //! - **Avatars** ([`Colours::avatar`]): initials on a colour of a fixed
 //!   palette, each member's own in the session, kept apart from the
-//!   others' hues, and the same on every peer ([`Colours`]).
+//!   others' hues, and the same on every peer ([`Colours`]); an agent's
+//!   face on its harness's brand hue where it has one (Claude Code's
+//!   orange, Codex's blue), kept apart from the others' too.
 //! - **Follow mode** ([`Follow`]): the leader's cursor, each time it
 //!   moves, is where this window goes, until the user moves themselves.
 //! - **Members by card** ([`listed_members`], [`card_text`],
@@ -109,6 +111,53 @@ fn preferred(key: PublicKey) -> usize {
     usize::from(u16::from_le_bytes([a, b])) % PALETTE
 }
 
+/// The slot agent `key` named `name` would have alone: its harness's
+/// brand hue if it has one ([`agents::Harness::slot`]), else its key's.
+fn agent_preferred(key: PublicKey, name: &str) -> usize {
+    agents::harness(name)
+        .and_then(agents::Harness::slot)
+        .unwrap_or_else(|| preferred(key))
+}
+
+/// The hue of `rgb` (`0xRRGGBB`) in degrees, from 0 to 360 (red 0, green
+/// 120, blue 240); a grey's is 0.
+fn hue(rgb: u32) -> f32 {
+    let [_, r, g, b] = rgb.to_be_bytes().map(i16::from);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let chroma = max - min;
+    if chroma == 0 {
+        return 0.0;
+    }
+    // The sixth of the circle the hue is in, from the largest channel's.
+    let (sixth, from, to) = if max == r {
+        (0_i16, g, b)
+    } else if max == g {
+        (2, b, r)
+    } else {
+        (4, r, g)
+    };
+    ((f32::from(sixth) + f32::from(from - to) / f32::from(chroma)) * 60.0).rem_euclid(360.0)
+}
+
+/// How many degrees apart hues `a` and `b` are around the circle.
+fn hues_apart(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0;
+    d.min(360.0 - d)
+}
+
+/// The palette slot whose hues are nearest the hue of `rgb` (`0xRRGGBB`):
+/// the one whose light and dark colours' hues are, together, the fewest
+/// degrees from it.
+pub fn hue_slot(rgb: u32) -> usize {
+    let own = hue(rgb);
+    let off = |slot: usize| {
+        hues_apart(own, hue(avatar_rgb(slot, false))) + hues_apart(own, hue(avatar_rgb(slot, true)))
+    };
+    (0..PALETTE)
+        .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+        .unwrap_or_default()
+}
+
 /// How many places apart around the palette two members' slots must be
 /// to tell them apart at a glance: neighbouring hues (red and orange,
 /// pink and red) are too alike.
@@ -121,16 +170,49 @@ fn apart(a: usize, b: usize) -> usize {
     d.min(PALETTE - d)
 }
 
-/// Who has which colour in a shared project: what every peer works out
-/// alike from the same members, whatever order it has them in
-/// ([`Colours::of`]).
+/// The slots given so far: each slot's last holder's place in the order
+/// slots were given (`None`: free).
+type Given = [Option<usize>; PALETTE];
+
+/// Whether `slot` is [`SEPARATION`] or more places from every slot
+/// `given`.
+fn far(given: &Given, slot: usize) -> bool {
+    given
+        .iter()
+        .enumerate()
+        .all(|(other, given)| given.is_none() || apart(slot, other) >= SEPARATION)
+}
+
+/// The slot one who would have `own` alone takes after those `given`
+/// theirs: the free slot nearest `own` that is [`SEPARATION`] or more
+/// places from every slot given (nearer clockwise at a tie); with none so
+/// far apart, the nearest free one; with every slot taken, the one given
+/// first.
+fn next(given: &Given, own: usize) -> usize {
+    // The slots nearest `own` first, clockwise before anticlockwise.
+    let nearest = (0..=PALETTE / 2)
+        .flat_map(|step| [own + step, own + PALETTE - step])
+        .map(|slot| slot % PALETTE);
+    let free = |slot: &usize| given.get(*slot).is_some_and(Option::is_none);
+    nearest
+        .clone()
+        .find(|slot| free(slot) && far(given, *slot))
+        .or_else(|| nearest.clone().find(free))
+        .or_else(|| (0..PALETTE).min_by_key(|&slot| given.get(slot).copied().flatten()))
+        .unwrap_or(own)
+}
+
+/// Who has which colour: what every peer works out alike from the same
+/// members and agents, whatever order it has them in ([`Colours::of`],
+/// [`Colours::with_agents`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Colours {
-    /// Each member's slot.
+    /// Each member's slot, and each agent's.
     slots: BTreeMap<PublicKey, usize>,
-    /// Each slot's last holder's place in the order slots were given
-    /// (`None`: free).
-    given: [Option<usize>; PALETTE],
+    /// The slots the members were given.
+    people: Given,
+    /// The slots the members and the agents were given.
+    given: Given,
 }
 
 impl Colours {
@@ -155,48 +237,59 @@ impl Colours {
         let (alone, clashing): (Vec<_>, Vec<_>) =
             keys.iter().partition(|&(key, &own)| clear(key, own));
         let mut colours = Self::default();
-        for (n, (&key, _)) in alone.into_iter().chain(clashing).enumerate() {
-            let slot = colours.next(key);
+        for (n, (&key, &own)) in alone.into_iter().chain(clashing).enumerate() {
+            let slot = next(&colours.people, own);
             colours.slots.insert(key, slot);
-            if let Some(given) = colours.given.get_mut(slot) {
+            if let Some(given) = colours.people.get_mut(slot) {
                 *given = Some(n);
             }
         }
+        colours.given = colours.people;
         colours
     }
 
-    /// Whether `slot` is [`SEPARATION`] or more places from every slot
-    /// given.
-    fn far(&self, slot: usize) -> bool {
-        self.given
+    /// These colours with the agents `agents` (each key and the name it
+    /// said; in any order, repeats ignored) given theirs after the
+    /// members, who keep theirs whatever agents there are. By key, each
+    /// takes the slot nearest the one it would have alone: its harness's
+    /// brand hue if it has one (Claude Code's orange, Codex's blue), else
+    /// its key's; as a member does ([`Self::of`]), so that one is
+    /// [`SEPARATION`] or more places from every slot given. Two agents of
+    /// one harness so take hues apart. One that is a member already keeps
+    /// its slot.
+    #[must_use]
+    pub fn with_agents(mut self, agents: &[(PublicKey, &str)]) -> Self {
+        let agents: BTreeMap<PublicKey, &str> = agents
             .iter()
-            .enumerate()
-            .all(|(other, given)| given.is_none() || apart(slot, other) >= SEPARATION)
+            .filter(|(key, _)| !self.slots.contains_key(key))
+            .map(|&(key, name)| (key, name))
+            .collect();
+        for (n, (key, name)) in (self.slots.len()..).zip(agents) {
+            let slot = next(&self.given, agent_preferred(key, name));
+            self.slots.insert(key, slot);
+            if let Some(given) = self.given.get_mut(slot) {
+                *given = Some(n);
+            }
+        }
+        self
     }
 
-    /// The slot `key` takes after the members given theirs ([`Self::of`]).
-    fn next(&self, key: PublicKey) -> usize {
-        let own = preferred(key);
-        // The slots nearest `own` first, clockwise before anticlockwise.
-        let nearest = (0..=PALETTE / 2)
-            .flat_map(|step| [own + step, own + PALETTE - step])
-            .map(|slot| slot % PALETTE);
-        let free = |slot: &usize| self.given.get(*slot).is_some_and(Option::is_none);
-        nearest
-            .clone()
-            .find(|slot| free(slot) && self.far(*slot))
-            .or_else(|| nearest.clone().find(free))
-            .or_else(|| (0..PALETTE).min_by_key(|&slot| self.given.get(slot).copied().flatten()))
-            .unwrap_or(own)
-    }
-
-    /// `key`'s slot: a member's own; someone not a member (yet), the one
-    /// they would take after the members.
+    /// `key`'s slot: a member's own (an agent's); someone not a member
+    /// (yet), the one they would take after the members.
     pub fn slot(&self, key: PublicKey) -> usize {
         self.slots
             .get(&key)
             .copied()
-            .unwrap_or_else(|| self.next(key))
+            .unwrap_or_else(|| next(&self.people, preferred(key)))
+    }
+
+    /// Agent `key`'s slot, named `name`: its own; one not known (yet), the
+    /// one it would take after the members and the agents.
+    fn agent_slot(&self, key: PublicKey, name: &str) -> usize {
+        self.slots
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| next(&self.given, agent_preferred(key, name)))
     }
 
     /// The avatar of `key` named `name`.
@@ -222,6 +315,7 @@ impl Colours {
     pub fn agent_avatar(&self, key: PublicKey, name: &str) -> Avatar {
         Avatar {
             agent: Some(agents::face(name)),
+            slot: self.agent_slot(key, name),
             ..self.avatar(key, name)
         }
     }
@@ -2171,6 +2265,108 @@ mod tests {
         assert_eq!(Colours::of(&lone).slot(lone[0]), 0);
         let distinct: BTreeSet<usize> = keys.iter().map(|&k| colours.slot(k)).collect();
         assert_eq!(distinct.len(), keys.len());
+    }
+
+    /// Palette slots by hue.
+    const ORANGE: usize = 1;
+    const BLUE: usize = 6;
+    const VIOLET: usize = 7;
+
+    #[test]
+    fn each_branded_harness_takes_its_brand_hue_in_both_palettes() {
+        for (name, slot) in [
+            ("Claude Code", ORANGE),
+            ("Codex", BLUE),
+            ("Muse", BLUE),
+            ("Gemini CLI", BLUE),
+            ("Antigravity", BLUE),
+            ("Kiro", VIOLET),
+        ] {
+            let harness = agents::harness(name).unwrap();
+            assert_eq!(harness.slot(), Some(slot), "{name}");
+            // The slot is the same hue in both palettes, near the brand's.
+            let brand = hue(harness.brand.unwrap());
+            for dark in [true, false] {
+                let off = hues_apart(brand, hue(avatar_rgb(slot, dark)));
+                assert!(off < 15.0, "{name}, dark {dark}: {off}° off");
+            }
+            // Alone, whatever its key.
+            for n in 0..8 {
+                assert_eq!(Colours::default().agent_avatar(key(n), name).slot, slot);
+            }
+        }
+    }
+
+    #[test]
+    fn peoples_colours_are_the_same_whatever_agents_there_are() {
+        let mut people = asking(ORANGE, 2);
+        people.extend(asking(BLUE, 1));
+        people.push(key(1));
+        let outsider = asking(2, 1)[0];
+        let alone = Colours::of(&people);
+        let claudes = asking(ORANGE, 3);
+        let agent_sets: [Vec<(PublicKey, &str)>; 4] = [
+            claudes.iter().map(|&k| (k, "Claude Code")).collect(),
+            vec![(key(7), "Codex"), (key(8), "Codex"), (key(9), "Kiro")],
+            asking(2, 4).into_iter().map(|k| (k, "my-bot")).collect(),
+            // A member among them keeps a member's slot.
+            vec![(people[0], "Codex"), (key(7), "Claude Code")],
+        ];
+        for agents in agent_sets {
+            let colours = alone.clone().with_agents(&agents);
+            for &person in people.iter().chain([&outsider]) {
+                assert_eq!(colours.slot(person), alone.slot(person));
+                assert_eq!(
+                    colours.avatar(person, "Ann").slot,
+                    alone.avatar(person, "Ann").slot
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_claude_code_agents_take_hues_apart_alike_on_every_peer() {
+        let people = asking(3, 1);
+        let agents = [
+            (key(1), "Claude Code"),
+            (key(2), "claude-code"),
+            (key(3), "Codex"),
+        ];
+        let colours = Colours::of(&people).with_agents(&agents);
+        let [first, second, codex] = agents.map(|(k, name)| colours.agent_avatar(k, name).slot);
+        assert_eq!(first, ORANGE);
+        assert!(apart(first, second) >= SEPARATION, "{first} {second}");
+        assert_eq!(codex, BLUE);
+        assert!(well_apart(&colours, &[people[0], key(1), key(2), key(3)]));
+        // Every peer, whatever order it has them in (a repeat counts once).
+        for turn in 0..agents.len() {
+            let mut turned = agents.to_vec();
+            turned.rotate_left(turn);
+            assert_eq!(Colours::of(&people).with_agents(&turned), colours);
+            turned.reverse();
+            turned.push(turned[0]);
+            assert_eq!(Colours::of(&people).with_agents(&turned), colours);
+        }
+        // One not known yet: what it would take after the others.
+        let known = Colours::of(&people).with_agents(&agents[..2]);
+        assert_eq!(known.agent_avatar(key(3), "Codex").slot, codex);
+    }
+
+    #[test]
+    fn an_unbranded_agent_keeps_its_keys_slot_when_free() {
+        let people = asking(VIOLET, 1);
+        let cursor = asking(3, 1)[0];
+        let bot = asking(0, 1)[0];
+        let colours = Colours::of(&people).with_agents(&[(cursor, "Cursor"), (bot, "my-bot")]);
+        assert_eq!(colours.agent_avatar(cursor, "Cursor").slot, 3);
+        assert_eq!(colours.agent_avatar(bot, "my-bot").slot, 0);
+        // Alone, too.
+        assert_eq!(
+            Colours::default()
+                .agent_avatar(cursor, "cursor-vscode")
+                .slot,
+            3
+        );
     }
 
     #[test]
