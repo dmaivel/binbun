@@ -683,8 +683,8 @@ impl NativeTarget {
                 .into_iter()
                 .map(|thread| {
                     (
-                        thread.id.process.and_then(number),
-                        number(thread.id.thread),
+                        thread.id.process.and_then(Id::number),
+                        thread.id.thread.number(),
                         thread.name,
                         thread.core,
                     )
@@ -851,14 +851,6 @@ impl StackOffsets for DbOffsets<'_> {
     }
 }
 
-/// An id's number, if it names one thread or process.
-fn number(id: Id) -> Option<u64> {
-    match id {
-        Id::Is(number) => Some(number.get()),
-        Id::All | Id::Any => None,
-    }
-}
-
 /// The stdin of a program launched here.
 fn stdin_of(target: &Target) -> Result<&binbun_debugger::launch::Stdin, Error> {
     target.stdin().ok_or(Error::Unsupported(
@@ -904,7 +896,7 @@ fn stop_data(py: Python<'_>, stop: &Stop) -> PyResult<StopData> {
             ("terminated", signal_name(*signal).into_py_any(py)?, none())
         }
     };
-    let thread = stop.thread.and_then(|thread| number(thread.thread));
+    let thread = stop.thread.and_then(|thread| thread.thread.number());
     Ok((kind, thread, stop.pc, stop.generation, a, b))
 }
 

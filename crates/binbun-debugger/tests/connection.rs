@@ -1,8 +1,12 @@
-//! The connection against a scripted stub written with `gdb-remote`'s
-//! server side, over a socket pair.
+//! The connection (and a target, where the stub lacks what gdbserver has)
+//! against a scripted stub written with `gdb-remote`'s server side, over a
+//! socket pair.
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroU64;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
@@ -10,12 +14,16 @@ use std::time::Duration;
 
 use binbun_debugger::Error;
 use binbun_debugger::connection::{Connection, Output};
+use binbun_debugger::stop::StopKind;
+use binbun_debugger::target::{Options, Target};
 use gdb_remote::Request;
 use gdb_remote::features::{Feature, Support};
 use gdb_remote::frame::{Decoder, Frame, write_packet};
 use gdb_remote::reply::XferChunk;
-use gdb_remote::request::{Action, ThreadAction, XferRead};
+use gdb_remote::request::{Action, ThreadAction, ThreadOp, XferRead};
+use gdb_remote::signal::Signal;
 use gdb_remote::stop::StopReply;
+use gdb_remote::thread::{Id, ThreadId};
 
 /// Long enough for anything that is not meant to time out.
 const LONG: Duration = Duration::from_secs(5);
@@ -58,7 +66,8 @@ impl Stub {
                 other @ (Frame::Nack
                 | Frame::Interrupt
                 | Frame::Notification(_)
-                | Frame::Corrupt(_)) => panic!("the stub expected a packet, got {other:?}"),
+                | Frame::Corrupt(_))
+                | other => panic!("the stub expected a packet, got {other:?}"),
             }
         }
     }
@@ -172,7 +181,7 @@ fn the_handshake_goes_to_no_ack_mode_when_offered() -> Result<(), Error> {
     assert!(handshake.no_ack());
     assert!(handshake.supports("qXfer:features:read"));
     assert_eq!(handshake.value("PacketSize"), Some("4000"));
-    assert_eq!(handshake.features().len(), 3);
+    assert_eq!(handshake.features().iter().count(), 3);
     assert_eq!(handshake.stop(), b"T05thread:01;");
     assert_eq!(connection.limit(), 0x4000);
     assert_eq!(connection.request(&Request::ReadRegisters, LONG)?, b"0011");
@@ -490,6 +499,104 @@ fn a_stub_hanging_up_mid_wait_is_lost() -> Result<(), Error> {
     let mut connection = Connection::new(client, usize::MAX);
     connection.resume(&Request::Continue(None))?;
     assert!(matches!(connection.wait_stop(LONG), Err(Error::Lost)));
+    stub.join().expect("the stub's script");
+    Ok(())
+}
+
+#[test]
+fn a_signal_goes_with_c_and_s_where_vcont_lacks_them() -> Result<(), Error> {
+    const DESCRIPTION: &[u8] = b"<target><architecture>i386:x86-64</architecture>\
+        <feature name=\"core\"><reg name=\"rip\" bitsize=\"64\"/></feature></target>";
+    let thread = ThreadId {
+        process: NonZeroU64::new(1).map(Id::Is),
+        thread: NonZeroU64::new(1).map_or(Id::Any, Id::Is),
+    };
+    let (client, stub) = serve(move |stub| {
+        stub.handshake(b"QStartNoAckMode+;qXfer:features:read+");
+        assert_eq!(
+            Request::parse(&stub.request()),
+            Ok(Request::SupportedActions)
+        );
+        // `c` and `s`, not `C` and `S`.
+        stub.reply(b"vCont;c;s");
+        let body = stub.request();
+        let Ok(Request::XferRead(read)) = Request::parse(&body) else {
+            panic!("expected qXfer, got {body:?}");
+        };
+        assert_eq!((read.object, read.annex), ("features", "target.xml"));
+        let mut reply = Vec::new();
+        XferChunk::window(DESCRIPTION, read.offset, read.length).write(&mut reply);
+        stub.reply(&reply);
+        let registers = |stub: &mut Stub| {
+            assert_eq!(Request::parse(&stub.request()), Ok(Request::ReadRegisters));
+            stub.reply(b"0010000000000000");
+        };
+        registers(stub);
+        assert_eq!(Request::parse(&stub.request()), Ok(continue_all()));
+        stub.reply(b"T0bthread:p1.1;");
+        registers(stub);
+        // The signal to the thread that stopped (the stub's current one),
+        // every thread resumed.
+        assert_eq!(
+            Request::parse(&stub.request()),
+            Ok(Request::SetThread {
+                op: ThreadOp::Resume,
+                thread: ThreadId {
+                    process: None,
+                    thread: Id::All
+                }
+            })
+        );
+        stub.reply(b"OK");
+        assert_eq!(
+            Request::parse(&stub.request()),
+            Ok(Request::ContinueSignal {
+                signal: 0x0b,
+                address: None
+            })
+        );
+        stub.reply(b"T0bthread:p1.1;");
+        registers(stub);
+        // A step resumes the stepping thread alone.
+        assert_eq!(
+            Request::parse(&stub.request()),
+            Ok(Request::SetThread {
+                op: ThreadOp::Resume,
+                thread,
+            })
+        );
+        stub.reply(b"OK");
+        assert_eq!(
+            Request::parse(&stub.request()),
+            Ok(Request::StepSignal {
+                signal: 0x0b,
+                address: None
+            })
+        );
+        stub.reply(b"W00");
+    });
+    let options = Options {
+        static_entry: None,
+        timeout: LONG,
+    };
+    let mut target = Target::connect(File::from(OwnedFd::from(client)), Some("p".into()), options)?;
+    target.cont()?;
+    let stop = target.wait(LONG)?.expect("a stop");
+    assert_eq!(stop.thread, Some(thread));
+    assert!(matches!(
+        stop.kind,
+        StopKind::Signal {
+            signal: Signal::SEGV,
+            ..
+        }
+    ));
+    target.cont()?;
+    target.wait(LONG)?.expect("a stop");
+    assert_eq!(target.pending_signal(), Some(Signal::SEGV));
+    target.step(thread)?;
+    let end = target.wait(LONG)?.expect("the end");
+    assert_eq!(end.kind, StopKind::Exited { code: 0 });
+    drop(target);
     stub.join().expect("the stub's script");
     Ok(())
 }

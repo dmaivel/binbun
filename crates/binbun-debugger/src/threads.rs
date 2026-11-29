@@ -1,13 +1,12 @@
 //! The program's threads: `qXfer:threads:read` where the stub offers it,
 //! else `qfThreadInfo` and `qsThreadInfo`.
 
-use gdb_remote::Request;
-use gdb_remote::reply::ThreadList;
+use gdb_remote::reply::ThreadLister;
 use gdb_remote::thread::ThreadId;
-use gdb_remote::xfer::Threads;
+use gdb_remote::xfer::{Threads, XferError};
 
 use crate::Error;
-use crate::target::{Target, data};
+use crate::target::{Target, unexpected_reply};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -52,24 +51,31 @@ impl Target {
                 })
                 .collect());
         }
-        let mut threads = Vec::new();
-        let mut request = Request::FirstThreads;
-        for _ in 0..THREAD_PARTS {
+        let mut lister = ThreadLister::new(THREAD_PARTS);
+        while let Some(request) = lister.next() {
             let reply = self.exchange(&request)?;
-            let part = ThreadList::parse(data("qfThreadInfo", &reply)?)
-                .map_err(|error| Error::Protocol(format!("qfThreadInfo reply: {error}")))?;
-            threads.extend(part.threads.into_iter().map(|id| Thread {
+            if let Err(error) = lister.feed(&reply) {
+                let what = request.name();
+                return Err(match error {
+                    XferError::Unexpected(unexpected) => unexpected_reply(what, unexpected),
+                    XferError::Malformed(error) => {
+                        Error::Protocol(format!("{what} reply: {error}"))
+                    }
+                    XferError::TooLong { .. } => Error::Protocol(format!(
+                        "the thread list did not end in {THREAD_PARTS} parts"
+                    )),
+                    XferError::NoProgress | _ => Error::Protocol(format!("{what}: {error}")),
+                });
+            }
+        }
+        Ok(lister
+            .finish()
+            .into_iter()
+            .map(|id| Thread {
                 id,
                 name: None,
                 core: None,
-            }));
-            if !part.more {
-                return Ok(threads);
-            }
-            request = Request::NextThreads;
-        }
-        Err(Error::Protocol(format!(
-            "the thread list did not end in {THREAD_PARTS} parts"
-        )))
+            })
+            .collect())
     }
 }

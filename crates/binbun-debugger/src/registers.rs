@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 
 use gdb_remote::Request;
 use gdb_remote::hex;
-use gdb_remote::reply::Status;
-use gdb_remote::target::{self, Description};
+use gdb_remote::reply::Probe;
+use gdb_remote::target::{self, Caps, Description, LoadError, Loader, RegisterSlot};
 
 use crate::Error;
-use crate::target::{Target, data, ok, refused};
+use crate::target::{Target, check};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -19,32 +19,6 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 pub const DESCRIPTION_LIMIT: usize = 1 << 20;
 /// How deep includes may nest.
 pub const INCLUDE_DEPTH: usize = 8;
-
-/// A register as the target description gives it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegisterInfo {
-    /// Its name (`rip`, `eflags`, `fs_base`).
-    pub name: String,
-    /// Its number, as `p`, `P` and stop replies give it.
-    pub number: u64,
-    /// Its size in bits.
-    pub bits: u32,
-    /// The feature it is in (`org.gnu.gdb.i386.core`).
-    pub feature: String,
-    /// Its group, if the description gives one.
-    pub group: Option<String>,
-    /// Its first byte's offset in a `g` reply.
-    offset: usize,
-    /// Its size in bytes.
-    size: usize,
-}
-
-impl RegisterInfo {
-    /// Its size in bytes.
-    pub fn size(&self) -> usize {
-        self.size
-    }
-}
 
 /// A register, by the stub's name or number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +66,7 @@ impl RegisterValue {
 /// The registers, laid out.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Layout {
-    registers: Vec<RegisterInfo>,
+    slots: target::Layout,
     /// The program counter's index.
     pc: Option<usize>,
     architecture: Option<String>,
@@ -101,31 +75,17 @@ pub(crate) struct Layout {
 impl Layout {
     /// The layout of `description`, its includes resolved.
     pub fn of(description: &Description) -> Result<Self> {
-        let numbered = description.registers().ok_or_else(|| {
+        let slots = target::Layout::of(description).ok_or_else(|| {
             Error::Protocol("the target description still has includes".to_owned())
         })?;
-        let registers: Vec<RegisterInfo> = target::g_layout(&numbered)
-            .into_iter()
-            .map(|slot| RegisterInfo {
-                name: slot.register.register.name.clone(),
-                number: slot.register.number,
-                bits: slot.register.register.bitsize,
-                feature: slot.register.feature.to_owned(),
-                group: slot.register.register.group.clone(),
-                offset: slot.offset,
-                size: slot.size,
-            })
-            .collect();
         let pc_name = match description.architecture.as_deref() {
             Some("i386:x86-64" | "i386:x64-32") => "rip",
             Some("i386") => "eip",
             Some(_) | None => "pc",
         };
-        let pc = registers
-            .iter()
-            .position(|register| register.name == pc_name);
+        let pc = slots.index_by_name(pc_name);
         Ok(Self {
-            registers,
+            slots,
             pc,
             architecture: description.architecture.clone(),
         })
@@ -140,11 +100,18 @@ impl Layout {
         }
     }
 
+    /// The index of the register `id` names.
     fn find(&self, id: RegisterId<'_>) -> Option<usize> {
-        self.registers.iter().position(|register| match id {
-            RegisterId::Name(name) => register.name == name,
-            RegisterId::Number(number) => register.number == number,
-        })
+        match id {
+            RegisterId::Name(name) => self.slots.index_by_name(name),
+            RegisterId::Number(number) => self.slots.index_by_number(number),
+        }
+    }
+
+    /// The register at `index`: its number, offset and size.
+    fn place(&self, index: usize) -> Option<(u64, usize, usize)> {
+        let register = self.slots.registers.get(index)?;
+        Some((register.number, register.offset, register.size))
     }
 }
 
@@ -177,53 +144,40 @@ pub(crate) fn fetch_description(target: &mut Target) -> Result<Description> {
 /// them, [`INCLUDE_DEPTH`] deep and [`DESCRIPTION_LIMIT`] bytes in all; a
 /// document including itself, directly or not, is refused.
 fn resolve(fetch: &mut dyn FnMut(&str, usize) -> Result<Vec<u8>>) -> Result<Description> {
-    let mut left = DESCRIPTION_LIMIT;
-    let root = document(fetch, "target.xml", &mut left)?;
-    let mut ancestors = vec!["target.xml".to_owned()];
-    expand(root, fetch, &mut ancestors, &mut left)
-}
-
-fn document(
-    fetch: &mut dyn FnMut(&str, usize) -> Result<Vec<u8>>,
-    annex: &str,
-    left: &mut usize,
-) -> Result<Description> {
-    let bytes = fetch(annex, *left)?;
-    *left = left.checked_sub(bytes.len()).ok_or_else(|| {
-        Error::Protocol(format!(
-            "the target description is longer than {DESCRIPTION_LIMIT} bytes"
-        ))
-    })?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| Error::Protocol(format!("{annex} is not UTF-8")))?;
-    Description::parse(text).map_err(|error| Error::Protocol(format!("{annex}: {error}")))
-}
-
-fn expand(
-    mut description: Description,
-    fetch: &mut dyn FnMut(&str, usize) -> Result<Vec<u8>>,
-    ancestors: &mut Vec<String>,
-    left: &mut usize,
-) -> Result<Description> {
-    let hrefs: Vec<String> = description.includes().map(str::to_owned).collect();
-    for href in hrefs {
-        if ancestors.contains(&href) {
-            return Err(Error::Protocol(format!(
-                "the target description includes {href} within itself"
-            )));
+    let mut loader = Loader::new(Caps {
+        depth: INCLUDE_DEPTH,
+        total_bytes: DESCRIPTION_LIMIT,
+    });
+    while let Some((annex, left)) = loader.next() {
+        let document = fetch(annex, left)?;
+        let whole = loader
+            .feed(&document)
+            .map_err(|error| Error::Protocol(load_error(&error)))?;
+        if let Some(description) = whole {
+            return Ok(description);
         }
-        if ancestors.len() > INCLUDE_DEPTH {
-            return Err(Error::Protocol(format!(
-                "the target description's includes nest deeper than {INCLUDE_DEPTH}"
-            )));
-        }
-        let included = document(fetch, &href, left)?;
-        ancestors.push(href.clone());
-        let included = expand(included, fetch, ancestors, left)?;
-        ancestors.pop();
-        description.include(&href, included);
     }
-    Ok(description)
+    Err(Error::Protocol(
+        "the target description did not load".to_owned(),
+    ))
+}
+
+/// Why the target description did not load.
+fn load_error(error: &LoadError) -> String {
+    match error {
+        LoadError::Malformed { annex, error } => format!("{annex}: {error}"),
+        LoadError::NotUtf8(annex) => format!("{annex} is not UTF-8"),
+        LoadError::Cycle(href) => {
+            format!("the target description includes {href} within itself")
+        }
+        LoadError::TooDeep(depth) => {
+            format!("the target description's includes nest deeper than {depth}")
+        }
+        LoadError::TooLong(bytes) => {
+            format!("the target description is longer than {bytes} bytes")
+        }
+        LoadError::NotAsked | _ => format!("the target description: {error}"),
+    }
 }
 
 /// All of `value`, if every byte is available.
@@ -237,8 +191,8 @@ fn available(value: &[Option<u8>]) -> Option<RegisterValue> {
 
 impl Target {
     /// The registers the target description gives, in `g` order.
-    pub fn register_infos(&self) -> &[RegisterInfo] {
-        &self.layout.registers
+    pub fn register_infos(&self) -> &[RegisterSlot] {
+        &self.layout.slots.registers
     }
 
     /// A register's value at the current stop; `None` if the stub has it
@@ -268,23 +222,19 @@ impl Target {
         let index = self.index(id.into())?;
         let (number, offset, size) = self
             .layout
-            .registers
-            .get(index)
-            .map(|register| (register.number, register.offset, register.size))
+            .place(index)
             .ok_or(Error::Misuse("no such register"))?;
         if bytes.len() != size {
             return Err(Error::Misuse("a register's value must be its size"));
         }
-        if self.write_single != Some(false) {
-            let reply = self.exchange(&Request::WriteRegister {
+        if self.write_single != Probe::No {
+            let request = Request::WriteRegister {
                 number,
                 value: bytes.to_vec(),
-            })?;
-            if Status::parse(&reply) == Some(Status::Unsupported) {
-                self.write_single = Some(false);
-            } else {
-                ok("P", &reply)?;
-                self.write_single = Some(true);
+            };
+            let reply = self.exchange(&request)?;
+            if self.write_single.note(&reply) == Probe::Yes {
+                check(request.name(), request.expects(), &reply)?;
                 self.registers = RegisterCache::default();
                 return Ok(());
             }
@@ -300,8 +250,7 @@ impl Target {
             }
         }
         let all = all.into_iter().map(Option::unwrap_or_default).collect();
-        let reply = self.exchange(&Request::WriteRegisters(all))?;
-        ok("G", &reply)?;
+        self.ask(&Request::WriteRegisters(all))?;
         self.registers = RegisterCache::default();
         Ok(())
     }
@@ -327,10 +276,9 @@ impl Target {
     /// The register at `index`: expedited or read by `p`, else from `g`,
     /// else by `p` if the stub answers it.
     fn read_register(&mut self, index: usize) -> Result<Option<RegisterValue>> {
-        let Some(register) = self.layout.registers.get(index) else {
+        let Some((number, offset, size)) = self.layout.place(index) else {
             return Ok(None);
         };
-        let (number, offset, size) = (register.number, register.offset, register.size);
         if let Some(value) = self.registers.single.get(&number) {
             return Ok(available(value));
         }
@@ -338,25 +286,20 @@ impl Target {
         if let Some(value) = g.get(offset..offset + size) {
             return Ok(available(value));
         }
-        if self.read_single == Some(false) {
+        if self.read_single == Probe::No {
             return Ok(None);
         }
-        let reply = self.exchange(&Request::ReadRegister(number))?;
-        let value = match Status::parse(&reply) {
-            None => {
-                let mut value = Vec::new();
-                hex::read_register(&mut value, &reply)
-                    .map_err(|error| Error::Protocol(format!("p reply: {error}")))?;
-                value
-            }
-            Some(Status::Unsupported) => {
-                self.read_single = Some(false);
-                return Ok(None);
-            }
-            Some(Status::Error(code)) => return Err(refused("p", code)),
-            Some(Status::Ok) => return Err(Error::Protocol("p: `OK` for a value".to_owned())),
-        };
-        self.read_single = Some(true);
+        let request = Request::ReadRegister(number);
+        let reply = self.exchange(&request)?;
+        if self.read_single.note(&reply) == Probe::No {
+            return Ok(None);
+        }
+        let mut value = Vec::new();
+        hex::read_register(
+            &mut value,
+            check(request.name(), request.expects(), &reply)?,
+        )
+        .map_err(|error| Error::Protocol(format!("p reply: {error}")))?;
         let result = available(&value);
         self.registers.single.insert(number, value);
         Ok(result)
@@ -367,9 +310,9 @@ impl Target {
         if let Some(g) = &self.registers.g {
             return Ok(g.clone());
         }
-        let reply = self.exchange(&Request::ReadRegisters)?;
+        let reply = self.ask(&Request::ReadRegisters)?;
         let mut g = Vec::new();
-        hex::read_register(&mut g, data("g", &reply)?)
+        hex::read_register(&mut g, &reply)
             .map_err(|error| Error::Protocol(format!("g reply: {error}")))?;
         self.registers.g = Some(g.clone());
         Ok(g)
@@ -417,6 +360,7 @@ mod tests {
         let description = resolve(&mut fetch).unwrap();
         let layout = Layout::of(&description).unwrap();
         let laid: Vec<(&str, u64, usize, usize)> = layout
+            .slots
             .registers
             .iter()
             .map(|register| {
@@ -440,6 +384,7 @@ mod tests {
         assert_eq!(layout.pc, Some(1));
         assert_eq!(layout.find(RegisterId::Name("eflags")), Some(2));
         assert_eq!(layout.find(RegisterId::Number(18)), Some(3));
+        assert_eq!(layout.place(2), Some((17, 16, 4)));
         assert_eq!(layout.find(RegisterId::Number(1)), None);
         assert_eq!(layout.word_size(), 8);
     }

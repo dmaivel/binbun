@@ -130,14 +130,6 @@ pub(crate) fn is_step(body: &[u8]) -> bool {
     )
 }
 
-/// Whether the stop reply `body` says the program ended.
-pub(crate) fn is_end(body: &[u8]) -> bool {
-    matches!(
-        StopReply::parse(body),
-        Ok(StopReply::Exited { .. } | StopReply::Terminated { .. })
-    )
-}
-
 /// Whether the stop reply `body` is a `SIGINT` stop.
 pub(crate) fn is_interrupt(body: &[u8]) -> bool {
     matches!(
@@ -172,44 +164,31 @@ pub(crate) fn kind_of(
     if signal != Signal::TRAP {
         return plain;
     }
-    match &signalled.reason {
-        Some(
-            Reason::Watch(address) | Reason::ReadWatch(address) | Reason::AccessWatch(address),
-        ) => breakpoints
-            .watching(*address)
-            .map_or(plain, |id| StopKind::Watch {
-                id,
-                address: *address,
-            }),
-        Some(Reason::SoftwareBreak) => pc
-            .and_then(|pc| breakpoints.at(pc, Some(false)))
-            .map_or(plain, |id| StopKind::Breakpoint { id }),
-        Some(Reason::HardwareBreak) => pc
-            .and_then(|pc| breakpoints.at(pc, Some(true)))
-            .map_or(plain, |id| StopKind::Breakpoint { id }),
-        Some(
-            Reason::Library
-            | Reason::ReplayLog(_)
-            | Reason::Exec(_)
-            | Reason::Fork(_)
-            | Reason::VFork(_)
-            | Reason::VForkDone
-            | Reason::Clone(_)
-            | Reason::Create
-            | Reason::SyscallEntry(_)
-            | Reason::SyscallReturn(_),
-        )
-        | None => {
-            if context.stepping {
-                StopKind::Step
-            } else if let Some(id) = pc.and_then(|pc| breakpoints.at(pc, Some(true))) {
-                // A stub that does not say `hwbreak` stops at the
-                // hardware breakpoint's address.
-                StopKind::Breakpoint { id }
-            } else {
-                plain
-            }
-        }
+    if let Some(address) = signalled.reason.as_ref().and_then(Reason::watch_address) {
+        return breakpoints
+            .watching(address)
+            .map_or(plain, |id| StopKind::Watch { id, address });
+    }
+    // `swbreak` or `hwbreak`: whether the stub says hardware.
+    let hardware = signalled
+        .reason
+        .as_ref()
+        .and_then(Reason::breakpoint_in_hardware);
+    if let Some(hardware) = hardware {
+        return pc
+            .and_then(|pc| breakpoints.at(pc, Some(hardware)))
+            .map_or(plain, |id| StopKind::Breakpoint { id });
+    }
+    // No reason, or one that says nothing of ours (a library loaded, a
+    // fork, a reason `gdb-remote` learns later).
+    if context.stepping {
+        StopKind::Step
+    } else if let Some(id) = pc.and_then(|pc| breakpoints.at(pc, Some(true))) {
+        // A stub that does not say `hwbreak` stops at the hardware
+        // breakpoint's address.
+        StopKind::Breakpoint { id }
+    } else {
+        plain
     }
 }
 
@@ -362,8 +341,5 @@ mod tests {
         ] {
             assert!(!is_step(other), "{}", other.escape_ascii());
         }
-        assert!(is_end(b"W03;process:1"));
-        assert!(is_end(b"X0b"));
-        assert!(!is_end(b"T05"));
     }
 }

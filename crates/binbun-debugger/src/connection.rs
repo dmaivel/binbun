@@ -2,8 +2,9 @@
 //! until no-ack mode, resends, the interrupt byte, deadlines, and a cap on
 //! every packet the stub sends.
 //!
-//! `gdb-remote` frames and parses; this module owns the stream and its
-//! timing. All-stop mode only: while the program runs, the stub's next
+//! `gdb-remote` frames, acknowledges and pairs (a [`Client`] over a
+//! [`Link`] with this crate's [`POLICY`]); this module owns the stream and
+//! its timing. All-stop mode only: while the program runs, the stub's next
 //! packet is a stop reply (console output aside), and the only byte sent
 //! is the interrupt (a request then was eaten a byte at a time and a later
 //! interrupt got no stop, `research/debug-agents-design.md` §1).
@@ -15,11 +16,12 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use gdb_remote::Request;
-use gdb_remote::features::{self, Feature};
-use gdb_remote::frame::{self, Corruption, Decoder, Frame};
-use gdb_remote::hex;
-use gdb_remote::request::XferRead;
+use gdb_remote::client::{Busy, Client, ClientEvent};
+use gdb_remote::features::{Feature, Features};
+use gdb_remote::frame;
+use gdb_remote::link::{EarlyReply, GiveUp, Link, NoAckDamaged, Policy};
 use gdb_remote::stop::StopReply;
+use gdb_remote::xfer::{self, Reader, XferError};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 
@@ -38,6 +40,21 @@ pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// packets in a row are answered `-`, before the stub is said to break
 /// the protocol.
 const RESENDS: usize = 3;
+/// What the link does where the protocol leaves it to the client: GDB's
+/// rules (a packet sent again on `-` while its `+` is awaited, [`RESENDS`]
+/// times; every damaged frame answered `-`, [`RESENDS`] in a row; a packet
+/// past the limit answered `+`, as it came whole and sent again would be as
+/// long, then an error), but a packet before the `+` is the reply (the `+`
+/// lost), the next damaged frame after the row an error unanswered, any
+/// damaged frame an error in no-ack mode, when nothing can ask for it
+/// again, and notifications dropped.
+pub const POLICY: Policy = Policy::GDB
+    .with_resends(Some(RESENDS))
+    .with_damaged_in_a_row(Some(RESENDS))
+    .with_early_reply(EarlyReply::Ack)
+    .with_give_up(GiveUp::Unanswered)
+    .with_no_ack_damaged(NoAckDamaged::Fail)
+    .with_notifications(false);
 /// The bytes read from the stream at a time.
 const READ_CHUNK: usize = 4096;
 /// The bytes of a packet an error message quotes.
@@ -48,28 +65,26 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 /// What the stub said at the handshake.
 #[derive(Clone, Debug)]
 pub struct Handshake {
-    /// The `qSupported` reply, its features checked.
-    supported: Vec<u8>,
+    features: Features,
     no_ack: bool,
     stop: Vec<u8>,
 }
 
 impl Handshake {
     /// The stub's features (none if it does not know `qSupported`).
-    pub fn features(&self) -> Vec<Feature<'_>> {
-        // Checked when the handshake read them.
-        features::parse_list(&self.supported).unwrap_or_default()
+    pub fn features(&self) -> &Features {
+        &self.features
     }
 
     /// Whether the stub says `name+`.
     pub fn supports(&self, name: &str) -> bool {
-        features::supports(&self.features(), name)
+        self.features.supports(name)
     }
 
     /// The value of the stub's feature `name` (`PacketSize`), if it gave
     /// one.
     pub fn value(&self, name: &str) -> Option<&str> {
-        features::value(&self.features(), name)
+        self.features.value(name)
     }
 
     /// Whether the connection went to no-ack mode.
@@ -91,6 +106,16 @@ pub struct Output {
     pub data: Vec<u8>,
     /// How many bytes came after those and were dropped.
     pub dropped: usize,
+}
+
+impl Output {
+    /// Keeps what of `data` fits under [`OUTPUT_CAP`], counts the rest.
+    fn collect(&mut self, data: &[u8]) {
+        let room = OUTPUT_CAP.saturating_sub(self.data.len());
+        let kept = data.get(..room).unwrap_or(data);
+        self.data.extend_from_slice(kept);
+        self.dropped = self.dropped.saturating_add(data.len() - kept.len());
+    }
 }
 
 /// Writes the interrupt byte to the stub from any thread, while another
@@ -116,15 +141,16 @@ impl Interrupter {
 #[derive(Debug)]
 pub struct Connection<S> {
     stream: S,
-    decoder: Decoder,
-    /// Frames read and not yet taken: at most one read's worth.
-    frames: VecDeque<Frame>,
-    limit: usize,
-    no_ack: bool,
+    client: Client,
+    /// Events read and not yet taken: at most one read's worth. The client
+    /// reads a whole read at once, so its state can be ahead of what was
+    /// taken: a stop it read may wait here.
+    events: VecDeque<ClientEvent>,
+    /// What the client asks written to the stub: a request, `+`, `-`, a
+    /// packet again.
+    out: Vec<u8>,
+    /// Resumed, and its stop not yet taken.
     running: bool,
-    /// Replies still owed to requests that timed out after the stub had
-    /// them: the next ones that come are theirs, and dropped.
-    stale: usize,
     output: Output,
 }
 
@@ -132,22 +158,19 @@ impl<S: Read + Write + AsFd> Connection<S> {
     /// A connection over `stream`, in acknowledgement mode, accepting
     /// packet bodies of up to `limit` bytes ([`MAX_PACKET`] at most).
     pub fn new(stream: S, limit: usize) -> Self {
-        let limit = limit.min(MAX_PACKET);
         Self {
             stream,
-            decoder: Decoder::with_limit(limit),
-            frames: VecDeque::new(),
-            limit,
-            no_ack: false,
+            client: Client::new(Link::new(limit.min(MAX_PACKET), POLICY)),
+            events: VecDeque::new(),
+            out: Vec::new(),
             running: false,
-            stale: 0,
             output: Output::default(),
         }
     }
 
     /// The longest packet body accepted.
     pub fn limit(&self) -> usize {
-        self.limit
+        self.client.link().limit()
     }
 
     /// Whether the program runs: resumed, and its stop not yet received.
@@ -166,31 +189,30 @@ impl<S: Read + Write + AsFd> Connection<S> {
     pub fn handshake(&mut self, ours: &[Feature<'_>], timeout: Duration) -> Result<Handshake> {
         let deadline = deadline(timeout);
         let supported = self.exchange(&Request::Supported(ours.to_vec()), deadline)?;
-        let (size, offers_no_ack) = {
-            let features = features::parse_list(&supported)
-                .map_err(|error| Error::Protocol(format!("qSupported reply: {error}")))?;
-            let size = features::value(&features, "PacketSize")
-                .map(|size| {
-                    hex::read_number(size.as_bytes())
-                        .map_err(|_| unexpected("PacketSize", size.as_bytes()))
-                })
-                .transpose()?;
-            (size, features::supports(&features, "QStartNoAckMode"))
-        };
-        if let Some(size) = size {
-            self.limit = self.limit.min(usize::try_from(size).unwrap_or(usize::MAX));
+        let features = Features::parse(&supported)
+            .map_err(|error| Error::Protocol(format!("qSupported reply: {error}")))?;
+        if let Some(size) = features.packet_size() {
+            let size = size.map_err(|_| {
+                unexpected(
+                    "PacketSize",
+                    features.value("PacketSize").unwrap_or_default().as_bytes(),
+                )
+            })?;
             // Nothing is in flight between a reply and the next request.
-            self.decoder = Decoder::with_limit(self.limit);
+            let limit = self.limit().min(size);
+            self.client.link_mut().set_limit(limit);
         }
-        if offers_no_ack {
+        if features.supports("QStartNoAckMode") {
             let reply = self.exchange(&Request::StartNoAckMode, deadline)?;
-            self.no_ack = reply == b"OK";
+            if reply == b"OK" {
+                self.client.link_mut().start_no_ack();
+            }
         }
         let stop = self.exchange(&Request::HaltReason, deadline)?;
         check_stop(&stop)?;
         Ok(Handshake {
-            supported,
-            no_ack: self.no_ack,
+            features,
+            no_ack: self.client.link().no_ack(),
             stop,
         })
     }
@@ -201,7 +223,8 @@ impl<S: Read + Write + AsFd> Connection<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Running`] while the program runs; [`Error::Timeout`] if no
+    /// [`Error::Running`] while the program runs; [`Error::Misuse`] for a
+    /// request that resumes it ([`Self::resume`]); [`Error::Timeout`] if no
     /// reply came in time (a late one is dropped when it comes);
     /// [`Error::Protocol`] for a packet past the limit, a packet refused
     /// or damaged too many times, or a damaged one in no-ack mode;
@@ -210,8 +233,8 @@ impl<S: Read + Write + AsFd> Connection<S> {
         self.exchange(request, deadline(timeout))
     }
 
-    /// Sends a request that resumes the program (`vCont`, `c`, `s`)
-    /// without waiting for a reply: the program runs until
+    /// Sends a request that resumes the program (`vCont`, `c`, `s`, `C`,
+    /// `S`) without waiting for a reply: the program runs until
     /// [`Self::wait_stop`] returns its stop.
     ///
     /// # Errors
@@ -223,13 +246,19 @@ impl<S: Read + Write + AsFd> Connection<S> {
         if self.running {
             return Err(Error::Running);
         }
-        if !matches!(
-            request,
-            Request::Resume(_) | Request::Continue(_) | Request::Step(_)
-        ) {
-            return Err(Error::Misuse("not a request that resumes the program"));
+        self.client
+            .resume(request, &mut self.out)
+            .map_err(|busy| busy_error(busy, "not a request that resumes the program"))?;
+        if let Err(error) = self
+            .flush()
+            .and_then(|()| self.await_ack(deadline(ACK_TIMEOUT)))
+        {
+            // Not resumed: not written, or not acknowledged (only in
+            // acknowledgement mode is a `+` awaited), the stub has no resume
+            // to answer.
+            self.client.cancel();
+            return Err(error);
         }
-        self.send(request, deadline(ACK_TIMEOUT))?;
         self.running = true;
         Ok(())
     }
@@ -248,14 +277,33 @@ impl<S: Read + Write + AsFd> Connection<S> {
         if !self.running {
             return Err(Error::Misuse("the program is not running"));
         }
-        let body = match self.reply(deadline(timeout), true) {
-            Ok(body) => body,
-            Err(Error::Timeout) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        self.running = false;
-        check_stop(&body)?;
-        Ok(Some(body))
+        let deadline = deadline(timeout);
+        loop {
+            let event = match self.next_event(deadline) {
+                Ok(event) => event,
+                Err(Error::Timeout) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            match event {
+                ClientEvent::Stop(body) => {
+                    self.running = false;
+                    return Ok(Some(body));
+                }
+                // An error or the empty reply refusing the resume, or a
+                // packet that is no stop: either way it ends the run.
+                ClientEvent::Reply(body) | ClientEvent::NotAStop(body) => {
+                    let _ = self.client.set_running(false);
+                    self.running = false;
+                    return Err(unexpected("a stop reply", &body));
+                }
+                ClientEvent::Failed(error) => return Err(Error::Protocol(error.to_string())),
+                ClientEvent::Output(_)
+                | ClientEvent::Unrequested(_)
+                | ClientEvent::Notification(_)
+                | ClientEvent::Acked
+                | _ => {}
+            }
+        }
     }
 
     /// A handle writing the interrupt byte from another thread (on a
@@ -288,40 +336,24 @@ impl<S: Read + Write + AsFd> Connection<S> {
         timeout: Duration,
     ) -> Result<Vec<u8>> {
         let deadline = deadline(timeout);
-        // The reply's `m` or `l` and the window's escaped data.
-        let window = u64::try_from(self.limit.saturating_sub(1).max(1)).unwrap_or(u64::MAX);
-        let mut data = Vec::new();
-        loop {
-            let request = Request::XferRead(XferRead {
-                object,
-                annex,
-                offset: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                length: window,
-            });
+        let mut reader = Reader::new(object, annex, xfer::window_for(self.limit()), total_limit);
+        while let Some(request) = reader.next() {
             let reply = self.exchange(&request, deadline)?;
-            let (more, escaped) = match reply.split_first() {
-                Some((b'm', escaped)) => (true, escaped),
-                Some((b'l', escaped)) => (false, escaped),
-                _ => return Err(unexpected(&format!("qXfer:{object}:read:{annex}"), &reply)),
-            };
-            let before = data.len();
-            frame::unescape(&mut data, escaped).map_err(|error| {
-                Error::Protocol(format!("qXfer:{object}:read:{annex}: {error}"))
-            })?;
-            if data.len() > total_limit {
-                return Err(Error::Protocol(format!(
-                    "qXfer:{object}:read:{annex} is longer than {total_limit} bytes"
-                )));
-            }
-            if !more {
-                return Ok(data);
-            }
-            if data.len() == before {
-                return Err(Error::Protocol(format!(
-                    "qXfer:{object}:read:{annex} sent an empty window before its end"
-                )));
+            if let Err(error) = reader.feed(&reply) {
+                let what = format!("qXfer:{object}:read:{annex}");
+                return Err(match error {
+                    XferError::Unexpected(_) | XferError::Malformed(_) => unexpected(&what, &reply),
+                    XferError::TooLong { limit } => {
+                        Error::Protocol(format!("{what} is longer than {limit} bytes"))
+                    }
+                    XferError::NoProgress => {
+                        Error::Protocol(format!("{what} sent an empty window before its end"))
+                    }
+                    _ => Error::Protocol(format!("{what}: {error}")),
+                });
             }
         }
+        Ok(reader.finish())
     }
 
     /// The console output collected since the last call.
@@ -334,131 +366,73 @@ impl<S: Read + Write + AsFd> Connection<S> {
         if self.running {
             return Err(Error::Running);
         }
-        self.send(request, deadline)?;
-        let output = !matches!(request, Request::ReadMemoryBinary { .. });
-        let reply = self.reply(deadline, output);
-        if matches!(reply, Err(Error::Timeout)) {
-            self.stale += 1;
+        self.client
+            .request(request, &mut self.out)
+            .map_err(|busy| busy_error(busy, "a request that resumes the program: resume it"))?;
+        if let Err(error) = self.flush() {
+            // Not written: no reply is owed.
+            self.client.cancel();
+            return Err(error);
+        }
+        let reply = self.reply(deadline);
+        match &reply {
+            // Acknowledged (or sent, in no-ack mode), its reply is owed and
+            // dropped when it comes.
+            Err(Error::Timeout) => self.client.timed_out(),
+            // The stub gone (or the stream failing): none is waited for.
+            // Nothing changes once the reply came or the link gave up.
+            Err(_) => self.client.cancel(),
+            Ok(_) => {}
         }
         reply
     }
 
-    /// Sends `request` and, before no-ack mode, waits for its `+`, sending
-    /// it again on `-`.
-    fn send(&mut self, request: &Request<'_>, deadline: Option<Instant>) -> Result<()> {
-        let mut body = Vec::new();
-        request.write(&mut body);
-        let mut packet = Vec::new();
-        frame::write_packet(&mut packet, &body);
-        if self.no_ack {
-            return self.write(&packet);
-        }
-        for _ in 0..=RESENDS {
-            self.write(&packet)?;
-            if self.acknowledged(deadline)? {
-                return Ok(());
-            }
-        }
-        Err(Error::Protocol(format!(
-            "the stub refused a packet {} times",
-            RESENDS + 1
-        )))
-    }
-
-    /// Whether the stub acknowledged the packet just sent: `+`, or a
-    /// packet of its own (its reply, the `+` lost), kept for
-    /// [`Self::receive`]; not on `-`.
-    fn acknowledged(&mut self, deadline: Option<Instant>) -> Result<bool> {
+    /// The reply awaited.
+    fn reply(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>> {
         loop {
-            match self.next_frame(deadline)? {
-                Frame::Ack => return Ok(true),
-                Frame::Nack => return Ok(false),
-                frame @ (Frame::Packet(_) | Frame::Corrupt(_)) => {
-                    self.frames.push_front(frame);
-                    return Ok(true);
-                }
-                Frame::Interrupt | Frame::Notification(_) => {}
+            match self.next_event(deadline)? {
+                ClientEvent::Reply(body) => return Ok(body),
+                ClientEvent::Failed(error) => return Err(Error::Protocol(error.to_string())),
+                ClientEvent::Stop(_)
+                | ClientEvent::Output(_)
+                | ClientEvent::NotAStop(_)
+                | ClientEvent::Unrequested(_)
+                | ClientEvent::Notification(_)
+                | ClientEvent::Acked
+                | _ => {}
             }
         }
     }
 
-    /// The next reply: console output collected if `output`, replies owed
-    /// to requests that timed out dropped.
-    fn reply(&mut self, deadline: Option<Instant>, output: bool) -> Result<Vec<u8>> {
-        loop {
-            let body = self.receive(deadline)?;
-            if output
-                && body.first() == Some(&b'O')
-                && let Ok(StopReply::Output(data)) = StopReply::parse(&body)
-            {
-                self.collect(&data);
-            } else if self.stale > 0 {
-                self.stale -= 1;
-            } else {
-                return Ok(body);
+    /// Before no-ack mode, waits for the stub's `+` to the resume just
+    /// sent (or the stop in its place), sending it again on `-`.
+    fn await_ack(&mut self, deadline: Option<Instant>) -> Result<()> {
+        while self.client.link().awaiting_ack() {
+            match self.next_event(deadline)? {
+                ClientEvent::Failed(error) => return Err(Error::Protocol(error.to_string())),
+                event @ (ClientEvent::Stop(_)
+                | ClientEvent::Reply(_)
+                | ClientEvent::NotAStop(_)) => {
+                    // Its stop, its `+` lost: for `wait_stop`.
+                    self.events.push_front(event);
+                    return Ok(());
+                }
+                ClientEvent::Output(_)
+                | ClientEvent::Unrequested(_)
+                | ClientEvent::Notification(_)
+                | ClientEvent::Acked
+                | _ => {}
             }
         }
+        Ok(())
     }
 
-    /// The next packet, answered `+`, a damaged one `-` before no-ack mode.
-    fn receive(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>> {
-        let mut damaged = 0;
+    /// The next event: read from the stream if none is waiting, what the
+    /// client asks written back written, console output collected.
+    fn next_event(&mut self, deadline: Option<Instant>) -> Result<ClientEvent> {
         loop {
-            match self.next_frame(deadline)? {
-                Frame::Packet(body) => {
-                    self.acknowledge()?;
-                    return Ok(body);
-                }
-                Frame::Corrupt(Corruption::TooLong) => {
-                    // Received whole, and refused: not to be sent again.
-                    self.acknowledge()?;
-                    return Err(Error::Protocol(format!(
-                        "the stub sent a packet longer than {} bytes",
-                        self.limit
-                    )));
-                }
-                Frame::Corrupt(corruption) => {
-                    if self.no_ack {
-                        return Err(Error::Protocol(format!(
-                            "the stub sent a damaged packet in no-ack mode ({})",
-                            describe(&corruption)
-                        )));
-                    }
-                    damaged += 1;
-                    if damaged > RESENDS {
-                        return Err(Error::Protocol(format!(
-                            "the stub sent a damaged packet {damaged} times ({})",
-                            describe(&corruption)
-                        )));
-                    }
-                    self.write(&[frame::NACK])?;
-                }
-                Frame::Ack | Frame::Nack | Frame::Interrupt | Frame::Notification(_) => {}
-            }
-        }
-    }
-
-    /// Answers a packet received `+`, before no-ack mode.
-    fn acknowledge(&mut self) -> Result<()> {
-        if self.no_ack {
-            Ok(())
-        } else {
-            self.write(&[frame::ACK])
-        }
-    }
-
-    fn collect(&mut self, data: &[u8]) {
-        let room = OUTPUT_CAP.saturating_sub(self.output.data.len());
-        let kept = data.get(..room).unwrap_or(data);
-        self.output.data.extend_from_slice(kept);
-        self.output.dropped = self.output.dropped.saturating_add(data.len() - kept.len());
-    }
-
-    /// The next frame, read from the stream if none is waiting.
-    fn next_frame(&mut self, deadline: Option<Instant>) -> Result<Frame> {
-        loop {
-            if let Some(frame) = self.frames.pop_front() {
-                return Ok(frame);
+            if let Some(event) = self.events.pop_front() {
+                return Ok(event);
             }
             self.wait_readable(deadline)?;
             let mut buffer = [0; READ_CHUNK];
@@ -471,7 +445,14 @@ impl<S: Read + Write + AsFd> Connection<S> {
                 }
             };
             let bytes = buffer.get(..read).unwrap_or_default();
-            self.frames.extend(self.decoder.decode(bytes));
+            for event in self.client.receive(bytes, &mut self.out) {
+                if let ClientEvent::Output(data) = &event {
+                    self.output.collect(data);
+                } else {
+                    self.events.push_back(event);
+                }
+            }
+            self.flush()?;
         }
     }
 
@@ -504,11 +485,18 @@ impl<S: Read + Write + AsFd> Connection<S> {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.stream
-            .write_all(bytes)
+    /// Writes what the client asked written.
+    fn flush(&mut self) -> Result<()> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let written = self
+            .stream
+            .write_all(&self.out)
             .and_then(|()| self.stream.flush())
-            .map_err(lost_or_io)
+            .map_err(lost_or_io);
+        self.out.clear();
+        written
     }
 }
 
@@ -517,17 +505,25 @@ fn deadline(timeout: Duration) -> Option<Instant> {
     Instant::now().checked_add(timeout)
 }
 
+/// Why the client did not send a request; `misuse` for a request that does
+/// not suit the call.
+fn busy_error(busy: Busy, misuse: &'static str) -> Error {
+    match busy {
+        Busy::Running => Error::Running,
+        Busy::Misuse => Error::Misuse(misuse),
+        // Every reply is taken (or owed, timed out) before the next
+        // request.
+        Busy::Awaiting => Error::Misuse("a reply is awaited"),
+        _ => Error::Misuse("the connection is busy"),
+    }
+}
+
 /// `body` checked as a stop reply, not output.
 fn check_stop(body: &[u8]) -> Result<()> {
-    match StopReply::parse(body) {
-        Ok(
-            StopReply::Signal(_)
-            | StopReply::Exited { .. }
-            | StopReply::Terminated { .. }
-            | StopReply::ThreadExited { .. }
-            | StopReply::NoResumed,
-        ) => Ok(()),
-        Ok(StopReply::Output(_)) | Err(_) => Err(unexpected("a stop reply", body)),
+    if StopReply::parse(body).is_ok_and(|reply| reply.is_stop()) {
+        Ok(())
+    } else {
+        Err(unexpected("a stop reply", body))
     }
 }
 
@@ -555,14 +551,5 @@ fn lost_or_io(error: io::Error) -> Error {
         Error::Lost
     } else {
         Error::Io(error)
-    }
-}
-
-fn describe(corruption: &Corruption) -> &'static str {
-    match corruption {
-        Corruption::Checksum { .. } => "a wrong checksum",
-        Corruption::Digits => "a checksum not in hexadecimal",
-        Corruption::RunLength => "a malformed run",
-        Corruption::TooLong => "too long",
     }
 }

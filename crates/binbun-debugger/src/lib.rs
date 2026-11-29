@@ -15,7 +15,8 @@
 //!   not killed.
 //! - **The connection** ([`connection`]): requests and their replies,
 //!   acknowledgements until no-ack mode, resends, the interrupt byte,
-//!   deadlines, every length the stub sends capped.
+//!   deadlines, every length the stub sends capped (`gdb-remote`'s client
+//!   and link, with binbun's policy; the stream and its timing here).
 //! - **The target** ([`target`]): a launched or connected program in live addresses;
 //!   run control and its [`stop`]s, [`registers`], [`memory`],
 //!   [`breakpoints`], [`signals`], [`threads`] and [`modules`]. What is
@@ -41,7 +42,7 @@
 //! | What | gdbserver 17.2 | Here |
 //! |---|---|---|
 //! | `PacketSize`, `QStartNoAckMode` | 0x2001f, yes | optional (D0): the limit lowered to it; acknowledgements kept without |
-//! | `?`, `vCont?` with `c`, `s` | yes (`c;C;t;s;S;r`) | needed (D1); `C`/`S` needed to deliver a signal |
+//! | `?`, `vCont?` with `c`, `s` | yes (`c;C;t;s;S;r`) | needed (D1); `vCont`'s `C`/`S` to deliver a signal, else `Hc` and the `C`/`S` packets |
 //! | `vCont` `t`, `r` (stop, range step) | yes | lacking (D3 range steps may take `r`) |
 //! | `multiprocess+` | yes | optional (D1): the process id for `vKill` and `/proc/<pid>/maps`; else `k` and no mappings |
 //! | `swbreak+`, `hwbreak+` | yes | optional (D1): stops attributed by the pc alone without them |

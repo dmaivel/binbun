@@ -9,7 +9,7 @@ use gdb_remote::Request;
 use gdb_remote::request::{self, BreakpointType};
 
 use crate::Error;
-use crate::target::{Target, ok};
+use crate::target::Target;
 
 /// x86-64's debug registers: hardware breakpoints and watchpoints in all.
 pub const HARDWARE_SLOTS: usize = 4;
@@ -316,8 +316,7 @@ impl Target {
                 kind,
             }
             .wire();
-            let reply = self.exchange(&Request::InsertBreakpoint(wire))?;
-            ok(insert_name(kind), &reply)?;
+            self.ask(&Request::InsertBreakpoint(wire))?;
         }
         Ok(self.breakpoints.add(address, kind).0)
     }
@@ -336,9 +335,7 @@ impl Target {
             .remove(id)
             .ok_or(Error::Misuse("no such breakpoint"))?;
         if last {
-            let removed = self
-                .exchange(&Request::RemoveBreakpoint(breakpoint.wire()))
-                .and_then(|reply| ok("z", &reply));
+            let removed = self.ask(&Request::RemoveBreakpoint(breakpoint.wire()));
             if let Err(error) = removed {
                 self.breakpoints.restore(breakpoint);
                 return Err(error);
@@ -370,9 +367,7 @@ impl Target {
         };
         let places = self.breakpoints.places_at(pc);
         for (at, place) in places.iter().enumerate() {
-            let lifted = self
-                .exchange(&Request::RemoveBreakpoint(place.wire()))
-                .and_then(|reply| ok("z", &reply));
+            let lifted = self.ask(&Request::RemoveBreakpoint(place.wire()));
             if let Err(error) = lifted {
                 self.put_back_breakpoints(places.get(..at).unwrap_or_default())?;
                 return Err(error);
@@ -384,30 +379,9 @@ impl Target {
     /// Puts breakpoints taken out of the program back.
     pub(crate) fn put_back_breakpoints(&mut self, lifted: &[Breakpoint]) -> Result<(), Error> {
         for place in lifted {
-            let reply = self.exchange(&Request::InsertBreakpoint(place.wire()))?;
-            ok(insert_name(place.kind), &reply)?;
+            self.ask(&Request::InsertBreakpoint(place.wire()))?;
         }
         Ok(())
-    }
-}
-
-/// The `Z` request inserting `kind`, as an error names it.
-fn insert_name(kind: BreakpointKind) -> &'static str {
-    match kind {
-        BreakpointKind::Software => "Z0 (software breakpoints)",
-        BreakpointKind::Hardware => "Z1 (hardware breakpoints)",
-        BreakpointKind::Watch {
-            access: Access::Write,
-            ..
-        } => "Z2 (write watchpoints)",
-        BreakpointKind::Watch {
-            access: Access::Read,
-            ..
-        } => "Z3 (read watchpoints)",
-        BreakpointKind::Watch {
-            access: Access::Any,
-            ..
-        } => "Z4 (access watchpoints)",
     }
 }
 

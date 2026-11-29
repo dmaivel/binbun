@@ -11,16 +11,16 @@
 //! run, unless [`Target::kill`] was asked.
 
 use std::fs::File;
+use std::io;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use std::{fmt, io};
 
 use gdb_remote::Request;
 use gdb_remote::features::{Feature, Support};
-use gdb_remote::reply::{BinaryUpload, ErrorCode, ResumeActions, Status};
-use gdb_remote::request::{Action, ThreadAction};
+use gdb_remote::reply::{BinaryUpload, ErrorCode, Expect, Probe, ResumeActions, Unexpected};
+use gdb_remote::request::{Action, ThreadAction, ThreadOp};
 use gdb_remote::signal::Signal;
 use gdb_remote::stop::{Signalled, StopReply};
 use gdb_remote::thread::{Id, ThreadId};
@@ -129,11 +129,11 @@ pub struct Target {
     pub(crate) breakpoints: Breakpoints,
     /// How memory is read: `x` in this dialect, else `m`.
     pub(crate) binary: Option<BinaryUpload>,
-    /// Whether memory is written with `X` (until the stub says it lacks it).
-    pub(crate) write_binary: bool,
-    /// Whether the stub answers `p` and `P` (none: not asked yet).
-    pub(crate) read_single: Option<bool>,
-    pub(crate) write_single: Option<bool>,
+    /// Whether the stub answers `X` (memory is written with it until the
+    /// stub says it lacks it), `p` and `P`.
+    pub(crate) write_binary: Probe,
+    pub(crate) read_single: Probe,
+    pub(crate) write_single: Probe,
     pub(crate) program: String,
     pub(crate) slide: Option<u64>,
     /// The module files the unwinder read.
@@ -266,7 +266,7 @@ impl Target {
         options: Options,
     ) -> Result<Self> {
         let entry = handshake.stop().to_vec();
-        let binary = BinaryUpload::of(&handshake.features());
+        let binary = BinaryUpload::of(handshake.features());
         let mut target = Self {
             connection,
             origin,
@@ -288,9 +288,9 @@ impl Target {
             memory: MemoryCache::default(),
             breakpoints: Breakpoints::default(),
             binary,
-            write_binary: true,
-            read_single: None,
-            write_single: None,
+            write_binary: Probe::Unknown,
+            read_single: Probe::Unknown,
+            write_single: Probe::Unknown,
             program,
             slide: None,
             unwind: UnwindFiles::default(),
@@ -332,15 +332,14 @@ impl Target {
 
     /// `vCont?`, the signal policy, the target description.
     fn negotiate(&mut self) -> Result<()> {
-        let reply = self.exchange(&Request::SupportedActions)?;
-        self.actions = ResumeActions::parse(data("vCont?", &reply)?)
+        let reply = self.ask(&Request::SupportedActions)?;
+        self.actions = ResumeActions::parse(&reply)
             .map_err(|error| Error::Protocol(format!("vCont? reply: {error}")))?;
         if !self.actions.supports(Action::Continue) || !self.actions.supports(Action::Step) {
             return Err(Error::Unsupported("vCont with continue and step"));
         }
         if self.supports("QPassSignals") {
-            let reply = self.exchange(&Request::PassSignals(self.policy.numbers()))?;
-            ok("QPassSignals", &reply)?;
+            self.ask(&Request::PassSignals(self.policy.numbers()))?;
         }
         if !self.supports("qXfer:features:read") {
             return Err(Error::Unsupported(
@@ -366,10 +365,7 @@ impl Target {
         self.pid = signalled
             .thread
             .and_then(|thread| thread.process)
-            .and_then(|process| match process {
-                Id::Is(pid) => Some(pid.get()),
-                Id::All | Id::Any => None,
-            });
+            .and_then(Id::number);
         let stop = self.signal_stop(&signalled, true)?;
         self.state = State::Stopped(stop);
         Ok(())
@@ -434,9 +430,9 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// [`Error::Running`], [`Error::Exited`]; [`Error::Unsupported`] if a
-    /// signal is to be delivered and the stub lacks `vCont;C`; else the
-    /// connection's.
+    /// [`Error::Running`], [`Error::Exited`]; [`Error::Refused`] or
+    /// [`Error::Unsupported`] if a signal is to be delivered, the stub
+    /// lacks `vCont;C` and refuses or lacks `Hc`; else the connection's.
     pub fn cont(&mut self) -> Result<()> {
         let thread = self.stopped()?.thread;
         let lifted = self.lift_breakpoints_at_pc()?;
@@ -522,26 +518,82 @@ impl Target {
     }
 
     fn resume(&mut self, actions: Vec<ThreadAction>, stepping: bool) -> Result<()> {
-        if let Some(missing) = actions
+        let request = if actions
             .iter()
-            .find(|action| !self.actions.supports(action.action))
+            .all(|action| self.actions.supports(action.action))
         {
-            return Err(Error::Unsupported(match missing.action {
-                Action::ContinueSignal(_) => "vCont;C (continuing with a signal)",
-                Action::StepSignal(_) => "vCont;S (stepping with a signal)",
-                Action::Continue | Action::Step | Action::Stop | Action::RangeStep { .. } => {
-                    "this vCont action"
-                }
-            }));
-        }
+            Request::Resume(actions.clone())
+        } else {
+            self.with_signal(&actions)?
+        };
         self.interrupted.store(false, Ordering::SeqCst);
-        self.connection.resume(&Request::Resume(actions.clone()))?;
+        self.connection.resume(&request)?;
         self.last_resume = actions;
         self.new_generation();
         self.pending = None;
         self.stepping = stepping;
         self.state = State::Running;
         Ok(())
+    }
+
+    /// `C` or `S` in place of `actions`, which deliver a signal with a
+    /// `vCont` action the stub lacks (`vCont?` has `c` and `s`, checked at
+    /// the start): the signal goes to the stub's current thread, the
+    /// thread that stopped (register reads switch back to it), and `Hc`
+    /// says which threads resume: all for a continue (`-1`), the stepping
+    /// one alone for a step, as `vCont` would have.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for actions `C` and `S` cannot say;
+    /// [`Error::Refused`] if the stub refuses `Hc`; else the connection's.
+    fn with_signal(&mut self, actions: &[ThreadAction]) -> Result<Request<'static>> {
+        let all = ThreadId {
+            process: None,
+            thread: Id::All,
+        };
+        let (request, resumed) = match *actions {
+            [
+                ThreadAction {
+                    action: Action::ContinueSignal(signal),
+                    ..
+                },
+            ]
+            | [
+                ThreadAction {
+                    action: Action::ContinueSignal(signal),
+                    ..
+                },
+                ThreadAction {
+                    action: Action::Continue,
+                    thread: None,
+                },
+            ] => (
+                Request::ContinueSignal {
+                    signal,
+                    address: None,
+                },
+                all,
+            ),
+            [
+                ThreadAction {
+                    action: Action::StepSignal(signal),
+                    thread,
+                },
+            ] => (
+                Request::StepSignal {
+                    signal,
+                    address: None,
+                },
+                thread.unwrap_or(all),
+            ),
+            _ => return Err(Error::Unsupported("these vCont actions")),
+        };
+        self.ask(&Request::SetThread {
+            op: ThreadOp::Resume,
+            thread: resumed,
+        })?;
+        Ok(request)
     }
 
     /// The program's stop, waited for up to `timeout`: `None` if it still
@@ -569,14 +621,7 @@ impl Target {
                     self.last_resume
                         .iter()
                         .map(|action| ThreadAction {
-                            action: match action.action {
-                                Action::ContinueSignal(_) => Action::Continue,
-                                Action::StepSignal(_) => Action::Step,
-                                other @ (Action::Continue
-                                | Action::Step
-                                | Action::Stop
-                                | Action::RangeStep { .. }) => other,
-                            },
+                            action: action.action.without_signal(),
                             thread: action.thread,
                         })
                         .collect(),
@@ -590,7 +635,7 @@ impl Target {
             let Some(over) = self.step_over.take() else {
                 return self.on_stop(&body).map(Some);
             };
-            if stop::is_end(&body) {
+            if StopReply::parse(&body).is_ok_and(|reply| reply.is_end()) {
                 // Nothing left to put back into.
                 return self.on_stop(&body).map(Some);
             }
@@ -654,8 +699,7 @@ impl Target {
         let mut policy = self.policy.clone();
         policy.set_pass(signal, pass).map_err(Error::Misuse)?;
         if self.supports("QPassSignals") {
-            let reply = self.exchange(&Request::PassSignals(policy.numbers()))?;
-            ok("QPassSignals", &reply)?;
+            self.ask(&Request::PassSignals(policy.numbers()))?;
         } else if pass {
             return Err(Error::Unsupported("passing signals (QPassSignals)"));
         }
@@ -688,7 +732,11 @@ impl Target {
             Some(_) | None => Request::Kill,
         };
         match self.exchange(&request) {
-            Ok(reply) => ok("vKill", &reply)?,
+            // `OK` to `k` too (gdb-remote expects nothing of it): what
+            // gdbserver would answer if it stayed.
+            Ok(reply) => {
+                check(request.name(), Expect::Ok, &reply)?;
+            }
             // `k` has no reply: gdbserver goes with the program.
             Err(Error::Lost) => {}
             Err(error) => return Err(error),
@@ -755,6 +803,15 @@ impl Target {
         self.connection.request(request, self.timeout)
     }
 
+    /// Sends `request` and returns its reply, checked against what the
+    /// request expects ([`Request::expects`]: `OK`, or data); errors name
+    /// it ([`Request::name`]).
+    pub(crate) fn ask(&mut self, request: &Request<'_>) -> Result<Vec<u8>> {
+        let reply = self.exchange(request)?;
+        check(request.name(), request.expects(), &reply)?;
+        Ok(reply)
+    }
+
     /// Reads `qXfer` object `object`'s `annex`, up to `limit` bytes.
     pub(crate) fn read_xfer(&mut self, object: &str, annex: &str, limit: usize) -> Result<Vec<u8>> {
         self.connection
@@ -802,6 +859,12 @@ impl Target {
             StopReply::ThreadExited { .. } | StopReply::NoResumed | StopReply::Output(_) => {
                 return Err(Error::Protocol(format!(
                     "a stop reply all-stop mode without thread events does not send: `{}`",
+                    body.escape_ascii()
+                )));
+            }
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "a stop reply binbun does not know: `{}`",
                     body.escape_ascii()
                 )));
             }
@@ -921,42 +984,31 @@ const EXEC_FILE_LIMIT: usize = 4096;
 /// The most bytes of the auxiliary vector read.
 const AUXV_LIMIT: usize = 64 << 10;
 
-/// `reply`, the data of the request `what`, not a status.
-pub(crate) fn data<'r>(what: &'static str, reply: &'r [u8]) -> Result<&'r [u8]> {
-    match Status::parse(reply) {
-        None => Ok(reply),
-        Some(Status::Ok) => Err(Error::Protocol(format!("{what}: `OK` where data belonged"))),
-        Some(Status::Error(code)) => Err(refused(what, code)),
-        Some(Status::Unsupported) => Err(Error::Unsupported(what)),
-    }
+/// `reply` checked as `expect` says the request `what` is answered: its
+/// data (nothing for `OK`).
+pub(crate) fn check<'r>(what: &'static str, expect: Expect, reply: &'r [u8]) -> Result<&'r [u8]> {
+    expect
+        .check(reply)
+        .map_err(|unexpected| unexpected_reply(what, unexpected))
 }
 
-/// `reply` checked as `OK` to the request `what`.
-pub(crate) fn ok(what: &'static str, reply: &[u8]) -> Result<()> {
-    match Status::parse(reply) {
-        Some(Status::Ok) => Ok(()),
-        Some(Status::Error(code)) => Err(refused(what, code)),
-        Some(Status::Unsupported) => Err(Error::Unsupported(what)),
-        None => Err(Error::Protocol(format!(
+/// The error of a reply to `what` that is not what it expects: an error is
+/// [`Error::Refused`], the empty reply [`Error::Unsupported`], the rest
+/// [`Error::Protocol`].
+pub(crate) fn unexpected_reply(what: &'static str, unexpected: Unexpected<'_>) -> Error {
+    match unexpected {
+        Unexpected::Error(code) => refused(what, code),
+        Unexpected::Unsupported => Error::Unsupported(what),
+        Unexpected::Ok => Error::Protocol(format!("{what}: `OK` where data belonged")),
+        Unexpected::Data(body) => Error::Protocol(format!(
             "{what}: `{}` where `OK` belonged",
-            reply.escape_ascii()
-        ))),
+            body.escape_ascii()
+        )),
+        _ => Error::Protocol(format!("{what}: {unexpected}")),
     }
 }
 
 /// The stub refused `what` with `code`.
 pub(crate) fn refused(what: &str, code: ErrorCode<'_>) -> Error {
-    Error::Refused(format!("{what}: {}", Code(code)))
-}
-
-/// An error code as the stub sent it.
-struct Code<'a>(ErrorCode<'a>);
-
-impl fmt::Display for Code<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            ErrorCode::Number(number) => write!(f, "E{number:02x}"),
-            ErrorCode::Text(text) => write!(f, "{}", text.escape_ascii()),
-        }
-    }
+    Error::Refused(format!("{what}: {code}"))
 }

@@ -12,11 +12,13 @@ use std::collections::BTreeMap;
 use binbun_semantics::core::memory::{Memory, Permissions, ReadError, Region};
 use gdb_remote::Request;
 use gdb_remote::hex;
-use gdb_remote::reply::{self, BinaryUpload, FileReply, Status};
-use gdb_remote::request::FileRequest;
+use gdb_remote::reply::{
+    self, BinaryUpload, FileReply, Probe, Status, Unexpected, binary_capacity, hex_capacity,
+};
+use gdb_remote::request::{FileRequest, open_flags};
 
 use crate::Error;
-use crate::target::{Target, ok, refused};
+use crate::target::{Target, check, refused, unexpected_reply};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -24,6 +26,9 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 pub const PAGE: u64 = 4096;
 /// The most bytes of `/proc/<pid>/maps` read.
 pub const MAPS_LIMIT: usize = 4 << 20;
+/// What a request writing memory (`X`, `M`) or a `vFile:pread` reply
+/// carries besides its data, at most.
+const HEADER: usize = 64;
 
 /// A page as far as it reads.
 #[derive(Clone, Debug)]
@@ -200,7 +205,7 @@ impl Target {
         self.stopped()?;
         self.memory.pages.clear();
         // Escaped binary data may double; hexadecimal doubles.
-        let chunk = (self.packet_limit().saturating_sub(64) / 2).max(1);
+        let chunk = binary_capacity(self.packet_limit(), HEADER).max(1);
         let mut at = address;
         for part in data.chunks(chunk) {
             self.write_part(at, part)?;
@@ -210,21 +215,21 @@ impl Target {
     }
 
     fn write_part(&mut self, address: u64, data: &[u8]) -> Result<()> {
-        if self.write_binary {
-            let reply = self.exchange(&Request::WriteMemoryBinary {
+        if self.write_binary != Probe::No {
+            let request = Request::WriteMemoryBinary {
                 address,
                 data: data.to_vec(),
-            })?;
-            if Status::parse(&reply) != Some(Status::Unsupported) {
-                return ok("X", &reply);
+            };
+            let reply = self.exchange(&request)?;
+            if self.write_binary.note(&reply) == Probe::Yes {
+                return check(request.name(), request.expects(), &reply).map(drop);
             }
-            self.write_binary = false;
         }
-        let reply = self.exchange(&Request::WriteMemory {
+        self.ask(&Request::WriteMemory {
             address,
             data: data.to_vec(),
-        })?;
-        ok("M", &reply)
+        })
+        .map(drop)
     }
 
     /// The program's mappings at the current stop, from `/proc/<pid>/maps`
@@ -275,7 +280,7 @@ impl Target {
         self.stopped()?;
         let reply = self.exchange(&Request::File(FileRequest::Open {
             path: path.as_bytes().to_vec(),
-            flags: 0,
+            flags: open_flags::O_RDONLY,
             mode: 0,
         }))?;
         if reply.is_empty() {
@@ -294,7 +299,7 @@ impl Target {
     /// The open file `fd` (`path`) read to its end (`vFile:pread`), up to
     /// `limit` bytes.
     fn read_open(&mut self, fd: u64, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let count = (self.packet_limit().saturating_sub(64) / 2).max(1) as u64;
+        let count = binary_capacity(self.packet_limit(), HEADER).max(1) as u64;
         let mut data = Vec::new();
         loop {
             let reply = self.exchange(&Request::File(FileRequest::Pread {
@@ -304,12 +309,9 @@ impl Target {
             }))?;
             let reply = FileReply::parse(&reply)
                 .map_err(|error| Error::Protocol(format!("vFile:pread reply: {error}")))?;
-            if reply.result < 0 {
-                return Err(Error::Refused(format!(
-                    "vFile:pread: errno {}",
-                    reply.errno.unwrap_or_default()
-                )));
-            }
+            reply
+                .result()
+                .map_err(|errno| Error::Refused(format!("vFile:pread: errno {errno}")))?;
             let part = reply.attachment.unwrap_or_default();
             if part.is_empty() {
                 return Ok(data);
@@ -458,7 +460,7 @@ impl Target {
     /// limit needs; `None` if any part does not read whole.
     fn read_exact(&mut self, address: u64, length: usize) -> Result<Option<Vec<u8>>> {
         // `m` doubles in hexadecimal, `x` at most doubles escaped.
-        let chunk = (self.packet_limit().saturating_sub(1) / 2).max(1);
+        let chunk = hex_capacity(self.packet_limit()).max(1);
         let mut data = Vec::with_capacity(length);
         while data.len() < length {
             let at = address.wrapping_add(data.len() as u64);
@@ -475,32 +477,36 @@ impl Target {
     fn read_once(&mut self, address: u64, length: usize) -> Result<Option<Vec<u8>>> {
         let length = length as u64;
         if let Some(dialect) = self.binary {
-            let reply = self.exchange(&Request::ReadMemoryBinary { address, length })?;
-            match Status::parse(&reply) {
-                Some(Status::Unsupported) => self.binary = None,
-                Some(Status::Error(_)) => return Ok(None),
-                Some(Status::Ok) if dialect == BinaryUpload::Gdb => {
-                    return Err(Error::Protocol("x: `OK` for bytes".to_owned()));
+            let request = Request::ReadMemoryBinary { address, length };
+            let reply = self.exchange(&request)?;
+            match request.expects().check(&reply) {
+                Err(Unexpected::Unsupported) => self.binary = None,
+                // An address that does not read.
+                Err(Unexpected::Error(_)) => return Ok(None),
+                // LLDB's way: `OK` is no bytes.
+                Err(Unexpected::Ok) if dialect == BinaryUpload::Lldb => {
+                    return Ok(Some(Vec::new()));
                 }
-                Some(Status::Ok) | None => {
-                    return reply::parse_binary_memory(&reply, dialect)
+                Ok(body) => {
+                    return reply::parse_binary_memory(body, dialect)
                         .map(Some)
                         .map_err(|error| Error::Protocol(format!("x reply: {error}")));
                 }
+                Err(unexpected) => return Err(unexpected_reply(request.name(), unexpected)),
             }
         }
-        let reply = self.exchange(&Request::ReadMemory { address, length })?;
-        match Status::parse(&reply) {
-            None => {
-                let mut bytes = Vec::new();
-                hex::read_bytes(&mut bytes, &reply)
-                    .map_err(|error| Error::Protocol(format!("m reply: {error}")))?;
-                Ok(Some(bytes))
-            }
-            Some(Status::Error(_)) => Ok(None),
-            Some(Status::Unsupported) => Err(Error::Unsupported("m (reading memory)")),
-            Some(Status::Ok) => Err(Error::Protocol("m: `OK` for bytes".to_owned())),
-        }
+        let request = Request::ReadMemory { address, length };
+        let reply = self.exchange(&request)?;
+        let digits = match request.expects().check(&reply) {
+            Ok(digits) => digits,
+            // An address that does not read.
+            Err(Unexpected::Error(_)) => return Ok(None),
+            Err(unexpected) => return Err(unexpected_reply(request.name(), unexpected)),
+        };
+        let mut bytes = Vec::new();
+        hex::read_bytes(&mut bytes, digits)
+            .map_err(|error| Error::Protocol(format!("m reply: {error}")))?;
+        Ok(Some(bytes))
     }
 }
 
@@ -509,10 +515,10 @@ fn file_result(path: &str, reply: &[u8]) -> Result<u64> {
     if let Some(Status::Error(code)) = Status::parse(reply) {
         return Err(refused("vFile", code));
     }
-    let reply = FileReply::parse(reply)
-        .map_err(|error| Error::Protocol(format!("vFile reply: {error}")))?;
-    u64::try_from(reply.result)
-        .map_err(|_| Error::Refused(format!("{path}: errno {}", reply.errno.unwrap_or_default())))
+    FileReply::parse(reply)
+        .map_err(|error| Error::Protocol(format!("vFile reply: {error}")))?
+        .result()
+        .map_err(|errno| Error::Refused(format!("{path}: errno {errno}")))
 }
 
 #[cfg(test)]

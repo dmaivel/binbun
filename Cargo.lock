@@ -1583,9 +1583,9 @@ dependencies = [
 
 [[package]]
 name = "gdb-remote"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a4e02f442b26721c7aeb356372599d4d701fc4fd2797384f297223ffcac99a"
+checksum = "51d1f255d9ad0ca1773d1a8ec2f19393c443d18eb909e38e0bc8768a50a0cd90"
 
 [[package]]
 name = "genawaiter"

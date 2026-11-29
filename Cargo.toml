@@ -51,7 +51,7 @@ cab = "0.6.0"
 # The debugger (`binbun-debugger`): GDB's Remote Serial Protocol without
 # I/O, its packets parsed and written (the owner's crate, shared with
 # ntoseye).
-gdb-remote = "0.2.0"
+gdb-remote = "0.3.0"
 # The journal (`binbun-session`): changes hashed into their chains,
 # signed by their authors' identity keys, encoded as postcard.
 blake3 = "1.8.7"

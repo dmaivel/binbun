@@ -50,7 +50,7 @@ use object::{Object, ObjectSection, ObjectSegment};
 
 use crate::Error;
 use crate::registers::RegisterCache;
-use crate::target::{Target, ok};
+use crate::target::Target;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -814,18 +814,17 @@ impl Target {
             op: ThreadOp::General,
             thread,
         };
-        let reply = self.exchange(&select(thread))?;
-        ok("Hg", &reply)?;
+        self.ask(&select(thread))?;
         self.registers = RegisterCache::default();
         let registers = self.frame_registers();
         let back = stopped.unwrap_or(ThreadId {
             process: None,
             thread: Id::Any,
         });
-        let reply = self.exchange(&select(back));
+        let back = self.ask(&select(back));
         self.registers = RegisterCache::default();
         let registers = registers?;
-        ok("Hg", &reply?)?;
+        back?;
         Ok(registers)
     }
 
