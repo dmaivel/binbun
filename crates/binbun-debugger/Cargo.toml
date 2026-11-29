@@ -1,0 +1,23 @@
+[package]
+name = "binbun-debugger"
+description = "binbun's debugger: programs run under gdbserver through GDB's Remote Serial Protocol, their stops, registers and memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../README.md"
+publish = false
+
+[dependencies]
+gdb-remote.workspace = true
+getrandom.workspace = true
+# The pty gdbserver speaks RSP on, raw; gdbserver made a session leader;
+# the program's stderr FIFO; polls with a deadline.
+rustix = { workspace = true, features = ["event", "fs", "process", "pty", "stdio", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

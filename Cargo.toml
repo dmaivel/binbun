@@ -41,12 +41,17 @@ binbun-typeinfer = { path = "crates/binbun-typeinfer", version = "=0.1.0" }
 binbun-x86 = { path = "crates/binbun-x86", version = "=0.1.0" }
 binbun-x86-lift = { path = "crates/binbun-x86-lift", version = "=0.1.0" }
 # Not published.
+binbun-debugger = { path = "crates/binbun-debugger" }
 binbun-protocol = { path = "crates/binbun-protocol" }
 binbun-xed = { path = "crates/binbun-xed" }
 xtask = { path = "xtask" }
 
 # `.pd_` files on symbol servers are cabinets (MSZIP or LZX).
 cab = "0.6.0"
+# The debugger (`binbun-debugger`): GDB's Remote Serial Protocol without
+# I/O, its packets parsed and written (the owner's crate, shared with
+# ntoseye).
+gdb-remote = "0.2.0"
 # The journal (`binbun-session`): changes hashed into their chains,
 # signed by their authors' identity keys, encoded as postcard.
 blake3 = "1.8.7"

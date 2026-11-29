@@ -499,6 +499,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "binbun-debugger"
+version = "0.1.0"
+dependencies = [
+ "gdb-remote",
+ "getrandom 0.4.3",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "binbun-debuginfo"
 version = "0.1.0"
 dependencies = [
@@ -1182,7 +1193,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1561,6 +1572,12 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "gdb-remote"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a4e02f442b26721c7aeb356372599d4d701fc4fd2797384f297223ffcac99a"
 
 [[package]]
 name = "genawaiter"
