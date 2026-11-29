@@ -8,7 +8,8 @@
 //! re-analysis that renumbers functions; a suggestion accepted in part
 //! is one change by the person accepting, naming who suggested it, and
 //! pending again once undone; evidence asked again is marked stale when
-//! the analysis says otherwise; a draft writes nothing.
+//! the analysis says otherwise; a draft writes nothing; an agent signing
+//! its own changes edits and deletes its own posts, the install not.
 
 mod common;
 
@@ -238,6 +239,48 @@ fn a_suggestion_accepted_in_part_is_one_change_naming_both_and_pending_again_onc
     assert!(proposal.moved);
     assert_eq!(proposal.now, Some(Value::Text(Some("mine".to_owned()))));
     assert!(!session.suggestion(second).unwrap().edits[1].moved);
+    session.close();
+}
+
+#[test]
+fn an_agent_edits_and_deletes_its_own_posts_and_the_install_does_not_edit_them() {
+    let dir = Scratch::new("talk-agent-posts");
+    let session = Session::open(fixture(), options(&dir)).unwrap();
+    session.wait(Stage::Callers, None);
+    let classify = entry(&session, "classify");
+    let codex = session.add_agent("Codex").unwrap();
+    let thread = session
+        .open_thread(Anchor::Function(classify), "int classify(int)")
+        .unwrap();
+    let as_codex = |label: &str| session.begin_as(label, Origin::Agent, Some(codex));
+    as_codex("Post");
+    let post = session
+        .post(
+            thread,
+            Say {
+                body: "first".to_owned(),
+                ..Say::default()
+            },
+        )
+        .unwrap();
+    session.commit().unwrap();
+    let body = |session: &Session| {
+        let thread = session.thread(thread).unwrap();
+        let post = thread.posts.iter().find(|p| p.id == post).unwrap();
+        (post.author.key, post.body.clone(), post.deleted.is_some())
+    };
+    assert_eq!(body(&session), (codex, "first".to_owned(), false));
+    // The install's own change: not the post's author.
+    assert!(session.edit_post(post, "mine").is_err());
+    // The agent's: its own post.
+    as_codex("Edit");
+    session.edit_post(post, "second").unwrap();
+    session.commit().unwrap();
+    assert_eq!(body(&session), (codex, "second".to_owned(), false));
+    as_codex("Delete");
+    session.delete_post(post).unwrap();
+    session.commit().unwrap();
+    assert!(body(&session).2, "deleted");
     session.close();
 }
 

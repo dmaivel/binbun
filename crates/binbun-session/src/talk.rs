@@ -271,7 +271,7 @@ impl Session {
             let found = journal
                 .find_post(post)
                 .ok_or_else(|| refuse("no such post"))?;
-            if found.author.key != journal.author() {
+            if found.author.key != journal.writing_as() {
                 return Err(refuse("only its author edits a post"));
             }
             if found.deleted.is_some() {
@@ -299,7 +299,9 @@ impl Session {
             let found = journal
                 .find_post(post)
                 .ok_or_else(|| refuse("no such post"))?;
-            let me = journal.author();
+            // The change's signer: an agent's key for an agent's change,
+            // which owns no project (peers judge the deletion by it).
+            let me = journal.writing_as();
             if found.author.key != me && !journal.is_owner(me) {
                 return Err(refuse("only its author or an owner deletes a post"));
             }
@@ -578,7 +580,7 @@ impl Session {
             let found = journal
                 .find_suggestion(old)
                 .ok_or_else(|| refuse("no such suggestion"))?;
-            if found.author.key != journal.author() {
+            if found.author.key != journal.writing_as() {
                 return Err(refuse("only its author supersedes a suggestion"));
             }
             if matches!(
