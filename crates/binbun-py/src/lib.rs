@@ -35,6 +35,8 @@
 mod aarch64;
 mod database;
 #[cfg(target_os = "linux")]
+mod debug;
+#[cfg(target_os = "linux")]
 mod debugger;
 mod disasm;
 mod document;
@@ -144,6 +146,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(debugger::_checksec, m)?)?;
         m.add_class::<debugger::NativeTarget>()?;
         m.add_class::<debugger::Symbols>()?;
+        m.add_function(wrap_pyfunction!(debug::_frame_variables, m)?)?;
+        m.add_function(wrap_pyfunction!(debug::_describer, m)?)?;
+        m.add_function(wrap_pyfunction!(debug::_triage, m)?)?;
+        m.add_class::<debug::NativeValue>()?;
+        m.add_class::<debug::NativeDescriber>()?;
+        m.add_class::<debug::NativeTriage>()?;
     }
     m.add_submodule(&x86::module(m.py())?)?;
     m.add_submodule(&aarch64::module(m.py())?)?;

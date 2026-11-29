@@ -122,7 +122,8 @@ fn told_from(
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     states

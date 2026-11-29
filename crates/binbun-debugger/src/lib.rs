@@ -8,7 +8,9 @@
 //!   started through the exec helper ([`helper`]) with its arguments,
 //!   working directory and environment from a spec file, its stdin and
 //!   stdout this process's pipes, its stderr a FIFO of its own; output
-//!   drained from the start, everything killed and reaped at the end.
+//!   drained from the start, everything killed and reaped at the end. Or
+//!   its stdio a terminal the caller owns, which is its controlling
+//!   terminal, its process group in front ([`launch::Stdio::Terminal`]).
 //! - **Connecting** ([`remote`]): a stub someone else started (a virtual
 //!   machine's), by TCP on loopback or a Unix socket (another host only
 //!   when allowed: RSP has no authentication); detached from at the end,
@@ -26,6 +28,13 @@
 //!   modules' call frame information, else an analysis's stack pointer
 //!   and save slots, else the frame-pointer chain, each caller read at
 //!   its call with the registers recovered there.
+//! - **Steps** ([`steps`]): over an instruction (a call run whole), out of
+//!   a function, to an address: a temporary breakpoint and the stack
+//!   pointer its hit must have, whole or in parts for a caller that serves
+//!   other requests while the program runs.
+//! - **Chains** ([`chain`]): a value's dereferences while each is a
+//!   readable address, each with its mapping's [`memory::Kind`], its
+//!   file's symbol, and the code or string it points to.
 //! - **Files** ([`symbols`], [`checksec`]): a module's symbols, to name
 //!   an address in a library and find its functions by name; a binary's
 //!   hardening as its file says it.
@@ -78,6 +87,7 @@ use std::fmt;
 use std::io;
 
 pub mod breakpoints;
+pub mod chain;
 pub mod checksec;
 pub mod connection;
 pub mod frames;
@@ -89,6 +99,7 @@ mod pty;
 pub mod registers;
 pub mod remote;
 pub mod signals;
+pub mod steps;
 pub mod stop;
 pub mod symbols;
 pub mod target;

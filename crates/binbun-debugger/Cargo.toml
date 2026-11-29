@@ -11,6 +11,9 @@ readme = "../README.md"
 publish = false
 
 [dependencies]
+# Steps over calls, and code in a pointer chain: the instruction at an
+# address, decoded.
+binbun-disasm = { workspace = true, features = ["x86"] }
 # `LiveMemory` is an address space as binbun's analyses read one.
 binbun-semantics.workspace = true
 gdb-remote.workspace = true

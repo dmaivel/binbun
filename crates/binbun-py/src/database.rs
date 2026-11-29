@@ -11,7 +11,6 @@ use std::thread;
 
 use binbun::Database as Engine;
 use binbun::cfg::{BlockId, FunctionId};
-use binbun::locations::SpTable;
 use binbun::strings::Literal;
 use binbun_loader::{Format, Machine};
 use binbun_print::style::{IntSpelling, Naming, Spacing, Style};
@@ -199,9 +198,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Entry {
 /// The functions holding each block, of one analysis.
 type Holders = HashMap<BlockId, Vec<FunctionId>>;
 
-/// The stack pointer tables made so far, by function (none: it has none).
-type StackTables = Mutex<HashMap<FunctionId, Option<Arc<SpTable>>>>;
-
 /// What is kept for one analysis: its number and the value.
 type Kept<T> = Mutex<Option<(u64, Arc<T>)>>;
 
@@ -225,9 +221,6 @@ pub(crate) struct Db {
     /// The string literals (at least 4 characters scanned) by address, of
     /// the analysis numbered.
     strings: Kept<BTreeMap<u64, Literal>>,
-    /// The stack pointer tables of the analysis numbered, each made when
-    /// first asked ([`Db::stack_table`]).
-    stack_tables: Kept<StackTables>,
     /// The writes recorded for a suggestion instead of made, by the
     /// thread recording them ([`writes::record`]).
     pub(crate) recording: Mutex<HashMap<Owner, Vec<Write>>>,
@@ -317,32 +310,6 @@ impl Db {
                 .map(|literal| (literal.address, literal))
                 .collect()
         })
-    }
-
-    /// Function `id`'s stack pointer table and save slots in the exact
-    /// view, from its kept decompilation (made on the calling thread if
-    /// it is not kept yet), made once per analysis: `None` if it does not
-    /// decompile or lift.
-    pub(crate) fn stack_table(&self, session: &Session, id: FunctionId) -> Option<Arc<SpTable>> {
-        let tables = cached(&self.stack_tables, session, || Mutex::new(HashMap::new()));
-        if let Some(table) = tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-        {
-            return table.clone();
-        }
-        let database = session.database()?;
-        let table = session
-            .document_here(id, View::Exact)
-            .ok()
-            .and_then(|document| database.stack_pointer(id, View::Exact, &[], &document.decompiled))
-            .map(Arc::new);
-        tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, table.clone());
-        table
     }
 }
 
@@ -648,7 +615,6 @@ pub(crate) fn open(
             ephemeral,
             holders: Mutex::new(None),
             strings: Mutex::new(None),
-            stack_tables: Mutex::new(None),
             recording: Mutex::new(HashMap::new()),
         }),
     })

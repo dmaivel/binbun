@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use binbun_debugger::Error;
 use binbun_debugger::breakpoints::BreakpointKind;
 use binbun_debugger::helper::Helper;
-use binbun_debugger::launch::Launch;
+use binbun_debugger::launch::{Launch, Stdio};
 use binbun_debugger::modules::Linked;
 use binbun_debugger::stop::{Fault, StopKind};
 use binbun_debugger::target::{Options, Target};
@@ -80,6 +80,7 @@ fn started(arguments: &[&str], aslr: bool) -> Target {
             Vec::<OsString>::new(),
         ),
         output_limit: 1 << 20,
+        stdio: Stdio::Pipes,
     };
     let options = Options {
         static_entry: Some(statics().0),

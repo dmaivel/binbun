@@ -4,6 +4,9 @@
 //! master closes (this process ends, or lets go), the slave hangs up and
 //! gdbserver and the program go with it. Both ends raw: no echo, no line
 //! editing, and `\x03`, RSP's interrupt, not turned into a signal.
+//! With the program on a terminal of its own ([`crate::launch::Stdio`]),
+//! that is the session's controlling terminal instead: the master closing
+//! ends gdbserver's stream, and gdbserver (`--once`) ends with it.
 
 use std::ffi::OsString;
 use std::io;

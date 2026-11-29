@@ -85,7 +85,8 @@ fn changes(events: &Receiver<Event>) -> Vec<Change> {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => None,
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => None,
         })
         .collect()
 }

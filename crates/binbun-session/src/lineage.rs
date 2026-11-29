@@ -91,7 +91,8 @@ impl Relay {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
         self.subscribers.retain(|subscriber| subscriber(event));
     }

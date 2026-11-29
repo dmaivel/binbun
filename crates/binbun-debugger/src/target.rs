@@ -10,6 +10,7 @@
 //! is killed at the end; a connected one is detached from (`D`), left to
 //! run, unless [`Target::kill`] was asked.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::num::NonZeroU64;
@@ -34,6 +35,7 @@ use crate::memory::MemoryCache;
 use crate::registers::{self, Layout, RegisterCache};
 use crate::signals::{self, SignalPolicy};
 use crate::stop::{self, Context, Stop, StopKind};
+use crate::symbols::SymbolTable;
 use crate::{Error, modules};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -138,6 +140,9 @@ pub struct Target {
     pub(crate) slide: Option<u64>,
     /// The module files the unwinder read.
     pub(crate) unwind: UnwindFiles,
+    /// The symbol tables of the files read for addresses' symbols, by
+    /// path (none: it did not read).
+    pub(crate) symbol_tables: HashMap<String, Option<Arc<SymbolTable>>>,
 }
 
 /// Interrupts the running program from any thread: its stop, which
@@ -294,6 +299,7 @@ impl Target {
             program,
             slide: None,
             unwind: UnwindFiles::default(),
+            symbol_tables: HashMap::new(),
         };
         target.negotiate()?;
         target.first_stop(&entry)?;
@@ -398,6 +404,11 @@ impl Target {
     /// How many times the program has been resumed.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// How long a request waits for its reply.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// The program's process id, if the stub said it (`multiprocess`).
@@ -847,6 +858,21 @@ impl Target {
         self.generation += 1;
         self.registers = RegisterCache::default();
         self.memory = MemoryCache::default();
+    }
+
+    /// The current stop said again as `kind` (a run-to's breakpoint hit as
+    /// the step it ends).
+    pub(crate) fn restop(&mut self, kind: StopKind) -> Stop {
+        if let State::Stopped(stop) = &mut self.state {
+            stop.kind = kind;
+            return stop.clone();
+        }
+        Stop {
+            kind,
+            thread: None,
+            pc: None,
+            generation: self.generation,
+        }
     }
 
     /// The stop in `body`, which ended a run.

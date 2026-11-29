@@ -5,7 +5,10 @@
 //! as gdbserver's `--wrapper`, its arguments, working directory and
 //! environment from a spec file in a directory private to this user, its
 //! stdin and stdout gdbserver's (this process's pipes), its stderr a FIFO
-//! there. Everything the program and gdbserver write is drained from the
+//! there; or, with [`Stdio::Terminal`], all three a terminal the caller
+//! owns (a pty slave), the session's controlling terminal (the helper's
+//! session mode takes it), the program's process group its foreground
+//! one. Everything the program and gdbserver write is drained from the
 //! start, so a stopped program never fills a pipe; at the end the master
 //! closes, gdbserver gets a deadline, then `SIGKILL`, and is reaped.
 
@@ -17,7 +20,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{self, Child};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -28,7 +31,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{CWD, Mode, OFlags};
 
 use crate::Error;
-use crate::helper::{Helper, Spec};
+use crate::helper::{Helper, SessionTerminal, Spec, SpecStdio};
 use crate::pty::Pty;
 
 /// How long teardown waits for gdbserver to go after its terminal hangs
@@ -63,6 +66,29 @@ pub struct Launch {
     /// The most bytes kept of each output (the last ones; what came
     /// before is counted).
     pub output_limit: usize,
+    /// Its stdin, stdout and stderr.
+    pub stdio: Stdio,
+}
+
+/// Where a launched program's stdin, stdout and stderr go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stdio {
+    /// Pipes of this process: its input written with [`Launched::stdin`],
+    /// its outputs read into [`Launched::output`].
+    #[default]
+    Pipes,
+    /// A terminal the caller owns: its stdout and stderr the pty `slave`
+    /// (`/dev/pts/N`), its stdin that terminal too or the file `input`;
+    /// the terminal is the program's controlling terminal (its `/dev/tty`;
+    /// Ctrl-C written to the master is a `SIGINT` to it, which stops it
+    /// under the debugger). [`Launched::stdin`] refuses writes, and
+    /// [`Launched::output`] is empty: both are the terminal's.
+    Terminal {
+        /// The pty slave's path.
+        slave: PathBuf,
+        /// A file to read stdin from, if not the terminal.
+        input: Option<PathBuf>,
+    },
 }
 
 /// A program launched under gdbserver: the RSP stream's master, its
@@ -81,7 +107,7 @@ pub struct Launched {
     /// How many pumps run.
     pumping: usize,
     /// The program's outputs' pumps, asked to drain by [`Launched::settle`].
-    drains: [Arc<Drain>; 2],
+    drains: Vec<Arc<Drain>>,
     /// Asks the FIFO's pump to stop.
     stop: Arc<AtomicBool>,
     _dir: PrivateDir,
@@ -115,18 +141,17 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
     }
     let gdbserver = find_gdbserver(launch.gdbserver.as_deref())?;
     let dir = PrivateDir::new()?;
-    let fifo = dir.path.join("stderr");
-    rustix::fs::mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
-    // The reader first, so the helper's open for writing does not wait;
-    // without a writer yet, Linux reports no hang-up on it.
-    let stderr_fifo = rustix::fs::open(
-        &fifo,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
+    let foreground = dir.path.join("foreground");
+    let (streams, stderr_fifo) = program_stdio(&launch.stdio, &dir.path, &foreground)?;
+    let terminal = match &launch.stdio {
+        Stdio::Terminal { slave, .. } => Some(SessionTerminal {
+            slave,
+            foreground: &foreground,
+        }),
+        Stdio::Pipes => None,
+    };
     let spec_path = dir.path.join("spec.json");
-    spec(launch, &fifo).write(&spec_path)?;
+    spec(launch, streams).write(&spec_path)?;
     let wrapper = launch.helper.program(&spec_path).map_err(Error::Launch)?;
     let pty = Pty::open()?;
     let mut args: Vec<OsString> = vec!["--once".into()];
@@ -142,16 +167,16 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
     args.push(launch.helper.program.clone().into_os_string());
     let mut child = launch
         .helper
-        .session(&gdbserver, &args)
+        .session(&gdbserver, terminal, &args)
         // gdbserver's startup shell reads the wrapper: a POSIX one,
         // whatever the user's is (the spec gives the program theirs back).
         .env("SHELL", "/bin/sh")
         // gdbserver's lines untranslated, so [`Launched::ready`] reads them
         // (the spec gives the program the user's `LC_ALL` back).
         .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(piped_unless(terminal.is_some()))
+        .stdout(piped_unless(terminal.is_some()))
+        .stderr(process::Stdio::piped())
         .spawn()
         .map_err(|error| Error::Launch(format!("{}: {error}", gdbserver.display())))?;
     let limit = launch.output_limit;
@@ -161,7 +186,7 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
     let stderr = Arc::new(Mutex::new(Tail::new(limit)));
     let server = Arc::new(Mutex::new(Tail::new(limit)));
     let mut pumping = 0;
-    let drains = [Arc::new(Drain::default()), Arc::new(Drain::default())];
+    let mut drains = Vec::new();
     if let Some(out) = child.stdout.take() {
         let out = OwnedFd::from(out);
         let flags = rustix::fs::fcntl_getfl(&out)
@@ -172,28 +197,34 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
             let _ = child.wait();
             return Err(error);
         }
+        let drain = Arc::new(Drain::default());
         pump_fd(
             out,
             Arc::clone(&stdout),
             None,
-            Arc::clone(&drains[0]),
+            Arc::clone(&drain),
             done.clone(),
         );
+        drains.push(drain);
         pumping += 1;
     }
     if let Some(err) = child.stderr.take() {
         pump(err, Arc::clone(&server), done.clone());
         pumping += 1;
     }
-    pump_fd(
-        stderr_fifo,
-        Arc::clone(&stderr),
-        Some(Arc::clone(&stop)),
-        Arc::clone(&drains[1]),
-        done,
-    );
-    pumping += 1;
-    let stdin = Stdin::new(child.stdin.take());
+    if let Some(fifo) = stderr_fifo {
+        let drain = Arc::new(Drain::default());
+        pump_fd(
+            fifo,
+            Arc::clone(&stderr),
+            Some(Arc::clone(&stop)),
+            Arc::clone(&drain),
+            done,
+        );
+        drains.push(drain);
+        pumping += 1;
+    }
+    let stdin = Stdin::new(child.stdin.take(), terminal.is_some());
     Ok(Launched {
         gdbserver: Some(child),
         pty: Some(pty),
@@ -209,11 +240,60 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
     })
 }
 
-/// The spec of `launch`'s program, its stderr the FIFO at `fifo`, the
-/// user's `SHELL` and `LC_ALL` given back first (gdbserver's are `/bin/sh`
-/// and `C`).
-fn spec(launch: &Launch, fifo: &Path) -> Spec {
-    let bytes = |text: &OsStr| text.as_bytes().to_vec();
+/// gdbserver's stdin or stdout: a pipe of this process's, or nothing when
+/// the program's are a terminal (gdbserver's are then nobody's).
+fn piped_unless(terminal: bool) -> process::Stdio {
+    if terminal {
+        process::Stdio::null()
+    } else {
+        process::Stdio::piped()
+    }
+}
+
+/// The program's stdio as the spec says it, made in the private directory
+/// `dir`: with pipes, its stderr FIFO, the reader returned; with a
+/// terminal, the foreground mode's FIFO at `foreground`.
+fn program_stdio(
+    stdio: &Stdio,
+    dir: &Path,
+    foreground: &Path,
+) -> Result<(SpecStdio, Option<OwnedFd>), Error> {
+    match stdio {
+        Stdio::Pipes => {
+            let fifo = dir.join("stderr");
+            rustix::fs::mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
+            // The reader first, so the helper's open for writing does not
+            // wait; without a writer yet, Linux reports no hang-up on it.
+            let reader = rustix::fs::open(
+                &fifo,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            let stderr = bytes(fifo.as_os_str());
+            Ok((SpecStdio::Pipes { stderr }, Some(reader)))
+        }
+        Stdio::Terminal { slave, input } => {
+            // The foreground mode's: the program says its process group.
+            rustix::fs::mkfifoat(CWD, foreground, Mode::RUSR | Mode::WUSR)
+                .map_err(io::Error::from)?;
+            let streams = SpecStdio::Terminal {
+                slave: bytes(slave.as_os_str()),
+                input: input.as_ref().map(|input| bytes(input.as_os_str())),
+                foreground: bytes(foreground.as_os_str()),
+            };
+            Ok((streams, None))
+        }
+    }
+}
+
+fn bytes(text: &OsStr) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+/// The spec of `launch`'s program with `stdio`, the user's `SHELL` and
+/// `LC_ALL` given back first (gdbserver's are `/bin/sh` and `C`).
+fn spec(launch: &Launch, stdio: SpecStdio) -> Spec {
     let users = |name: &str| {
         (
             name.as_bytes().to_vec(),
@@ -232,7 +312,7 @@ fn spec(launch: &Launch, fifo: &Path) -> Spec {
                     .map(|(name, value)| (bytes(name), value.as_deref().map(bytes))),
             )
             .collect(),
-        stderr: bytes(fifo.as_os_str()),
+        stdio,
     }
 }
 
@@ -341,7 +421,7 @@ impl Launched {
     /// the program still writes to is read as far as it got.
     pub fn settle(&self) {
         let deadline = Instant::now() + SETTLE;
-        let asked = self.drains.each_ref().map(|drain| drain.ask());
+        let asked: Vec<u64> = self.drains.iter().map(|drain| drain.ask()).collect();
         for (drain, want) in self.drains.iter().zip(asked) {
             drain.wait(want, deadline);
         }
@@ -401,16 +481,20 @@ impl Drop for Launched {
 
 /// The program's stdin: what is written goes to it from a thread of its
 /// own (a stopped program reads nothing, and a pipe holds only so much).
+/// A program on a terminal ([`Stdio::Terminal`]) has none here.
 #[derive(Debug)]
 pub struct Stdin {
     to: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Whether the program's stdin is a terminal's (or its file).
+    terminal: bool,
 }
 
 impl Stdin {
-    fn new(pipe: Option<std::process::ChildStdin>) -> Self {
+    fn new(pipe: Option<process::ChildStdin>, terminal: bool) -> Self {
         let Some(mut pipe) = pipe else {
             return Self {
                 to: Mutex::new(None),
+                terminal,
             };
         };
         let (to, from) = mpsc::channel::<Vec<u8>>();
@@ -423,6 +507,7 @@ impl Stdin {
         });
         Self {
             to: Mutex::new(Some(to)),
+            terminal,
         }
     }
 
@@ -430,8 +515,14 @@ impl Stdin {
     ///
     /// # Errors
     ///
-    /// It was closed, or the program is gone.
+    /// It was closed, the program is gone, or its stdin is a terminal's.
     pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.terminal {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the program's stdin is its terminal's: write to the terminal",
+            ));
+        }
         lock(&self.to)
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "stdin is closed"))?

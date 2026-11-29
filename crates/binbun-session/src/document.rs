@@ -350,7 +350,7 @@ fn members(text: &str, spans: &mut [Span]) -> BTreeMap<usize, TypeId> {
 }
 
 /// Each variable's name in `text`: the first identifier standing for it.
-fn variable_names(text: &str, spans: &[Span]) -> BTreeMap<VarId, String> {
+pub(crate) fn variable_names(text: &str, spans: &[Span]) -> BTreeMap<VarId, String> {
     let mut names = BTreeMap::new();
     for span in spans {
         if let Some(Node::Var(var)) = span.node

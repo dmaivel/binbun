@@ -52,6 +52,7 @@ fn launch_of(argv: Vec<OsString>) -> Launch {
             Vec::<OsString>::new(),
         ),
         output_limit: 1 << 20,
+        stdio: launch::Stdio::Pipes,
     }
 }
 

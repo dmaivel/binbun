@@ -156,6 +156,9 @@
 mod bookmarks;
 mod calls;
 mod cell;
+#[cfg(target_os = "linux")]
+pub mod debug;
+pub mod debugger;
 mod document;
 mod edits;
 mod facts;
@@ -211,6 +214,7 @@ pub use binbun_print::style::Placement;
 pub use binbun_print::style::Spacing;
 pub use binbun_typedb::c::CError;
 pub use calls::CallSite;
+pub use debugger::Debugger;
 pub use document::Document;
 pub use edits::{Edit, Edits, Identified, Matched, NumberForm, Typed, Unresolved, Variable};
 pub use facts::{Answer, Asked, PathRequest, Question, Unanswered};
@@ -347,6 +351,9 @@ pub enum Event {
         /// (by entry): their ids now, by their ids before.
         functions: Arc<HashMap<FunctionId, FunctionId>>,
     },
+    /// What the person's debugging session did ([`Debugger::subscribe`]):
+    /// told by a [`Debugger`] only, never by a session.
+    Debug(Arc<debugger::Debug>),
 }
 
 /// What waiting for a stage came to ([`Session::wait`]).

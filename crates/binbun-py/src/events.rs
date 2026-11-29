@@ -426,7 +426,8 @@ impl EventQueue {
             | Event::Answer { .. }
             | Event::Symbols(_)
             | Event::Conflicts(_)
-            | Event::Bookmarks => return Ok(None),
+            | Event::Bookmarks
+            | Event::Debug(_) => return Ok(None),
             Event::Thread(talked) => Bound::new(
                 py,
                 ThreadChanged {

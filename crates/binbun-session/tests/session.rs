@@ -90,7 +90,8 @@ fn wait_for(events: &Receiver<Event>, stage: Stage) {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     panic!("the session stopped before {stage:?}");
@@ -1415,7 +1416,8 @@ fn edits_that_no_longer_resolve_are_kept_and_reported() {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     reported.extend(unresolved_told(&events));
@@ -1456,7 +1458,8 @@ fn unresolved_told(events: &Receiver<Event>) -> Vec<Unresolved> {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => Vec::new(),
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => Vec::new(),
         })
         .collect()
 }
@@ -1652,7 +1655,8 @@ fn a_debug_file_given_that_does_not_read_is_reported() {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     assert!(failed.unwrap().contains("no-such.debug"));

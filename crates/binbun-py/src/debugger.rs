@@ -22,7 +22,7 @@
 //!   `terminated` (`a` the signal's name); `thread` the thread's number.
 //! - **Frames** come from the unwinder ([`Target::frames`]); with a
 //!   database (`db=`), its stack pointer tables and save slots
-//!   ([`DbOffsets`]) unwind the main image's frames the call frame
+//!   ([`Offsets`], the session's) unwind the main image's frames the call frame
 //!   information does not. Each crosses with its recovered registers.
 //! - **Files** read here for the helpers (`binbun/_helpers.py`): a
 //!   module's symbols ([`_symbols`], to name a library's addresses and find
@@ -35,22 +35,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::Error;
 use binbun_debugger::breakpoints::{Access, BreakpointId, BreakpointKind};
+use binbun_debugger::chain::Content;
 use binbun_debugger::checksec::{Value as FactValue, checksec};
-use binbun_debugger::frames::{Base, How, StackOffsets, dwarf_number};
+use binbun_debugger::frames::{How, StackOffsets};
 use binbun_debugger::helper::{self, Helper};
-use binbun_debugger::launch::{Launch, Output};
+use binbun_debugger::launch::{Launch, Output, Stdio};
+use binbun_debugger::memory::{Kind, Mapping};
 use binbun_debugger::remote::{self, Address};
+use binbun_debugger::steps::RunTo;
 use binbun_debugger::stop::{Stop, StopKind};
 use binbun_debugger::symbols::{Symbol, SymbolKind, SymbolTable};
 use binbun_debugger::target::{Interrupter, Options, Target};
-use binbun_disasm::{Arch, decode};
-use binbun_isa::Flow;
-use binbun_semantics::RegisterId;
-use binbun_session::Session;
-use binbun_x86::Mode;
+use binbun_session::debug::Offsets;
 use gdb_remote::signal::Signal;
 use gdb_remote::thread::{Id, ThreadId};
 use pyo3::IntoPyObjectExt;
@@ -58,7 +56,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::database::{Database, Db};
+use crate::database::Database;
 use crate::errors::Raise;
 use crate::wait::{SLICE, deadline};
 
@@ -108,8 +106,20 @@ type ModulesData = (Option<ModuleData>, Vec<ModuleData>, &'static str);
 /// What a program wrote: stdout, stderr, and the bytes dropped of each.
 type OutputData = (Py<PyBytes>, Py<PyBytes>, u64, u64);
 
-/// The longest an x86-64 instruction is.
-const LONGEST_INSTRUCTION: usize = 15;
+/// A region as it crosses: a mapping ([`MappingData`]) and its kind
+/// (`image`, `library`, `heap`...).
+type RegionData = (u64, u64, String, u64, Option<String>, &'static str);
+
+/// A chain's link as it crosses: its address, its mapping's kind (`None`:
+/// unknown), the symbol of the file there (name, offset, whether it holds
+/// the address), and what it points to: `("code", bytes or None)`,
+/// `("string", bytes, more)`, `("word", value or None)`.
+type LinkData = (
+    u64,
+    Option<&'static str>,
+    Option<(String, u64, bool)>,
+    Py<PyAny>,
+);
 
 /// Runs the exec helper with `args` (after `-m binbun._exec`): it execs
 /// gdbserver or the program, or returns why it could not.
@@ -158,6 +168,7 @@ pub(crate) fn _launch(
         gdbserver,
         helper: Helper::new(program, helper),
         output_limit,
+        stdio: Stdio::Pipes,
     };
     let options = Options {
         static_entry,
@@ -241,6 +252,7 @@ fn started(
     Ok(NativeTarget {
         interrupter: Mutex::new(Some(interrupter)),
         target: Mutex::new(Some(target)),
+        run_to: Mutex::new(None),
     })
 }
 
@@ -281,7 +293,7 @@ fn connect_error(py: Python<'_>, error: &Error) -> PyErr {
 }
 
 /// `error` as the exception binbun raises for it.
-fn raise(py: Python<'_>, error: &Error) -> PyErr {
+pub(crate) fn raise(py: Python<'_>, error: &Error) -> PyErr {
     let class = match error {
         Error::Launch(_) => Raise::Launch,
         Error::Connect(_) => Raise::Connect,
@@ -309,11 +321,18 @@ pub(crate) struct NativeTarget {
     // master, and gdbserver goes only once every one is closed.
     interrupter: Mutex<Option<Interrupter>>,
     target: Mutex<Option<Target>>,
+    /// The run to an address under way (a step over a call, a step out),
+    /// which waits see through: its hit a step, a deeper one passed.
+    run_to: Mutex<Option<RunTo>>,
 }
 
 impl NativeTarget {
-    fn lock(&self) -> MutexGuard<'_, Option<Target>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Option<Target>> {
         self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run_to(&self) -> MutexGuard<'_, Option<RunTo>> {
+        self.run_to.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `f` on the target, the GIL released.
@@ -406,17 +425,23 @@ impl NativeTarget {
 
     /// The program's stop, waited for up to `timeout` seconds (`None`:
     /// as long as it takes): `None` if it still runs then. Ctrl-C raises
-    /// `KeyboardInterrupt`, the program still running.
+    /// `KeyboardInterrupt`, the program still running. During a run to an
+    /// address ([`Self::begin_run_to`]), its hit is a `step`.
     #[pyo3(signature = (timeout=None))]
     fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<StopData>> {
         let deadline = deadline(timeout)?;
+        let run = *self.run_to();
         loop {
             let slice = deadline.map_or(SLICE, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
                     .min(SLICE)
             });
-            if let Some(stop) = self.with(py, |target| target.wait(slice))? {
+            let stop = self.with(py, |target| match &run {
+                Some(run) => target.wait_run_to(run, slice),
+                None => target.wait(slice),
+            })?;
+            if let Some(stop) = stop {
                 return stop_data(py, &stop).map(Some);
             }
             py.check_signals()?;
@@ -549,28 +574,9 @@ impl NativeTarget {
     /// through the stub's host I/O); `None` if the stub cannot say.
     fn mappings(&self, py: Python<'_>) -> PyResult<Option<Vec<MappingData>>> {
         self.with(py, |target| {
-            Ok(target.mappings()?.map(|mappings| {
-                mappings
-                    .into_iter()
-                    .map(|mapping| {
-                        let flag = |on: bool, letter: char| if on { letter } else { '-' };
-                        let permissions = [
-                            flag(mapping.permissions.read, 'r'),
-                            flag(mapping.permissions.write, 'w'),
-                            flag(mapping.permissions.execute, 'x'),
-                        ]
-                        .iter()
-                        .collect();
-                        (
-                            mapping.start,
-                            mapping.end,
-                            permissions,
-                            mapping.offset,
-                            mapping.path,
-                        )
-                    })
-                    .collect()
-            }))
+            Ok(target
+                .mappings()?
+                .map(|mappings| mappings.into_iter().map(mapping_data).collect()))
         })
     }
 
@@ -613,10 +619,7 @@ impl NativeTarget {
                 Some(_) => Some(Self::thread(target, thread)?),
                 None => None,
             };
-            let offsets = db
-                .as_deref()
-                .zip(session.as_deref())
-                .map(|(db, session)| DbOffsets { db, session });
+            let offsets = session.as_deref().map(Offsets::new);
             let frames = target.frames(
                 thread,
                 limit,
@@ -648,31 +651,101 @@ impl NativeTarget {
     /// If the instruction at the stop's pc is a call, the live address of
     /// the one after it (where the call returns to).
     fn call_return(&self, py: Python<'_>) -> PyResult<Option<u64>> {
-        self.with(py, |target| {
-            let Some(pc) = target.stop().and_then(|stop| stop.pc) else {
-                return Ok(None);
-            };
-            let mut bytes = [0; LONGEST_INSTRUCTION];
-            let read = target.read_memory(pc, &mut bytes)?;
-            let Ok(instruction) = decode(
-                Arch::X86(Mode::Bits64),
-                bytes.get(..read).unwrap_or_default(),
-                pc,
-            ) else {
-                return Ok(None);
-            };
-            Ok(match instruction.flow() {
-                Flow::Call(_) => Some(pc.wrapping_add(instruction.len() as u64)),
-                Flow::Next
-                | Flow::Jump(_)
-                | Flow::Branch(_)
-                | Flow::Return
-                | Flow::Trap { .. }
-                | Flow::SystemCall
-                | Flow::ExceptionReturn
-                | Flow::Halt => None,
-            })
+        self.with(py, Target::call_return)
+    }
+
+    /// Resumes the program to run to the live address `live`, a hit there
+    /// a `step` only with the stack pointer at `sp` or above (deeper ones
+    /// passed); waits see through it until [`Self::end_run_to`].
+    fn begin_run_to(&self, py: Python<'_>, live: u64, sp: u64) -> PyResult<()> {
+        let run = self.with(py, |target| target.begin_run_to(live, Some(sp)))?;
+        *self.run_to() = Some(run);
+        Ok(())
+    }
+
+    /// Resumes the program for one instruction of the thread that stopped,
+    /// a call run whole (a run to where it returns, which waits see
+    /// through until [`Self::end_run_to`]).
+    fn step_over(&self, py: Python<'_>) -> PyResult<()> {
+        let run = self.with(py, Target::begin_step_over)?;
+        *self.run_to() = run;
+        Ok(())
+    }
+
+    /// Resumes the program to run until the current function returns to
+    /// its caller, the frames unwound with `db`'s stack pointer tables
+    /// where the call frame information does not (a run to the caller,
+    /// which waits see through until [`Self::end_run_to`]).
+    #[pyo3(signature = (db=None))]
+    fn step_out(&self, py: Python<'_>, db: Option<PyRef<'_, Database>>) -> PyResult<()> {
+        let db = db.map(|database| Arc::clone(&database.db));
+        let session = match &db {
+            Some(db) => Some(db.analysed(py)?),
+            None => None,
+        };
+        let run = self.with(py, |target| {
+            let offsets = session.as_deref().map(Offsets::new);
+            target.begin_step_out(offsets.as_ref().map(|offsets| offsets as &dyn StackOffsets))
+        })?;
+        *self.run_to() = Some(run);
+        Ok(())
+    }
+
+    /// Ends the run to an address under way, if one is: its breakpoint
+    /// taken out of the stopped program (left in one still running).
+    fn end_run_to(&self, py: Python<'_>) -> PyResult<()> {
+        let Some(run) = self.run_to().take() else {
+            return Ok(());
+        };
+        self.with(py, |target| match target.end_run_to(&run) {
+            Ok(()) | Err(Error::Running | Error::Exited) => Ok(()),
+            Err(error) => Err(error),
         })
+    }
+
+    /// The program's mappings at the current stop, each with its kind;
+    /// `None` if the stub cannot say them.
+    fn regions(&self, py: Python<'_>) -> PyResult<Option<Vec<RegionData>>> {
+        self.with(py, |target| {
+            Ok(target.regions()?.map(|regions| {
+                regions
+                    .into_iter()
+                    .map(|(mapping, kind)| {
+                        let (start, end, permissions, offset, path) = mapping_data(mapping);
+                        (start, end, permissions, offset, path, kind.as_str())
+                    })
+                    .collect()
+            }))
+        })
+    }
+
+    /// The chain of dereferences from `value`, at most `depth` links: the
+    /// links ([`LinkData`]), and whether a cycle ended it.
+    fn chain(&self, py: Python<'_>, value: u64, depth: usize) -> PyResult<(Vec<LinkData>, bool)> {
+        let chain = self.with(py, |target| target.chain(value, depth))?;
+        let links = chain
+            .links
+            .into_iter()
+            .map(|link| {
+                let content = match link.content {
+                    Content::Code(bytes) => {
+                        ("code", bytes.map(|bytes| PyBytes::new(py, &bytes))).into_py_any(py)?
+                    }
+                    Content::String { text, more } => {
+                        ("string", PyBytes::new(py, &text), more).into_py_any(py)?
+                    }
+                    Content::Word(word) => ("word", word).into_py_any(py)?,
+                };
+                Ok((
+                    link.address,
+                    link.kind.map(Kind::as_str),
+                    link.symbol
+                        .map(|symbol| (symbol.name, symbol.offset, symbol.holds)),
+                    content,
+                ))
+            })
+            .collect::<PyResult<_>>()?;
+        Ok((links, chain.cycle))
     }
 
     /// The program's threads: `(process, thread, name, core)`.
@@ -794,68 +867,30 @@ impl NativeTarget {
     }
 }
 
-/// A database's stack pointer tables and save slots as the unwinder asks
-/// for them, at static addresses of the main image: those of the function
-/// holding the address (of those whose blocks hold it, the one with the
-/// greatest entry at or below it), made from its kept decompilation in
-/// the exact view ([`Db::stack_table`]).
-struct DbOffsets<'a> {
-    db: &'a Db,
-    session: &'a Session,
-}
-
-impl DbOffsets<'_> {
-    /// The table of the function holding `pc`.
-    fn table(&self, pc: u64) -> Option<Arc<SpTable>> {
-        let database = self.session.database()?;
-        let block = database.program().block_containing(pc)?;
-        let holders = self.db.holders(self.session, database);
-        let candidates = holders.get(&block)?;
-        let entry = |id| database.function(id).map(|function| function.entry);
-        let id = candidates
-            .iter()
-            .copied()
-            .filter(|&id| entry(id).is_some_and(|entry| entry <= pc))
-            .max_by_key(|&id| entry(id))
-            .or_else(|| candidates.first().copied())?;
-        self.db.stack_table(self.session, id)
-    }
-
-    /// The DWARF number of the engine's register `register`.
-    fn dwarf(&self, register: RegisterId) -> Option<u16> {
-        let declarations = self.session.database()?.declarations()?;
-        dwarf_number(declarations.info(register)?.name)
-    }
-}
-
-impl StackOffsets for DbOffsets<'_> {
-    fn stack_pointer(&self, pc: u64) -> Option<Base> {
-        match self.table(pc)?.at(pc)? {
-            Located::Entry(offset) => Some(Base::Entry(offset)),
-            Located::Register { register, offset } => Some(Base::Register {
-                register: self.dwarf(register)?,
-                offset,
-            }),
-        }
-    }
-
-    fn save_slots(&self, pc: u64) -> Vec<(u16, i64)> {
-        let Some(table) = self.table(pc) else {
-            return Vec::new();
-        };
-        table
-            .saves_at(pc)
-            .iter()
-            .filter_map(|save| Some((self.dwarf(save.register)?, save.offset)))
-            .collect()
-    }
-}
-
 /// The stdin of a program launched here.
 fn stdin_of(target: &Target) -> Result<&binbun_debugger::launch::Stdin, Error> {
     target.stdin().ok_or(Error::Unsupported(
         "stdin of a program connected to: it is the stub's",
     ))
+}
+
+/// `mapping` as it crosses, its permissions as `r-x`.
+pub(crate) fn mapping_data(mapping: Mapping) -> MappingData {
+    let flag = |on: bool, letter: char| if on { letter } else { '-' };
+    let permissions = [
+        flag(mapping.permissions.read, 'r'),
+        flag(mapping.permissions.write, 'w'),
+        flag(mapping.permissions.execute, 'x'),
+    ]
+    .iter()
+    .collect();
+    (
+        mapping.start,
+        mapping.end,
+        permissions,
+        mapping.offset,
+        mapping.path,
+    )
 }
 
 /// `signal`'s name (`SIGSEGV`), or `signal N` for one GDB names none.

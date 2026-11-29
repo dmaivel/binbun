@@ -510,6 +510,21 @@ impl CLine {
             },
         )
     }
+
+    /// The static addresses control enters it at (a breakpoint on it binds
+    /// to each): its instructions reached from outside it, or its
+    /// function's entry (`binbun_session::debug::line_entries`), in its
+    /// function's document as the session prints it now.
+    #[cfg(target_os = "linux")]
+    fn _entries(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        let session = self.db.analysed(py)?;
+        let Some(function) = Db::function_id(&session, self.entry) else {
+            return Ok(Vec::new());
+        };
+        Ok(py.detach(|| {
+            binbun_session::debug::line_entries(&session, function, self.view, self.number)
+        }))
+    }
 }
 
 /// A token of a function's C: its bytes in the text, its kind, the L2

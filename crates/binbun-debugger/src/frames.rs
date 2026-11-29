@@ -112,6 +112,13 @@ pub struct Frame {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameRegisters([Option<u64>; REGISTERS]);
 
+impl From<[Option<u64>; REGISTERS]> for FrameRegisters {
+    /// Registers by their DWARF numbers ([`NAMES`]' order).
+    fn from(registers: [Option<u64>; REGISTERS]) -> Self {
+        Self(registers)
+    }
+}
+
 impl FrameRegisters {
     /// The register of DWARF number `number` (16: the pc).
     pub fn dwarf(&self, number: u16) -> Option<u64> {

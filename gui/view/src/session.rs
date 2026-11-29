@@ -1892,7 +1892,8 @@ fn pump(
                 }
                 continue;
             }
-            SessionEvent::Progress { .. } => continue,
+            // A debugger's events are its own, never a session's.
+            SessionEvent::Progress { .. } | SessionEvent::Debug(_) => continue,
             SessionEvent::Thread(talked) => Event::Talked(talked),
             SessionEvent::Mentioned(mentioned) => Event::Mentioned(mentioned),
             SessionEvent::Bookmarks => Event::Bookmarks,

@@ -5,6 +5,8 @@
 //! what callers read, then serves requests for functions' C, warming the
 //! decompiler's cache between them.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
@@ -17,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
+#[cfg(target_os = "linux")]
+use binbun::cfg::BlockId;
 use binbun::cfg::FunctionId;
 use binbun::corrections::{Bounds, Item};
 use binbun::decompile::{Decompiled, Options as DecompileOptions, View};
@@ -94,6 +98,10 @@ pub(crate) struct Shared {
     pub(crate) loaded: OnceLock<Arc<Loaded>>,
     /// The database, once recovered.
     pub(crate) analysed: OnceLock<Arc<Analysed>>,
+    /// The functions holding each block of the database, by entry, indexed
+    /// when first asked ([`crate::debug`]).
+    #[cfg(target_os = "linux")]
+    pub(crate) holders: OnceLock<HashMap<BlockId, Vec<FunctionId>>>,
     /// Set to stop the worker at its next step.
     pub(crate) cancelled: Arc<AtomicBool>,
     /// Counts the analyses before this one: the sessions it was opened
@@ -269,6 +277,8 @@ impl Shared {
             debug_file: OnceLock::new(),
             loaded: OnceLock::new(),
             analysed: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            holders: OnceLock::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             analysis: AtomicU64::new(0),
             hub: Mutex::new(Hub {
@@ -362,7 +372,8 @@ impl Shared {
                 | Event::Thread(_)
                 | Event::Mentioned(_)
                 | Event::Bookmarks
-                | Event::Reanalysed { .. } => {}
+                | Event::Reanalysed { .. }
+                | Event::Debug(_) => {}
             }
             hub.subscribers.clone()
         };
@@ -1101,6 +1112,20 @@ fn located(
     if !shared.locations.load(Ordering::Relaxed) {
         return None;
     }
+    locations(shared, database, function, view, decompiled)
+}
+
+/// The locations of `decompiled` (function `function` in `view`), whatever
+/// the options say (a debugger's frame asks for them): made once per
+/// decompilation and kept as documents keep them, `None` where the
+/// function does not lift again.
+pub(crate) fn locations(
+    shared: &Shared,
+    database: &Database<'_>,
+    function: FunctionId,
+    view: View,
+    decompiled: &Arc<Decompiled>,
+) -> Option<Arc<Locations>> {
     let key = (function, slot(view));
     if let Some((of, located)) = shared.state().located.get(&key)
         && Arc::ptr_eq(of, decompiled)

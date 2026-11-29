@@ -798,6 +798,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "binbun-debugger"
+version = "0.1.0"
+dependencies = [
+ "binbun-disasm",
+ "binbun-semantics",
+ "gdb-remote",
+ "getrandom 0.4.3",
+ "gimli",
+ "object",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "binbun-debuginfo"
 version = "0.1.0"
 dependencies = [
@@ -822,6 +837,14 @@ dependencies = [
 [[package]]
 name = "binbun-demangle"
 version = "0.1.0"
+
+[[package]]
+name = "binbun-disasm"
+version = "0.1.0"
+dependencies = [
+ "binbun-isa",
+ "binbun-x86",
+]
 
 [[package]]
 name = "binbun-gui"
@@ -944,6 +967,7 @@ dependencies = [
  "binbun",
  "binbun-ast",
  "binbun-bounded",
+ "binbun-debugger",
  "binbun-debuginfo",
  "binbun-decompile",
  "binbun-loader",
@@ -953,6 +977,7 @@ dependencies = [
  "binbun-sigpack",
  "binbun-ssa",
  "binbun-typedb",
+ "binbun-x86",
  "blake3",
  "ed25519-dalek",
  "postcard",
@@ -1832,7 +1857,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2648,6 +2673,12 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "gdb-remote"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51d1f255d9ad0ca1773d1a8ec2f19393c443d18eb909e38e0bc8768a50a0cd90"
 
 [[package]]
 name = "genawaiter"

@@ -902,6 +902,7 @@ fn notify(session: &Session, event: &Event, wants: [bool; 6]) -> Option<Message>
         | Event::Changed(_)
         | Event::Stage(_)
         | Event::Reanalysed { .. }
+        | Event::Debug(_)
         | Event::Thread(_)
         | Event::Mentioned(_)
         | Event::Bookmarks

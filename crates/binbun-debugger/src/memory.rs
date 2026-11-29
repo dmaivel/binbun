@@ -5,9 +5,14 @@
 //! program's address space as binbun's analyses read one; its regions come
 //! from `/proc/<pid>/maps`, read through the stub's host I/O (`vFile`),
 //! since gdbserver has no memory map for Linux processes.
+//!
+//! Each mapping is of a [`Kind`] ([`Target::regions`]): the main image's,
+//! a library's, another file's, the heap, a stack, the kernel's.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use binbun_semantics::core::memory::{Memory, Permissions, ReadError, Region};
 use gdb_remote::Request;
@@ -97,10 +102,158 @@ pub struct Mapping {
     pub path: Option<String>,
 }
 
+/// What a mapping holds, by its path (pwndbg's `vmmap` kinds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The main image's file.
+    Image,
+    /// A shared object: one the dynamic linker lists, or named as shared
+    /// objects are (`libc.so.6`).
+    Library,
+    /// Another file mapped.
+    File,
+    /// `[heap]`.
+    Heap,
+    /// `[stack]`, or a thread's `[stack:N]`.
+    Stack,
+    /// The vDSO and the vsyscall page.
+    Vdso,
+    /// The kernel's data for the vDSO (`[vvar]`, `[vvar_vclock]`).
+    Vvar,
+    /// Anonymous memory, or what else the kernel names.
+    Anonymous,
+}
+
+impl Kind {
+    /// Its name: `image`, `library`, `file`, `heap`, `stack`, `vdso`,
+    /// `vvar`, `anonymous`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Library => "library",
+            Self::File => "file",
+            Self::Heap => "heap",
+            Self::Stack => "stack",
+            Self::Vdso => "vdso",
+            Self::Vvar => "vvar",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+impl Mapping {
+    /// Whether `address` is in it.
+    pub fn holds(&self, address: u64) -> bool {
+        self.start <= address && address < self.end
+    }
+
+    /// The file it maps, if it maps one (its path is not the kernel's
+    /// name, `[heap]`).
+    pub fn file(&self) -> Option<&str> {
+        self.path.as_deref().filter(|path| !path.starts_with('['))
+    }
+
+    /// Its kind by its path: the main image's when its real path is
+    /// `image`; a library's when it is one of `libraries` (real paths) or
+    /// named as shared objects are; the kernel's names.
+    pub fn kind(&self, image: Option<&Path>, libraries: &[PathBuf]) -> Kind {
+        let Some(path) = &self.path else {
+            return Kind::Anonymous;
+        };
+        if path.starts_with('[') {
+            return match path.as_str() {
+                "[heap]" => Kind::Heap,
+                "[stack]" => Kind::Stack,
+                "[vdso]" | "[vsyscall]" => Kind::Vdso,
+                _ if path.starts_with("[stack:") => Kind::Stack,
+                _ if path.starts_with("[vvar") => Kind::Vvar,
+                _ => Kind::Anonymous,
+            };
+        }
+        let real = real_path(path);
+        if image == Some(real.as_path()) {
+            return Kind::Image;
+        }
+        let name = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy());
+        if libraries.contains(&real) || name.is_some_and(|name| shared_object(&name)) {
+            return Kind::Library;
+        }
+        Kind::File
+    }
+}
+
+/// `path` with its links resolved, as far as it exists here (else as it
+/// is).
+pub fn real_path(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Whether a file's `name` is a shared object's: `.so`, then any number
+/// of `.N` versions (`libc.so.6`, `libfoo.so`).
+fn shared_object(name: &str) -> bool {
+    let mut name = name;
+    loop {
+        #[allow(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "shared objects are named `.so`, lower case"
+        )]
+        if name.ends_with(".so") {
+            return true;
+        }
+        match name.rsplit_once('.') {
+            Some((head, version))
+                if !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                name = head;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Where the program's files are, at a stop: the main image's real path,
+/// and the modules' (real path, base).
+#[derive(Debug, Default)]
+pub(crate) struct Places {
+    /// The main image's file: the mapping holding the entry's, else the
+    /// target's program.
+    pub(crate) image: Option<PathBuf>,
+    /// The libraries the dynamic linker lists.
+    pub(crate) libraries: Vec<PathBuf>,
+    /// Every module with its base, the main image first.
+    pub(crate) bases: Vec<(PathBuf, u64)>,
+}
+
+/// Where an address is, as the mappings say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// The mappings are unknown (the stub cannot say them).
+    Unknown,
+    /// No mapping holds it.
+    Unmapped,
+    /// In a mapping with these permissions, of this kind.
+    Mapped {
+        permissions: Permissions,
+        kind: Kind,
+    },
+}
+
 /// The mappings in the text of `/proc/<pid>/maps`; lines that do not read
 /// are skipped.
 pub fn parse_maps(text: &str) -> Vec<Mapping> {
     text.lines().filter_map(parse_mapping).collect()
+}
+
+/// The mapping of `mappings` (by address, as `/proc/<pid>/maps` lists
+/// them) holding `address`.
+pub(crate) fn mapping_at(mappings: &[Mapping], address: u64) -> Option<&Mapping> {
+    let after = mappings.partition_point(|mapping| mapping.start <= address);
+    mappings
+        .get(after.checked_sub(1)?)
+        .filter(|mapping| mapping.holds(address))
 }
 
 /// `start-end perms offset dev inode [path]`.
@@ -134,6 +287,7 @@ fn parse_mapping(line: &str) -> Option<Mapping> {
 pub(crate) struct MemoryCache {
     pages: BTreeMap<u64, Page>,
     mappings: Mappings,
+    places: Option<Arc<Places>>,
 }
 
 /// The mappings, as far as asked.
@@ -246,7 +400,92 @@ impl Target {
             .map(|mappings| mappings.map(<[Mapping]>::to_vec))
     }
 
-    fn cached_mappings(&mut self) -> Result<Option<&[Mapping]>> {
+    /// The program's mappings at the current stop ([`Self::mappings`]),
+    /// each with its kind: the main image's file is the mapping's holding
+    /// the entry (`AT_ENTRY`), else the target's program; the libraries
+    /// are those the dynamic linker lists ([`Self::modules`]). `None` if
+    /// the stub cannot say the mappings.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mappings`], [`Self::entry`] and [`Self::modules`].
+    pub fn regions(&mut self) -> Result<Option<Vec<(Mapping, Kind)>>> {
+        self.stopped()?;
+        if self.cached_mappings()?.is_none() {
+            return Ok(None);
+        }
+        let places = self.places()?;
+        Ok(self.cached_mappings()?.map(|mappings| {
+            mappings
+                .iter()
+                .map(|mapping| {
+                    let kind = mapping.kind(places.image.as_deref(), &places.libraries);
+                    (mapping.clone(), kind)
+                })
+                .collect()
+        }))
+    }
+
+    /// Where `address` is, as the mappings say.
+    pub(crate) fn placement(&mut self, address: u64) -> Result<Placement> {
+        if self.cached_mappings()?.is_none() {
+            return Ok(Placement::Unknown);
+        }
+        let places = self.places()?;
+        let Some(mappings) = self.cached_mappings()? else {
+            return Ok(Placement::Unknown);
+        };
+        Ok(match mapping_at(mappings, address) {
+            Some(mapping) => Placement::Mapped {
+                permissions: mapping.permissions,
+                kind: mapping.kind(places.image.as_deref(), &places.libraries),
+            },
+            None => Placement::Unmapped,
+        })
+    }
+
+    /// Where the program's files are at this stop, read once per
+    /// generation.
+    pub(crate) fn places(&mut self) -> Result<Arc<Places>> {
+        if let Some(places) = &self.memory.places {
+            return Ok(Arc::clone(places));
+        }
+        let entry = self.entry()?;
+        let from_entry = match (entry, self.cached_mappings()?) {
+            (Some(entry), Some(mappings)) => mapping_at(mappings, entry)
+                .and_then(|mapping| mapping.path.as_deref())
+                .map(real_path),
+            _ => None,
+        };
+        let image = from_entry.or_else(|| {
+            Some(self.program.as_str())
+                .filter(|program| !program.is_empty())
+                .map(real_path)
+        });
+        let modules = self.modules()?;
+        let libraries: Vec<PathBuf> = modules
+            .libraries
+            .iter()
+            .filter(|library| !library.name.is_empty())
+            .map(|library| real_path(&library.name))
+            .collect();
+        let bases = modules
+            .main
+            .iter()
+            .chain(&modules.libraries)
+            .filter(|module| !module.name.is_empty())
+            .map(|module| (real_path(&module.name), module.base))
+            .collect();
+        let places = Arc::new(Places {
+            image,
+            libraries,
+            bases,
+        });
+        self.memory.places = Some(Arc::clone(&places));
+        Ok(places)
+    }
+
+    pub(crate) fn cached_mappings(&mut self) -> Result<Option<&[Mapping]>> {
         if matches!(self.memory.mappings, Mappings::Unread) {
             self.memory.mappings = match self.read_maps()? {
                 Some(mappings) => Mappings::Read(mappings),
@@ -329,14 +568,11 @@ impl Target {
     /// that read in its page (readable only, as far as known).
     fn region(&mut self, address: u64) -> Result<Option<Region>> {
         if let Some(mappings) = self.cached_mappings()? {
-            return Ok(mappings
-                .iter()
-                .find(|mapping| mapping.start <= address && address < mapping.end)
-                .map(|mapping| Region {
-                    start: mapping.start,
-                    end: mapping.end,
-                    permissions: mapping.permissions,
-                }));
+            return Ok(mapping_at(mappings, address).map(|mapping| Region {
+                start: mapping.start,
+                end: mapping.end,
+                permissions: mapping.permissions,
+            }));
         }
         let base = address & !(PAGE - 1);
         let offset = usize::try_from(address - base).unwrap_or_default();
@@ -524,6 +760,47 @@ fn file_result(path: &str, reply: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mapping_is_of_its_kind_by_its_path() {
+        let kind = |path: Option<&str>| {
+            let mapping = Mapping {
+                start: 0x1000,
+                end: 0x2000,
+                permissions: Permissions {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+                offset: 0,
+                path: path.map(str::to_owned),
+            };
+            mapping.kind(
+                Some(Path::new("/nonexistent/prog")),
+                &[PathBuf::from("/nonexistent/plugin.bin")],
+            )
+        };
+        assert_eq!(kind(None), Kind::Anonymous);
+        assert_eq!(kind(Some("[heap]")), Kind::Heap);
+        assert_eq!(kind(Some("[stack]")), Kind::Stack);
+        assert_eq!(kind(Some("[stack:1234]")), Kind::Stack);
+        assert_eq!(kind(Some("[vdso]")), Kind::Vdso);
+        assert_eq!(kind(Some("[vsyscall]")), Kind::Vdso);
+        assert_eq!(kind(Some("[vvar]")), Kind::Vvar);
+        assert_eq!(kind(Some("[vvar_vclock]")), Kind::Vvar);
+        assert_eq!(kind(Some("[anon:glibc]")), Kind::Anonymous);
+        assert_eq!(kind(Some("/nonexistent/prog")), Kind::Image);
+        // Listed by the dynamic linker, whatever its name.
+        assert_eq!(kind(Some("/nonexistent/plugin.bin")), Kind::Library);
+        // Named as shared objects are.
+        assert_eq!(kind(Some("/usr/lib/libc.so.6")), Kind::Library);
+        assert_eq!(kind(Some("/opt/libfoo.so")), Kind::Library);
+        assert_eq!(kind(Some("/opt/libfoo.so.1.2.30")), Kind::Library);
+        assert_eq!(kind(Some("/opt/libfoo.so.1.x")), Kind::File);
+        assert_eq!(kind(Some("/opt/libfoo.so.")), Kind::File);
+        assert_eq!(kind(Some("/opt/notes.sock")), Kind::File);
+        assert_eq!(kind(Some("/usr/lib/locale/locale-archive")), Kind::File);
+    }
 
     #[test]
     fn maps_lines_read_their_range_permissions_offset_and_path() {

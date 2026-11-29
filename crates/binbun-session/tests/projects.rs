@@ -68,7 +68,8 @@ fn wait_for(session: &Session, stage: Stage) {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     panic!("the session stopped before {stage:?}");

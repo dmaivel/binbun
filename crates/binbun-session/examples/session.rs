@@ -58,7 +58,8 @@ fn answer(
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     Err("the session stopped".to_owned())
@@ -114,7 +115,8 @@ fn run() -> Result<(), String> {
             | Event::Thread(_)
             | Event::Mentioned(_)
             | Event::Bookmarks
-            | Event::Reanalysed { .. } => {}
+            | Event::Reanalysed { .. }
+            | Event::Debug(_) => {}
         }
     }
     let database = session.database().ok_or("not analysed")?;

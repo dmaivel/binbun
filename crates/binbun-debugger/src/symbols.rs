@@ -3,12 +3,18 @@
 //! What names an address in a library ([`SymbolTable::nearest`]) and finds
 //! a function there by name ([`SymbolTable::named`], [`SymbolTable::defined`]:
 //! the allocators traced, at the module's base plus their address).
+//! [`Target::file_symbol`] names a live address by the file mapped there.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use object::elf;
 use object::read::elf::{ElfFile, FileHeader, Sym};
 use object::{Endianness, FileKind};
+
+use crate::Error;
+use crate::memory::{mapping_at, real_path};
+use crate::target::Target;
 
 /// What a symbol names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +202,81 @@ fn elf_symbols<Elf: FileHeader<Endian = Endianness>>(data: &[u8]) -> Result<Vec<
         }
     }
     Ok(symbols)
+}
+
+/// A live address named by the symbols of the file mapped there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSymbol {
+    /// The file's path, as the mapping has it.
+    pub path: String,
+    /// The nearest symbol at or below the address ([`SymbolTable::nearest`]).
+    pub name: String,
+    /// The address's offset from the symbol.
+    pub offset: u64,
+    /// Whether the symbol holds it: its size known and the address inside,
+    /// or at it ([`Symbol::holds`]).
+    pub holds: bool,
+}
+
+impl Target {
+    /// The live `address` named by the symbols of the file mapped there
+    /// (read here, once): the file's base is the module's the dynamic
+    /// linker gives, else the start of its first mapping less that
+    /// mapping's offset (as the linker lays a shared object out). `None`
+    /// if the mappings are unknown, the address maps no file, the file does
+    /// not read, or no symbol is at or below it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::regions`].
+    pub fn file_symbol(&mut self, address: u64) -> Result<Option<FileSymbol>, Error> {
+        self.stopped()?;
+        if self.cached_mappings()?.is_none() {
+            return Ok(None);
+        }
+        let places = self.places()?;
+        let Some(mappings) = self.cached_mappings()? else {
+            return Ok(None);
+        };
+        let Some(path) = mapping_at(mappings, address).and_then(|mapping| mapping.file()) else {
+            return Ok(None);
+        };
+        let real = real_path(path);
+        let base = places
+            .bases
+            .iter()
+            .find(|(module, _)| *module == real)
+            .map(|&(_, base)| base)
+            .or_else(|| {
+                mappings
+                    .iter()
+                    .filter(|mapping| mapping.path.as_deref() == Some(path))
+                    .map(|mapping| mapping.start.wrapping_sub(mapping.offset))
+                    .min()
+            });
+        let (Some(base), path) = (base, path.to_owned()) else {
+            return Ok(None);
+        };
+        let Some(table) = self.symbol_table(&path) else {
+            return Ok(None);
+        };
+        let in_file = address.wrapping_sub(base);
+        Ok(table.nearest(in_file).map(|symbol| FileSymbol {
+            name: symbol.name.clone(),
+            offset: in_file.wrapping_sub(symbol.address),
+            holds: symbol.holds(in_file),
+            path,
+        }))
+    }
+
+    /// The symbols of the file at `path` here, read once; `None` if it
+    /// does not read.
+    fn symbol_table(&mut self, path: &str) -> Option<Arc<SymbolTable>> {
+        self.symbol_tables
+            .entry(path.to_owned())
+            .or_insert_with(|| SymbolTable::read(Path::new(path)).ok().map(Arc::new))
+            .clone()
+    }
 }
 
 #[cfg(test)]

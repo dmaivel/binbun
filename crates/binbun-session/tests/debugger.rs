@@ -1,0 +1,833 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    reason = "test helpers fail loudly"
+)]
+//! The person's debugging session (`binbun_session::Debugger`) under
+//! gdbserver for real (skipped where gdbserver is not installed), on
+//! `tests/fixtures/debuggee.c`: a C line's breakpoint stops the `-O0`
+//! build, hit three times; each step kind; breakpoints set and removed
+//! while the program blocks in `read`, never told as a stop; a resume
+//! goes ahead of the reads queued before it, which come back stale; the
+//! `-O2` build run under the `-O0` project leaves its breakpoints unbound;
+//! the program exited, killed by its fault, the stub lost; dropping the
+//! debugger leaves no process; `debugger.toml` reads back as written.
+//!
+//! The test binary is its own exec helper (run as `exec-helper <mode>
+//! ...`), so it has no test harness: `main` runs each test.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::OsString;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use binbun::decompile::View;
+    use binbun_session::debugger::{
+        Binding, Debug, DebuggerFile, EnvChange, Helper, Input, LineRef, Options as DebugOptions,
+        Read, Reason, Reply, Request, RunConfig, State, Stopped,
+    };
+    use binbun_session::{Debugger, Event, Options, Session, Stage};
+    use rustix::pty::OpenptFlags;
+
+    use super::{EXEC_HELPER, fixture};
+
+    const LONG: Duration = Duration::from_secs(20);
+    /// A request whose first line is 24 bytes: its codes 24 to 27, weighed
+    /// at scale 2 (`total` 2 * (24 + 25) = 98 before the third call).
+    const INPUT: &[u8] = b"GET /index.html HTTP/1.1\nHost: binbun\n\n";
+
+    /// A session on `binary`, its functions recovered, saving nothing.
+    fn open(binary: &Path) -> Arc<Session> {
+        let session = Session::open(
+            binary,
+            Options {
+                ephemeral: true,
+                warm: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        session.wait(Stage::Analysed, None);
+        Arc::new(session)
+    }
+
+    /// The debugger's options: this binary its exec helper, `file` its
+    /// `debugger.toml`.
+    fn options(file: Option<PathBuf>) -> DebugOptions {
+        let mut options = DebugOptions::new(Helper {
+            program: std::env::current_exe().unwrap(),
+            args: vec![OsString::from(EXEC_HELPER)],
+        });
+        options.timeout = LONG;
+        options.file = file;
+        options
+    }
+
+    /// A debugger of `session` and what it tells.
+    fn debugger(session: &Arc<Session>) -> (Debugger, Told) {
+        let debugger = Debugger::new(Arc::clone(session), options(None)).unwrap();
+        let told = Told(debugger.subscribe(None));
+        (debugger, told)
+    }
+
+    /// What a debugger tells, read in order.
+    struct Told(Receiver<Event>);
+
+    impl Told {
+        /// The next thing told.
+        fn next(&self) -> Arc<Debug> {
+            loop {
+                if let Event::Debug(debug) =
+                    self.0.recv_timeout(LONG).expect("nothing told in time")
+                {
+                    return debug;
+                }
+            }
+        }
+
+        /// The first state `wanted` takes, skipping what comes before.
+        fn state(&self, wanted: impl Fn(&State) -> bool) -> State {
+            loop {
+                if let Debug::State(state) = &*self.next() {
+                    if wanted(state) {
+                        return state.clone();
+                    }
+                    assert!(!matches!(state, State::Failed(_)), "{state:?}");
+                }
+            }
+        }
+
+        /// The next stop.
+        fn stop(&self) -> Arc<Stopped> {
+            let state = self
+                .state(|state| !matches!(state, State::Running | State::Starting | State::Idle));
+            let State::Stopped(stopped) = state else {
+                panic!("not a stop: {state:?}");
+            };
+            stopped
+        }
+
+        /// Request `request`'s answer, skipping what comes before.
+        fn reply(&self, request: u64) -> Result<Reply, String> {
+            loop {
+                if let Debug::Reply {
+                    request: answered,
+                    result,
+                } = &*self.next()
+                    && *answered == request
+                {
+                    return result.clone();
+                }
+            }
+        }
+
+        /// The breakpoints told next.
+        fn breakpoints(&self) -> Arc<[binbun_session::debugger::Breakpoint]> {
+            loop {
+                if let Debug::Breakpoints(breakpoints) = &*self.next() {
+                    return Arc::clone(breakpoints);
+                }
+            }
+        }
+    }
+
+    /// `request` sent, its answer waited for.
+    fn ask(debugger: &Debugger, told: &Told, request: Request) -> Reply {
+        let number = debugger.request(request);
+        told.reply(number).unwrap()
+    }
+
+    /// A read at `stopped`.
+    fn read(debugger: &Debugger, told: &Told, stopped: &Stopped, read: Read) -> Reply {
+        ask(
+            debugger,
+            told,
+            Request::Read {
+                generation: stopped.generation,
+                read,
+            },
+        )
+    }
+
+    /// The fixture's input, in a file of its own.
+    fn input(name: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("debugger-{name}.input"));
+        std::fs::write(&path, INPUT).unwrap();
+        path
+    }
+
+    /// `binary` run with `argument`, its input the fixture's from a file.
+    fn config(binary: &Path, argument: &str, name: &str, stop_at_entry: bool) -> RunConfig {
+        let mut config = RunConfig::new(name, binary);
+        config.args = vec![argument.to_owned()];
+        config.input = Input::File(input(name));
+        config.stop_at_entry = stop_at_entry;
+        config
+    }
+
+    /// Function `name`'s id and entry.
+    fn function(session: &Session, name: &str) -> (binbun::cfg::FunctionId, u64) {
+        let database = session.database().unwrap();
+        let id = database.find_function(name).unwrap();
+        (id, database.function(id).unwrap().entry)
+    }
+
+    /// The first line of function `name`'s C in the exact view holding
+    /// `text`, with its instructions.
+    fn line(session: &Session, name: &str, text: &str) -> (usize, Vec<u64>) {
+        let (id, _) = function(session, name);
+        let document = session.document_view(id, View::Exact).unwrap();
+        let number = (0..document.lines().len())
+            .find(|&n| document.line_text(n).contains(text))
+            .unwrap_or_else(|| panic!("no line with {text:?} in:\n{}", document.text));
+        (number, document.provenance.addresses_of(number).to_vec())
+    }
+
+    /// A pty's master and its slave's path.
+    fn pty() -> (OwnedFd, PathBuf) {
+        let master =
+            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                .unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let path = PathBuf::from(OsString::from_vec(
+            rustix::pty::ptsname(&master, Vec::new())
+                .unwrap()
+                .into_bytes(),
+        ));
+        (master, path)
+    }
+
+    /// The fixture's input typed into the terminal, then its end (Ctrl-D).
+    fn type_input(master: &OwnedFd) {
+        rustix::io::write(master, INPUT).unwrap();
+        rustix::io::write(master, b"\x04").unwrap();
+    }
+
+    /// The gdbservers this process started.
+    fn gdbservers() -> Vec<u64> {
+        let me = std::process::id().to_string();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let pid: u64 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (name, rest) = stat.split_once(") ")?;
+                let parent = rest.split(' ').nth(1)?;
+                (name.ends_with("(gdbserver") && parent == me && !gone(pid)).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Whether process `pid` is gone (or a zombie nobody waits for any more).
+    fn gone(pid: u64) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    /// Waits until every process of `pids` is gone.
+    fn all_gone(pids: &[u64]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pids.iter().all(|&pid| gone(pid)) {
+            assert!(Instant::now() < deadline, "left behind: {pids:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The process id of the program started.
+    fn started(told: &Told) -> u64 {
+        loop {
+            if let Debug::Started(started) = &*told.next() {
+                return started.pid.unwrap();
+            }
+        }
+    }
+
+    pub(super) fn stops_at_a_c_lines_breakpoint() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (id, entry) = function(&session, "count_request");
+        let (number, _) = line(&session, "count_request", "+= weigh(");
+        let Reply::Breakpoint(breakpoint) = ask(
+            &debugger,
+            &told,
+            Request::AddLineBreakpoint {
+                function: id,
+                view: View::Exact,
+                line: number,
+            },
+        ) else {
+            panic!("no breakpoint");
+        };
+        let set = breakpoints_now(&debugger);
+        assert_eq!(
+            set[0].line,
+            Some(LineRef {
+                function: entry,
+                line: number
+            })
+        );
+        assert_eq!(set[0].binding, Binding::Idle);
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "line", false),
+            terminal: None,
+        });
+        // Bound once the program starts, then the third hit's values.
+        let mut stopped = told.stop();
+        for hit in 1..=3 {
+            assert_eq!(
+                stopped.reason,
+                Reason::Breakpoint { id: breakpoint },
+                "hit {hit}"
+            );
+            assert!(set[0].addresses.contains(&stopped.address.unwrap()));
+            if hit < 3 {
+                debugger.request(Request::Continue);
+                stopped = told.stop();
+            }
+        }
+        let bound = breakpoints_now(&debugger);
+        assert_eq!(
+            (bound[0].binding.clone(), bound[0].hits),
+            (Binding::Bound, 3)
+        );
+        let Reply::Frames(frames) = read(&debugger, &told, &stopped, Read::Frames { limit: 8 })
+        else {
+            panic!("no frames");
+        };
+        let names: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.name.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(names[..3], ["count_request", "describe_request", "main"]);
+        assert_eq!(frames[0].function, Some(entry));
+        let Reply::Variables(variables) =
+            read(&debugger, &told, &stopped, Read::Variables { frame: 0 })
+        else {
+            panic!("no variables");
+        };
+        let total = variables
+            .iter()
+            .find(|shown| shown.variable.value.name() == "total")
+            .unwrap();
+        assert_eq!(total.text.as_deref(), Ok("98"));
+        // The frame's stack words, `rsp` pointing at the first.
+        let Reply::Stack(words) = read(
+            &debugger,
+            &told,
+            &stopped,
+            Read::Stack { frame: 0, words: 4 },
+        ) else {
+            panic!("no stack");
+        };
+        assert_eq!(words.len(), 4);
+        assert!(words[0].registers.iter().any(|name| name == "rsp"));
+        assert_eq!(words[1].address, words[0].address + 8);
+        // The registers at a caller: rip its return address.
+        let Reply::Registers(registers) =
+            read(&debugger, &told, &stopped, Read::Registers { frame: 1 })
+        else {
+            panic!("no registers");
+        };
+        let rip = registers
+            .iter()
+            .find(|register| register.name == "rip")
+            .unwrap();
+        assert_eq!(rip.to_u64(), Some(frames[1].pc));
+        debugger.request(Request::RemoveBreakpoint(breakpoint));
+        debugger.request(Request::Continue);
+        assert_eq!(
+            told.state(|state| matches!(state, State::Exited { .. })),
+            State::Exited { code: 3 }
+        );
+    }
+
+    /// The breakpoints now, as a new subscriber hears them.
+    fn breakpoints_now(debugger: &Debugger) -> Arc<[binbun_session::debugger::Breakpoint]> {
+        Told(debugger.subscribe(None)).breakpoints()
+    }
+
+    pub(super) fn each_step_kind() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_, weigh) = function(&session, "weigh");
+        // The weighing line's first instruction: once per pass.
+        let (_, body) = line(&session, "count_request", "+= weigh(");
+        let Reply::Breakpoint(breakpoint) = ask(&debugger, &told, Request::AddBreakpoint(body[0]))
+        else {
+            panic!("no breakpoint");
+        };
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "steps", false),
+            terminal: None,
+        });
+        let at = told.stop();
+        let line_entry = at.address.unwrap();
+        let innermost = |stopped: &Stopped| -> Option<String> {
+            let Reply::Frames(frames) = read(&debugger, &told, stopped, Read::Frames { limit: 1 })
+            else {
+                panic!("no frames");
+            };
+            frames[0].name.clone()
+        };
+        // Into: one instruction at a time, into weigh by its call.
+        let mut stopped = Arc::clone(&at);
+        let mut steps = 0;
+        while stopped.address != Some(weigh) {
+            debugger.request(Request::StepInto);
+            let next = told.stop();
+            assert_eq!(next.reason, Reason::Step);
+            assert!(next.generation > stopped.generation);
+            stopped = next;
+            steps += 1;
+            assert!(steps < 64, "never entered weigh");
+        }
+        // Out: back in count_request, just after the call.
+        debugger.request(Request::StepOut);
+        let out = told.stop();
+        assert_eq!(out.reason, Reason::Step);
+        assert_eq!(innermost(&out).as_deref(), Some("count_request"));
+        // Over: the next pass's call run whole, back to the line's entry.
+        debugger.request(Request::RemoveBreakpoint(breakpoint));
+        let mut stopped = out;
+        let mut steps = 0;
+        while stopped.address != Some(line_entry) {
+            debugger.request(Request::StepOver);
+            stopped = told.stop();
+            assert_eq!(stopped.reason, Reason::Step);
+            assert_eq!(innermost(&stopped).as_deref(), Some("count_request"));
+            steps += 1;
+            assert!(steps < 128, "never back at the line");
+        }
+        // To the cursor: the line after the loop.
+        let (_, after) = line(&session, "count_request", "return total");
+        let after = after[0];
+        debugger.request(Request::RunToCursor(after));
+        let cursor = told.stop();
+        assert_eq!(
+            (cursor.reason.clone(), cursor.address),
+            (Reason::Cursor, Some(after))
+        );
+        let pid = started_pid(&debugger);
+        let servers = gdbservers();
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+        all_gone(&[&[pid][..], &servers].concat());
+    }
+
+    /// The process id of the program the debugger runs.
+    fn started_pid(debugger: &Debugger) -> u64 {
+        started(&Told(debugger.subscribe(None)))
+    }
+
+    pub(super) fn breakpoints_change_while_running() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_, parse_header) = function(&session, "parse_header");
+        let (_, weigh) = function(&session, "weigh");
+        let (master, slave) = pty();
+        let mut config = RunConfig::new("terminal", &binary);
+        config.args = vec!["values".to_owned()];
+        debugger.request(Request::Launch {
+            config,
+            terminal: Some(slave),
+        });
+        told.state(|state| *state == State::Running);
+        // Blocked in read: set two, remove one, none of it a stop.
+        let Reply::Breakpoint(first) = ask(&debugger, &told, Request::AddBreakpoint(parse_header))
+        else {
+            panic!("no breakpoint");
+        };
+        let Reply::Breakpoint(second) = ask(&debugger, &told, Request::AddBreakpoint(weigh)) else {
+            panic!("no breakpoint");
+        };
+        ask(&debugger, &told, Request::RemoveBreakpoint(first));
+        assert_eq!(debugger.state(), State::Running);
+        let now = breakpoints_now(&debugger);
+        assert_eq!(now.len(), 1);
+        assert_eq!(
+            (now[0].id, now[0].binding.clone()),
+            (second, Binding::Bound)
+        );
+        type_input(&master);
+        // The first stop is weigh's: parse_header's breakpoint, though
+        // called first, was taken out.
+        let stopped = told.stop();
+        assert_eq!(stopped.reason, Reason::Breakpoint { id: second });
+        assert_eq!(stopped.address, Some(weigh));
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    pub(super) fn a_resume_overtakes_queued_reads() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let launched = debugger.request(Request::Launch {
+            config: config(&binary, "values", "overtake", true),
+            terminal: None,
+        });
+        let stopped = told.stop();
+        told.reply(launched).unwrap();
+        // Holds the debugger's thread at the next answer, the first read's,
+        // until the rest are queued.
+        let (holding, held) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        debugger.on_event(move |event| {
+            if let Event::Debug(debug) = event
+                && let Debug::Reply { .. } = &**debug
+                && let Some(released) = released.lock().unwrap().take()
+            {
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+            }
+        });
+        let reading = Request::Read {
+            generation: stopped.generation,
+            read: Read::Frames { limit: 4 },
+        };
+        let first = debugger.request(reading.clone());
+        held.recv_timeout(LONG).unwrap();
+        let queued: Vec<u64> = (0..3).map(|_| debugger.request(reading.clone())).collect();
+        let resume = debugger.request(Request::Continue);
+        let after = debugger.request(reading);
+        release.send(()).unwrap();
+        // In order: the first read, the resume (running), then the reads
+        // queued before it, stale, as the one after it.
+        let mut order = Vec::new();
+        while order.len() < 7 {
+            match &*told.next() {
+                Debug::Reply { request, result } => order.push((*request, result.clone())),
+                Debug::State(State::Running) => order.push((u64::MAX, Ok(Reply::Done))),
+                Debug::State(_) | Debug::Started(_) | Debug::Breakpoints(_) => {}
+            }
+        }
+        assert_eq!(order[0].0, first);
+        assert!(matches!(order[0].1, Ok(Reply::Frames(_))));
+        assert_eq!(order[1].0, u64::MAX, "{order:?}");
+        assert_eq!(order[2].0, resume);
+        for ((request, result), expected) in order[3..].iter().zip(queued.iter().chain([&after])) {
+            assert_eq!(request, expected);
+            assert!(matches!(result, Ok(Reply::Stale)), "{result:?}");
+        }
+        told.state(|state| matches!(state, State::Exited { .. }));
+    }
+
+    pub(super) fn another_build_is_refused() {
+        let project = fixture("debuggee-O0-x86_64.elf");
+        let other = fixture("debuggee-x86_64.elf");
+        let session = open(&project);
+        let (debugger, told) = debugger(&session);
+        let (_, weigh) = function(&session, "weigh");
+        ask(&debugger, &told, Request::AddBreakpoint(weigh));
+        debugger.request(Request::Launch {
+            config: config(&other, "values", "other", true),
+            terminal: None,
+        });
+        let stopped = told.stop();
+        assert_eq!(stopped.reason, Reason::Entry);
+        let breakpoints = breakpoints_now(&debugger);
+        let Binding::Unbound(why) = &breakpoints[0].binding else {
+            panic!("bound in another build: {breakpoints:?}");
+        };
+        assert!(
+            why.starts_with("this process runs another build of debuggee-O0-x86_64.elf"),
+            "{why}"
+        );
+        // Nothing was written into it: it runs to its end.
+        debugger.request(Request::Continue);
+        assert_eq!(
+            told.state(|state| matches!(state, State::Exited { .. } | State::Stopped(_))),
+            State::Exited { code: 3 }
+        );
+    }
+
+    pub(super) fn exit_kill_and_lost() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        // Exited: its status.
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "exit", false),
+            terminal: None,
+        });
+        assert_eq!(
+            told.state(|state| matches!(state, State::Exited { .. })),
+            State::Exited { code: 3 }
+        );
+        // Killed: the fault, then the signal delivered ends it.
+        debugger.request(Request::Launch {
+            config: config(&binary, "crash", "kill", false),
+            terminal: None,
+        });
+        let fault = told.stop();
+        let Reason::Signal {
+            signal,
+            fault: Some(at),
+        } = &fault.reason
+        else {
+            panic!("{fault:?}");
+        };
+        assert_eq!(
+            (signal.name.as_deref(), at.address),
+            (Some("SIGSEGV"), 0x10)
+        );
+        debugger.request(Request::Continue);
+        let State::Killed { signal } = told.state(|state| matches!(state, State::Killed { .. }))
+        else {
+            unreachable!();
+        };
+        assert_eq!(signal.name.as_deref(), Some("SIGSEGV"));
+        // Lost: gdbserver killed under it.
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "lost", true),
+            terminal: None,
+        });
+        let pid = started(&told);
+        told.stop();
+        let servers = gdbservers();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        let server = rustix::process::Pid::from_raw(i32::try_from(servers[0]).unwrap()).unwrap();
+        rustix::process::kill_process(server, rustix::process::Signal::KILL).unwrap();
+        // Told as the continue finds it, or as the wait for its stop does.
+        debugger.request(Request::Continue);
+        told.state(|state| matches!(state, State::Lost(_)));
+        all_gone(&[pid, servers[0]]);
+    }
+
+    pub(super) fn dropping_leaves_no_process() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_master, slave) = pty();
+        let mut config = RunConfig::new("terminal", &binary);
+        config.args = vec!["values".to_owned()];
+        debugger.request(Request::Launch {
+            config,
+            terminal: Some(slave),
+        });
+        let pid = started(&told);
+        told.state(|state| *state == State::Running);
+        let servers = gdbservers();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        // Dropped while it blocks in read.
+        drop(debugger);
+        all_gone(&[pid, servers[0]]);
+    }
+
+    pub(super) fn debugger_toml_round_trips() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("debugger-round-trip.toml");
+        let _ = std::fs::remove_file(&path);
+        let (id, entry) = function(&session, "count_request");
+        let (number, _) = line(&session, "count_request", "+= weigh(");
+        let (_, weigh) = function(&session, "weigh");
+        let mut config = RunConfig::new("values", &binary);
+        config.args = vec!["values".to_owned(), "two words".to_owned()];
+        config.input = Input::File(PathBuf::from("/tmp/request"));
+        config.env = vec![
+            EnvChange {
+                name: "LANG".to_owned(),
+                value: Some("C".to_owned()),
+            },
+            EnvChange {
+                name: "HOME".to_owned(),
+                value: None,
+            },
+        ];
+        config.cwd = Some(PathBuf::from("/tmp"));
+        config.aslr = true;
+        config.stop_at_entry = true;
+        let written = {
+            let debugger =
+                Debugger::new(Arc::clone(&session), options(Some(path.clone()))).unwrap();
+            let told = Told(debugger.subscribe(None));
+            ask(&debugger, &told, Request::Configure(config.clone()));
+            let Reply::Breakpoint(single) = ask(&debugger, &told, Request::AddBreakpoint(weigh))
+            else {
+                panic!("no breakpoint");
+            };
+            ask(
+                &debugger,
+                &told,
+                Request::AddLineBreakpoint {
+                    function: id,
+                    view: View::Exact,
+                    line: number,
+                },
+            );
+            ask(
+                &debugger,
+                &told,
+                Request::EnableBreakpoint {
+                    id: single,
+                    enabled: false,
+                },
+            );
+            ask(
+                &debugger,
+                &told,
+                Request::SetWatches(vec!["req->len".to_owned()]),
+            );
+            debugger.file()
+        };
+        let read = DebuggerFile::load(&path).unwrap();
+        assert_eq!(read, written);
+        assert_eq!(read.configs, [config]);
+        assert_eq!(read.watches, ["req->len"]);
+        assert_eq!(read.breakpoints.len(), 2);
+        assert_eq!(
+            (
+                read.breakpoints[0].addresses.clone(),
+                read.breakpoints[0].enabled
+            ),
+            (vec![weigh], false)
+        );
+        assert_eq!(
+            read.breakpoints[1].line,
+            Some(LineRef {
+                function: entry,
+                line: number
+            })
+        );
+        // A new debugger takes them up.
+        let debugger = Debugger::new(Arc::clone(&session), options(Some(path))).unwrap();
+        let breakpoints = Told(debugger.subscribe(None)).breakpoints();
+        let kept: Vec<_> = breakpoints
+            .iter()
+            .map(|breakpoint| {
+                (
+                    breakpoint.addresses.clone(),
+                    breakpoint.enabled,
+                    breakpoint.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            read.breakpoints
+                .iter()
+                .map(|saved| (saved.addresses.clone(), saved.enabled, saved.line))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(debugger.file(), read);
+    }
+}
+
+/// The argument the binary is run with as the exec helper.
+const EXEC_HELPER: &str = "exec-helper";
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+        .canonicalize()
+        .unwrap()
+}
+
+/// Whether gdbserver is installed; says so when it is not.
+fn have_gdbserver() -> bool {
+    let found = std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .any(|dir| dir.join("gdbserver").is_file());
+    if !found {
+        eprintln!("gdbserver not installed: skipped");
+    }
+    found
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|first| first == EXEC_HELPER) {
+        let error = binbun_debugger::helper::run(&args[1..]);
+        eprintln!("exec helper: {error}");
+        return ExitCode::from(127);
+    }
+    // Each test, and whether it needs gdbserver.
+    #[cfg(target_os = "linux")]
+    let tests: &[(&str, fn(), bool)] = &[
+        (
+            "stops_at_a_c_lines_breakpoint",
+            linux::stops_at_a_c_lines_breakpoint,
+            true,
+        ),
+        ("each_step_kind", linux::each_step_kind, true),
+        (
+            "breakpoints_change_while_running",
+            linux::breakpoints_change_while_running,
+            true,
+        ),
+        (
+            "a_resume_overtakes_queued_reads",
+            linux::a_resume_overtakes_queued_reads,
+            true,
+        ),
+        (
+            "another_build_is_refused",
+            linux::another_build_is_refused,
+            true,
+        ),
+        ("exit_kill_and_lost", linux::exit_kill_and_lost, true),
+        (
+            "dropping_leaves_no_process",
+            linux::dropping_leaves_no_process,
+            true,
+        ),
+        (
+            "debugger_toml_round_trips",
+            linux::debugger_toml_round_trips,
+            false,
+        ),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let tests: &[(&str, fn(), bool)] = &[];
+    // Filters as libtest takes them: a test runs if its name holds one.
+    let filters: Vec<String> = args
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| !arg.starts_with('-'))
+        .map(str::to_owned)
+        .collect();
+    let gdbserver = have_gdbserver();
+    let mut failed = Vec::new();
+    for &(name, test, needs) in tests {
+        if (!filters.is_empty() && !filters.iter().any(|filter| name.contains(filter.as_str())))
+            || (needs && !gdbserver)
+        {
+            continue;
+        }
+        eprintln!("test {name} ...");
+        if std::panic::catch_unwind(test).is_err() {
+            failed.push(name);
+        }
+    }
+    if failed.is_empty() {
+        eprintln!("ok");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("failed: {failed:?}");
+        ExitCode::FAILURE
+    }
+}

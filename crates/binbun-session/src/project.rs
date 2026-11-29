@@ -8,7 +8,8 @@
 //! (`overlays.toml`), the Pathfinder's question (`pathfinder.toml`), the
 //! window's layout (`layout.toml`), the example states (`states/`) and
 //! this install's private bookmarks (`private.toml`, local only: never
-//! exported).
+//! exported) and its debugger's run configurations, breakpoints and
+//! watches (`debugger.toml`, local only too).
 //!
 //! A universal Mach-O file holds an image per architecture; the project
 //! is the opened slice's ([`crate::Options::arch`]), keyed by the slice's
@@ -65,6 +66,8 @@ pub const EXTENSION: &str = "binbun";
 const EDITS: &str = "project.toml";
 /// This install's private bookmarks' file in a project: never exported.
 const PRIVATE: &str = "private.toml";
+/// This install's debugger's file in a project: never exported.
+const DEBUGGER: &str = "debugger.toml";
 /// The hex view's overlays' file in a project.
 const OVERLAYS: &str = "overlays.toml";
 /// The Pathfinder's question's file in a project.
@@ -321,8 +324,8 @@ pub fn root() -> Option<PathBuf> {
 }
 
 /// The names of a project's own files and directories.
-const OWN: [&str; 8] = [
-    EDITS, PRIVATE, OVERLAYS, PATHFINDER, LAYOUT, STATES, "log", COLLAB,
+const OWN: [&str; 9] = [
+    EDITS, PRIVATE, DEBUGGER, OVERLAYS, PATHFINDER, LAYOUT, STATES, "log", COLLAB,
 ];
 
 /// Whether a file named `name` would be taken for a project's, compared
@@ -403,6 +406,13 @@ impl Project {
     /// bookmarks only, local (never in the log, never exported).
     pub fn private(&self) -> PathBuf {
         self.dir.join(PRIVATE)
+    }
+
+    /// This install's debugger's file ([`crate::debugger::DebuggerFile`]):
+    /// its run configurations, breakpoints and watches, local (never in
+    /// the log, never exported).
+    pub fn debugger(&self) -> PathBuf {
+        self.dir.join(DEBUGGER)
     }
 
     /// Its lock file ([`Self::hold`]): beside its directory, hidden

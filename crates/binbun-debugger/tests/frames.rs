@@ -35,7 +35,7 @@ use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::breakpoints::BreakpointKind;
 use binbun_debugger::frames::{Base, Frame, How, StackOffsets, dwarf_number};
 use binbun_debugger::helper::Helper;
-use binbun_debugger::launch::Launch;
+use binbun_debugger::launch::{Launch, Stdio};
 use binbun_debugger::stop::{Fault, StopKind};
 use binbun_debugger::target::{Options, Target};
 use binbun_loader::Image;
@@ -115,6 +115,7 @@ fn started(path: &Path, arguments: &[&str], aslr: bool, static_entry: Option<u64
             Vec::<OsString>::new(),
         ),
         output_limit: 1 << 20,
+        stdio: Stdio::Pipes,
     };
     let options = Options {
         static_entry,

@@ -108,6 +108,18 @@ pub(crate) enum Raise {
         allow(dead_code, reason = "the debugger is Linux's")
     )]
     MemoryAccess,
+    /// A variable read where no place is known to hold it.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    NotLive,
+    /// A value read at a stop the program has resumed from.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    StaleHandle,
 }
 
 impl Raise {
@@ -145,6 +157,8 @@ impl Raise {
             Self::StubLost => "StubLostError",
             Self::Unsupported => "UnsupportedError",
             Self::MemoryAccess => "MemoryAccessError",
+            Self::NotLive => "NotLiveError",
+            Self::StaleHandle => "StaleHandleError",
         }
     }
 
