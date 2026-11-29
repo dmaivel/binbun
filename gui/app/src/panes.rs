@@ -31,7 +31,7 @@ use gpui_kit::{
 };
 
 use crate::actions;
-use crate::context_menu::OwnItem;
+use crate::context_menu::{OwnItem, STATUS_BAR};
 use crate::icons::icon;
 use crate::sidebar::{MAX_WIDTH as SIDEBAR_MAX, MIN_WIDTH as SIDEBAR_MIN, kind_icon, tabular};
 use crate::tab_drag::{DraggedTab, TabPreview};
@@ -1327,16 +1327,18 @@ impl Workspace {
                     self.session.is_some(),
                     self.console_shown(),
                 )
+                .relative()
+                .child(self.menu_trigger("console-toggle"))
                 .when(self.session.is_some(), |d| {
-                    d.on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                        this.shell_menu(e.position(), window, cx);
+                    d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.shell_menu(window, cx);
                     }))
                 })
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         if this.session.is_some() {
-                            this.shell_menu(e.position, window, cx);
+                            this.shell_menu(window, cx);
                         }
                         cx.stop_propagation();
                     }),
@@ -1353,11 +1355,13 @@ impl Workspace {
                     self.agent_shown(),
                     cx,
                 )
+                .relative()
+                .child(self.menu_trigger("agent-launch"))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         if this.session.is_some() {
-                            this.agent_menu(e.position, window, cx);
+                            this.agent_menu(window, cx);
                         }
                         cx.stop_propagation();
                     }),
@@ -1441,6 +1445,8 @@ impl Workspace {
             .border_t_1()
             .border_color(hsla(theme.border))
             .text_color(hsla(theme.text_muted))
+            .relative()
+            .child(self.menu_trigger(STATUS_BAR))
             .child(left)
             .child(
                 div()
@@ -1590,18 +1596,20 @@ impl Render for Workspace {
             .child(editor)
             .children(right)
             .child(self.drop_target());
-        let modal = self.render_modal(cx);
+        let modal = self.render_modal(window, cx);
         let popover = self
             .render_avatar_popover(cx)
-            .or_else(|| self.render_session_popover(cx));
+            .or_else(|| self.render_session_popover(window, cx));
+        let requests = self.render_join_requests(cx);
         let peek = self.render_peek(window, cx);
         let why = self.render_why_card(window, cx);
         let mark_card = self.render_mark_card(cx);
+        let register_card = self.render_register_card();
         let start_thread = self.render_start_popover(window, cx);
         let state_menu = self.render_state_menu(cx);
         let state_form = self.render_state_form(cx);
         let stub_menu = self.render_stub_menu(cx);
-        let context_menu = self.render_context_menu();
+        let context_menu = self.render_context_menu(cx);
         let gallery = self.render_gallery(cx);
         let feature_tip = self.render_feature_tip();
         let type_field = self.render_type_field();
@@ -1689,9 +1697,11 @@ impl Render for Workspace {
             .child(status)
             .children(modal)
             .children(popover)
+            .children(requests)
             .children(peek)
             .children(why)
             .children(mark_card)
+            .children(register_card)
             .children(start_thread)
             .children(state_menu)
             .children(state_form)

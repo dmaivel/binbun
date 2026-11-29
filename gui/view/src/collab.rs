@@ -1081,19 +1081,28 @@ pub fn link_text(path: &str) -> String {
 }
 
 /// The status bar's session part, its parts apart by `·`: `Sharing ·
-/// 3 people · loopback 0.7 ms` (`hosting`), `Joined · 2 people · relay
-/// 31 ms`, `Joining…` (`joining`: not in yet); `count` everyone in the
-/// session, this person too; `link` the link's ([`link_text`]), if any.
-pub fn session_text(hosting: bool, joining: bool, count: usize, link: Option<&str>) -> String {
+/// 3 people · loopback 0.7 ms` (`hosting`), `Joined · 2 people · 1
+/// agent · relay 31 ms`, `Joining…` (`joining`: not in yet); `people`
+/// the people in the session, this person too, and `agents` the agents,
+/// counted apart; `link` the link's ([`link_text`]), if any.
+pub fn session_text(
+    hosting: bool,
+    joining: bool,
+    people: usize,
+    agents: usize,
+    link: Option<&str>,
+) -> String {
     if joining {
         return "Joining\u{2026}".to_owned();
     }
-    let people = match count {
-        0 | 1 => "only you".to_owned(),
-        n => format!("{n} people"),
+    let people = match (people, agents) {
+        (0 | 1, 0) => "only you".to_owned(),
+        (n, _) => count_text(n.max(1), "person", "people"),
     };
+    let agents = (agents > 0).then(|| count_text(agents, "agent", "agents"));
     [if hosting { "Sharing" } else { "Joined" }, &people]
         .into_iter()
+        .chain(agents.as_deref())
         .chain(link)
         .collect::<Vec<_>>()
         .join(" \u{b7} ")
@@ -1258,6 +1267,16 @@ pub enum ChatItem {
     Coming(Coming),
 }
 
+impl ChatItem {
+    /// When it was said or happened (Unix milliseconds).
+    pub fn time(&self) -> u64 {
+        match self {
+            Self::Message(line) => line.time,
+            Self::Coming(coming) => coming.time,
+        }
+    }
+}
+
 /// The chat as shown: under each day's header, messages one after
 /// another by one author under one header, the comings and goings
 /// folded, the unread divider where unread starts.
@@ -1345,11 +1364,7 @@ pub fn group_chat<'a>(
     let mut last_time = 0;
     let mut last_day = None;
     for item in items {
-        let time = match item {
-            ChatItem::Message(line) => line.time,
-            ChatItem::Coming(coming) => coming.time,
-        };
-        let day = chat::day_of(time, zone);
+        let day = chat::day_of(item.time(), zone);
         if day != last_day {
             groups.extend(day.map(ChatGroup::Day));
             last_day = day;
@@ -2462,20 +2477,25 @@ mod tests {
     #[test]
     fn the_status_bar_says_sharing_how_many_and_the_link() {
         assert_eq!(
-            session_text(true, false, 3, Some("loopback 0.7 ms")),
+            session_text(true, false, 3, 0, Some("loopback 0.7 ms")),
             "Sharing \u{b7} 3 people \u{b7} loopback 0.7 ms"
         );
         assert_eq!(
-            session_text(true, false, 1, None),
+            session_text(true, false, 1, 0, None),
             "Sharing \u{b7} only you"
         );
+        // An agent is not a person: counted apart.
         assert_eq!(
-            session_text(false, false, 2, Some("relay 31 ms")),
-            "Joined \u{b7} 2 people \u{b7} relay 31 ms"
+            session_text(true, false, 1, 1, None),
+            "Sharing \u{b7} 1 person \u{b7} 1 agent"
+        );
+        assert_eq!(
+            session_text(false, false, 2, 3, Some("relay 31 ms")),
+            "Joined \u{b7} 2 people \u{b7} 3 agents \u{b7} relay 31 ms"
         );
         // Joining: nothing to count yet.
         assert_eq!(
-            session_text(false, true, 2, Some("relay")),
+            session_text(false, true, 2, 0, Some("relay")),
             "Joining\u{2026}"
         );
         assert_eq!(count_text(1, "conflict", "conflicts"), "1 conflict");

@@ -17,6 +17,7 @@ use binbun_gui_view::goto::{self, Candidate, Candidates};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::Role;
 use binbun_gui_view::peek::{Kind as PeekKind, XREFS, peek, provenance};
+use binbun_gui_view::placement::{self, Name, Rect};
 use binbun_gui_view::projects::{project_title, share_of};
 use binbun_gui_view::recent::Recent;
 use binbun_gui_view::session::project;
@@ -28,9 +29,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    StyledText, Subscription, Window, div, point, px,
+    Stateful, StyledText, Subscription, Window, div, point, px,
 };
 
+use crate::collab::token_column;
 use crate::corrections::{address_typed, array_count_typed};
 use crate::highlight::Highlight;
 use crate::icons::icon;
@@ -52,6 +54,10 @@ const PICKER_ROWS: u64 = 12;
 const PEEK_LINES: usize = 14;
 /// The C lines a peek card holds (it scrolls through them).
 const PEEK_MAX: usize = 400;
+/// The prompt's width (logical), where its pane is as wide.
+const PROMPT_WIDTH: f32 = 420.0;
+/// The prompt's height (logical): its field, padding and border.
+const PROMPT_HEIGHT: f32 = 40.0;
 
 impl Workspace {
     // ---- cards ----
@@ -240,6 +246,7 @@ impl Workspace {
         });
         self.prompt = Some(Prompt {
             kind,
+            pane: self.layout.focused(),
             input,
             error: false,
             _sub: sub,
@@ -301,8 +308,37 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closes every overlay; whether one was open.
+    /// Closes every overlay, the focus back to the focused pane (Escape,
+    /// a command); whether one was open.
     pub fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let open = self.shut_overlays(window, cx);
+        if open {
+            let id = self.layout.focused();
+            self.focus_pane(id, window, cx);
+        }
+        open
+    }
+
+    /// A press outside the overlays closes them, and the press goes on to
+    /// what it landed on, which takes the focus if it takes any: nothing
+    /// hands it back to the focused pane first (a field pressed is typed
+    /// in, a control's press leaves the keys in no pane, where letters
+    /// would run commands). Runs before the press reaches anything
+    /// (`on_mouse_down_out`'s capture phase).
+    pub fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The card's own focus (About, a picker without a field, the
+        // peek card) goes with it, else the next frame would give it to
+        // the pane (the check in `render`).
+        let held = self.overlay_focus.is_focused(window);
+        if self.shut_overlays(window, cx) && held {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes every overlay, the focus left where it is; whether one was
+    /// open.
+    fn shut_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let collab = self.close_collab_dialog();
         let folders = self.files_and_folders.close();
         let details = self.banners.close_details();
@@ -339,10 +375,6 @@ impl Workspace {
             self.show_shell(TabKind::Terminal(id), false, window, cx);
         }
         self.close_peek();
-        if open {
-            let id = self.layout.focused();
-            self.focus_pane(id, window, cx);
-        }
         open
     }
 
@@ -947,56 +979,23 @@ impl Workspace {
     }
 
     /// The modal overlay (a prompt or a picker), if one is open.
-    #[expect(clippy::too_many_lines, reason = "one branch per overlay")]
-    pub fn render_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
-        // A click anywhere but on the card closes it.
-        let close = cx.listener(|this, _: &MouseDownEvent, window, cx| {
-            this.close_overlays(window, cx);
-            cx.notify();
-        });
-        let frame = move |this: &Self, width: f32, error: bool, content: AnyElement| {
-            div()
-                .id("modal-backdrop")
-                .absolute()
-                .inset_0()
-                .pt(this.z(80.0))
-                // A card taller than the window stops above its bottom;
-                // its content scrolls (Connect an Agent's does).
-                .pb(this.z(24.0))
-                .flex()
-                .items_start()
-                .justify_center()
-                .occlude()
-                .on_any_mouse_down(close)
-                .child(
-                    div()
-                        .id("modal")
-                        .w(this.z(width))
-                        .max_h_full()
-                        .flex()
-                        .flex_col()
-                        .bg(hsla(solid(theme.elevated)))
-                        .border_1()
-                        .border_color(hsla(if error {
-                            theme.error
-                        } else {
-                            theme.border_variant
-                        }))
-                        .rounded(this.z(8.0))
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                        .child(content),
-                )
-                .into_any_element()
-        };
         if let Some(prompt) = &self.prompt {
+            let error = prompt.error;
             let content = div()
                 .p(self.z(4.0))
                 .child(Input::new(&prompt.input).appearance(false))
                 .into_any_element();
-            return Some(frame(self, 420.0, prompt.error, content));
+            let at = self.prompt_place(window);
+            return Some(
+                self.modal_card(error, content, cx)
+                    .absolute()
+                    .left(px(at.x))
+                    .top(px(at.y))
+                    .w(px(at.w))
+                    .into_any_element(),
+            );
         }
         if self.about {
             let content = div()
@@ -1017,22 +1016,22 @@ impl Workspace {
                         .child("Iosevka, Lilex, IBM Plex Sans: SIL Open Font License 1.1"),
                 )
                 .into_any_element();
-            return Some(frame(self, 420.0, false, content));
+            return Some(self.modal_frame(420.0, content, cx));
         }
         if let Some(content) = self.render_clear_question(cx) {
-            return Some(frame(self, 420.0, false, content));
+            return Some(self.modal_frame(420.0, content, cx));
         }
         if let Some(content) = self.render_terminal_question(cx) {
-            return Some(frame(self, 420.0, false, content));
+            return Some(self.modal_frame(420.0, content, cx));
         }
         if let Some(content) = self.render_files_and_folders(cx) {
-            return Some(frame(self, 560.0, false, content));
+            return Some(self.modal_frame(560.0, content, cx));
         }
         if let Some(content) = self.render_import_question(cx) {
-            return Some(frame(self, 420.0, false, content));
+            return Some(self.modal_frame(420.0, content, cx));
         }
-        if let Some((width, content)) = self.render_collab_dialog(cx) {
-            return Some(frame(self, width, false, content));
+        if let Some((width, content)) = self.render_collab_dialog(window, cx) {
+            return Some(self.modal_frame(width, content, cx));
         }
         let picker = self.picker.as_ref()?;
         let input = picker.input.clone();
@@ -1082,11 +1081,163 @@ impl Workspace {
             | PickerKind::EditEnum
             | PickerKind::Agent => 610.0,
         };
-        Some(frame(self, width, false, content))
+        Some(self.modal_frame(width, content, cx))
+    }
+
+    /// A modal card: `content` on the elevated surface, its border the
+    /// error's colour if `error`. A press outside it closes the overlays
+    /// and goes on to what it landed on ([`Self::dismiss_overlays`]),
+    /// unless a menu is open (the press is the menu's, a menu the card
+    /// opened lying outside it).
+    fn modal_card(
+        &self,
+        error: bool,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id("modal")
+            .flex()
+            .flex_col()
+            .bg(hsla(solid(theme.elevated)))
+            .border_1()
+            .border_color(hsla(if error {
+                theme.error
+            } else {
+                theme.border_variant
+            }))
+            .rounded(self.z(8.0))
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                if this.menu.is_none() && this.context_menu.is_none() {
+                    this.dismiss_overlays(window, cx);
+                }
+            }))
+            .child(content)
+    }
+
+    /// A modal card `width` wide, centred near the window's top. Nothing
+    /// around it takes the pointer: a press beside it closes it and acts
+    /// where it lands ([`Self::modal_card`]).
+    fn modal_frame(&self, width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .pt(self.z(80.0))
+            // A card taller than the window stops above its bottom;
+            // its content scrolls (Connect an Agent's does).
+            .pb(self.z(24.0))
+            .flex()
+            .items_start()
+            .justify_center()
+            .child(
+                self.modal_card(false, content, cx)
+                    .w(self.z(width))
+                    .max_h_full(),
+            )
+            .into_any_element()
+    }
+
+    /// Where the prompt shows, in the window: in the content of the pane
+    /// it was opened from (below the pane's header and controls), under
+    /// the name it is about ([`placement::at_name`]); in the window's
+    /// middle without its pane.
+    fn prompt_place(&mut self, window: &Window) -> Rect {
+        let width = f32::from(self.z(PROMPT_WIDTH));
+        let height = f32::from(self.z(PROMPT_HEIGHT));
+        let pane = self.prompt.as_ref().map(|p| p.pane);
+        let area = pane
+            .and_then(|id| self.panes.get(&id))
+            .map(|state| state.bounds.get())
+            .filter(|b| b.size.width > px(0.0) && b.size.height > px(0.0));
+        let Some((id, b)) = pane.zip(area) else {
+            let viewport = window.viewport_size();
+            let w = width.min(f32::from(viewport.width));
+            return Rect {
+                x: (f32::from(viewport.width) - w) / 2.0,
+                y: f32::from(self.z(80.0)),
+                w,
+                h: height,
+            };
+        };
+        let area = Rect {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        let gap = f32::from(self.z(4.0));
+        let name = self.prompt_name(id).map(|n| Name {
+            x: n.x - gap,
+            top: n.top - gap,
+            bottom: n.bottom + gap,
+        });
+        placement::at_name(name, width, height, area)
+    }
+
+    /// Where the name under pane `id`'s cursor shows, in the window: the
+    /// listing's token, the C's span (its line's text without one), the
+    /// unified listing's row; `None` elsewhere (the graph, the hex view,
+    /// the call graph).
+    fn prompt_name(&mut self, id: PaneId) -> Option<Name> {
+        let cw = self.char_width.unwrap_or(8.0);
+        if self.shows_unified(id) {
+            let (origin, row_h) = self.unified_type_at(id)?;
+            return Some(Name {
+                x: f32::from(origin.x),
+                top: f32::from(origin.y),
+                bottom: f32::from(origin.y) + row_h,
+            });
+        }
+        let state = self.panes.get(&id)?;
+        let origin = state.bounds.get().origin;
+        let (x, y, row_h) = if self.shows_listing_text(id) {
+            let listing = self.listing.as_ref()?;
+            let session = self.session.as_ref()?;
+            let line = state.listing.cursor;
+            let tokens = listing
+                .render(session.database()?, line, session.overlay())
+                .tokens;
+            let row_h = self.row(self.settings.listing_line_height);
+            let anchor = state.listing.scroll.anchor;
+            let x = self.listing_left()
+                + f(u64::from(token_column(&tokens, state.listing.token))) * cw
+                - state.listing.side.x;
+            let y = f(line.checked_sub(anchor.line)?) * row_h - anchor.offset;
+            (x, y, row_h)
+        } else if self.shows_c(id) {
+            let kind = self.layout.active(id)?;
+            let document = self.document(kind)?;
+            let line = state.c.line;
+            let line_start = document.lines.get(line)?.range.start;
+            let start = state
+                .c
+                .span
+                .and_then(|s| document.spans.get(s))
+                .map_or(line_start, |span| span.range.start);
+            let column = document.text.get(line_start..start)?.chars().count();
+            let row_h = self.row(self.settings.c_line_height);
+            let anchor = state.c.scroll.anchor;
+            let x = self.c_text_left(id, document) + f(column as u64) * cw - state.c.side.x;
+            let y = f((line as u64).checked_sub(anchor.line)?) * row_h - anchor.offset;
+            (x, y, row_h)
+        } else {
+            return None;
+        };
+        let (left, top) = (f32::from(origin.x), f32::from(origin.y));
+        Some(Name {
+            x: left + x,
+            top: top + y,
+            bottom: top + y + row_h,
+        })
     }
 
     /// A picker row: selected or not, clickable to confirm.
-    fn picker_row(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::Stateful<Div> {
+    fn picker_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = self.theme;
         let selected = self.picker.as_ref().is_some_and(|p| p.selected == index);
         div()
@@ -1808,7 +1959,12 @@ impl Workspace {
                     }
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    // The card's focus (opened from the keys) goes with
+                    // it: the press gives the focus, if anything does.
+                    if this.overlay_focus.is_focused(window) {
+                        window.blur(cx);
+                    }
                     this.close_peek();
                     cx.notify();
                 }))

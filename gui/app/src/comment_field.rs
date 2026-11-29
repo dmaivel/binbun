@@ -148,7 +148,7 @@ impl Workspace {
             {
                 state.c.target = Some(edit.field.address);
             }
-            self.lay_comments();
+            self.lay_lines();
             self.pin_active(edit.pane);
             self.ensure_documents();
         }
@@ -157,9 +157,12 @@ impl Workspace {
     }
 
     /// Lays the listing's lines for the comments as they are (a line under
-    /// an item for each further line of its comment), each listing pane's
-    /// cursor kept on its line and its viewport on the cursor's row.
-    pub fn lay_comments(&mut self) {
+    /// an item for each further line of its comment) and the functions'
+    /// frame layouts (their fold rows, the slots of those open), each
+    /// listing pane's cursor kept on its line and its viewport on the
+    /// cursor's row.
+    pub fn lay_lines(&mut self) {
+        let frames = self.laid_frames();
         let (Some(listing), Some(session)) = (&mut self.listing, &self.session) else {
             return;
         };
@@ -181,7 +184,8 @@ impl Workspace {
                 ))
             })
             .collect();
-        if !Arc::make_mut(listing).set_comments(&session.overlay().comments) {
+        let changed = Arc::make_mut(listing).set_comments(&session.overlay().comments);
+        if !(Arc::make_mut(listing).set_frames(&frames, &self.variables.open) || changed) {
             return;
         }
         for (id, address, from, row) in places {

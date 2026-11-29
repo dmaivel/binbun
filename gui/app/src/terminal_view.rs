@@ -50,7 +50,7 @@ use gpui_kit::{
     point, px, size,
 };
 
-use crate::context_menu::OwnItem;
+use crate::context_menu::{Beside, OwnItem};
 use crate::panes::measured;
 use crate::scrolling::wheel;
 use crate::serving;
@@ -1030,7 +1030,7 @@ impl Workspace {
     /// The status bar's console button's menu (a click or a right-click):
     /// the console, each terminal, a new one, and the bottom dock shown or
     /// hidden as it is.
-    pub fn shell_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn shell_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = |kind: &TabKind| self.place_of(kind).is_some_and(|(_, _, shown)| shown);
         let mut items = vec![OwnItem {
             checked: shown(&TabKind::Console),
@@ -1071,7 +1071,7 @@ impl Workspace {
             };
             items.push(OwnItem::new(label, Workspace::toggle_bottom_dock));
         }
-        self.toggle_own_menu("console-toggle", at, items, window, cx);
+        self.toggle_menu_beside("console-toggle", Beside::OverStatusBar, items, window, cx);
     }
 
     /// The question asked when a terminal's tab closed while a program

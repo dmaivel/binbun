@@ -58,7 +58,7 @@ use crate::calls_view::CallsUi;
 use crate::collab::{CollabUi, Tab};
 use crate::comment_field::CommentEdit;
 use crate::console_view::ConsoleUi;
-use crate::context_menu::ContextMenu;
+use crate::context_menu::{ContextMenu, Triggers};
 use crate::facts_view::FactsUi;
 use crate::feature_map_view::FeatureMapUi;
 use crate::files_and_folders::FilesAndFoldersUi;
@@ -84,6 +84,7 @@ use crate::threads_view::ThreadsUi;
 use crate::type_field::CTypeField;
 use crate::ui::gallery::Gallery;
 use crate::unified_view::UnifiedUi;
+use crate::variables_view::VariablesUi;
 use crate::window_tabs::WindowTabs;
 
 /// What a tab shows.
@@ -278,6 +279,8 @@ pub enum PromptKind {
 pub struct Prompt {
     /// What it edits.
     pub kind: PromptKind,
+    /// The pane it was opened from: it shows at the name there.
+    pub pane: PaneId,
     /// The input.
     pub input: Entity<InputState>,
     /// The text was refused.
@@ -593,6 +596,8 @@ pub struct Workspace {
     pub menu: Option<OpenMenu>,
     /// The open context menu.
     pub context_menu: Option<ContextMenu>,
+    /// The controls whose menus open beside them, measured as painted.
+    pub menu_triggers: Triggers,
     /// The address a context menu opened on a row (the map's, a list's) is
     /// about: the commands act on it, not on the cursor's.
     pub menu_subject: Option<u64>,
@@ -668,6 +673,9 @@ pub struct Workspace {
     pub hex: HexUi,
     /// The unified listing's document.
     pub unified: UnifiedUi,
+    /// The C's variables in the listing: the frames open, a register's
+    /// hover card.
+    pub variables: VariablesUi,
     /// The feature map: its bands, marks and hover.
     pub feature_map: FeatureMapUi,
     /// The map's folders opened as tabs: their rows, each tab's sort.
@@ -839,6 +847,7 @@ impl Workspace {
             pulse: None,
             menu: None,
             context_menu: None,
+            menu_triggers: Triggers::default(),
             menu_subject: None,
             menu_folder: None,
             settings_search: None,
@@ -874,6 +883,7 @@ impl Workspace {
             last_graph: false,
             hex: HexUi::default(),
             unified: UnifiedUi::default(),
+            variables: VariablesUi::default(),
             feature_map: FeatureMapUi::default(),
             folders: FolderUi::default(),
             calls: CallsUi::default(),
@@ -1361,7 +1371,7 @@ impl Workspace {
                     self.refresh_sidebar();
                     let _ = change;
                     self.hex_renamed();
-                    self.lay_comments();
+                    self.lay_lines();
                 }
                 Event::Failed(message) => self.error = Some(message),
                 // The bar reads the session's state as it draws, and the
@@ -1403,6 +1413,8 @@ impl Workspace {
         self.take_synthesised();
         self.poll_searches();
         self.ensure_documents();
+        // A document printed may bring its function's frame.
+        self.lay_frames();
         cx.notify();
     }
 
@@ -1413,6 +1425,8 @@ impl Workspace {
         if let Some(session) = &self.session {
             Arc::make_mut(&mut listing).set_comments(&session.overlay().comments);
         }
+        let frames = self.laid_frames();
+        Arc::make_mut(&mut listing).set_frames(&frames, &self.variables.open);
         let listing = &listing;
         if let Some(opened) = self.clocks.opened.take() {
             trace!(

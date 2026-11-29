@@ -14,7 +14,7 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
-    SharedString, Window, div,
+    SharedString, Window, div, px,
 };
 
 use super::button::Kind;
@@ -136,6 +136,7 @@ impl Workspace {
                         .child(
                             column()
                                 .child(self.gallery_marks())
+                                .child(self.gallery_frame())
                                 .child(self.gallery_toggles()),
                         )
                         .child(column().child(self.gallery_surfaces(gallery, cx))),
@@ -613,7 +614,49 @@ impl Workspace {
             ))
     }
 
-    /// Switches, checkboxes and setting rows.
+    /// A function's frame layout on the code's rows: its fold row folded
+    /// and open, its slots under the open one.
+    fn gallery_frame(&self) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let row_h = self.row(self.settings.listing_line_height);
+        let code = |text: &str, color: u32| div().text_color(hsla(color)).child(text.to_owned());
+        let fold = |open: bool| {
+            div()
+                .h(px(row_h))
+                .flex()
+                .items_center()
+                .child(ui.frame_fold(
+                    code("Frame · rbp-based · 5 slots · 28h bytes", theme.text_muted),
+                    open,
+                    row_h,
+                ))
+        };
+        let slot = |text: &str| {
+            div()
+                .h(px(row_h))
+                .flex()
+                .items_center()
+                .child(ui.frame_slot(code(text, theme.text), row_h))
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .p(ui.z(space::S6))
+            .rounded(ui.z(RADIUS))
+            .bg(hsla(theme.editor))
+            .font_family(self.settings.code_font.clone())
+            .text_size(px(self.code_size()))
+            .line_height(px(row_h))
+            .child(fold(false))
+            .child(fold(true))
+            .child(slot("-1Ch  4  scale  int32_t           "))
+            .child(slot("-18h  8  req    struct request * "))
+            .child(slot("0     8  saved rbp               "));
+        self.gallery_section("Frame layout", body)
+    }
+
+    /// Switches, checkboxes, radios and setting rows.
     fn gallery_toggles(&self) -> Div {
         let ui = self.ui();
         let pair = |id: &'static str, on: bool| {
@@ -636,6 +679,20 @@ impl Workspace {
                     .child(pair("g-check-on", true))
                     .child(pair("g-check-off", false)),
             )
+            .child(ui.radio_row(
+                "g-radio-off",
+                IconName::Lock,
+                "Members only",
+                "Added by card; nobody else is asked about",
+                false,
+            ))
+            .child(ui.radio_row(
+                "g-radio-on",
+                IconName::Users,
+                "Anyone with the ticket asks",
+                "You admit each one",
+                true,
+            ))
             .child(ui.setting_row(
                 "g-set-on",
                 "Show addresses",

@@ -1,12 +1,12 @@
 //! The people of a shared session in the window:
 //!
 //! - **Avatars**: one element everywhere (the title bar, the chat, the
-//!   approval card): a filled circle in the person's colour, their initials
+//!   share's people, a request to join): a filled circle in the person's colour, their initials
 //!   centred in the ink that reads best on it. In the title bar they stack,
 //!   overlapping, newest last; the one followed is ringed in the accent;
 //!   hovering says who and their role; a click opens their card (Follow,
-//!   and for the owner Editor, Viewer, Remove). A button beside them shares
-//!   the project (in a session, shows the session); right of it, in a
+//!   and for the owner Editor, Viewer, Remove). A button beside them,
+//!   Share (Shared in a session), opens the share's popover; right of it, in a
 //!   session, the chat's button: a small accent dot while messages came
 //!   unseen, a red count instead of mentions of this person.
 //!   An agent connected is among them, shared or not: its harness's mark
@@ -15,7 +15,7 @@
 //!   listing and the C, a bar in their colour, their line washed in it;
 //!   who is on the line, their avatar and name, muted, right after the
 //!   line's text (the code is never covered; the pane's edge cuts them).
-//! - **Where everyone is**: the session's popover and each one's card say
+//! - **Where everyone is**: the share's popover and each one's card say
 //!   where they are (function, address, view; a click goes there), and
 //!   the listing's scrollbar and the hex overview strip carry a tick in
 //!   each one's colour at their address (named in its tooltip; a click
@@ -56,13 +56,17 @@ use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{Listing, Role as TokenRole, Token};
 use binbun_gui_view::selection::{TextPos, item_lines};
 use binbun_gui_view::session::Session;
-use binbun_gui_view::sharing::{EditsOff, pending_text};
-use binbun_gui_view::talk::{Dot, Participant, YOU, mention_ranges};
+use binbun_gui_view::sharing::{
+    Admission, EditsOff, PeopleEntry, Presence, history_label, listed_text, listing_text,
+    more_title, pending_text, people_list, person_meta, sends_summary,
+};
+use binbun_gui_view::talk::{Dot, Participant, YOU};
 use binbun_gui_view::{Node, View};
 use binbun_session::journal::{EngineVersion, Key, PublicKey};
+use binbun_session::mention;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
-use gpui_kit::component::input::{Input, TextareaState};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -73,9 +77,9 @@ use gpui_kit::{
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use super::{CHAT, ChatJump, CollabUi, Popover, Tab, unix_ms};
+use super::{CHAT, ChatJump, CollabUi, Copied, Popover, Tab, WAITING, unix_ms};
 use crate::collab_net::Net;
-use crate::context_menu::OwnItem;
+use crate::context_menu::{Beside, OwnItem};
 use crate::icons::icon;
 use crate::listing_view::SCROLLBAR;
 use crate::right_dock::Panel;
@@ -90,22 +94,60 @@ use crate::ui::scale::{
     AVATAR_GAP, GROUP_GAP, HEADER_ABOVE, ICON_SMALL, INSET, ROW_OUTSIDE, SMALL, SMALL_LINE,
     STACK_GAP, face, space,
 };
+use crate::ui::scale::{CONTROL_INSET, ROW_INSIDE};
 use crate::ui::scale::{PILE_OVERLAP, RADIUS, RING};
 use crate::ui::status::Dot as StatusDot;
 use crate::ui::status::Status;
+use crate::ui::switch::switch;
 use crate::ui::tag::Tone;
 use crate::ui::tooltip::Tip;
 use crate::workspace::{ICON, ICON_BUTTON, TITLE_PAD, Workspace};
-use binbun_gui_view::collab::{count_text, session_text};
+use binbun_gui_view::collab::{count_text, session_text, shown_name, stop_text};
+use gpui_kit::component::Disableable as _;
 
 /// How long the status bar says a peer's change or a follow.
 const NOTICE: Duration = Duration::from_secs(6);
 
+/// The status bar's View only tag's height (logical): odd as the bar's
+/// 25 inside its top edge, so it sits the same 4 from both (a pixel
+/// above it makes up the bar's own pixel below its items).
+const VIEW_ONLY_TAG: f32 = 17.0;
+
 /// A person's card's width (logical).
-const CARD_WIDTH: f32 = 280.0;
+pub(super) const CARD_WIDTH: f32 = 280.0;
 
 /// The width of a person's card's property labels (logical).
 const CARD_LABEL: f32 = 72.0;
+
+/// The share's popover's width (logical).
+pub(super) const SHARE_WIDTH: f32 = 380.0;
+
+/// The width of a role's dropdown in the share's people (logical): every
+/// role's name fits, and they line up.
+const ROLE_WIDTH: f32 = 76.0;
+
+/// The width of a field or a dropdown in the share's settings (logical).
+const FIELD_WIDTH: f32 = 160.0;
+
+/// The menu beside Copy ticket (its QR code).
+const TICKET_MENU: &str = "share-ticket-menu";
+
+/// The history dropdown's menu.
+const HISTORY_MENU: &str = "share-history";
+
+/// What holding a share's ticket means (Copy ticket's tooltip).
+const TICKET_TIP: &str = "Members join with this ticket; anyone else holding it can ask to join, \
+                          unless only members can. It holds no secret, but it carries your IP \
+                          addresses.";
+
+/// What Add does (its tooltip).
+const ADD_TIP: &str = "Add the person whose identity card is pasted (File › Copy My Identity \
+                       Card gives one's own), as an editor: members are in before anyone \
+                       connects, and join with the ticket";
+
+/// How the files sent go (the files' rows' tooltip).
+const SEALED_TIP: &str = "Sealed before it leaves: only members can open it. Someone who has the binary never \
+     fetches it.";
 
 /// How long the chat message gone to from the chat icon stays washed.
 const CHAT_WASH: Duration = Duration::from_millis(1500);
@@ -304,6 +346,25 @@ fn role_title(role: Role) -> String {
     })
 }
 
+/// The roles the owner may give `key` (an agent's too, for an agent), the
+/// `current` one checked; a click sets it.
+fn role_items(key: PublicKey, current: Option<Role>, agent: bool) -> Vec<OwnItem> {
+    let mut roles = vec![Role::Editor, Role::Viewer];
+    if agent {
+        roles.push(Role::Agent);
+    }
+    roles
+        .into_iter()
+        .map(|to| OwnItem {
+            checked: current == Some(to),
+            ..OwnItem::new(role_title(to), move |this, _, cx| {
+                this.set_person_role(key, to);
+                cx.notify();
+            })
+        })
+        .collect()
+}
+
 /// The tooltip of `person`'s face in the title bar's pile: `Ann —
 /// editor`, `Codex 0.42 — agent`, `, followed` after it while they are.
 fn pile_tip(person: &Person, followed: bool) -> String {
@@ -376,9 +437,11 @@ impl CollabUi {
         }
     }
 
-    /// Keeps `item` in the chat (the last [`CHAT`]).
+    /// Keeps `item` in the chat (the last [`CHAT`]), in time order
+    /// ([`chat::place_of`]).
     pub(crate) fn say(&mut self, item: ChatItem) {
-        self.chat.push_back(item);
+        let at = chat::place_of(self.chat.iter(), item.time());
+        self.chat.insert(at, item);
         while self.chat.len() > CHAT {
             self.chat.pop_front();
         }
@@ -625,34 +688,34 @@ impl Workspace {
             avatars.push(self.more_chip(hidden, cx));
         }
         let live = self.collab.live();
-        // Share; in a session, Shared: its popover.
-        let button = if live {
-            let open = matches!(self.collab.popover, Some(Popover::Session { .. }));
-            ui.button("collab-button", ButtonKind::Ghost)
-                .icon(IconName::Users)
-                .label("Shared")
-                .lit(true)
-                .selected(open)
-                .tall()
-                .build()
-                .tip(open, self.key_tooltip("Session", Command::ShareProject))
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        // Share; in a session, Shared: either opens the share's popover.
+        let open = matches!(self.collab.popover, Some(Popover::Session { .. }));
+        let enabled = live || self.session.is_some();
+        let button = ui
+            .button("collab-button", ButtonKind::Ghost)
+            .icon(IconName::Users)
+            .label(if live { "Shared" } else { "Share" })
+            .lit(live)
+            .selected(open)
+            .enabled(enabled)
+            .tall()
+            .build()
+            .tip(
+                open,
+                self.key_tooltip(
+                    if live { "Session" } else { "Share" },
+                    Command::ShareProject,
+                ),
+            )
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .when(enabled, |d| {
+                d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.run(Command::ShareProject, window, cx);
                 }))
-        } else {
-            self.icon_button(
-                "collab-button",
-                IconName::Users,
-                Command::ShareProject,
-                self.session.is_some(),
-                false,
-                cx,
-            )
-        };
+            });
         // Avatars · Shared · chat.
         let pile = (!avatars.is_empty()).then(|| {
             div()
@@ -940,26 +1003,15 @@ impl Workspace {
         let label = current.map_or_else(|| "Joining".to_owned(), role_title);
         let dropdown = ui
             .dropdown("popover-role", &label, self.menu_opened_by("popover-role"))
+            .relative()
+            .child(self.menu_trigger("popover-role"))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
-                    let mut roles = vec![Role::Editor, Role::Viewer];
-                    if agent {
-                        roles.push(Role::Agent);
-                    }
-                    let items = roles
-                        .into_iter()
-                        .map(|to| OwnItem {
-                            checked: current == Some(to),
-                            ..OwnItem::new(role_title(to), move |this, _, cx| {
-                                this.set_person_role(key, to);
-                                cx.notify();
-                            })
-                        })
-                        .collect();
-                    this.toggle_own_menu("popover-role", e.position, items, window, cx);
+                    let items = role_items(key, current, agent);
+                    this.toggle_menu_beside("popover-role", Beside::Under, items, window, cx);
                 }),
             );
         ui.popover_section(true).py(self.z(space::S10)).child(
@@ -1059,238 +1111,840 @@ impl Workspace {
         self.refresh_people();
     }
 
-    /// One of the session's people: avatar, name, role.
-    fn person_line(&self, avatar: &Avatar, name: String, you: bool, role: &str) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap(self.z(8.0))
-            .child(self.ui().avatar(avatar, face::ROW))
-            .child(div().text_color(hsla(self.theme.text)).child(name))
-            .when(you, |d| d.child(self.muted("you")))
-            .child(div().flex_1())
-            .child(self.muted(role.to_owned()))
-    }
-
-    /// Where someone is, in one muted line: their function, address (in
-    /// the code font) and view.
-    fn location_line(&self, location: &Whereabouts) -> Div {
-        let dot = || div().flex_none().child("\u{b7}");
-        div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(self.z(4.0))
-            .text_size(self.z(11.5))
-            .text_color(hsla(self.theme.text_muted))
-            .whitespace_nowrap()
-            .children(location.function.clone().map(|function| {
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(function)
-            }))
-            .children(location.function.is_some().then(dot))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(self.settings.code_font.clone())
-                    .child(location.address.clone()),
-            )
-            .child(dot())
-            .child(div().flex_none().child(location.view))
-    }
-
-    /// A row that goes where `key` is when clicked (closing the popover),
-    /// lit under the pointer.
-    fn location_row(
+    /// The share's popover (the title bar's Share, or Shared once in a
+    /// session): Copy ticket in its header (the ticket's QR code behind
+    /// the menu beside it); the owner's field to add a member by their
+    /// identity card; the people, this window's own row first, each with
+    /// their role (the owner's dropdown); who can join beside the members;
+    /// the name, reach, files sent and history, folded; Start sharing, or
+    /// Stop sharing and the link, in its footer. A joiner's lists the
+    /// people, Leave session and the link.
+    pub fn render_session_popover(
         &self,
-        id: impl Into<ElementId>,
-        key: PublicKey,
-        location: &Whereabouts,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let tip = format!("Go to {}", location.text());
-        div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .gap(self.z(2.0))
-            .mx(self.z(-6.0))
-            .px(self.z(6.0))
-            .py(self.z(3.0))
-            .rounded(self.z(4.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(hsla(self.theme.element_hover)))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.collab.popover = None;
-                this.go_to_person(key);
-                cx.notify();
-            }))
-    }
-
-    /// The session's popover (the title bar's button while in one): for
-    /// the host the ticket and its QR code, who is in, what it sends and
-    /// Stop sharing; for a joiner who is in and Leave.
-    pub fn render_session_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Some(Popover::Session { .. }) = self.collab.popover else {
+    ) -> Option<AnyElement> {
+        let Some(Popover::Session { stopping }) = self.collab.popover else {
             return None;
         };
-        let net = self.collab.net.as_ref()?;
-        let theme = self.theme;
-        let hosting = net.hosting();
-        let me = self.collab.colours.avatar(net.me(), &self.collab.my_name);
-        let my_role = net.role().map_or("joining", Role::name);
-        let people: Vec<AnyElement> = self
-            .collab
-            .order
-            .iter()
-            .filter_map(|key| self.collab.people.iter().find(|p| p.key == *key))
-            .enumerate()
-            .map(|(i, p)| {
-                let role = p.role.map_or(
-                    if p.agent.is_some() {
-                        "agent"
-                    } else {
-                        "joining"
-                    },
-                    Role::name,
-                );
-                let face = p.avatar(&self.collab.colours);
-                let line = self.person_line(&face, p.name.clone(), false, role);
-                match p.cursor.map(|cursor| self.whereabouts(&cursor)) {
-                    Some(location) => self
-                        .location_row(("person-where", i), p.key, &location, cx)
-                        .child(line)
-                        .child(self.location_line(&location).pl(self.z(28.0)))
-                        .into_any_element(),
-                    None => line.into_any_element(),
-                }
-            })
-            .collect();
-        // A press outside closes it (one on its own button too: that
-        // button's click then leaves it closed, `just_dismissed`); Escape,
-        // whatever has the focus (`close_collab_dialog`).
-        let this = cx.weak_entity();
-        let mut card = self
-            .ui()
-            .popover()
-            .id("session-popover")
-            .absolute()
-            .top(self.bar(TITLE_PAD))
-            .right(self.z(8.0))
-            .w(self.z(if hosting { 400.0 } else { 280.0 }))
-            .p(self.z(12.0))
-            .gap(self.z(8.0))
-            .dismissed_by(move |_, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.collab.dismiss();
-                    cx.notify();
-                });
-            })
-            .child(div().font_weight(FontWeight::BOLD).child(if hosting {
-                "Sharing this project"
+        let ui = self.ui();
+        let net = self.collab.net.as_ref();
+        let hosting = net.is_none_or(Net::hosting);
+        let owner = net.is_none_or(|net| net.role() == Some(Role::Owner));
+        let header = ui
+            .popover_header(if hosting {
+                "Share project"
             } else {
-                "In the session"
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(self.z(6.0))
-                    .child(self.person_line(&me, self.collab.my_name.clone(), true, my_role))
-                    .children(people),
-            );
-        let rule = || div().h(px(1.0)).bg(hsla(theme.border));
-        if let Some(members) = self.render_members(cx) {
-            card = card.child(rule()).child(members);
-        }
-        if hosting {
-            if let Some(ticket) = &self.collab.ticket {
-                card = card
-                    .child(rule())
-                    .child(
-                        self.muted("Anyone holding this ticket can ask to join; you approve each."),
-                    )
-                    .child(self.ticket_code(ticket))
-                    .child(self.admit_known_toggle(cx))
-                    .child(self.render_sends(cx))
-                    .child(self.stop_row(ticket, cx));
-            }
+                "Shared project"
+            })
+            .children(self.ticket_actions(cx));
+        let qr = self
+            .collab
+            .ticket
+            .as_ref()
+            .filter(|_| self.collab.show_qr)
+            .map(|ticket| ui.popover_section(true).child(self.ticket_code(ticket)));
+        let field = if owner && hosting {
+            self.share_card_field(window, cx)
         } else {
-            card = card.child(rule()).child(
-                div().flex().justify_end().child(
-                    self.collab_button("session-leave", "Leave session".to_owned(), false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.leave_session(None, cx);
-                            this.close_overlays(window, cx);
-                        })),
-                ),
-            );
-        }
-        Some(card.into_any_element())
+            None
+        };
+        let body = div()
+            .id("share-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pb(self.z(space::S6))
+            .children(field)
+            .child(self.share_people(owner, cx))
+            .children(hosting.then(|| self.share_admission(cx)))
+            .children(hosting.then(|| self.share_more(window, cx)));
+        // A press outside closes it (one on its own button too: that
+        // button's click then leaves it closed, `just_dismissed`), but not
+        // while one of its menus is open (a role's, the history's): the
+        // press is the menu's. Escape, whatever has the focus
+        // (`close_collab_dialog`).
+        let this = cx.weak_entity();
+        let tall = window.viewport_size().height - self.bar(TITLE_PAD) - self.z(space::S16);
+        Some(
+            ui.popover()
+                .id("session-popover")
+                .absolute()
+                .top(self.bar(TITLE_PAD))
+                .right(self.z(space::S8))
+                .w(self.z(SHARE_WIDTH))
+                .max_h(tall)
+                .dismissed_by(move |_, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.context_menu.is_none() {
+                            this.collab.dismiss();
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(header)
+                .children(qr)
+                .child(body)
+                .child(self.share_footer(stopping, cx))
+                .into_any_element(),
+        )
     }
 
-    /// The owner's Members row: the shared project's members (who is not
-    /// in the session too), and a field to add one by their identity
-    /// card; why one was not added in the error colour. None for the
-    /// others.
-    pub(crate) fn render_members(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let net = self.collab.net.as_ref()?;
-        if net.role() != Some(Role::Owner) {
-            return None;
-        }
-        let theme = self.theme;
-        let me = net.me();
-        let rows = self.collab.members.iter().map(|&(key, role)| {
-            let name = if key == me {
-                self.collab.my_name.clone()
-            } else {
-                self.person_name(key)
-            };
-            let face = self.face(key, &name);
-            self.person_line(&face, name, key == me, role.name())
-        });
-        let field = self.collab.card_input.as_ref().map(|input| {
+    /// The share's header's actions once its ticket is made: Copy ticket
+    /// (what holding the ticket means in its tooltip), and the menu that
+    /// shows or hides the ticket's QR code.
+    fn ticket_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ticket = self.collab.ticket.clone()?;
+        let ui = self.ui();
+        let (id, label) = Copied::Ticket.button();
+        let label = if self.collab.copied == Some(Copied::Ticket) {
+            "Copied"
+        } else {
+            label
+        };
+        let copy = ui
+            .button(id, ButtonKind::Secondary)
+            .icon(IconName::Copy)
+            .label(label)
+            .keeps_focus()
+            .build()
+            .tooltip(ui.tooltip(TICKET_TIP, None))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(ticket.clone()));
+                this.collab.copied = Some(Copied::Ticket);
+                cx.notify();
+            }));
+        let shown = self.collab.show_qr;
+        let menu = ui
+            .icon_button(TICKET_MENU, IconName::ChevronDown)
+            .build()
+            .tip(
+                self.menu_opened_by(TICKET_MENU),
+                ui.tooltip("More for the ticket", None),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let label = if shown {
+                        "Hide QR Code"
+                    } else {
+                        "Show QR Code"
+                    };
+                    let item = OwnItem::new(label, move |this, _, cx| {
+                        this.collab.show_qr = !shown;
+                        cx.notify();
+                    });
+                    this.toggle_own_menu(TICKET_MENU, e.position, vec![item], window, cx);
+                }),
+            );
+        Some(
             div()
                 .flex()
+                .flex_none()
                 .items_center()
-                .gap(self.z(6.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(self.z(4.0))
-                        .rounded(self.z(4.0))
-                        .border_1()
-                        .border_color(hsla(theme.border_control))
-                        .child(Input::new(input).appearance(false)),
-                )
-                .child(self.card_role_buttons(cx))
-                .child(
-                    self.collab_button("collab-add-member", "Add".to_owned(), false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.add_member(window, cx);
-                        })),
-                )
-        });
+                .gap(self.z(space::S6))
+                .child(copy)
+                .child(menu),
+        )
+    }
+
+    /// The owner's field to add a member by their identity card, and Add
+    /// (the member is an editor until their row's dropdown says
+    /// otherwise); why a card was not added under it.
+    fn share_card_field(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let input = self.collab.card_input.as_ref()?;
+        let ui = self.ui();
+        let add = ui
+            .button("collab-add-member", ButtonKind::Secondary)
+            .label("Add")
+            .keeps_focus()
+            .build()
+            .tooltip(ui.tooltip(ADD_TIP, None))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.add_member(window, cx);
+            }));
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(self.z(6.0))
-                .child(self.muted("Members"))
-                .children(rows)
-                .children(field)
+                .gap(self.z(space::S4))
+                .p(self.z(CONTROL_INSET))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(self.z(space::S6))
+                        .child(ui.field(input, window, cx).flex_1())
+                        .child(add),
+                )
                 .children(
                     self.collab
                         .member_error
                         .clone()
-                        .map(|e| div().text_color(hsla(theme.error)).child(e)),
+                        .map(|why| self.share_note(why, self.theme.error)),
                 ),
         )
+    }
+
+    /// A small line of the share's popover in `color`, at its rows' inset.
+    fn share_note(&self, text: impl Into<SharedString>, color: u32) -> Div {
+        div()
+            .min_w_0()
+            .px(self.z(space::S4))
+            .text_size(self.z(SMALL))
+            .line_height(self.z(SMALL_LINE))
+            .text_color(hsla(color))
+            .child(text.into())
+    }
+
+    /// The share's People: this window's own row, those in the session as
+    /// they came, the members away (before sharing, the cards to add).
+    fn share_people(&self, owner: bool, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let net = self.collab.net.as_ref();
+        let me = match net {
+            Some(net) => Some((net.me(), net.role())),
+            None => self.collab.me.map(|key| (key, Some(Role::Owner))),
+        };
+        let mut online: Vec<(PublicKey, Option<Role>)> = self
+            .collab
+            .order
+            .iter()
+            .filter_map(|key| self.collab.people.iter().find(|p| p.key == *key))
+            .map(|p| (p.key, p.role))
+            .collect();
+        for person in &self.collab.people {
+            if online.iter().all(|&(key, _)| key != person.key) {
+                online.push((person.key, person.role));
+            }
+        }
+        let members: Vec<(PublicKey, Role)> = if net.is_some() {
+            self.collab.members.clone()
+        } else {
+            self.collab.adding.iter().map(|a| (a.key, a.role)).collect()
+        };
+        let whom = |key: PublicKey| {
+            let person = self.collab.people.iter().find(|p| p.key == key);
+            let name = person.map(|p| p.name.clone()).or_else(|| {
+                self.collab
+                    .adding
+                    .iter()
+                    .find(|a| a.key == key)
+                    .map(|a| a.name.clone())
+            });
+            (
+                name.unwrap_or_else(|| self.person_name(key)),
+                person.is_some_and(|p| p.agent.is_some()) || self.is_agent(key),
+            )
+        };
+        let entries = people_list(me, &online, &members, whom);
+        let rows: Vec<Div> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| self.share_person(i, entry, owner, cx))
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .px(self.z(ROW_OUTSIDE))
+            .child(
+                ui.section_header("People")
+                    .count(entries.len())
+                    .in_list()
+                    .build(),
+            )
+            .child(ui.rows(rows))
+    }
+
+    /// One of the share's people: their avatar (the online dot while in
+    /// the session), name, where they are or that they follow this
+    /// window; their role at the end, the owner's dropdown for the
+    /// others. A click goes where they are.
+    fn share_person(
+        &self,
+        i: usize,
+        entry: &PeopleEntry,
+        owner: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let key = entry.key;
+        let sharing = self.collab.net.is_some();
+        let person = self.collab.people.iter().find(|p| p.key == key);
+        let queued = self
+            .collab
+            .adding
+            .iter()
+            .find(|a| a.key == key)
+            .filter(|_| !sharing);
+        let name = if entry.me {
+            if self.collab.my_name.is_empty() {
+                self.typed_name(cx)
+            } else {
+                self.collab.my_name.clone()
+            }
+        } else if let Some(person) = person {
+            person.name.clone()
+        } else if let Some(queued) = queued {
+            queued.name.clone()
+        } else {
+            self.person_name(key)
+        };
+        let avatar = if entry.me {
+            self.collab.colours.avatar(key, &name)
+        } else if let Some(person) = person {
+            person.avatar(&self.collab.colours)
+        } else {
+            self.face(key, &name)
+        };
+        let agent = person.is_some_and(|p| p.agent.is_some()) || entry.role == Some(Role::Agent);
+        let place = if entry.me {
+            self.presence_cursor(self.layout.focused())
+        } else {
+            person.and_then(|p| p.cursor)
+        }
+        .map(|cursor| self.whereabouts(&cursor));
+        let meta = self.share_person_meta(entry, person, agent, place.as_ref());
+        let managed = owner
+            && !entry.me
+            && (queued.is_some() || (sharing && entry.role.is_some_and(|r| r != Role::Owner)));
+        let end = if managed {
+            self.share_role(i, entry, &name, agent, queued.is_some(), cx)
+                .into_any_element()
+        } else {
+            div()
+                .text_color(hsla(theme.text_muted))
+                .child(match entry.role {
+                    Some(role) => role_title(role),
+                    None if agent => "Agent".to_owned(),
+                    None => "Joining".to_owned(),
+                })
+                .into_any_element()
+        };
+        // The online dot while in the session (before sharing, the agents
+        // connected).
+        let face = self.online_face(&avatar, entry.online && (sharing || !entry.me));
+        let go = place
+            .filter(|_| !entry.me)
+            .map(|w| format!("Go to {}", w.text()));
+        let click = go.map(|tip| {
+            (
+                ui.tooltip(tip, None),
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.collab.popover = None;
+                    this.go_to_person(key);
+                    cx.notify();
+                }),
+            )
+        });
+        ui.list_row(("share-person", i))
+            .on(theme.elevated)
+            .leading(face)
+            .title(if entry.me {
+                "You".to_owned()
+            } else {
+                shown_name(&name)
+            })
+            .meta(
+                // Under the name, past the avatar (wider than an icon).
+                div().ml(self.z(face::ROW - ICON)).child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(meta),
+                ),
+            )
+            .end(end)
+            .build_with(|lines| match click {
+                Some((tip, go)) => lines.cursor_pointer().tooltip(tip).on_click(go),
+                None => lines,
+            })
+    }
+
+    /// A person's row's second line: where they are (`place`) and whether
+    /// they follow this window; joining, offline, or (before sharing) a
+    /// card to add.
+    fn share_person_meta(
+        &self,
+        entry: &PeopleEntry,
+        person: Option<&Person>,
+        agent: bool,
+        place: Option<&Whereabouts>,
+    ) -> String {
+        let sharing = self.collab.net.is_some();
+        let at = place.map(|w| w.function.clone().unwrap_or_else(|| w.address.clone()));
+        let mine = self.collab.net.as_ref().map(Net::me);
+        let follows_me = mine.is_some() && person.and_then(|p| p.following) == mine;
+        let presence = if entry.me {
+            Presence::Here {
+                place: at.as_deref(),
+                follows_me: false,
+            }
+        } else if entry.online {
+            if sharing && !agent && entry.role.is_none() {
+                Presence::Joining
+            } else {
+                Presence::Here {
+                    place: at.as_deref(),
+                    follows_me,
+                }
+            }
+        } else if sharing {
+            Presence::Away
+        } else {
+            Presence::Queued
+        };
+        person_meta(agent, presence)
+    }
+
+    /// `avatar` in a row, the online dot on it (ringed in the popover's
+    /// fill) if `online`.
+    fn online_face(&self, avatar: &Avatar, online: bool) -> Div {
+        let ui = self.ui();
+        div()
+            .relative()
+            .flex_none()
+            .child(ui.avatar(avatar, face::ROW))
+            .when(online, |d| {
+                d.child(
+                    ui.dot(StatusDot::Online, Some(solid(self.theme.elevated)))
+                        .absolute()
+                        .right(self.z(-1.0))
+                        .bottom(self.z(-1.0)),
+                )
+            })
+    }
+
+    /// The owner's dropdown of `entry`'s role: the roles they may have
+    /// and Remove (before sharing, a card to add: editor or viewer, and
+    /// Remove from the cards).
+    fn share_role(
+        &self,
+        i: usize,
+        entry: &PeopleEntry,
+        name: &str,
+        agent: bool,
+        queued: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let key = entry.key;
+        let current = entry.role;
+        let opener = SharedString::from(format!("share-role-{i}"));
+        let label = current.map_or_else(|| "Joining".to_owned(), role_title);
+        let name = shown_name(name);
+        self.ui()
+            .dropdown(opener.clone(), &label, self.menu_opened_by(&opener))
+            .w(self.z(ROLE_WIDTH))
+            .justify_between()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let items = if queued {
+                        let mut items: Vec<OwnItem> = [Role::Editor, Role::Viewer]
+                            .into_iter()
+                            .map(|to| OwnItem {
+                                checked: current == Some(to),
+                                ..OwnItem::new(role_title(to), move |this, _, cx| {
+                                    if let Some(adding) =
+                                        this.collab.adding.iter_mut().find(|a| a.key == key)
+                                    {
+                                        adding.role = to;
+                                    }
+                                    cx.notify();
+                                })
+                            })
+                            .collect();
+                        items.push(OwnItem::separator());
+                        items.push(OwnItem {
+                            danger: true,
+                            ..OwnItem::new("Remove", move |this, _, cx| {
+                                this.collab.adding.retain(|a| a.key != key);
+                                cx.notify();
+                            })
+                        });
+                        items
+                    } else {
+                        let mut items = role_items(key, current, agent);
+                        items.push(OwnItem::separator());
+                        items.push(OwnItem {
+                            danger: true,
+                            ..OwnItem::new(
+                                format!("Remove {name} from the Project"),
+                                move |this, _, cx| {
+                                    this.remove_person(key);
+                                    cx.notify();
+                                },
+                            )
+                        });
+                        items
+                    };
+                    this.toggle_own_menu(opener.clone(), e.position, items, window, cx);
+                }),
+            )
+    }
+
+    /// Who can join beside the members: members only, or anyone with the
+    /// ticket asks; then whether those admitted before come in unasked.
+    fn share_admission(&self, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let chosen = self.collab.admission;
+        let mut rows: Vec<AnyElement> = Admission::ALL
+            .into_iter()
+            .map(|admission| {
+                let glyph = match admission {
+                    Admission::Members => IconName::Lock,
+                    Admission::Asks => IconName::Users,
+                };
+                ui.radio_row(
+                    ("share-admission", admission as usize),
+                    glyph,
+                    admission.title(),
+                    admission.description(),
+                    chosen == admission,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.collab.admission = admission;
+                    cx.notify();
+                }))
+                .into_any_element()
+            })
+            .collect();
+        if chosen == Admission::Asks {
+            let this = cx.entity().downgrade();
+            rows.push(
+                ui.setting_row(
+                    "collab-admit-known",
+                    "Admit those admitted before",
+                    Some("Without asking, under the same name".into()),
+                    switch("collab-admit-known-switch", self.collab.admit_known).on_click(
+                        move |on, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.collab.admit_known = *on;
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
+                .px(self.z(ROW_INSIDE))
+                .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .px(self.z(ROW_OUTSIDE))
+            .child(ui.section_header("Who can join").in_list().build())
+            .child(ui.rows(rows))
+    }
+
+    /// The share's fold of settings, its title and what they say while
+    /// folded: before sharing the name, the reach, the files sent and the
+    /// history; while sharing the files sent.
+    fn share_more(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let sharing = self.collab.net.is_some();
+        let open = self.collab.share_more;
+        let chains = self
+            .collab
+            .history
+            .as_ref()
+            .filter(|chains| !sharing && !chains.is_empty());
+        let sends = self.collab.sends;
+        let reach = (!sharing).then(|| self.collab.mode.label(&self.settings.collab_relay));
+        let head = div()
+            .id("share-more")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.collab.share_more = !this.collab.share_more;
+                cx.notify();
+            }))
+            .child(
+                ui.section_header(more_title(sharing, chains.is_some()))
+                    .folds(open)
+                    .in_list()
+                    .action(
+                        div()
+                            .text_color(hsla(theme.text_placeholder))
+                            .child(sends_summary(reach, sends.binary, sends.debug)),
+                    )
+                    .build(),
+            );
+        let row = |row: Stateful<Div>| row.px(self.z(ROW_INSIDE)).into_any_element();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if open {
+            if !sharing {
+                if let Some(name) = &self.collab.name {
+                    rows.push(row(ui.setting_row(
+                        "share-name",
+                        "Your name",
+                        None,
+                        ui.field(name, window, cx).w(self.z(FIELD_WIDTH)),
+                    )));
+                }
+                rows.push(row(ui.setting_row(
+                    "share-reach",
+                    "Reach",
+                    None,
+                    self.render_modes(cx),
+                )));
+            }
+            rows.extend(self.share_files(cx).map(row));
+            if let Some(chains) = chains {
+                let chosen = chains.iter().filter(|(_, on)| *on).count();
+                rows.push(row(ui
+                    .setting_row(
+                        "share-history",
+                        "History sent",
+                        None,
+                        ui.dropdown_field(
+                            HISTORY_MENU,
+                            &history_label(chains),
+                            self.menu_opened_by(HISTORY_MENU),
+                        )
+                        .w(self.z(FIELD_WIDTH))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                let items = this.history_items();
+                                this.toggle_own_menu(HISTORY_MENU, e.position, items, window, cx);
+                            }),
+                        ),
+                    )
+                    .tooltip(ui.tooltip(listing_text(chosen, chains.len()), None))));
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .px(self.z(ROW_OUTSIDE))
+            .child(head)
+            .child(ui.rows(rows))
+    }
+
+    /// The share's files sent, as setting rows: the binary, the debug file
+    /// the analysis read (off if it read none); how they go in their
+    /// tooltip.
+    fn share_files(&self, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
+        let ui = self.ui();
+        let sends = self.collab.sends;
+        let this = cx.entity().downgrade();
+        let binary = ui
+            .setting_row(
+                "share-binary",
+                "Send the binary to people who join",
+                None,
+                switch("collab-send-binary", sends.binary).on_click(move |on, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_send(false, *on, cx));
+                }),
+            )
+            .tooltip(ui.tooltip(SEALED_TIP, None));
+        let file = self.session.as_ref().and_then(|session| {
+            session
+                .core()
+                .debug_file()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let this = cx.entity().downgrade();
+        let send_debug = switch("collab-send-debug", sends.debug && file.is_some())
+            .disabled(file.is_none())
+            .on_click(move |on, _, cx| {
+                let _ = this.update(cx, |this, cx| this.set_send(true, *on, cx));
+            });
+        let debug = ui
+            .setting_row(
+                "share-debug",
+                "Send the debug file",
+                Some(
+                    file.unwrap_or_else(|| "The analysis read none".to_owned())
+                        .into(),
+                ),
+                send_debug,
+            )
+            .tooltip(ui.tooltip(SEALED_TIP, None));
+        [binary, debug]
+    }
+
+    /// The history dropdown's items: each chain of the project's history,
+    /// whose and how long, checked while it goes; a click turns it.
+    fn history_items(&self) -> Vec<OwnItem> {
+        self.collab
+            .history
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, (chain, on))| OwnItem {
+                checked: *on,
+                ..OwnItem::new(
+                    listed_text(chain, &self.person_name(chain.author)),
+                    move |this, _, cx| {
+                        if let Some(chain) = this.collab.history.as_mut().and_then(|c| c.get_mut(i))
+                        {
+                            chain.1 = !chain.1;
+                        }
+                        cx.notify();
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The share's footer: before sharing, Start sharing (what of the
+    /// history goes in its tooltip); while sharing, Stop sharing (asking
+    /// first while others are linked: they would be disconnected) or a
+    /// joiner's Leave session, and the link at the right (its addresses
+    /// in its tooltip), else what the session last said; the error above.
+    fn share_footer(&self, stopping: bool, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let net = self.collab.net.as_ref();
+        let paths: Vec<String> = self
+            .collab
+            .people
+            .iter()
+            .filter_map(|p| p.path.clone())
+            .collect();
+        let status = self.collab.status.clone();
+        let right = match paths.first().map(|path| link_text(path)) {
+            Some(link) => {
+                // What the session last said (who linked, how) over the
+                // paths.
+                let tip = status
+                    .filter(|s| s != WAITING)
+                    .into_iter()
+                    .chain(paths.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(
+                    div()
+                        .id("share-link")
+                        .flex_none()
+                        .tooltip(ui.tooltip(tip, None))
+                        .child(self.share_note(link, theme.text_muted))
+                        .into_any_element(),
+                )
+            }
+            None => status.map(|s| self.share_note(s, theme.text_muted).into_any_element()),
+        };
+        let linked: Vec<String> = self.collab.people.iter().map(|p| p.name.clone()).collect();
+        let question = stop_text(&linked).filter(|_| stopping);
+        let left = self.share_footer_button(cx);
+        let cancel = question.is_some().then(|| {
+            ui.button("collab-stop-cancel", ButtonKind::Secondary)
+                .label("Cancel")
+                .keeps_focus()
+                .build()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.collab.popover = Some(Popover::Session { stopping: false });
+                    cx.notify();
+                }))
+        });
+        // Before sharing, what the session said sits before Start sharing.
+        let (before, after) = if net.is_none() {
+            (right, None)
+        } else {
+            (None, right)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(self.z(space::S6))
+            .p(self.z(CONTROL_INSET))
+            .border_t_1()
+            .border_color(hsla(theme.border_variant))
+            .children(
+                self.collab
+                    .error
+                    .clone()
+                    .map(|e| self.share_note(e, theme.error)),
+            )
+            .children(question.map(|q| self.share_note(q, theme.error)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(self.z(space::S6))
+                    .when(net.is_none(), |d| {
+                        d.child(div().flex_1().min_w_0().children(before))
+                    })
+                    .child(left)
+                    .children(cancel)
+                    .when(net.is_some(), |d| d.child(div().flex_1()))
+                    .children(after),
+            )
+    }
+
+    /// The share's footer's button: Start sharing (what of the history
+    /// goes in its tooltip), Starting… until the ticket is made, then Stop
+    /// sharing (asking first while others are linked: they would be
+    /// disconnected); a joiner's Leave session.
+    fn share_footer_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ui = self.ui();
+        match self.collab.net.as_ref() {
+            None => {
+                let listing = self
+                    .collab
+                    .history
+                    .as_ref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| listing_text(c.iter().filter(|(_, on)| *on).count(), c.len()));
+                ui.button("collab-start", ButtonKind::Primary)
+                    .label("Start sharing")
+                    .build()
+                    .when_some(listing, |d, listing| d.tooltip(ui.tooltip(listing, None)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if !this.collab.live() {
+                            this.start_sharing(window, cx);
+                        }
+                    }))
+            }
+            Some(net) if !net.hosting() => ui
+                .button("session-leave", ButtonKind::Secondary)
+                .label("Leave session")
+                .build()
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.leave_session(None, cx);
+                    this.close_overlays(window, cx);
+                })),
+            Some(_) if self.collab.ticket.is_none() => ui
+                .button("collab-start", ButtonKind::Primary)
+                .label("Starting\u{2026}")
+                .enabled(false)
+                .build(),
+            Some(_) => ui
+                .button("collab-stop", ButtonKind::Danger)
+                .label("Stop sharing")
+                .keeps_focus()
+                .build()
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    let linked: Vec<String> =
+                        this.collab.people.iter().map(|p| p.name.clone()).collect();
+                    let asked = matches!(
+                        this.collab.popover,
+                        Some(Popover::Session { stopping: true })
+                    );
+                    if asked || stop_text(&linked).is_none() {
+                        this.leave_session(None, cx);
+                        this.close_overlays(window, cx);
+                    } else {
+                        this.collab.popover = Some(Popover::Session { stopping: true });
+                        cx.notify();
+                    }
+                })),
+        }
     }
 
     // ---- carets ----
@@ -1728,6 +2382,12 @@ impl Workspace {
     /// 0.7 ms`; its addresses in the tooltip only); a click shows the chat.
     fn status_session(&self, hosting: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = self.theme;
+        let agents = self
+            .collab
+            .people
+            .iter()
+            .filter(|p| p.agent.is_some())
+            .count();
         let count = self.collab.people.len() + 1;
         let paths: Vec<String> = self
             .collab
@@ -1736,7 +2396,13 @@ impl Workspace {
             .filter_map(|p| p.path.clone())
             .collect();
         let link = paths.first().map(|p| link_text(p));
-        let text = session_text(hosting, self.collab.joining(), count, link.as_deref());
+        let text = session_text(
+            hosting,
+            self.collab.joining(),
+            count - agents,
+            agents,
+            link.as_deref(),
+        );
         let tip = if paths.is_empty() {
             format!("{count} in the session")
         } else {
@@ -1766,10 +2432,16 @@ impl Workspace {
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(self.z(ICON_BUTTON))
                 .px(self.z(space::S6))
+                .pt(px(1.0))
                 .tooltip(ui.tooltip(format!("View only in this session: {why}"), None))
-                .child(ui.tag("View only", Tone::Of(Status::Warning))),
+                // Centred to the pixel in the bar ([`VIEW_ONLY_TAG`]).
+                .child(
+                    ui.tag("View only", Tone::Of(Status::Warning))
+                        .flex()
+                        .items_center()
+                        .h(self.z(VIEW_ONLY_TAG)),
+                ),
         )
     }
 
@@ -1787,11 +2459,8 @@ impl Workspace {
         let theme = self.theme;
         let ui = self.ui();
         let conflicts = self.session.as_ref().map_or(0, |s| s.conflicts().len());
-        let refused = self
-            .collab
-            .net
-            .as_ref()
-            .map_or(0, |net| net.refused().len());
+        // What the Refused panel lists.
+        let refused = self.refused().len();
         let net = self.collab.net.as_ref();
         let (pending, apart) = (
             self.collab.local.pending.len(),
@@ -1841,7 +2510,7 @@ impl Workspace {
         );
         let not_in = counter(
             "status-apart",
-            IconName::Ban,
+            IconName::Link2Off,
             apart,
             theme.warning,
             count_text(
@@ -1982,6 +2651,7 @@ impl Workspace {
         let now = u64::try_from(unix_ms()).unwrap_or(u64::MAX);
         let today = chat::day_of(now, &zone);
         let groups = group_chat(&self.collab.chat, &zone, self.collab.unread.new_from());
+        let heard = chat::heard_names(&self.collab.chat);
         // The air above each: 12 over a day's header, 10 between groups,
         // 4 between comings and goings and under a header or the divider
         // (the column's gap, 4, counted in).
@@ -2010,19 +2680,20 @@ impl Workspace {
                     .map(|(i, (group, above))| {
                         div()
                             .pt(ui.z(above))
-                            .child(self.chat_group(i, group, today, ctrl, cx))
+                            .child(self.chat_group(i, group, today, &heard, ctrl, cx))
                     }),
             )
             .into_any_element()
     }
 
     /// Group `i` of the chat ([`Self::render_chat_panel`]), `today` the
-    /// user's day.
+    /// user's day, `heard` the names the chat heard its people by.
     fn chat_group(
         &self,
         i: usize,
         group: ChatGroup,
         today: Option<Date>,
+        heard: &HashMap<PublicKey, String>,
         ctrl: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -2076,7 +2747,17 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(ui.z(STACK_GAP))
-                .child(self.chat_header(i, from, &name, time))
+                .child(self.chat_header(
+                    i,
+                    from,
+                    // One's own under the name one shares as.
+                    &if self.session.as_ref().map(Session::identity) == Some(from) {
+                        name
+                    } else {
+                        self.chat_name(from, heard)
+                    },
+                    time,
+                ))
                 .child(
                     div()
                         .flex()
@@ -2086,7 +2767,7 @@ impl Workspace {
                         .children(
                             texts
                                 .into_iter()
-                                .map(|text| self.chat_line(from, &text, ctrl, cx)),
+                                .map(|text| self.chat_line(from, &text, heard, ctrl, cx)),
                         ),
                 )
                 .into_any_element(),
@@ -2123,6 +2804,13 @@ impl Workspace {
             )
     }
 
+    /// What the chat calls `key` (not this person): the name known for
+    /// them now, else the newest the chat heard them by (`heard`), else
+    /// their fingerprint's start.
+    fn chat_name(&self, key: PublicKey, heard: &HashMap<PublicKey, String>) -> String {
+        chat::name_of(key, self.known_name(key), heard).unwrap_or_else(|| self.person_name(key))
+    }
+
     /// A chat line's time of day, its whole date and zone in its tooltip.
     fn chat_clock(&self, id: (&'static str, usize), time: u64) -> Stateful<Div> {
         let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
@@ -2143,6 +2831,7 @@ impl Workspace {
         &self,
         from: PublicKey,
         text: &ChatText,
+        heard: &HashMap<PublicKey, String>,
         ctrl: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -2183,21 +2872,27 @@ impl Workspace {
                 this.open_chat_menu(id, &whole, e.position, window, cx);
             }),
         )
-        .child(self.chat_message(text, ctrl, cx))
+        .child(self.chat_message(text, heard, ctrl, cx))
     }
 
     /// A chat message: its text ([`Self::chat_text`]), and each place
     /// Insert Location wrote as a chip on one line, a click going there,
     /// the pointer on it opening its peek card. `ctrl`: Ctrl (Cmd on
     /// macOS) is held.
-    fn chat_message(&self, text: &ChatText, ctrl: bool, cx: &Context<Self>) -> AnyElement {
+    fn chat_message(
+        &self,
+        text: &ChatText,
+        heard: &HashMap<PublicKey, String>,
+        ctrl: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let me = self.session.as_ref().map(Session::identity);
         let mut marks: Vec<(Range<usize>, bool)> = Vec::new();
         for &key in &text.mentions {
             let name = if Some(key) == me {
                 self.collab.my_name().to_owned()
             } else {
-                self.person_name(key)
+                self.chat_name(key, heard)
             };
             let handle = Participant {
                 key,
@@ -2206,7 +2901,7 @@ impl Workspace {
             }
             .handle();
             marks.extend(
-                mention_ranges(&text.text, &handle)
+                mention::ranges(&text.text, &handle)
                     .into_iter()
                     .map(|range| (range, Some(key) == me)),
             );

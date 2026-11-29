@@ -9,15 +9,21 @@
 //! destroys is in the error's colour. A menu that shows icons (the
 //! context menus) gives each item its command's icon from the registry
 //! ([`commands::icon`]), each submenu one too ([`IconOf`]).
+//!
+//! A menu the window opens itself is framed by it ([`framed`]): the edge
+//! of what floats over GPUI Kit's hairline ring. Its submenus are Kit's,
+//! ringed by Kit.
 
 use std::rc::Rc;
 
 use binbun_gui_view::commands::{self, Binding, Command, Entry};
-use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::{Context, Pixels, SharedString, Window, px};
+use gpui_kit::component::{Icon, Theme as KitTheme};
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Context, Div, Entity, Pixels, SharedString, Window, div, px};
 
 use crate::actions::action;
+use crate::theme::{Theme, hsla};
 use crate::ui::Ui;
 
 /// The gap a menu keeps from the window's edges (logical).
@@ -33,6 +39,25 @@ const ROW: f32 = 1.75;
 const SEPARATOR: f32 = 0.5;
 /// A submenu's least width (logical).
 const SUBMENU_WIDTH: f32 = 200.0;
+
+/// `menu` (GPUI Kit's popup) as the window frames a menu it opens:
+/// occluding, the edge of what floats ([`Theme::border_elevated`]) drawn
+/// in the pixel just outside its fill, over the hairline ring Kit draws
+/// there.
+pub fn framed(menu: Entity<PopupMenu>, theme: &Theme, cx: &App) -> Div {
+    let edge = px(1.0);
+    div().relative().occlude().child(menu).child(
+        div()
+            .absolute()
+            .top(-edge)
+            .left(-edge)
+            .right(-edge)
+            .bottom(-edge)
+            .border_1()
+            .border_color(hsla(theme.border_elevated))
+            .rounded(KitTheme::global(cx).radius + edge),
+    )
+}
 
 /// Makes a command's item.
 pub type ItemOf = Rc<dyn Fn(Command) -> PopupMenuItem>;

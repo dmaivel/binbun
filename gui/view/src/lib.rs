@@ -32,6 +32,8 @@
 //!   its members' offsets beside their lines.
 //! - [`inspect`]: the data inspector: the selection read as every type.
 //! - [`peek`]: what the peek card shows for a name.
+//! - [`placement`]: where a card opened at a name sits in its pane (the
+//!   rename box): under the name, never over the pane's header.
 //! - [`ir`]: the IR viewer: a function through every stage, the cursor
 //!   kept through them, each stage's changes and tokens by role.
 //! - [`facts`]: the verification chip, the why marks and card, the
@@ -126,6 +128,7 @@ pub mod layout;
 pub mod layout_file;
 pub mod map;
 pub mod peek;
+pub mod placement;
 pub mod projects;
 pub mod python_env;
 pub mod recent;

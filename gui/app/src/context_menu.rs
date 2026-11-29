@@ -12,7 +12,13 @@
 //! menus give each its command's icon from the registry; a menu of its
 //! own items with icons keeps the slot for those without, a checked one
 //! without an icon of its own showing its check there.
+//!
+//! A control's menu (a dropdown's, a status bar button's) opens beside
+//! the control, aligned to its bounds as last painted (measured by
+//! [`Workspace::menu_trigger`]), never over it ([`Beside`]).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use binbun_gui_view::CTokenKind;
@@ -28,19 +34,43 @@ use gpui_kit::component::Side;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, DismissEvent, Entity, Focusable, Pixels, Point, SharedString,
-    Subscription, WeakEntity, Window, anchored, deferred, div, px,
+    Anchor, AnyElement, App, Bounds, Canvas, Context, DismissEvent, Entity, Focusable, Pixels,
+    Point, SharedString, Subscription, WeakEntity, Window, anchored, canvas, deferred, point, px,
 };
 
 use crate::overlays::enum_label;
 use crate::popup::{self, IconOf, ItemOf, MARGIN};
 use crate::ui::Ui;
+use crate::ui::scale::space;
 use crate::workspace::{PickerKind, TabKind, Workspace};
+
+/// The bounds of the controls whose menus open beside them, by their
+/// opener's key, as last painted ([`Workspace::menu_trigger`]).
+pub type Triggers = Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>;
+
+/// The status bar's key among the measured controls: a status-bar
+/// control's menu opens over it.
+pub const STATUS_BAR: &str = "status-bar";
+
+/// The air between a control and the menu it opened beside it.
+const BESIDE_GAP: f32 = space::S4;
+
+/// Where a control's menu opens beside the control, never over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// Under it, their left edges aligned: a dropdown's.
+    Under,
+    /// Over the status bar it sits in, its left edge aligned to the
+    /// control's: a status-bar button's.
+    OverStatusBar,
+}
 
 /// An open context menu.
 pub struct ContextMenu {
     /// Where it opened (the window's coordinates of the click).
     position: Point<Pixels>,
+    /// Its corner at `position` (a bar's menu opens above it).
+    anchor: Anchor,
     /// The menu.
     popup: Entity<PopupMenu>,
     /// The control that opened it (a button's, a chip's key), if one did:
@@ -498,6 +528,67 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_own_menu_anchored(opener, position, Anchor::TopLeft, items, window, cx);
+    }
+
+    /// An empty element measuring the control `opener` it fills (put it
+    /// in the control, which is `relative`), for the control's menu to
+    /// open beside it ([`Self::toggle_menu_beside`]).
+    pub fn menu_trigger(&self, opener: impl Into<SharedString>) -> Canvas<()> {
+        let triggers = Rc::clone(&self.menu_triggers);
+        let opener = opener.into();
+        canvas(
+            move |bounds, _, _| {
+                triggers.borrow_mut().insert(opener, bounds);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// The control `opener` pressed: its menu of `items` opened `beside`
+    /// it, aligned to its measured bounds ([`Self::menu_trigger`]), or
+    /// closed if it is the one open. A control pressed before it was ever
+    /// painted (none is) would have its menu at the pointer.
+    pub fn toggle_menu_beside(
+        &mut self,
+        opener: impl Into<SharedString>,
+        beside: Beside,
+        items: Vec<OwnItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opener = opener.into();
+        let gap = self.z(BESIDE_GAP);
+        let (position, anchor) = {
+            let triggers = self.menu_triggers.borrow();
+            match (triggers.get(&opener), beside) {
+                (Some(control), Beside::Under) => (
+                    point(control.left(), control.bottom() + gap),
+                    Anchor::TopLeft,
+                ),
+                (Some(control), Beside::OverStatusBar) => {
+                    let top = triggers.get(STATUS_BAR).unwrap_or(control).top();
+                    (point(control.left(), top - gap), Anchor::BottomLeft)
+                }
+                (None, _) => (window.mouse_position(), Anchor::TopLeft),
+            }
+        };
+        self.toggle_own_menu_anchored(opener, position, anchor, items, window, cx);
+    }
+
+    /// [`Self::toggle_own_menu`] with the menu's `anchor` corner at
+    /// `position`.
+    fn toggle_own_menu_anchored(
+        &mut self,
+        opener: impl Into<SharedString>,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        items: Vec<OwnItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let opener = opener.into();
         if self
             .context_menu
@@ -510,6 +601,7 @@ impl Workspace {
         self.open_own_menu(position, items, window, cx);
         if let Some(menu) = &mut self.context_menu {
             menu.opener = Some(opener);
+            menu.anchor = anchor;
         }
     }
 
@@ -588,6 +680,7 @@ impl Workspace {
         window.prevent_default();
         self.context_menu = Some(ContextMenu {
             position,
+            anchor: Anchor::TopLeft,
             popup,
             opener: None,
             _sub: sub,
@@ -637,14 +730,15 @@ impl Workspace {
     }
 
     /// The open context menu, at its click.
-    pub fn render_context_menu(&self) -> Option<AnyElement> {
+    pub fn render_context_menu(&self, cx: &App) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
         Some(
             deferred(
                 anchored()
+                    .anchor(menu.anchor)
                     .position(menu.position)
                     .snap_to_window_with_margin(px(MARGIN))
-                    .child(div().occlude().child(menu.popup.clone())),
+                    .child(popup::framed(menu.popup.clone(), self.theme, cx)),
             )
             .with_priority(2)
             .into_any_element(),

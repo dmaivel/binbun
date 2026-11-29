@@ -31,6 +31,11 @@
 //!   C's lines there ([`CDocument::reveals`]), found through provenance,
 //!   each check in its short form (`binbun_check_canonical(p);`) where
 //!   the exact C spells its test out ([`CDocument::card_lines`]).
+//! - **Variables in the listing**: where its variables are at its
+//!   instructions ([`CDocument::variables`]); the listing's operands that
+//!   hold one ([`CDocument::operand_variable`]) are lit while it is
+//!   selected or hovered in the C, and one selected in the listing lights
+//!   its uses here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -42,7 +47,9 @@ use binbun_ast::ir::{Expr, ExprId, Function as Ast, Node, Origin, Stmt, StmtId, 
 use binbun_ast::types::TypeId;
 use binbun_print::document::TokenKind;
 use binbun_semantics::ir::{RegisterId, SiteId, Trap};
+use binbun_session::listing::{Role, Token};
 use binbun_session::number::{Written, parse};
+use binbun_session::variables::Variables;
 use binbun_session::{Document, Provenance, View};
 use binbun_ssa::ir::{BlockId, Definition, Function as L1, Terminator, Unknown};
 
@@ -196,6 +203,9 @@ pub struct CDocument {
     /// [`Document::operand_names`]; none made from parts): what the
     /// listing writes in the operand.
     pub operands: BTreeMap<u64, String>,
+    /// Where its variables are at its instructions (the session's
+    /// document's [`Document::variables`]; none made from parts).
+    pub variables: Option<Arc<Variables>>,
     /// Which instructions each line and token came from: the session's
     /// document's, or made from the parts given.
     provenance: Arc<Provenance>,
@@ -236,6 +246,48 @@ pub struct ShownLine {
 }
 
 impl CDocument {
+    /// The variable of this C that token `token` of the listing's line of
+    /// the instruction at `address` holds: a stack operand's variable
+    /// (its name in `{len}`) the variable the instruction's access is; a
+    /// register the first variable it holds there (after the instruction
+    /// where its own writes write it, else on arrival). `None` for any
+    /// other token, one holding no variable, and without the variables.
+    pub fn operand_variable(&self, address: u64, token: &Token) -> Option<VarId> {
+        let variables = self.variables.as_deref()?;
+        if token.role == Role::LocalName {
+            variables.stack.get(&address).copied()
+        } else if token.role == Role::Register {
+            variables.held_by(address, &token.text).next()
+        } else {
+            None
+        }
+    }
+
+    /// The tokens of `tokens` (the listing's line of the instruction at
+    /// `address`) holding `variable` there, by index: its stack operand's
+    /// name if its access is the variable, each register holding it
+    /// ([`Self::operand_variable`], any of a register's variables).
+    pub fn operands_holding(&self, address: u64, tokens: &[Token], variable: VarId) -> Vec<usize> {
+        let Some(variables) = self.variables.as_deref() else {
+            return Vec::new();
+        };
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| {
+                if token.role == Role::LocalName {
+                    variables.stack.get(&address) == Some(&variable)
+                } else {
+                    token.role == Role::Register
+                        && variables
+                            .held_by(address, &token.text)
+                            .any(|held| held == variable)
+                }
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// The checks the reading view assumed in this document, by the
     /// instruction each guards (none in the exact view, or without the
     /// decompiled function).
@@ -404,6 +456,7 @@ impl CDocument {
         this.undefined_values = undefined;
         this.members = document.members.clone();
         this.operands = document.operand_names();
+        this.variables.clone_from(&document.variables);
         this.comments = document
             .comments
             .iter()
@@ -503,6 +556,7 @@ impl CDocument {
             processor_dependent: 0,
             undefined_values: Vec::new(),
             operands: BTreeMap::new(),
+            variables: None,
             members: BTreeMap::new(),
             comments: BTreeMap::new(),
             function,

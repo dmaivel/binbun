@@ -10,7 +10,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use binbun::Database;
-use binbun_gui_view::View;
 use binbun_gui_view::cdoc::CDocument;
 use binbun_gui_view::hex::{Kind, Mode, Overlay, Source};
 use binbun_gui_view::hex_tree::{self, Key};
@@ -18,6 +17,7 @@ use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{LineKind, Overlay as ListingOverlay, Role, Token};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::unified::{ItemKind, Piece, Row, RowKind};
+use binbun_gui_view::{VarId, View};
 
 use crate::comment_field::CommentEdit;
 use crate::hex_view::kind_color;
@@ -88,6 +88,12 @@ pub struct RowView<'a> {
     /// type, and the comment field (the line it is open on).
     pub type_column: Option<usize>,
     pub comment_column: Option<usize>,
+    /// A function's frame layout row: which ([`Listing::layout_row`]: 0
+    /// its fold row) and whether its frame is open; drawn on its control
+    /// or its slot's fill.
+    ///
+    /// [`Listing::layout_row`]: binbun_gui_view::listing::Listing::layout_row
+    pub frame: Option<(u32, bool)>,
 }
 
 /// What a pane's rows are built from, gathered once.
@@ -110,6 +116,8 @@ pub struct RowsCtx<'a> {
     pub hovered: &'a [u64],
     /// The highlighted token's text (a click on a name, a register).
     pub highlight: Option<&'a str>,
+    /// The variable selected or hovered in the C, its operands lit.
+    pub lit_variable: Option<(Arc<CDocument>, VarId)>,
     /// The comment field: its edit, the line its item's comment starts
     /// on, the column there.
     pub field: Option<(&'a CommentEdit, u64, usize)>,
@@ -252,6 +260,7 @@ impl Workspace {
                 Some(Link::Listing(_)) | None => &[],
             },
             highlight: state.listing.highlight.as_deref(),
+            lit_variable: self.lit_variable(),
             field,
         })
     }
@@ -290,6 +299,7 @@ impl Workspace {
             strip: None,
             type_column: None,
             comment_column: None,
+            frame: None,
         };
         match &row.kind {
             RowKind::Card { item, piece, open } => {
@@ -484,11 +494,18 @@ impl Workspace {
     /// equals lit, the find bar's matches marked), its item's
     /// cross-references as one badge, the C's link, the comment field's
     /// place on it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a line's columns, its links, its lit tokens, its field"
+    )]
     fn line_view(&self, cx: &RowsCtx<'_>, v: &mut RowView<'_>, n: u64) -> Option<()> {
         let theme = self.theme;
         let (_, listing, ..) = cx.sources;
         let line = listing.line(n)?;
         v.place.1 = theme.prefix(line.item);
+        v.frame = listing
+            .layout_row(n)
+            .map(|k| (k, self.variables.open.contains(&line.address)));
         v.kind = cx.kinds(Some(line.address), None, 1).first().copied();
         if line.kind == LineKind::Instruction {
             v.linked_wash = if cx.hovered.binary_search(&line.address).is_ok() {
@@ -532,6 +549,11 @@ impl Workspace {
                 .take_while(|t| matches!(t.role, Role::Prefix | Role::Space | Role::OpcodeBytes))
         };
         let skipped: usize = prefix().map(|t| t.text.chars().count()).sum();
+        let holding = if line.kind == LineKind::Instruction {
+            self.lit_operands(cx.lit_variable.as_ref(), line.address, &rendered.tokens)
+        } else {
+            Vec::new()
+        };
         // The find bar's matches on the line, by the text's bytes past the
         // prefix.
         let past: usize = prefix().map(|t| t.text.len()).sum();
@@ -541,7 +563,7 @@ impl Workspace {
             .filter(|(r, _)| r.end > past)
             .map(|(r, c)| (r.start.saturating_sub(past)..r.end - past, c))
             .collect();
-        for t in rendered.tokens.iter().skip(prefix().count()) {
+        for (index, t) in rendered.tokens.iter().enumerate().skip(prefix().count()) {
             if t.text.is_empty() {
                 continue;
             }
@@ -552,9 +574,15 @@ impl Workspace {
                 }
                 continue;
             }
-            let color = theme.token(t);
+            // A frame's fold row's label, on its control, in the muted text.
+            let color = if v.frame.is_some_and(|(k, _)| k == 0) {
+                theme.text_muted
+            } else {
+                theme.token(t)
+            };
             // The highlighted name's (register's, number's) equals lit.
-            let is_lit = t.role != Role::Space && cx.highlight == Some(t.text.as_str());
+            let is_lit = (t.role != Role::Space && cx.highlight == Some(t.text.as_str()))
+                || holding.contains(&index);
             // A long number in two tones by digit group.
             let mut rest = t.text.as_str();
             for (len, tone) in tones(&t.text, matches!(t.role, Role::Number)) {

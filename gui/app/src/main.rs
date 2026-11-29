@@ -91,6 +91,7 @@ mod type_field;
 mod ui;
 mod unified_rows;
 mod unified_view;
+mod variables_view;
 mod window_tabs;
 mod workspace;
 

@@ -508,13 +508,17 @@ fn sheet(name: &str) -> Sheet {
 /// same, and its links (2.92:1), its amber, and its greens and reds, all
 /// below 4.5:1 (its green 2.30:1) on its surfaces. Both: the danger fill
 /// (their red, which white does not read on: 3.30:1 and 3.75:1)
-/// darkened.
+/// darkened; what floats (their panel) lighter, off the panel and the
+/// chrome (One Light's between its panel and its near-white editor), and
+/// One Light's floating edge darker, seen where its shadow shades the
+/// panel.
 const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--border-focused"),
     ("One Dark", "--element-hover"),
     ("One Dark", "--text-placeholder"),
     ("One Dark", "--error"),
     ("One Dark", "--success"),
+    ("One Dark", "--elevated"),
     ("One Dark", "--info"),
     ("One Dark", "--created"),
     ("One Dark", "--deleted"),
@@ -527,6 +531,8 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Light", "--agreed"),
     ("One Light", "--branch-taken"),
     ("One Light", "--branch-not-taken"),
+    ("One Light", "--elevated"),
+    ("One Light", "--border-elevated"),
     ("One Light", "--text-accent"),
     ("One Light", "--warning"),
     ("One Light", "--info"),
@@ -594,11 +600,103 @@ fn text_reads_on_every_surface_in_every_theme() {
 fn adjacent_surfaces_are_apart_in_every_theme() {
     let mut found = Vec::new();
     for (name, t) in every_theme() {
-        let editor = solid(t.editor);
-        for (what, c) in [("panel", t.panel), ("elevated", t.elevated)] {
-            let apart = derive::delta(solid(c), editor);
+        let apart = derive::delta(solid(t.panel), solid(t.editor));
+        if apart < derive::SURFACE_STEP {
+            found.push(format!("{name} panel and editor: ΔE00 {apart:.2}"));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// The themes whose levels are too close for what floats to be a surface
+/// step off the editor, the panel and the chrome on both sides of its
+/// fill (their editor near white), its fill 1.5 off each
+/// ([`derive::FLOAT_STEP_SQUEEZED`]).
+const FLOAT_SQUEEZED: &[&str] = &["One Light"];
+
+/// The themes whose levels are closer still (a white editor and a white or
+/// near-white chrome): no fill no darker than their panel and chrome is
+/// 1.5 off each, so it is as far off its nearest as they allow.
+const FLOAT_FLAT: &[&str] = &["Light Modern", "GitHub Light"];
+
+#[test]
+fn what_floats_stands_off_every_surface_under_it_in_every_theme() {
+    // A menu, a submenu, a popover, a tooltip or a dialog is a surface
+    // step (ΔE00 2) off every surface it floats over: the editor, the
+    // panel, the title and status bars. Where a light theme's levels are
+    // too close for 2 on both sides of it, its fill sits between them,
+    // never darker than the panel or the chrome, 1.5 off each (its edge
+    // and its shadow carry the rest); where they are closer still, as far
+    // off its nearest as they allow.
+    let (mut squeezed, mut flat, mut found) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, t) in every_theme() {
+        let fill = solid(t.elevated);
+        let under = [
+            ("editor", solid(t.editor)),
+            ("panel", solid(t.panel)),
+            ("chrome", solid(t.background)),
+        ];
+        let least = |c: u32| {
+            under
+                .iter()
+                .map(|&(_, g)| derive::delta(c, g))
+                .fold(f64::INFINITY, f64::min)
+        };
+        if least(fill) >= derive::SURFACE_STEP {
+            continue;
+        }
+        for &(ground, g) in &under[1..] {
+            if derive::lab(fill)[0] < derive::lab(g)[0] - 0.5 {
+                found.push(format!(
+                    "{name}: what floats (#{fill:08x}) darker than the {ground} (#{g:08x})"
+                ));
+            }
+        }
+        if least(fill) >= derive::FLOAT_STEP_SQUEEZED {
+            squeezed.push(name);
+            continue;
+        }
+        flat.push(name);
+        // No grey from the panel's and the chrome's lightness up is
+        // farther off its nearest surface.
+        let from = derive::lab(under[1].1)[0]
+            .max(derive::lab(under[2].1)[0])
+            .min(100.0);
+        let best = (0..=400)
+            .map(|k| from + f64::from(k) * 0.25)
+            .take_while(|l| *l <= 100.0)
+            .map(|l| least(derive::with_lightness(fill, l)))
+            .fold(0.0, f64::max);
+        if least(fill) + 0.05 < best {
+            found.push(format!(
+                "{name}: what floats {:.2} off its nearest, {best:.2} possible",
+                least(fill)
+            ));
+        }
+    }
+    assert_eq!(squeezed, FLOAT_SQUEEZED);
+    assert_eq!(flat, FLOAT_FLAT);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn the_edge_of_what_floats_is_seen_in_every_theme() {
+    // Opaque, a surface step off its fill and off every surface it floats
+    // over, bare and as the shadow shades it just past the edge: where
+    // the fill nears the surface under it, the edge is the cue.
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let edge = t.border_elevated;
+        if solid(edge) != edge {
+            found.push(format!("{name}: --border-elevated translucent"));
+        }
+        let under = [t.editor, t.panel, t.background].map(solid);
+        for g in derive::edge_grounds(solid(t.elevated), under, t.dark) {
+            let apart = derive::delta(edge, g);
             if apart < derive::SURFACE_STEP {
-                found.push(format!("{name} {what} and editor: ΔE00 {apart:.2}"));
+                found.push(format!(
+                    "{name}: --border-elevated on #{g:08x}: ΔE00 {apart:.2}"
+                ));
             }
         }
     }

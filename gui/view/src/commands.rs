@@ -244,7 +244,8 @@ pub enum Command {
     ToggleNumbers,
     /// Switches the listing's operands between names and raw values.
     ToggleSymbolic,
-    /// Shows or hides the variables stack operands are in the listing.
+    /// Shows or hides the C's variables in the listing (stack operands'
+    /// names, register hovers, frame layouts, operands lit).
     ToggleVariables,
     /// Cycles the cross-references shown per item (0, 2, 5).
     CycleXrefs,
@@ -1280,7 +1281,7 @@ pub const COMMANDS: &[Info] = &[
     info(
         C::ToggleVariables,
         "view.variables",
-        "Variables in Stack Operands",
+        "Variables in the Listing",
         Some(M::View),
         &[],
         Window,
@@ -2383,7 +2384,7 @@ pub struct Facts {
     pub c_numbers: bool,
     /// The listing writes names in operands.
     pub symbolic: bool,
-    /// The listing writes the variables stack operands are.
+    /// The listing shows the C's variables.
     pub variables: bool,
     /// Ligatures are on.
     pub ligatures: bool,

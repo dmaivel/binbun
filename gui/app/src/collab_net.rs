@@ -1138,7 +1138,7 @@ impl Net {
     /// no runtime.
     #[expect(
         clippy::too_many_arguments,
-        reason = "what the Share dialog chose, each its own"
+        reason = "what the Share popover chose, each its own"
     )]
     pub fn share(
         session: Arc<Session>,
@@ -1454,7 +1454,7 @@ impl Net {
     }
 
     /// The shared project's members now, in the order admitted, with
-    /// their roles (the Members row's).
+    /// their roles (the Share popover's People list's).
     pub fn members(&self) -> Vec<(PublicKey, Role)> {
         let Some(peer) = self.peer() else {
             return Vec::new();

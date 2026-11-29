@@ -1,6 +1,7 @@
 //! What floats over the window (a person's card, the session's, a hover
-//! card, a join request): the elevated surface, the border, radius 8 and
-//! the one shadow ([`crate::theme::Theme::card_shadow`]), its header row
+//! card, a join request): the elevated surface, the edge of what floats
+//! ([`crate::theme::Theme::border_elevated`]), radius 8 and the one
+//! shadow ([`crate::theme::Theme::card_shadow`]), its header row
 //! and sections apart by the faint edge. A press outside it or Escape
 //! closes it ([`Dismiss::dismissed_by`]).
 
@@ -22,7 +23,7 @@ impl Ui {
             .flex_col()
             .bg(hsla(solid(theme.elevated)))
             .border_1()
-            .border_color(hsla(theme.border))
+            .border_color(hsla(theme.border_elevated))
             .rounded(self.z(RADIUS_ELEVATED))
             .shadow(theme.card_shadow())
             .overflow_hidden()
@@ -30,14 +31,16 @@ impl Ui {
     }
 
     /// A popover's header: `title`, semibold, then its actions at the
-    /// right; the faint edge under it.
+    /// right, as far from the popover's edge as from the header's top and
+    /// bottom; the faint edge under it.
     pub fn popover_header(self, title: impl Into<SharedString>) -> Div {
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(self.z(space::S6))
-            .px(self.z(space::S10))
+            .pl(self.z(space::S10))
+            .pr(self.z(space::S6))
             .py(self.z(space::S6))
             .border_b_1()
             .border_color(hsla(self.theme.border_variant))

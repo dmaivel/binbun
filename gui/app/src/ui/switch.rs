@@ -17,7 +17,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Div, ElementId, SharedString, Stateful, div};
 
 use super::Ui;
-use super::scale::{ICON, RADIUS, SETTING_ROW, SETTING_ROW_TWO, SMALL, SMALL_LINE, space};
+use super::scale::{
+    CONTROL_INSET, ICON, RADIUS, SETTING_ROW, SETTING_ROW_TWO, SMALL, SMALL_LINE, space,
+};
 use crate::icons::icon;
 use crate::theme::hsla;
 
@@ -64,8 +66,9 @@ impl Ui {
             .gap(self.z(space::S16))
             .min_h(self.z(height))
             .px(self.z(space::S8))
-            // A description wrapped past one line keeps off the row's edges.
-            .py(self.z(space::S4))
+            // Its control 6 or more from the row's top and bottom, a
+            // description wrapped past one line too.
+            .py(self.z(CONTROL_INSET))
             .rounded(self.z(RADIUS))
             .hover(|s| s.bg(hsla(theme.element_hover)))
             .child(

@@ -492,9 +492,13 @@ pub struct Settings {
     /// Whether operands show names; false shows raw addresses
     /// (`listing.symbolic`, default true).
     pub symbolic: bool,
-    /// Whether a stack operand shows the variable its access is, as its
-    /// function's C names it (`[rsp+18h {len}]`); false shows the frame's
-    /// names (`listing.variables`, default true).
+    /// Whether the listing shows its functions' variables, as their C
+    /// names them: a stack operand the variable its access is (`[rsp+18h
+    /// {len}]`), what a register holds on hover, each function's frame
+    /// laid out under its header, and the operands holding a variable lit
+    /// while it is selected in the C (and the C's uses of one selected in
+    /// the listing); false shows the frame's names and none of the rest
+    /// (`listing.variables`, default true).
     pub variables: bool,
     /// How many cross-references the listing shows per line
     /// (`listing.xrefs`, default 2, 0 to 16).
@@ -956,8 +960,8 @@ pub const SETTINGS: &[Info] = &[
         key: "listing.variables",
         group: "Listing",
         section: "Operands",
-        name: "Variables in stack operands",
-        tooltip: "Names a stack operand by the C variable its own access is, as in [rsp+18h {len}]; off shows the frame's names.",
+        name: "Variables in the listing",
+        tooltip: "Shows the C's variables in the listing: stack operands by the variable their access is ([rsp+18h {len}]), what a register holds on hover, each function's frame laid out, a variable's operands lit while it is selected; off shows the frame's names.",
         kind: Kind::Toggle,
     },
     Info {

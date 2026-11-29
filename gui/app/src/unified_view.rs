@@ -36,6 +36,7 @@ use gpui_kit::{
 };
 
 use crate::arrows::{self, GAP, Geometry, Hit, LABEL_SCALE, LANE, StubStyle};
+use crate::collab::token_column;
 use crate::context_menu::OwnItem;
 use crate::hex_view::kind_color;
 use crate::highlight::Highlight;
@@ -47,6 +48,7 @@ use crate::tabs::name_click;
 use crate::theme::{hsla, over, solid, with_alpha};
 use crate::type_field::Place;
 use crate::unified_rows::{Header, RowView, row_text};
+use crate::variables_view::RegisterAt;
 use crate::workspace::{ICON, ICON_BUTTON, Link, TabKind, Workspace, f, rows_in};
 
 /// The document as last built, and what from.
@@ -1044,6 +1046,10 @@ impl Workspace {
     /// On a line's token, the token the cursor's (its equals lit), a
     /// double-click going where it names; Ctrl+click or a middle click on
     /// a name opens it in a new tab.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a press's targets in order: bar, stub, pin, chevron, fold, token"
+    )]
     fn unified_down(
         &mut self,
         id: PaneId,
@@ -1120,6 +1126,28 @@ impl Workspace {
         if self.open_name(id, named, name_click(e, cx), window, cx) {
             return;
         }
+        // A frame layout's fold row: its slots shown or hidden.
+        if e.button == MouseButton::Left
+            && let Some(RowKind::Line(line)) = flat.rows.get(row).map(|r| &r.kind)
+            && sources.1.layout_row(*line) == Some(0)
+            && let Some(at) = sources.1.line(*line)
+        {
+            self.toggle_frame(at.address);
+            cx.notify();
+            return;
+        }
+        // An operand pressed: the C lights the variable it holds.
+        let operand = match (&token, flat.rows.get(row).map(|r| &r.kind)) {
+            (Some((_, pressed)), Some(RowKind::Line(line))) if e.button == MouseButton::Left => {
+                sources
+                    .1
+                    .line(*line)
+                    .filter(|at| at.kind == LineKind::Instruction)
+                    .and_then(|at| Some((at.address, sources.1.function_of(at.address)?.1)))
+                    .is_some_and(|(address, entry)| self.select_operand(entry, address, pressed))
+            }
+            _ => false,
+        };
         // A left press may start a drag selecting rows (with Shift it
         // extends from the cursor); any other drops the selection.
         if let Some(state) = self.panes.get_mut(&id) {
@@ -1136,7 +1164,9 @@ impl Workspace {
             && let Some(state) = self.panes.get_mut(&id)
         {
             state.listing.token = Some(i);
-            if highlightable(t.role) {
+            if operand {
+                state.listing.highlight = None;
+            } else if highlightable(t.role) {
                 let again = state.listing.highlight.as_deref() == Some(t.text.as_str());
                 state.listing.highlight = (!again || e.click_count > 1).then(|| t.text.clone());
             }
@@ -1322,7 +1352,62 @@ impl Workspace {
             let (_, t) = self.unified_token(id, at_row?, across, &sources)?;
             t.target.filter(|_| peekable(t.role))
         });
+        let register = at_row.and_then(|row| self.unified_register(id, row, across));
+        self.hover_register(register, window, cx);
         self.hover_peek(peeked, None, e.position, window, cx);
+    }
+
+    /// The register operand at `across` (the pane's pixels) on row `row`
+    /// of pane `id` (an instruction's line), as its hover card is for:
+    /// where its token starts, in the window.
+    fn unified_register(&self, id: PaneId, row: usize, across: f32) -> Option<RegisterAt> {
+        let built = self.unified.built.as_ref()?;
+        let sources = (
+            Arc::clone(&built.doc),
+            Arc::clone(&built.listing),
+            Arc::clone(&built.image),
+            Arc::clone(&built.overlays),
+        );
+        let state = self.panes.get(&id)?;
+        let bounds = state.bounds.get();
+        let (index, token) = self.unified_token(id, row, across, &sources)?;
+        if token.role != Role::Register {
+            return None;
+        }
+        let RowKind::Line(n) = state.unified.flat.as_ref()?.rows.get(row)?.kind else {
+            return None;
+        };
+        let listing = &sources.1;
+        let line = listing
+            .line(n)
+            .filter(|l| l.kind == LineKind::Instruction)?;
+        let (_, entry) = listing.function_of(line.address)?;
+        let session = self.session.as_ref()?;
+        session.overlay().variables.get(&entry)?;
+        let tokens = listing
+            .render(session.database()?, n, session.overlay())
+            .tokens;
+        let skipped: usize = tokens
+            .iter()
+            .take_while(|t| matches!(t.role, Role::Prefix | Role::Space | Role::OpcodeBytes))
+            .map(|t| t.text.chars().count())
+            .sum();
+        let column = (token_column(&tokens, Some(index)) as usize).saturating_sub(skipped);
+        let cols = self.unified_columns(id, &sources);
+        let row_h = self.row(self.settings.listing_line_height);
+        let anchor = state.unified.scroll.anchor;
+        let x = cols.text + f(column as u64) * cols.cw;
+        let y = f((row as u64).saturating_sub(anchor.line)) * row_h - anchor.offset;
+        Some(RegisterAt {
+            pane: id,
+            row: row as u64,
+            token: index,
+            address: line.address,
+            entry,
+            name: token.text,
+            top: point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+            row_h,
+        })
     }
 
     /// The other end of the arrow stub under `(x, y)` (pane `id`'s
@@ -1867,6 +1952,12 @@ impl Workspace {
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
                 this.unified_move(id, e, window, cx);
             }))
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                // A register's card goes with the pointer.
+                if !*hovered {
+                    this.hover_register(None, window, cx);
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
@@ -1887,7 +1978,7 @@ impl Workspace {
                 // A click outside the pane drops the field (inside, the
                 // click itself does).
                 d.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.close_overlays(window, cx);
+                    this.dismiss_overlays(window, cx);
                     cx.notify();
                 }))
             })
@@ -1954,6 +2045,7 @@ impl Workspace {
                 .map(|(i, &k)| (k, f(i as u64) * row_h, true)),
         );
         let last_pinned = pinned.last().copied();
+        let ui = self.ui();
         for (k, y, is_pinned) in entries {
             let Some(row) = flat.rows.get(k) else {
                 break;
@@ -1990,6 +2082,7 @@ impl Workspace {
                 linked_wash,
                 tint,
                 strip,
+                frame,
                 ..
             } = v;
             // Where a jump landed, fading.
@@ -2073,6 +2166,11 @@ impl Workspace {
                 let editor = solid(theme.editor);
                 background.map_or(editor, |b| over(b, editor))
             });
+            let words = self.unified_text_lit(parts, &lit, &marks);
+            let words = match frame {
+                Some((k, open)) => ui.frame_row(k, open, words, row_h),
+                None => div().flex_none().child(words).into_any_element(),
+            };
             let element = div()
                 .absolute()
                 .top(px(y))
@@ -2126,11 +2224,7 @@ impl Workspace {
                                 .items_center()
                                 .h_full()
                                 .when_some(mask, |d, m| d.bg(hsla(m)).pr(self.z(4.0)))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .child(self.unified_text_lit(parts, &lit, &marks)),
-                                )
+                                .child(words)
                                 .children(badge)
                                 .when(!snippet.is_empty(), |d| {
                                     d.child(

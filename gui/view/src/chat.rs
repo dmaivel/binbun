@@ -28,7 +28,13 @@
 //! - A mention of this person reads `@You`, as Threads write it.
 //! - Someone leaving and joining again within minutes is one line
 //!   ([`Comings::fold`]).
+//! - An author is named as of when the chat is drawn ([`name_of`]): by
+//!   the name known for their key then, else the newest the chat heard
+//!   them by ([`heard_names`]), so that messages that came before their
+//!   author was linked, or after they left, still carry a name.
 
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Range;
 
 use binbun_session::journal::PublicKey;
@@ -36,7 +42,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
-use crate::collab::Role;
+use crate::collab::{ChatItem, Role};
 use crate::talk::YOU;
 
 /// The fewest hex digits an address is written with.
@@ -514,6 +520,47 @@ fn push_text(runs: &mut Vec<Run>, shown: &Shown, range: Range<usize>) {
 /// one line.
 const FOLD_MS: u64 = 5 * 60 * 1000;
 
+/// The newest name `items` heard each author or comer by: a message's
+/// (named as it came, empty when no name was known then) or a coming's.
+pub fn heard_names<'a>(
+    items: impl IntoIterator<Item = &'a ChatItem>,
+) -> HashMap<PublicKey, String> {
+    let mut names = HashMap::new();
+    for item in items {
+        let (key, name) = match item {
+            ChatItem::Message(line) => (line.from, &line.name),
+            ChatItem::Coming(coming) => (coming.key, &coming.name),
+        };
+        if !name.is_empty() && name != YOU {
+            names.insert(key, name.clone());
+        }
+    }
+    names
+}
+
+/// What `key` is called in the chat: `known`, the name the session or the
+/// project knows for them now, else the newest the chat heard them by;
+/// none if neither (their fingerprint then).
+pub fn name_of<S: BuildHasher>(
+    key: PublicKey,
+    known: Option<String>,
+    heard: &HashMap<PublicKey, String, S>,
+) -> Option<String> {
+    known.or_else(|| heard.get(&key).cloned())
+}
+
+/// Where an item said at `time` goes in the chat `items` (in time order):
+/// after every item said at that time or before, so that a message that
+/// comes late (the backlog a peer sends on linking) stands before the
+/// comings and goings that followed it.
+pub fn place_of<'a>(
+    items: impl DoubleEndedIterator<Item = &'a ChatItem> + ExactSizeIterator,
+    time: u64,
+) -> usize {
+    let len = items.len();
+    len - items.rev().take_while(|item| item.time() > time).count()
+}
+
 /// Someone came into the session or went: a line of the chat's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coming {
@@ -640,7 +687,72 @@ mod tests {
         ChatLink, Coming, Comings, Piece, Places, Run, clock, day_label, day_of, links,
         location_text, runs, shown,
     };
-    use crate::collab::Role;
+    use super::{heard_names, name_of, place_of};
+    use crate::collab::{ChatItem, ChatLine, Role};
+
+    fn said(id: u64, from: u8, name: &str, time: u64) -> ChatItem {
+        ChatItem::Message(ChatLine {
+            id,
+            from: PublicKey([from; 32]),
+            name: name.to_owned(),
+            time,
+            text: format!("m{id}"),
+            removed: false,
+            links: Vec::new(),
+            mentions: Vec::new(),
+        })
+    }
+
+    fn came(from: u8, name: &str, came: bool, time: u64) -> ChatItem {
+        ChatItem::Coming(Coming {
+            key: PublicKey([from; 32]),
+            name: name.to_owned(),
+            role: None,
+            came,
+            time,
+        })
+    }
+
+    #[test]
+    fn an_author_not_yet_linked_or_gone_is_named_by_what_the_chat_heard() {
+        let (alice, bob, carol) = (PublicKey([2; 32]), PublicKey([3; 32]), PublicKey([4; 32]));
+        let items = [
+            // Alice's backlog came before she was linked: no name then.
+            said(1, 2, "", 10),
+            came(2, "Alice", true, 20),
+            // Bob spoke under one name, then another, and left.
+            said(2, 3, "bob", 30),
+            said(3, 3, "Bob B", 40),
+            came(3, "Bob B", false, 50),
+            // This person's own line names no one.
+            came(1, "You", true, 60),
+        ];
+        let heard = heard_names(&items);
+        // Not linked when it came, named once she joined.
+        assert_eq!(name_of(alice, None, &heard).as_deref(), Some("Alice"));
+        // Gone now: the newest name heard.
+        assert_eq!(name_of(bob, None, &heard).as_deref(), Some("Bob B"));
+        // A name known now wins over what was heard.
+        assert_eq!(
+            name_of(bob, Some("Robert".to_owned()), &heard).as_deref(),
+            Some("Robert")
+        );
+        // Never heard nor known: none (their fingerprint is drawn).
+        assert_eq!(name_of(carol, None, &heard), None);
+        assert_eq!(heard.get(&PublicKey([1; 32])), None);
+    }
+
+    #[test]
+    fn a_message_that_comes_late_stands_in_time_order() {
+        let items = [said(1, 2, "Alice", 10), came(2, "Alice", true, 30)];
+        // The backlog's message of 20 goes before the join at 30; one at
+        // 30 after it; a newer one at the end; an older one first.
+        assert_eq!(place_of(items.iter(), 20), 1);
+        assert_eq!(place_of(items.iter(), 30), 2);
+        assert_eq!(place_of(items.iter(), 40), 2);
+        assert_eq!(place_of(items.iter(), 5), 0);
+        assert_eq!(place_of(Vec::<ChatItem>::new().iter(), 5), 0);
+    }
 
     /// An image mapped from `0x1000` to `0x40_0000` (and a page at
     /// `0x40_1000`, as a non-PIE binary's text), with a few names.

@@ -9,14 +9,16 @@ Chat is kept in memory only, the last 100 messages, and binbun never saves it; w
 
 ## Share and join
 
-1. Open the binary and choose **File → Share…**. Under **Members**, paste the identity card of each person joining and choose **Editor** or **Viewer**; they are members before anyone connects. Start sharing and copy the ticket to them.
+1. Open the binary and click **Share** in the title bar (or choose **File → Share…**). In its field, paste the identity card of each person joining and click **Add**; each is listed under **People** as an editor, and the dropdown at the end of their row makes them a viewer or removes them. They are members before anyone connects. Click **Start sharing**, then **Copy ticket** at the top, and send the ticket to them. The menu beside it shows the ticket's QR code.
 2. They choose **File → Join…**, paste it and select the same binary. The start page also offers **Join…**.
-3. Anyone else holding the ticket asks to join. Each request gets a card showing who asks and their key's fingerprint, and requests that arrive together are shown together. Check each person's identity and choose their role, or deny them. A display name alone is not an identity check. A request left unanswered for five minutes is refused; the person can ask again. **Admit people admitted before without asking** lets those you admitted before back in with no card.
-4. Enable sending the binary or debug file only if you want to distribute it. These options are off by default. If a joiner lacks a binary you offer, the Join dialog can fetch it.
+3. **Who can join** decides what becomes of anyone else holding the ticket. With **Members only**, they are turned away without asking you. With **Anyone with the ticket asks** (the default), each request is a card at the top right of the window showing who asks, how far they are known, their link and binbun, and their key's fingerprint to compare with them; requests that arrive together are shown together, and the window stays usable. Check each person's identity and choose **As viewer** or **As editor**, or **Deny**. A display name alone is not an identity check. A request left unanswered for five minutes is refused; the person can ask again. **Admit those admitted before** lets those you admitted before, under the same name, back in with no card.
+4. Enable sending the binary or debug file (under the fold at the bottom of the Share popover) only if you want to distribute it. These options are off by default. If a joiner lacks a binary you offer, the Join dialog can fetch it.
+
+While sharing, **Shared** in the title bar opens the same popover: everyone in the session with where they are, the members not connected, who can join, the files sent, the link's quality, and **Stop sharing**.
 
 A ticket contains connection and project information, not the project's decryption key. A ticket holder the owner has not added gets in only through the host's approval, and only while that share is active. Treat it as information about the session, not as a secret that grants unrestricted access.
 
-**File → Copy My Identity Card** copies the public identity card. The owner's **Members** controls can add a person from their card. The CLI prints the key, fingerprint and card too:
+**File → Copy My Identity Card** (or the Join dialog's **Copy identity card**) copies the public identity card. The owner's Share popover can add a person from their card. The CLI prints the key, fingerprint and card too:
 
 ```sh
 binbun id
@@ -91,7 +93,7 @@ LAN-only disables relays and router port mapping and enables mDNS. A joiner usin
 The default relay is binbun's, at `us-east.relay.binbun.org`. Peers prefer a direct path when available and use the relay when they have none.
 
 - On the command line, `--relay` accepts `binbun`, `n0` for n0's public relays, `none`, or another relay's URL.
-- In the app, **File → Settings… → Collaboration → Relay** chooses binbun, n0 or **Custom** with a URL. The Share and Join dialogs' **Reach** row then offers that relay, **No relay** or **LAN only**.
+- In the app, **File → Settings… → Collaboration → Relay** chooses binbun, n0 or **Custom** with a URL. The **Reach** row of the Share popover and of the Join dialog then offers that relay, **No relay** or **LAN only**.
 
 mDNS is otherwise opt-in with `--mdns`; router port mapping is otherwise on and can be disabled with `--no-portmap`.
 

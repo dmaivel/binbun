@@ -37,7 +37,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, DismissEvent, Div, Entity, Focusable, FontWeight,
+    AnyElement, App, ClickEvent, Context, DismissEvent, Div, Entity, Focusable, FontWeight,
     KeyDownEvent, Keystroke, MouseButton, OperatingSystem, ScrollEvent, SharedString, Subscription,
     Window, anchored, deferred, div, font, px,
 };
@@ -47,10 +47,10 @@ use crate::icons::icon;
 use crate::popup;
 use crate::scrolling::{Area, wheel};
 use crate::sidebar::tabular;
-use crate::theme::{hsla, solid};
+use crate::theme::hsla;
 use crate::ui::scale::{
-    HEADER_ABOVE, HEADER_BELOW, HEADLINE, HEADLINE_LINE, ICON, ICON_BUTTON, ICON_SMALL, RADIUS,
-    ROW_GAP, ROW_OUTSIDE, SETTING_ROW, space,
+    HEADER_ABOVE, HEADER_BELOW, HEADLINE, HEADLINE_LINE, ICON, ICON_BUTTON, ICON_SMALL,
+    ROW_OUTSIDE, SETTING_ROW, space,
 };
 use crate::ui::status::Status;
 use crate::ui::switch::switch;
@@ -293,17 +293,6 @@ impl Workspace {
             .child(page)
     }
 
-    /// A section's rows, a 4 px gap between each: never a separator line,
-    /// never flush.
-    fn page_rows(&self, rows: Vec<AnyElement>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(self.z(ROW_GAP))
-            .children(rows)
-            .into_any_element()
-    }
-
     /// A section's header on a page, `count` after its title if any.
     fn page_section(&self, title: &'static str, count: Option<usize>) -> AnyElement {
         let header = self.ui().section_header(title);
@@ -396,6 +385,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let ui = self.ui();
         let mut out = Vec::new();
         let mut rows = Vec::new();
         let mut section = None;
@@ -405,7 +395,7 @@ impl Workspace {
         {
             if section != Some(info.section) {
                 if !rows.is_empty() {
-                    out.push(self.page_rows(std::mem::take(&mut rows)));
+                    out.push(ui.rows(std::mem::take(&mut rows)).into_any_element());
                 }
                 if !info.section.is_empty() {
                     out.push(self.page_section(info.section, None));
@@ -418,12 +408,12 @@ impl Workspace {
             rows.push(self.symbol_cache_row(SETTING_ROW, window, cx));
         }
         if !rows.is_empty() {
-            out.push(self.page_rows(rows));
+            out.push(ui.rows(rows).into_any_element());
         }
         if page == AGENTS {
             out.push(self.page_section("Commands", None));
             let agents = self.agent_setting_rows(window, cx);
-            out.push(self.page_rows(agents));
+            out.push(ui.rows(agents).into_any_element());
         }
         out
     }
@@ -485,11 +475,11 @@ impl Workspace {
             }
             let title = menu.map_or("No menu", Menu::title);
             rows.push(self.page_section(title, Some(section.len())));
-            let section = section
+            let section: Vec<AnyElement> = section
                 .into_iter()
                 .map(|row| self.key_binding_row(pane, row, cx))
                 .collect();
-            rows.push(self.page_rows(section));
+            rows.push(self.ui().rows(section).into_any_element());
         }
         rows
     }
@@ -790,29 +780,22 @@ impl Workspace {
             }
             this.setting_value(key)
         };
-        let (input, focused) = self.setting_field(key, now, "", set, window, cx);
-        self.text_field(&input, focused, PROGRAM)
+        let (input, _) = self.setting_field(key, now, "", set, window, cx);
+        self.text_field(&input, PROGRAM, window, cx)
     }
 
-    /// A field of `width` (logical) holding `input`: the editor's fill,
-    /// the control's edge, the focus ring while it has the keys.
-    fn text_field(&self, input: &Entity<InputState>, focused: bool, width: f32) -> AnyElement {
-        let theme = self.theme;
-        div()
+    /// A field of `width` (logical) holding `input`, the focus ring while
+    /// it has the keys.
+    fn text_field(
+        &self,
+        input: &Entity<InputState>,
+        width: f32,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        self.ui()
+            .field(input, window, cx)
             .w(self.z(width))
-            .h(self.z(ICON_BUTTON))
-            .px(self.z(space::S4))
-            .flex()
-            .items_center()
-            .border_1()
-            .border_color(hsla(if focused {
-                theme.border_focused
-            } else {
-                theme.border_control
-            }))
-            .rounded(self.z(RADIUS))
-            .bg(hsla(solid(theme.editor)))
-            .child(Input::new(input).appearance(false).small())
             .into_any_element()
     }
 
@@ -891,9 +874,9 @@ impl Workspace {
                     .unwrap_or_default();
                 (changed, own.to_owned(), set)
             };
-            let (input, focused) =
+            let input =
                 self.agent_field(format!("agent:{name}"), now, placeholder, set, window, cx);
-            let field = self.text_field(&input, focused, AGENT_COMMAND);
+            let field = self.text_field(&input, AGENT_COMMAND, window, cx);
             let end = if choice.custom {
                 let named = name.clone();
                 ui.icon_button(("agent-remove", k), IconName::X)
@@ -968,7 +951,7 @@ impl Workspace {
             self.agent_text(ADD_NAME, cx),
             self.agent_text(ADD_COMMAND, cx),
         );
-        let (name, name_focused) = self.agent_field(
+        let name = self.agent_field(
             ADD_NAME.to_owned(),
             typed.0,
             "Name".to_owned(),
@@ -976,7 +959,7 @@ impl Workspace {
             window,
             cx,
         );
-        let (command, command_focused) = self.agent_field(
+        let command = self.agent_field(
             ADD_COMMAND.to_owned(),
             typed.1,
             "Command, as typed in a terminal".to_owned(),
@@ -984,8 +967,8 @@ impl Workspace {
             window,
             cx,
         );
-        let name = self.text_field(&name, name_focused, AGENT_NAME);
-        let command = self.text_field(&command, command_focused, AGENT_COMMAND);
+        let name = self.text_field(&name, AGENT_NAME, window, cx);
+        let command = self.text_field(&command, AGENT_COMMAND, window, cx);
         let add = ui
             .icon_button("agent-add", IconName::Plus)
             .build()
@@ -1001,9 +984,9 @@ impl Workspace {
         .into_any_element()
     }
 
-    /// An agent's field `key` (made the first time) and whether it has the
-    /// focus, as [`Self::setting_field`]: Enter or leaving it hands the
-    /// text typed to `set`, which says what it then shows.
+    /// An agent's field `key` (made the first time), as
+    /// [`Self::setting_field`]: Enter or leaving it hands the text typed to
+    /// `set`, which says what it then shows.
     fn agent_field(
         &mut self,
         key: String,
@@ -1012,7 +995,7 @@ impl Workspace {
         set: FieldSet,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<InputState>, bool) {
+    ) -> Entity<InputState> {
         let (input, _, synced) = self.agent_inputs.entry(key.clone()).or_insert_with(|| {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -1039,7 +1022,7 @@ impl Workspace {
             synced.clone_from(&now);
             input.update(cx, |s, cx| s.set_value(now, window, cx));
         }
-        (input, focused)
+        input
     }
 
     /// Agent field `key` shows `text`.
@@ -1159,7 +1142,7 @@ impl Workspace {
                 // What was typed, a URL refused too: the error says why.
                 text.to_owned()
             };
-            let (input, focused) = self.setting_field(
+            let (input, _) = self.setting_field(
                 key,
                 url.unwrap_or_default(),
                 "https://relay.example.org",
@@ -1167,7 +1150,7 @@ impl Workspace {
                 window,
                 cx,
             );
-            self.text_field(&input, focused, RELAY_URL)
+            self.text_field(&input, RELAY_URL, window, cx)
         });
         div()
             .flex()
@@ -1348,7 +1331,7 @@ impl Workspace {
                 d.child(deferred(
                     anchored()
                         .snap_to_window_with_margin(px(popup::MARGIN))
-                        .child(div().occlude().mt(self.z(ICON_BUTTON + 2.0)).child(popup)),
+                        .child(popup::framed(popup, self.theme, cx).mt(self.z(ICON_BUTTON + 2.0))),
                 ))
             })
             .into_any_element()

@@ -124,6 +124,7 @@ impl Workspace {
             places: main.places,
             shown: shown.min(splits.len()),
             others: splits,
+            frames: self.variables.open.iter().copied().collect(),
         }
     }
 
@@ -197,6 +198,8 @@ impl Workspace {
             if let Some(right) = &saved.right {
                 self.restore_right_dock(right);
             }
+            self.variables.open = saved.frames.into_iter().collect();
+            self.lay_lines();
         }
         self.layout_ui.saved = Some(self.saved_layout().to_toml());
         self.layout_ui.save_failed = false;

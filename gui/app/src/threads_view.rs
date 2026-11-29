@@ -3025,7 +3025,12 @@ impl Workspace {
     /// `popover` under a row of the code (`top` its top left in the window,
     /// `row_h` its height), 4 apart; over it, as far, where there is no
     /// room below.
-    fn under_row(&self, top: Point<Pixels>, row_h: f32, popover: AnyElement) -> AnyElement {
+    pub(crate) fn under_row(
+        &self,
+        top: Point<Pixels>,
+        row_h: f32,
+        popover: AnyElement,
+    ) -> AnyElement {
         let gap = self.z(space::S4);
         // The anchor switches to the bottom where the window ends: the row
         // and the gap above the popover, the gap alone below it.

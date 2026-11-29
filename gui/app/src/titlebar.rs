@@ -256,7 +256,7 @@ impl Workspace {
                 d.child(deferred(
                     anchored()
                         .snap_to_window_with_margin(px(popup::MARGIN))
-                        .child(div().occlude().mt(self.z(below)).child(popup)),
+                        .child(popup::framed(popup, theme, cx).mt(self.z(below))),
                 ))
             })
             .into_any_element()

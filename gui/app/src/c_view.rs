@@ -294,7 +294,7 @@ impl Workspace {
                 // A click outside the pane drops the field (inside, the
                 // click itself does).
                 d.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.close_overlays(window, cx);
+                    this.dismiss_overlays(window, cx);
                     cx.notify();
                 }))
             })

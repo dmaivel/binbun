@@ -26,10 +26,20 @@
 //! - **The slice joined** ([`reopen_as`]): a file open as another slice
 //!   than the one the owner's signed chain names is opened again as that
 //!   one; the slice a ticket names, unsigned, decides nothing.
+//! - **The share's popover**: its people, the owner's own row first, then
+//!   the people by name, then the agents by name, in the session or away
+//!   ([`people_list`], each one's line [`person_meta`]); who can join
+//!   beside the members ([`Admission`], [`admission_answer`]); what its
+//!   fold of settings is called and says ([`more_title`],
+//!   [`sends_summary`], [`history_label`]); a request to join's toast
+//!   ([`request_title`], [`request_meta`], [`compare_text`]).
 
 use binbun_session::journal::{Bringable, ChainId, LocalEdit, PublicKey, Refused};
 
-use crate::collab::{Role, key_text, shown_name, shown_value, subject, value_is_code, value_text};
+use crate::collab::{
+    Role, Trust, admits_unasked, key_text, shown_name, shown_value, subject, value_is_code,
+    value_text,
+};
 use crate::talk::Names;
 
 /// Why the window takes no edits now.
@@ -154,9 +164,17 @@ pub struct RefusedRow {
     pub meta: Vec<String>,
 }
 
-/// `refused` as its row says it, `who` naming its author.
-pub fn refused_row(refused: &Refused, who: &dyn Fn(PublicKey) -> String) -> RefusedRow {
-    let why = shown_name(&refused.why);
+/// `refused` as its row says it, `who` naming its author, and anyone its
+/// reason names by their key (the checks write an author's key whole);
+/// a change of this person's (`me`) refused for their role said as a
+/// sentence about them.
+pub fn refused_row(
+    refused: &Refused,
+    who: &dyn Fn(PublicKey) -> String,
+    me: Option<PublicKey>,
+) -> RefusedRow {
+    let why =
+        own_role(&refused.why, me).unwrap_or_else(|| shown_name(&named_keys(&refused.why, who)));
     let mut chars = why.chars();
     let title = chars
         .next()
@@ -171,6 +189,51 @@ pub fn refused_row(refused: &Refused, who: &dyn Fn(PublicKey) -> String) -> Refu
         title,
         meta: [by].into_iter().chain(change).collect(),
     }
+}
+
+/// What a refusal of `me`'s change for their role says to them: "You
+/// wrote this as a viewer; a viewer's changes are not taken", if `why` is
+/// one (the checks write "its author KEY writes it as a ROLE").
+fn own_role(why: &str, me: Option<PublicKey>) -> Option<String> {
+    let me = me?;
+    let (_, rest) = why.split_once(&format!("its author {me} writes it as a "))?;
+    let role: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    (!role.is_empty())
+        .then(|| format!("You wrote this as a {role}; a {role}'s changes are not taken"))
+}
+
+/// `text` with each key written in it (64 hexadecimal digits) named by
+/// `who`; other digits left as they are.
+fn named_keys(text: &str, who: &dyn Fn(PublicKey) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+        let (before, from) = rest.split_at(start);
+        out.push_str(before);
+        let len = from
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(from.len());
+        let (run, after) = from.split_at(len);
+        match key_of(run) {
+            Some(key) => out.push_str(&who(key)),
+            None => out.push_str(run),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The key `hex` writes, if it is one: 64 hexadecimal digits.
+fn key_of(hex: &str) -> Option<PublicKey> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(PublicKey(bytes))
 }
 
 /// Whether a share's project may bring values in, with role `role` in the
@@ -359,6 +422,261 @@ pub fn reopen_as(
     (!in_share || open != signed).then(|| signed.map(str::to_owned))
 }
 
+/// Who may join a share beside its members (who join with the ticket,
+/// asked about by no one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Admission {
+    /// The members alone: anyone else asking is turned away unasked.
+    Members,
+    /// Anyone holding the ticket asks, and the owner admits each one.
+    #[default]
+    Asks,
+}
+
+impl Admission {
+    /// The choices, as the popover lists them.
+    pub const ALL: [Self; 2] = [Self::Members, Self::Asks];
+
+    /// Its row's title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Members => "Members only",
+            Self::Asks => "Anyone with the ticket asks",
+        }
+    }
+
+    /// Its row's description.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Members => "Added by card; nobody else is asked about",
+            Self::Asks => "You admit each one",
+        }
+    }
+}
+
+/// What becomes of a request to join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Admitted at once, as an editor (one admitted before).
+    Admit,
+    /// Its toast asks the owner.
+    Ask,
+    /// Turned away unasked.
+    Deny,
+}
+
+/// What becomes of a request from one judged `trust` under `admission`,
+/// `known` whether those admitted before come in without asking: members
+/// only, every request is turned away (members never ask); else one
+/// admitted before under the same name comes in if `known`, and every
+/// other is asked about, an impostor always.
+pub fn admission_answer(admission: Admission, trust: &Trust, known: bool) -> Answer {
+    match admission {
+        Admission::Members => Answer::Deny,
+        Admission::Asks if admits_unasked(trust, known) => Answer::Admit,
+        Admission::Asks => Answer::Ask,
+    }
+}
+
+/// What the owner is told of `name` turned away unasked (members only).
+pub fn turned_away_text(name: &str) -> String {
+    format!(
+        "{} asked to join and was turned away: members only",
+        shown_name(name)
+    )
+}
+
+/// One of the people the share's popover lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeopleEntry {
+    /// Their key.
+    pub key: PublicKey,
+    /// Their role (none while joining).
+    pub role: Option<Role>,
+    /// In the session now.
+    pub online: bool,
+    /// This window's own row.
+    pub me: bool,
+}
+
+/// The share's people as its popover lists them, each once: this
+/// window's own row first (`me`, its key and role), then the people, then
+/// the agents (an agent's role, or `whom` says so), each group by name
+/// (`whom`: a key's name and whether it is an agent's), in the session
+/// or not: those in it (`online`, each with its role, a member's if the
+/// session has none yet) and the members not in it (`members`).
+pub fn people_list(
+    me: Option<(PublicKey, Option<Role>)>,
+    online: &[(PublicKey, Option<Role>)],
+    members: &[(PublicKey, Role)],
+    whom: impl Fn(PublicKey) -> (String, bool),
+) -> Vec<PeopleEntry> {
+    let member_role = |key: PublicKey| {
+        members
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, role)| role)
+    };
+    let mine = me.map(|(key, _)| key);
+    let mut list: Vec<PeopleEntry> = Vec::new();
+    for &(key, role) in online {
+        if Some(key) != mine && list.iter().all(|e| e.key != key) {
+            list.push(PeopleEntry {
+                key,
+                role: role.or_else(|| member_role(key)),
+                online: true,
+                me: false,
+            });
+        }
+    }
+    for &(key, role) in members {
+        if Some(key) != mine && list.iter().all(|e| e.key != key) {
+            list.push(PeopleEntry {
+                key,
+                role: Some(role),
+                online: false,
+                me: false,
+            });
+        }
+    }
+    list.sort_by_cached_key(|entry| {
+        let (name, agent) = whom(entry.key);
+        (
+            agent || entry.role == Some(Role::Agent),
+            name.to_lowercase(),
+            entry.key.0,
+        )
+    });
+    me.map(|(key, role)| PeopleEntry {
+        key,
+        role: role.or_else(|| member_role(key)),
+        online: true,
+        me: true,
+    })
+    .into_iter()
+    .chain(list)
+    .collect()
+}
+
+/// Where one of the share's people is, for their row's second line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence<'a> {
+    /// In the session: the function (or address) their cursor is in, and
+    /// whether they follow this window.
+    Here {
+        /// Their place, if their cursor is known.
+        place: Option<&'a str>,
+        /// They follow this window.
+        follows_me: bool,
+    },
+    /// Asking to join, not admitted yet.
+    Joining,
+    /// A member not in the session.
+    Away,
+    /// Before sharing: a card to add once it starts.
+    Queued,
+}
+
+/// A person's row's second line, its parts apart by `·`: `checked_add ·
+/// following you`, `agent · loop_sum`, `agent · offline`, `joining`.
+pub fn person_meta(agent: bool, presence: Presence<'_>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if agent {
+        parts.push("agent");
+    }
+    match presence {
+        Presence::Here { place, follows_me } => {
+            parts.extend(place);
+            if follows_me {
+                parts.push("following you");
+            }
+            if parts.is_empty() {
+                parts.push("in the session");
+            }
+        }
+        Presence::Joining => parts.push("joining"),
+        Presence::Away => parts.push("offline"),
+        Presence::Queued => parts.push("added when sharing starts"),
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The title of the popover's fold of settings: before sharing the name,
+/// the reach, the files sent and (sharing a project anew, `history`) the
+/// history; while sharing, only the files sent can change.
+pub const fn more_title(sharing: bool, history: bool) -> &'static str {
+    match (sharing, history) {
+        (true, _) => "Files sent",
+        (false, true) => "Name, reach, files sent, history",
+        (false, false) => "Name, reach, files sent",
+    }
+}
+
+/// What the fold says while folded: the reach (before sharing) and the
+/// files sent: `LAN only · no files`, `the binary and debug file`.
+pub fn sends_summary(reach: Option<&str>, binary: bool, debug: bool) -> String {
+    let files = match (binary, debug) {
+        (false, false) => "no files",
+        (true, false) => "the binary",
+        (false, true) => "the debug file",
+        (true, true) => "the binary and debug file",
+    };
+    reach
+        .into_iter()
+        .chain([files])
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// The history dropdown's label: how many of the changes of `chains`
+/// (each chosen or not) go: `All 67 changes`, `12 of 67 changes`, `None`.
+pub fn history_label(chains: &[(Listed, bool)]) -> String {
+    let total: u64 = chains.iter().map(|(chain, _)| chain.changes).sum();
+    let chosen: u64 = chains
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(chain, _)| chain.changes)
+        .sum();
+    let changes = if total == 1 { "change" } else { "changes" };
+    if chains.iter().all(|(_, on)| !*on) {
+        "None".to_owned()
+    } else if chains.iter().all(|(_, on)| *on) {
+        format!("All {total} {changes}")
+    } else {
+        format!("{chosen} of {total} {changes}")
+    }
+}
+
+/// A request to join's toast's title: `bob asks to join`.
+pub fn request_title(name: &str) -> String {
+    format!("{} asks to join", shown_name(name))
+}
+
+/// A request to join's toast's meta line, its parts apart by `·`: how far
+/// the joiner is trusted, their link (`link`, as [`crate::collab::link_text`]
+/// says it) and their binbun (`version`): `New key · via loopback 2.9 ms ·
+/// binbun 0.1.0`; and whether it warns (one who may be an impostor).
+pub fn request_meta(trust: &Trust, link: &str, version: &str) -> (String, bool) {
+    let (said, warns) = match trust {
+        Trust::Known { was: None } => ("Admitted before".to_owned(), false),
+        Trust::Known { was: Some(was) } => {
+            (format!("Admitted before as {}", shown_name(was)), false)
+        }
+        Trust::New => ("New key".to_owned(), false),
+        Trust::Impostor { like } => (
+            format!("Not the {} you know: a new key", shown_name(like)),
+            true,
+        ),
+    };
+    (format!("{said} \u{b7} via {link} \u{b7} {version}"), warns)
+}
+
+/// What the toast asks of the fingerprint beside it: `compare it with
+/// bob`.
+pub fn compare_text(name: &str) -> String {
+    format!("compare it with {}", shown_name(name))
+}
+
 #[cfg(test)]
 mod tests {
     use binbun_session::journal::{
@@ -366,10 +684,12 @@ mod tests {
     };
 
     use super::{
-        EditsOff, Flushed, Listed, brought, copy_text, flush_text, listed_text, listing_text,
-        local_rows, may_bring, pending_text, refused_row, reopen_as,
+        Admission, Answer, EditsOff, Flushed, Listed, PeopleEntry, Presence, admission_answer,
+        brought, compare_text, copy_text, flush_text, history_label, listed_text, listing_text,
+        local_rows, may_bring, more_title, pending_text, people_list, person_meta, refused_row,
+        reopen_as, request_meta, request_title, sends_summary, turned_away_text,
     };
-    use crate::collab::Role;
+    use crate::collab::{Role, Trust};
     use crate::commands::{self, Command, Facts};
     use crate::talk::Names;
 
@@ -557,6 +877,7 @@ mod tests {
                 why: "signature does not verify\u{202e}".to_owned(),
             },
             &who,
+            None,
         );
         assert_eq!(row.title, "Signature does not verify\\u{202e}");
         assert_eq!(row.meta, ["Ann", "Change abababab:12"]);
@@ -567,9 +888,39 @@ mod tests {
                 why: String::new(),
             },
             &who,
+            None,
         );
         assert_eq!(unknown.title, "");
         assert_eq!(unknown.meta, ["Someone"]);
+        // A key in the reason is named, never shown as its digits.
+        let as_viewer = Refused {
+            change: None,
+            author: Some(ann),
+            why: format!(
+                "Not taken in the share: its author {ann} writes it as a viewer: edits refused"
+            ),
+        };
+        let named = refused_row(&as_viewer, &who, Some(PublicKey([9; 32])));
+        assert_eq!(
+            named.title,
+            "Not taken in the share: its author Ann writes it as a viewer: edits refused"
+        );
+        // One's own: a sentence about oneself.
+        assert_eq!(
+            refused_row(&as_viewer, &who, Some(ann)).title,
+            "You wrote this as a viewer; a viewer's changes are not taken"
+        );
+        // Hexadecimal that is no key stays.
+        let other = refused_row(
+            &Refused {
+                change: None,
+                author: None,
+                why: "bad hash abcdef12".to_owned(),
+            },
+            &who,
+            Some(ann),
+        );
+        assert_eq!(other.title, "Bad hash abcdef12");
     }
 
     /// Leaving says who holds this window's changes, who had not said so,
@@ -598,5 +949,204 @@ mod tests {
             flush_text(&Flushed::default(), true, 5),
             "Stopped sharing: no one was linked to take your changes"
         );
+    }
+
+    /// The owner's own row first, then the people by name (case ignored),
+    /// in the session or away, then the agents by name (an agent's role or
+    /// an agent connected); a member's role while the session has none for
+    /// them; no one twice.
+    #[test]
+    fn the_people_list_the_owner_first_then_people_then_agents_by_name() {
+        let key = |n: u8| PublicKey([n; 32]);
+        let (me, alice, bob, codex, claude, cy) = (key(1), key(2), key(3), key(4), key(5), key(6));
+        let whom = |k: PublicKey| match k.0[0] {
+            1 => ("ketchup".to_owned(), false),
+            2 => ("Alice".to_owned(), false),
+            3 => ("bob".to_owned(), false),
+            4 => ("Codex".to_owned(), false),
+            5 => ("Claude".to_owned(), false),
+            _ => ("Aardvark".to_owned(), true),
+        };
+        let members = [
+            (me, Role::Owner),
+            (claude, Role::Agent),
+            (bob, Role::Viewer),
+            (alice, Role::Editor),
+            (codex, Role::Agent),
+        ];
+        // Codex came first, bob before Alice; Cy is an agent connected,
+        // not a member.
+        let online = [
+            (codex, Some(Role::Agent)),
+            (cy, None),
+            (bob, None),
+            (alice, Some(Role::Editor)),
+        ];
+        let list = people_list(Some((me, Some(Role::Owner))), &online, &members, whom);
+        let entry = |key, role, online, me| PeopleEntry {
+            key,
+            role,
+            online,
+            me,
+        };
+        assert_eq!(
+            list,
+            [
+                entry(me, Some(Role::Owner), true, true),
+                entry(alice, Some(Role::Editor), true, false),
+                entry(bob, Some(Role::Viewer), true, false),
+                entry(cy, None, true, false),
+                entry(claude, Some(Role::Agent), false, false),
+                entry(codex, Some(Role::Agent), true, false),
+            ]
+        );
+        // Before sharing: no own key known, the cards to add, away.
+        let queued = people_list(None, &[], &[(bob, Role::Viewer)], whom);
+        assert_eq!(queued, [entry(bob, Some(Role::Viewer), false, false)]);
+        // One asking to join has no role yet.
+        let joining = people_list(Some((me, None)), &[(alice, None)], &[], whom);
+        assert_eq!(joining.get(1).map(|e| e.role), Some(None));
+    }
+
+    /// A person's line says where they are and whether they follow this
+    /// window, an agent's starts with `agent`, one away is offline.
+    #[test]
+    fn a_persons_line_says_where_they_are() {
+        let here = |place, follows_me| Presence::Here { place, follows_me };
+        assert_eq!(
+            person_meta(false, here(Some("checked_add+1B"), true)),
+            "checked_add+1B \u{b7} following you"
+        );
+        assert_eq!(
+            person_meta(true, here(Some("loop_sum"), false)),
+            "agent \u{b7} loop_sum"
+        );
+        assert_eq!(person_meta(true, Presence::Away), "agent \u{b7} offline");
+        assert_eq!(person_meta(false, here(None, false)), "in the session");
+        assert_eq!(person_meta(false, Presence::Joining), "joining");
+        assert_eq!(
+            person_meta(false, Presence::Queued),
+            "added when sharing starts"
+        );
+    }
+
+    /// Members only turns every request away unasked, one admitted before
+    /// too; else one admitted before under the same name comes in when
+    /// the owner said so, and everyone else is asked about.
+    #[test]
+    fn who_can_join_decides_each_request() {
+        let known = Trust::Known { was: None };
+        let renamed = Trust::Known {
+            was: Some("Bobby".to_owned()),
+        };
+        let impostor = Trust::Impostor {
+            like: "Bob".to_owned(),
+        };
+        for trust in [&known, &renamed, &Trust::New, &impostor] {
+            for admit_known in [false, true] {
+                assert_eq!(
+                    admission_answer(Admission::Members, trust, admit_known),
+                    Answer::Deny
+                );
+            }
+        }
+        assert_eq!(
+            admission_answer(Admission::Asks, &known, true),
+            Answer::Admit
+        );
+        assert_eq!(
+            admission_answer(Admission::Asks, &known, false),
+            Answer::Ask
+        );
+        assert_eq!(
+            admission_answer(Admission::Asks, &renamed, true),
+            Answer::Ask
+        );
+        assert_eq!(
+            admission_answer(Admission::Asks, &Trust::New, true),
+            Answer::Ask
+        );
+        assert_eq!(
+            admission_answer(Admission::Asks, &impostor, true),
+            Answer::Ask
+        );
+        assert_eq!(
+            turned_away_text("bob\u{202e}"),
+            "bob\\u{202e} asked to join and was turned away: members only"
+        );
+    }
+
+    /// The fold of settings is named by what it holds and says the reach
+    /// and the files sent; the history dropdown how many changes go.
+    #[test]
+    fn the_settings_fold_and_the_history_say_what_goes() {
+        assert_eq!(more_title(false, true), "Name, reach, files sent, history");
+        assert_eq!(more_title(false, false), "Name, reach, files sent");
+        assert_eq!(more_title(true, true), "Files sent");
+        assert_eq!(
+            sends_summary(Some("LAN only"), false, false),
+            "LAN only \u{b7} no files"
+        );
+        assert_eq!(sends_summary(None, true, true), "the binary and debug file");
+        assert_eq!(sends_summary(None, false, true), "the debug file");
+        let chain = |changes, on| {
+            (
+                Listed {
+                    chain: ChainId([1; 16]),
+                    author: PublicKey([2; 32]),
+                    agent: None,
+                    mine: true,
+                    changes,
+                    chosen: on,
+                },
+                on,
+            )
+        };
+        assert_eq!(
+            history_label(&[chain(60, true), chain(7, true)]),
+            "All 67 changes"
+        );
+        assert_eq!(
+            history_label(&[chain(60, false), chain(7, true)]),
+            "7 of 67 changes"
+        );
+        assert_eq!(history_label(&[chain(60, false)]), "None");
+        assert_eq!(history_label(&[chain(1, true)]), "All 1 change");
+    }
+
+    /// A request's toast: who asks, how far they are trusted, their link
+    /// and binbun on one line (warning of one who may be an impostor), and
+    /// whom to compare the fingerprint with; names escaped.
+    #[test]
+    fn a_join_requests_toast_says_who_how_and_whom_to_ask() {
+        assert_eq!(request_title("bob"), "bob asks to join");
+        assert_eq!(
+            request_meta(&Trust::New, "loopback 2.9 ms", "binbun 0.1.0"),
+            (
+                "New key \u{b7} via loopback 2.9 ms \u{b7} binbun 0.1.0".to_owned(),
+                false
+            )
+        );
+        assert_eq!(
+            request_meta(
+                &Trust::Known {
+                    was: Some("Bobby".to_owned())
+                },
+                "relay 31 ms",
+                "binbun 0.1.0"
+            )
+            .0,
+            "Admitted before as Bobby \u{b7} via relay 31 ms \u{b7} binbun 0.1.0"
+        );
+        let (said, warns) = request_meta(
+            &Trust::Impostor {
+                like: "Bob".to_owned(),
+            },
+            "direct 0.5 ms",
+            "binbun 0.1.0",
+        );
+        assert!(warns);
+        assert!(said.starts_with("Not the Bob you know: a new key"));
+        assert_eq!(compare_text("bob\n"), "compare it with bob\\u{a}");
     }
 }

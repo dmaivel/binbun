@@ -88,9 +88,12 @@ pub const CONTROL_INSET: f32 = space::S6;
 pub const ICON_SMALL: f32 = 12.0;
 /// A tree row's indent per level, and its disclosure's slot.
 pub const INDENT: f32 = 16.0;
-/// A setting's row: its label and its control.
-pub const SETTING_ROW: f32 = 26.0;
-/// A setting's row with its description under its label.
+/// A setting's row: its label and its control, a field's or a
+/// dropdown's 22 with [`CONTROL_INSET`] above and below.
+pub const SETTING_ROW: f32 = ICON_BUTTON + 2.0 * CONTROL_INSET;
+/// A setting's row with its description under its label: the two lines
+/// and [`CONTROL_INSET`] above and below them (a 22 control centred, 11
+/// from its ends).
 pub const SETTING_ROW_TWO: f32 = 44.0;
 
 /// The avatars' sizes.

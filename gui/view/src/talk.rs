@@ -24,9 +24,9 @@
 //!   Mentions in a post are marked, this person's written as `@You`, as
 //!   its headers name them ([`mark_mentions`]).
 //! - **Mentions** ([`mention_at`], [`completions`], [`complete`],
-//!   [`mentions_in`], [`mention_ranges`]): `@` and a name's start offer
-//!   the participants, the one taken written in; the post (or a chat
-//!   message) mentions those it names.
+//!   [`mentions_in`]): `@` and a name's start offer the participants, the
+//!   one taken written in; the post (or a chat message) mentions those it
+//!   names, by the rule every client shares ([`binbun_session::mention`]).
 //! - **Unread** ([`ChatUnread`], [`ThreadsUnread`]): what this person has
 //!   not seen, each surface its own dot: the chat's (the title bar's chat
 //!   icon) messages that came while it was hidden and its mentions, cleared
@@ -46,6 +46,7 @@ use std::ops::Range;
 use binbun_session::HistoryEntry;
 use binbun_session::Rechecked;
 use binbun_session::journal::{Key, OpId, Origin, PublicKey, Value};
+use binbun_session::mention::{self, handle_char};
 use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceRef, Finding, Mention, Mentioned, Post, Suggestion,
     SuggestionState, Thread,
@@ -823,7 +824,7 @@ pub fn mark_mentions(body: &str, people: &[MentionOf]) -> Marked {
         .flat_map(|who| {
             who.handles
                 .iter()
-                .flat_map(|handle| mention_ranges(body, handle))
+                .flat_map(|handle| mention::ranges(body, handle))
                 .map(|range| (range, who.me))
         })
         .collect();
@@ -885,11 +886,7 @@ impl Participant {
     /// What follows the `@` that mentions them: their name (an agent's as
     /// `Name/agent`), spaces as `_`.
     pub fn handle(&self) -> String {
-        let name = self.name.split_whitespace().collect::<Vec<_>>().join("_");
-        match &self.agent {
-            Some(agent) => format!("{name}/{agent}"),
-            None => name,
-        }
+        mention::handle(&self.name, self.agent.as_deref())
     }
 
     /// The mention naming them.
@@ -899,11 +896,6 @@ impl Participant {
             agent: self.agent.clone(),
         }
     }
-}
-
-/// Whether `c` may be part of a handle.
-fn handle_char(c: char) -> bool {
-    !c.is_whitespace() && !matches!(c, ',' | '.' | ';' | '!' | '?' | ')' | '(' | '"' | '\'')
 }
 
 /// The mention being typed before `cursor` (a byte offset in `text`):
@@ -960,30 +952,12 @@ pub fn complete(text: &str, range: Range<usize>, who: &Participant) -> (String, 
 pub fn mentions_in(text: &str, people: &[Participant]) -> Vec<Mention> {
     let mut out: Vec<Mention> = Vec::new();
     for person in people {
-        let mention = person.mention();
-        if !mention_ranges(text, &person.handle()).is_empty() && !out.contains(&mention) {
-            out.push(mention);
+        let named = person.mention();
+        if !mention::ranges(text, &person.handle()).is_empty() && !out.contains(&named) {
+            out.push(named);
         }
     }
     out
-}
-
-/// Where `text` mentions `handle`: each `@handle` at the start or after a
-/// space, not inside a longer handle.
-pub fn mention_ranges(text: &str, handle: &str) -> Vec<Range<usize>> {
-    let needle = format!("@{handle}");
-    text.match_indices(&needle)
-        .map(|(at, _)| at..at + needle.len())
-        .filter(|range| {
-            let opens = text
-                .get(..range.start)
-                .is_some_and(|b| b.chars().next_back().is_none_or(char::is_whitespace));
-            let closes = text
-                .get(range.end..)
-                .is_some_and(|a| a.chars().next().is_none_or(|c| !handle_char(c)));
-            opens && closes
-        })
-        .collect()
 }
 
 /// A surface's notification dot (the title bar's chat icon, the status

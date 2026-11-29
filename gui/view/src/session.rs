@@ -346,6 +346,9 @@ impl Session {
                     symbols,
                     arch: arch.clone(),
                     signatures,
+                    // The listing's register hovers, frame layouts and
+                    // operands lit for a variable.
+                    locations: true,
                     ..Options::default()
                 },
             )
@@ -670,24 +673,54 @@ impl Session {
     }
 
     /// The overlay's names of the variables stack operands are
-    /// ([`Overlay::operands`]), from the documents kept that are not
-    /// stale: a function's exact view's over its reading view's.
+    /// ([`Overlay::operands`]) and where each function's variables are
+    /// ([`Overlay::variables`]), from the documents kept that are not
+    /// stale: a function's exact view's over its reading view's. Its
+    /// frames ([`Overlay::frames`]) from those and, where a function has
+    /// none, a stale one's (an edit renames a slot's variable, its frame's
+    /// lines stay until the C is printed again).
     fn lay_operands(&mut self) {
         let mut operands = BTreeMap::new();
-        for reading in [true, false] {
+        let mut variables = BTreeMap::new();
+        let mut frames = BTreeMap::new();
+        // The later over the earlier.
+        for (stale, reading) in [(true, true), (true, false), (false, true), (false, false)] {
             for (k, document) in &self.documents {
-                if k.1 == reading && !self.stale.contains(k) {
-                    operands.extend(
-                        document
-                            .operands
-                            .iter()
-                            .map(|(&address, name)| (address, name.clone())),
-                    );
+                if k.1 != reading || self.stale.contains(k) != stale {
+                    continue;
+                }
+                if let Some(laid) = &document.variables {
+                    frames.insert(laid.entry, laid.frame.clone());
+                }
+                if stale {
+                    continue;
+                }
+                operands.extend(
+                    document
+                        .operands
+                        .iter()
+                        .map(|(&address, name)| (address, name.clone())),
+                );
+                if let Some(laid) = &document.variables {
+                    variables.insert(laid.entry, Arc::clone(laid));
                 }
             }
         }
         if self.overlay.operands != operands {
             Arc::make_mut(&mut self.overlay).operands = operands;
+        }
+        let same = self.overlay.variables.len() == variables.len()
+            && self
+                .overlay
+                .variables
+                .iter()
+                .zip(&variables)
+                .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y));
+        if !same {
+            Arc::make_mut(&mut self.overlay).variables = variables;
+        }
+        if self.overlay.frames != frames {
+            Arc::make_mut(&mut self.overlay).frames = frames;
         }
     }
 
@@ -2801,6 +2834,228 @@ mod tests {
         session.bookmark(entry, Some(String::new()));
         assert_eq!(session.inner.edits().bookmark(entry), None);
         assert!(session.can_undo());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The listing line of the instruction at `address`, rendered.
+    fn tokens_at(session: &Session, listing: &Listing, address: u64) -> Vec<crate::listing::Token> {
+        let overlay = session.overlay();
+        listing
+            .render(
+                session.database().unwrap(),
+                listing.line_of(address),
+                overlay,
+            )
+            .tokens
+    }
+
+    /// The index of the token of `tokens` reading `text` with `role`.
+    fn token_index(tokens: &[crate::listing::Token], text: &str, role: Role) -> usize {
+        tokens
+            .iter()
+            .position(|t| t.text == text && t.role == role)
+            .unwrap_or_else(|| panic!("no {text}: {tokens:?}"))
+    }
+
+    /// A function's C printed lays where its variables are in the
+    /// overlay: what a register holds at an instruction (on arrival, and
+    /// after it where its own writes write it), and its frame, whose
+    /// layout's lines go under its header, folded to one row or open to
+    /// its slots; the listing's operands holding a variable are found from
+    /// it (the C's selection lights them) and a pressed operand gives the
+    /// variable (the C lights its uses).
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the overlay, the frame rows, the lighting"
+    )]
+    fn a_functions_c_lays_its_variables_frame_and_operands_in_the_listing() {
+        use std::collections::BTreeSet;
+
+        use binbun_session::variables::Held;
+
+        let dir = std::env::temp_dir().join(format!("binbun-gui-variables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::open_in(
+            fixture("debuggee-x86_64.elf"),
+            Some(&dir),
+            ListingOptions::default(),
+            SymbolDownload::Never,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let events = poll_until(&mut session, |e| matches!(e, Event::Listing(_)));
+        let built = events
+            .into_iter()
+            .find_map(|e| {
+                if let Event::Listing(listing) = e {
+                    Some(listing)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let id = |session: &Session, name: &str| {
+            session.database().unwrap().find_function(name).unwrap()
+        };
+        let counted = id(&session, "count_request");
+        let dynamic = id(&session, "dynamic_frame");
+        let count_doc = printed(&mut session, counted);
+        let dynamic_doc = printed(&mut session, dynamic);
+        let (entry, dynamic_entry) = (count_doc.entry, dynamic_doc.entry);
+
+        // The overlay's data: `count_request`'s first parameter in rdi on
+        // arrival at `mov rbp, rdi` (+0x11), in rbp after it (its own
+        // write); the load `mov edi, [rbx]` (+0x19) leaves none in rdi.
+        let overlay = session.overlay().clone();
+        let variables = overlay.variables.get(&entry).unwrap();
+        let said = |address: u64, name: &str| {
+            let holding = variables.register(address, name).unwrap();
+            let held: Vec<String> = holding
+                .held
+                .iter()
+                .map(|Held { place, variable }| {
+                    format!("{place} {} {}", variable.name, variable.ty)
+                })
+                .collect();
+            (holding.register.to_owned(), holding.written, held)
+        };
+        let a1 = |place: &str| vec![format!("{place} a1 void *")];
+        assert_eq!(
+            said(entry + 0x11, "rdi"),
+            ("rdi".to_owned(), false, a1("rdi"))
+        );
+        assert_eq!(
+            said(entry + 0x11, "rbp"),
+            ("rbp".to_owned(), true, a1("rbp"))
+        );
+        assert_eq!(said(entry + 0x19, "edi"), ("rdi".to_owned(), true, vec![]));
+        // The frame is laid by the function's entry.
+        assert!(overlay.frames.contains_key(&dynamic_entry));
+
+        // Folded: one line under `dynamic_frame`'s header; open: one more
+        // per slot, its save slots named by their registers, by offset
+        // from rbp as its operands and frame slots' lines write them
+        // (`mov [rbp-18h], r12`: rbp is the entry's less 8), the frame
+        // slot's line it covers (`var_18`) gone while it is laid.
+        let mut listing = (*built).clone();
+        let db = session.database().unwrap();
+        let frame_lines = |listing: &Listing| -> Vec<String> {
+            let content = listing.line_of(dynamic_entry);
+            (content.saturating_sub(40)..content)
+                .filter(|&n| {
+                    listing
+                        .line(n)
+                        .is_some_and(|l| l.address == dynamic_entry && l.kind == LineKind::Frame)
+                })
+                .map(|n| {
+                    let text = listing.render(db, n, &overlay).text();
+                    text.split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        };
+        let declared = frame_lines(&built);
+        // `mov [rbp-18h], r12` and `lea rsp, [rbp-10h]`'s slots: within
+        // the frame variable and rbx's save slot.
+        assert_eq!(
+            declared,
+            ["var_18 = qword ptr -18h", "var_10 = byte ptr -10h"]
+        );
+        let layout = |listing: &Listing| -> Vec<String> {
+            // The header's lines, above the first instruction.
+            let content = listing.line_of(dynamic_entry);
+            (content.saturating_sub(40)..content)
+                .filter(|&n| {
+                    listing.layout_row(n).is_some()
+                        && listing.line(n).is_some_and(|l| l.address == dynamic_entry)
+                })
+                .map(|n| {
+                    let text = listing.render(db, n, &overlay).text();
+                    let words = text.split_once("  ").map_or(text.as_str(), |(_, w)| w);
+                    words.trim().to_owned()
+                })
+                .collect()
+        };
+        let mut open = BTreeSet::new();
+        assert!(listing.set_frames(&overlay.frames, &open));
+        assert!(listing.frames_laid(&overlay.frames, &open));
+        let fold = "Frame · rbp-based · 4 slots · 28h bytes";
+        assert_eq!(layout(&listing), [fold]);
+        assert_eq!(frame_lines(&listing), Vec::<String>::new());
+        open.insert(dynamic_entry);
+        assert!(!listing.frames_laid(&overlay.frames, &open));
+        assert!(listing.set_frames(&overlay.frames, &open));
+        let rows = layout(&listing);
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[0], fold);
+        let squeezed: Vec<String> = rows[1..]
+            .iter()
+            .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        // The frame variable (the canary's object), 16 bytes, its type.
+        assert!(squeezed[0].starts_with("-20h 10h frame "), "{squeezed:?}");
+        assert_eq!(
+            squeezed[1..],
+            ["-10h 8 saved rbx", "-8 8 saved r12", "0 8 saved rbp"]
+        );
+        // A frame no rbp is the base of: from rsp on entry, as said.
+        let mut both = BTreeSet::new();
+        both.insert(entry);
+        assert!(listing.set_frames(&overlay.frames, &both));
+        let counted = listing.fold_line(entry).unwrap();
+        let text = listing.render(db, counted, &overlay).text();
+        assert!(
+            text.contains("Frame · rsp on entry · 5 slots · 28h bytes"),
+            "{text}"
+        );
+        // A declaration no slot of the layout covers stays (without the
+        // frame variable, `var_18`).
+        let mut fewer = overlay.frames.clone();
+        fewer.get_mut(&dynamic_entry).unwrap().slots.remove(0);
+        assert!(listing.set_frames(&fewer, &both));
+        assert_eq!(frame_lines(&listing), ["var_18 = qword ptr -18h"]);
+        // Folded again, and none without the frames: the listing as built.
+        open.clear();
+        assert!(listing.set_frames(&overlay.frames, &open));
+        assert_eq!(layout(&listing).len(), 1);
+        assert!(listing.set_frames(&std::collections::BTreeMap::new(), &open));
+        assert_eq!(listing.len(), built.len());
+        assert_eq!(frame_lines(&listing), declared);
+
+        // Lighting, from the C: the parameter selected lights both
+        // registers of `mov rbp, rdi`, the destination by its own write;
+        // on the load after the loop's head neither rdi nor its edi.
+        let a1_var = count_doc.parameters[0].0;
+        let at = entry + 0x11;
+        let tokens = tokens_at(&session, &listing, at);
+        let rbp = token_index(&tokens, "rbp", Role::Register);
+        let rdi = token_index(&tokens, "rdi", Role::Register);
+        let mut lit = count_doc.operands_holding(at, &tokens, a1_var);
+        lit.sort_unstable();
+        assert_eq!(lit, [rbp, rdi]);
+        let load = entry + 0x19;
+        let tokens = tokens_at(&session, &listing, load);
+        assert_eq!(
+            count_doc.operands_holding(load, &tokens, a1_var),
+            Vec::<usize>::new()
+        );
+        // From the listing: the operand pressed gives the variable, whose
+        // uses the C has (what it lights); the mnemonic gives none.
+        let tokens = tokens_at(&session, &listing, at);
+        assert_eq!(count_doc.operand_variable(at, &tokens[rbp]), Some(a1_var));
+        assert!(
+            count_doc
+                .occurrences(crate::Node::Var(a1_var))
+                .next()
+                .is_some()
+        );
+        let mov = token_index(&tokens, "mov", Role::Mnemonic);
+        assert_eq!(count_doc.operand_variable(at, &tokens[mov]), None);
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }

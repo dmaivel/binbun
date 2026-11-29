@@ -62,6 +62,18 @@ pub const WASH_ALPHA: u8 = 0x1c;
 /// meaning's colour, a surface step off every surface a tag sits on. Its
 /// text, the meaning's colour, is made to read on it ([`Theme::tags`]).
 pub const TAG_ALPHA: u8 = 0x1f;
+/// The least CIEDE2000 difference between what floats ([`Theme::elevated`])
+/// and a surface it floats over, where a light theme's levels leave no
+/// room for [`SURFACE_STEP`] on both sides of the fill (its editor near
+/// white): one and a half of the least difference seen side by side, the
+/// fill between its neighbours. Its edge and its shadow carry the rest.
+pub const FLOAT_STEP_SQUEEZED: f64 = 1.5;
+/// The ink of a floating surface's shadow just past its bottom edge,
+/// where it is darkest: [`Theme::card_shadow`]'s two layers there (each a
+/// gaussian of its blur, integrated to half a pixel past the edge), 16%
+/// black on a light theme and 37% on a dark one. What floats is seen
+/// against the surfaces under it as shaded so.
+pub const EDGE_SHADE: (u8, u8) = (0x29, 0x5f);
 
 /// A colour that means one thing in every theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,22 +152,24 @@ pub(super) fn adjust(theme: &mut Theme) {
     let dark = theme.dark;
     let t = theme;
 
-    // Surfaces: the panel and what floats apart from the code.
+    // Surfaces: the panel apart from the code; what floats apart from
+    // every surface it floats over (the code, the panel, the title and
+    // status bars), its edge seen against its fill and them.
     let editor = solid(t.editor);
     let off_editor = [(editor, SURFACE_STEP)];
     t.panel = keep_alpha(
         t.panel,
         apart(solid(t.panel), &off_editor, lies_up(t.panel, editor, dark)),
     );
-    t.elevated = keep_alpha(
-        t.elevated,
-        apart(
-            solid(t.elevated),
-            &off_editor,
-            lies_up(t.elevated, editor, dark),
-        ),
+    let (panel, background) = (solid(t.panel), solid(t.background));
+    let under = [editor, panel, background];
+    t.elevated = keep_alpha(t.elevated, floating(solid(t.elevated), under));
+    let elevated = solid(t.elevated);
+    t.border_elevated = apart(
+        over(t.border_elevated, elevated),
+        &edge_grounds(elevated, under, dark).map(|g| (g, SURFACE_STEP)),
+        dark,
     );
-    let (panel, elevated, background) = (solid(t.panel), solid(t.elevated), solid(t.background));
     let surfaces = [editor, panel, elevated];
     let selected = control_states(t, surfaces);
 
@@ -313,6 +327,72 @@ fn control_states(t: &mut Theme, surfaces: [u32; 3]) -> u32 {
         ],
     );
     over(t.element_selected, panel)
+}
+
+/// The fill of what floats from `c` (a theme's `--elevated`, else its
+/// panel; opaque) over `under` (the editor, the panel, the chrome): `c` if
+/// it is [`SURFACE_STEP`] off each, else the least lighter that is. Where
+/// none is (a light theme whose editor is near white), between them, never
+/// darker than the panel or the chrome: the least lightness from theirs up
+/// that is [`FLOAT_STEP_SQUEEZED`] off each, else (levels closer still)
+/// the one farthest from its nearest surface.
+fn floating(c: u32, under: [u32; 3]) -> u32 {
+    let least = |f: u32| {
+        under
+            .iter()
+            .map(|&g| delta(f, g))
+            .fold(f64::INFINITY, f64::min)
+    };
+    if least(c) >= SURFACE_STEP {
+        return c;
+    }
+    let lightnesses = |from: f64| {
+        // White's L* computes a hair over 100.
+        let mut target = from.min(100.0) - STEP;
+        std::iter::from_fn(move || {
+            target += STEP;
+            (target <= 100.0).then(|| with_lightness(c, target))
+        })
+    };
+    if let Some(lighter) = lightnesses(lab(c)[0]).find(|&f| least(f) >= SURFACE_STEP) {
+        return lighter;
+    }
+    let [_, panel, chrome] = under;
+    let from = lab(panel)[0].max(lab(chrome)[0]);
+    lightnesses(from)
+        .find(|&f| least(f) >= FLOAT_STEP_SQUEEZED)
+        .unwrap_or_else(|| {
+            lightnesses(from)
+                .fold((f64::NEG_INFINITY, c), |best, f| {
+                    let apart = least(f);
+                    if apart > best.0 { (apart, f) } else { best }
+                })
+                .1
+        })
+}
+
+/// The black of [`EDGE_SHADE`] in a dark or a light theme.
+pub fn edge_shade(dark: bool) -> u32 {
+    with_alpha(0x0000_00ff, if dark { EDGE_SHADE.1 } else { EDGE_SHADE.0 })
+}
+
+/// What the edge of what floats ([`Theme::border_elevated`]) is seen
+/// against: the `elevated` fill inside it, and outside each surface of
+/// `under` it floats over, bare and as its shadow shades it beside the
+/// edge ([`EDGE_SHADE`]). It is drawn opaque, a surface step off each:
+/// quiet as the panes' edge, seen where a menu meets the shadow it casts.
+pub fn edge_grounds(elevated: u32, under: [u32; 3], dark: bool) -> [u32; 7] {
+    let shade = edge_shade(dark);
+    let [a, b, c] = under;
+    [
+        elevated,
+        a,
+        b,
+        c,
+        over(shade, a),
+        over(shade, b),
+        over(shade, c),
+    ]
 }
 
 /// The colour of text on an accent fill (`accent` over `ground`): the
@@ -622,7 +702,7 @@ fn pack(rgb: [f64; 3]) -> u32 {
 /// The opaque colour of `c`'s hue at lightness `l`, its chroma cut as
 /// far as sRGB needs (the hue kept).
 #[expect(clippy::many_single_char_names, reason = "the formula's own names")]
-fn with_lightness(c: u32, l: f64) -> u32 {
+pub(super) fn with_lightness(c: u32, l: f64) -> u32 {
     let [_, a, b] = lab(c);
     let fits = |k: f64| {
         from_lab([l, a * k, b * k])

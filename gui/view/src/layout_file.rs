@@ -18,6 +18,8 @@
 //! it was a graph. A file of another format (written before panes were
 //! views, [`FORMAT`]) is not read: the window opens as it does the first
 //! time.
+//! The functions whose frame layout is open in the listing are `frames`,
+//! their entries (`frames = ["0x14CD"]`; none open, no key).
 //!
 //! The file's top level is the window tab shown (a tab of a place: the
 //! settings and structs are not saved); the others are `[[other]]` tables
@@ -170,6 +172,9 @@ pub struct SavedLayout {
     pub others: Vec<SavedSplit>,
     /// Where among `others` the shown tab goes (0: first).
     pub shown: usize,
+    /// The functions whose frame layout is open in the listing, by
+    /// entry, in order.
+    pub frames: Vec<u64>,
 }
 
 /// Where a tab of code was, its view, and where its graph was left (its
@@ -205,6 +210,10 @@ impl SavedLayout {
         }
         if let Some(right) = &self.right {
             doc.insert("right", Item::Table(right_table(right)));
+        }
+        if !self.frames.is_empty() {
+            let frames: Array = self.frames.iter().map(|&entry| address(entry)).collect();
+            doc.insert("frames", toml_edit::value(frames));
         }
         // The bottom dock apart from the split it is shown under.
         let mut shown = self.layout.clone();
@@ -276,6 +285,13 @@ impl SavedLayout {
                 .unwrap_or(0)
                 .min(others.len()),
             others,
+            frames: doc
+                .get("frames")
+                .and_then(Item::as_array)
+                .into_iter()
+                .flat_map(Array::iter)
+                .filter_map(read_address)
+                .collect(),
         })
     }
 
@@ -1002,6 +1018,7 @@ mod tests {
             places: HashMap::new(),
             others: Vec::new(),
             shown: 0,
+            frames: vec![0x14cd, 0x40_1000],
         }
     }
 
@@ -1062,6 +1079,7 @@ mod tests {
         assert!((after.dock_width.unwrap() - 380.5).abs() < 1e-3);
         assert_eq!(after.hex_sides.len(), 1);
         assert!((after.hex_sides[0].1 - 0.35).abs() < 1e-4);
+        assert_eq!(after.frames, [0x14cd, 0x40_1000]);
         // Written again, the same text.
         assert_eq!(after.to_toml(), text);
 

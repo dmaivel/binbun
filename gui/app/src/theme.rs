@@ -353,13 +353,20 @@ theme! {
     /// `--error`).
     branch_not_taken: "--branch-not-taken",
     /// What floats: menus, popovers, tooltips, dialogs (else `--panel`).
-    /// Kept apart from the editor, as a menu over code must be.
+    /// A surface step off every surface it floats over (the editor, the
+    /// panel, the title and status bars), lighter where it is not; between
+    /// them where a light theme's levels leave no room ([`derive`]).
     elevated: "--elevated",
     /// A labelled control's edge: buttons, segmented controls, dropdowns,
     /// fields (else `--border`): as quiet as the panes' edges. Its label
     /// identifies it and its fill (`--element`, a field's the editor's)
     /// shows it at rest, so no floor; hovered it takes `--element-hover`.
     border_control: "--border-control",
+    /// The edge of what floats: menus, submenus, popovers, tooltips,
+    /// dialogs (else `--border`). Quiet as the panes' edge, but seen: a
+    /// surface step off the elevated fill and off every surface it floats
+    /// over, as its shadow shades them beside it ([`derive`]).
+    border_elevated: "--border-elevated",
     /// Links and mentions as text (else `--accent`, made readable).
     text_accent: "--text-accent",
     /// Text and icons on an accent fill (else the editor's colour or the
@@ -803,6 +810,7 @@ const PARENTS: &[(&str, &str)] = &[
     ("--modified", "--warning"),
     ("--conflict", "--warning"),
     ("--border-control", "--border"),
+    ("--border-elevated", "--border"),
     ("--danger", "--error"),
 ];
 

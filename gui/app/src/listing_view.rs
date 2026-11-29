@@ -43,6 +43,7 @@ use crate::search_view::{FindKind, marked};
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla};
 use crate::ui::code_mark::COLUMN;
+use crate::variables_view::RegisterAt;
 use crate::workspace::{Link, PULSE, TabKind, Workspace, f};
 
 /// The scrollbar: 14 px and its 1 px track border.
@@ -123,6 +124,12 @@ impl Workspace {
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
                 this.listing_move(id, e, window, cx);
             }))
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                // A register's card goes with the pointer.
+                if !*hovered {
+                    this.hover_register(None, window, cx);
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, _| {
@@ -144,7 +151,7 @@ impl Workspace {
                 // A click outside the pane drops the field (inside, the
                 // click itself does).
                 d.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.close_overlays(window, cx);
+                    this.dismiss_overlays(window, cx);
                     cx.notify();
                 }))
             })
@@ -258,6 +265,9 @@ impl Workspace {
         let bookmarks = self.bookmark_colors();
         let threads = listing_marks(&self.threads.all);
         let starting = self.starting_row(id);
+        // The variable selected or hovered in the C: its operands lit.
+        let lit_variable = self.lit_variable();
+        let ui = self.ui();
         for n in first..end {
             let Some(line) = listing.line(n) else {
                 break;
@@ -339,21 +349,47 @@ impl Workspace {
                 .filter(|_| line.kind == LineKind::Instruction)
                 .and_then(|d| d.tint_of(line.address))
                 .map(|k| theme.tint(k));
+            let holding = if line.kind == LineKind::Instruction {
+                self.lit_operands(lit_variable.as_ref(), line.address, &rendered.tokens)
+            } else {
+                Vec::new()
+            };
+            // A frame layout's row: the listing's prefix, then the row's
+            // own words on its control or its slot's fill.
+            let layout = listing.layout_row(n);
+            let split = layout.map_or(rendered.tokens.len(), |_| {
+                rendered
+                    .tokens
+                    .iter()
+                    .position(|t| !matches!(t.role, Role::Prefix | Role::Space | Role::OpcodeBytes))
+                    .unwrap_or(rendered.tokens.len())
+            });
             let mut text = String::new();
             let mut runs: Vec<TextRun> = Vec::with_capacity(rendered.tokens.len() + 4);
+            let mut frame_text = String::new();
+            let mut frame_runs: Vec<TextRun> = Vec::new();
             for (i, t) in rendered.tokens.iter().enumerate() {
                 if t.text.is_empty() {
                     continue;
                 }
+                let (text, runs) = if i < split {
+                    (&mut text, &mut runs)
+                } else {
+                    (&mut frame_text, &mut frame_runs)
+                };
                 text.push_str(&t.text);
-                let lit_token = t.role != Role::Space
-                    && state.listing.highlight.as_deref() == Some(t.text.as_str());
+                let lit_token = (t.role != Role::Space
+                    && state.listing.highlight.as_deref() == Some(t.text.as_str()))
+                    || holding.contains(&i);
                 let color = if t.role == Role::Prefix {
                     if cursor_address == Some(line.address) {
                         theme.accent
                     } else {
                         theme.prefix(line.item)
                     }
+                } else if layout == Some(0) {
+                    // The fold row's label, on its control.
+                    theme.text_muted
                 } else {
                     theme.token(t)
                 };
@@ -369,7 +405,16 @@ impl Workspace {
                     runs.push(self.text_run(len, c, back));
                 }
             }
-            let runs = marked(runs, &self.find_marks(id, &FindKind::Listing, n));
+            let runs = if layout.is_some() {
+                runs
+            } else {
+                marked(runs, &self.find_marks(id, &FindKind::Listing, n))
+            };
+            let frame = layout.filter(|_| !frame_text.is_empty()).map(|k| {
+                let open = self.variables.open.contains(&line.address);
+                let words = StyledText::new(frame_text).with_runs(frame_runs);
+                ui.frame_row(k, open, words, row_h)
+            });
             let y = f(n - first) * row_h - offset + grown(n);
             let written = (line.kind == LineKind::Instruction)
                 .then(|| self.run_registers(line.address))
@@ -407,8 +452,10 @@ impl Workspace {
             let body = div()
                 .pl(px(gutter))
                 .flex()
+                .items_center()
                 .whitespace_nowrap()
                 .child(StyledText::new(text).with_runs(runs))
+                .children(frame)
                 .when_some(written, |d, written| {
                     d.child(
                         div()
@@ -591,6 +638,8 @@ impl Workspace {
     pub fn wheel(&mut self, id: PaneId, e: &ScrollEvent, cx: &mut Context<Self>) {
         // Scrolling oneself stops following a participant.
         self.unfollow();
+        // A register's card stays with its row, which moves.
+        self.close_register_card();
         let c = matches!(self.layout.active(id), Some(TabKind::C { .. }));
         let height = self.line_height(id);
         let row = self.row(height);
@@ -668,6 +717,10 @@ impl Workspace {
         Some((line, col, on_bar))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a press's targets in order: field, bar, arrow, name, fold, token"
+    )]
     fn listing_down(
         &mut self,
         id: PaneId,
@@ -676,6 +729,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_peek();
+        self.close_register_card();
         // A click elsewhere in the pane drops the comment field (a click
         // in it moves its caret).
         if self.comment.as_ref().is_some_and(|c| c.pane == id) {
@@ -729,6 +783,17 @@ impl Workspace {
         if self.open_name(id, named, name_click(e, cx), window, cx) {
             return;
         }
+        // An operand pressed: the C lights the variable it holds.
+        let pressed = hit.and_then(|i| rendered.tokens.get(i));
+        let instruction = listing
+            .line(line)
+            .filter(|l| l.kind == LineKind::Instruction);
+        let operand = match (pressed, instruction) {
+            (Some(t), Some(l)) if e.button == MouseButton::Left => listing
+                .function_of(l.address)
+                .is_some_and(|(_, entry)| self.select_operand(entry, l.address, t)),
+            (Some(_) | None, Some(_) | None) => false,
+        };
         let Some(state) = self.panes.get_mut(&id) else {
             return;
         };
@@ -745,8 +810,30 @@ impl Workspace {
         }
         state.listing.cursor = line;
         state.listing.token = hit;
+        // A frame layout's fold row pressed: its slots shown or hidden.
+        if e.button == MouseButton::Left
+            && listing.layout_row(line) == Some(0)
+            && let Some(at) = listing.line(line)
+        {
+            let screen = line.saturating_sub(state.listing.scroll.anchor.line);
+            self.toggle_frame(at.address);
+            // The cursor stays on the fold row, where it was on screen.
+            if let Some(fold) = self.listing.as_ref().and_then(|l| l.fold_line(at.address))
+                && let Some(state) = self.panes.get_mut(&id)
+            {
+                state.listing.cursor = fold;
+                state.listing.token = None;
+                state.listing.scroll.anchor.line = fold.saturating_sub(screen);
+            }
+            self.moved(id);
+            cx.notify();
+            return;
+        }
         if let Some(t) = hit.and_then(|i| rendered.tokens.get(i)) {
-            if highlightable(t.role) {
+            if operand {
+                // The variable's operands are lit instead of equal text.
+                state.listing.highlight = None;
+            } else if highlightable(t.role) {
                 state.listing.highlight = if state.listing.highlight.as_deref()
                     == Some(t.text.as_str())
                     && e.click_count == 1
@@ -851,15 +938,47 @@ impl Workspace {
             .filter(|l| l.kind == LineKind::Instruction)
             .map(|l| Link::Listing(l.address));
         let rendered = listing.render(db, line, session.overlay());
-        let target = token_at(&rendered.tokens, col)
+        let under = token_at(&rendered.tokens, col);
+        let target = under
             .and_then(|i| rendered.tokens.get(i))
             .filter(|t| peekable(t.role))
             .and_then(|t| t.target)
             .filter(|_| info.is_some());
+        // A register operand: what it holds, on a card.
+        let register = under
+            .zip(info.filter(|l| l.kind == LineKind::Instruction))
+            .and_then(|(i, l)| {
+                let token = rendered
+                    .tokens
+                    .get(i)
+                    .filter(|token| token.role == Role::Register)?;
+                let (_, entry) = listing.function_of(l.address)?;
+                session.overlay().variables.get(&entry)?;
+                let state = self.panes.get(&id)?;
+                let b = state.bounds.get();
+                let row_h = self.row(self.settings.listing_line_height);
+                let x = self.listing_left()
+                    + f(u64::from(token_column(&rendered.tokens, Some(i))))
+                        * self.char_width.unwrap_or(8.0)
+                    - state.listing.side.x;
+                let y = f(line.saturating_sub(state.listing.scroll.anchor.line)) * row_h
+                    - state.listing.scroll.anchor.offset;
+                Some(RegisterAt {
+                    pane: id,
+                    row: line,
+                    token: i,
+                    address: l.address,
+                    entry,
+                    name: token.text.clone(),
+                    top: gpui_kit::point(b.origin.x + px(x), b.origin.y + px(y)),
+                    row_h,
+                })
+            });
         if self.link != hovered {
             self.link = hovered;
             cx.notify();
         }
+        self.hover_register(register, window, cx);
         self.hover_peek(target, None, e.position, window, cx);
     }
 

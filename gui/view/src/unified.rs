@@ -1570,7 +1570,7 @@ fn push_piece(out: &mut Vec<Piece>, piece: Piece) {
 /// Whether the unified listing shows a line of `kind` (the cards stand
 /// for the sections' and functions' headers, blank lines and separators
 /// go, and an item's further cross-reference lines: its line shows them
-/// all).
+/// all; a function's frame layout stays, under its card).
 fn shows(kind: LineKind) -> bool {
     match kind {
         LineKind::Blank
@@ -1590,7 +1590,8 @@ fn shows(kind: LineKind) -> bool {
         | LineKind::Preview
         | LineKind::Instruction
         | LineKind::Data
-        | LineKind::Comment => true,
+        | LineKind::Comment
+        | LineKind::Layout => true,
     }
 }
 

@@ -12,9 +12,9 @@
 use binbun_gui_view::agents;
 use binbun_gui_view::settings::{CustomAgent, Setting, Settings};
 use gpui_kit::assets::IconName;
-use gpui_kit::{Context, Pixels, Point, SharedString, Window};
+use gpui_kit::{Context, SharedString, Window};
 
-use crate::context_menu::OwnItem;
+use crate::context_menu::{Beside, OwnItem};
 use crate::icons::mark_icon;
 use crate::settings_pane::AGENTS;
 use crate::workspace::{PickerKind, TabKind, Workspace};
@@ -184,7 +184,7 @@ impl Workspace {
     /// a new one of each agent (its command at its right, or why it cannot
     /// start, greyed; the default checked); Change Default Agent…, Hide
     /// Agents Not Found (checked while on) and Customize….
-    pub fn agent_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn agent_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown =
             |this: &Self, kind: &TabKind| this.place_of(kind).is_some_and(|(_, _, shown)| shown);
         let mut items = Vec::new();
@@ -251,7 +251,7 @@ impl Workspace {
             icon: Some(IconName::Settings.path()),
             ..OwnItem::new("Customize…", Self::customize_agents)
         });
-        self.toggle_own_menu("agent-launch", at, items, window, cx);
+        self.toggle_menu_beside("agent-launch", Beside::OverStatusBar, items, window, cx);
     }
 
     /// Customize…: the settings opened at their Agents page.
