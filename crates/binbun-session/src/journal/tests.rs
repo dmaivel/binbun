@@ -11,8 +11,8 @@ use binbun::corrections::{Bounds, Data, Item, Unit};
 
 use super::{
     Body, Bound, ChainId, ChangeHash, Committed, Evidence, ForkProof, Group, Head, Journal, Key,
-    MAX_BODY, MAX_OPS, MAX_PARTS, MAX_START, Of, Op, Origin, ProjectId, PublicKey, SignedChange,
-    SignedHead, Signer, Stated, Stopped, Value,
+    MAX_AGENT_NAME, MAX_BODY, MAX_OPS, MAX_PARTS, MAX_START, Of, Op, Origin, ProjectId, PublicKey,
+    SignedChange, SignedHead, Signer, Stated, Stopped, Value,
 };
 use crate::edits::{Edits, NumberForm, Typed, Variable};
 use crate::identity::Identity;
@@ -1115,6 +1115,154 @@ fn the_chains_written_here_are_taken_up_again_after_opening_again() {
     assert_eq!(again.mine, chains.into_iter().collect());
     assert_eq!(again.of, of());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Agent `agent`'s first change in `journal` (an edit as the agent):
+/// its chain's start, then the edit.
+fn as_agent(journal: &mut Journal, edits: &mut Edits, agent: PublicKey) -> Vec<SignedChange> {
+    journal.begin_as("edit", Origin::Agent, Some(agent));
+    journal.write(&Key::Comment(0x40), name("seen"), edits);
+    sealed(journal.commit(edits).unwrap())
+}
+
+#[test]
+fn an_agents_start_names_it_and_reads_back_with_its_name() {
+    let (mut ann, mut ann_edits) = author(1);
+    let codex = ann
+        .add_agent(Identity::ephemeral().unwrap(), "claude-code")
+        .unwrap();
+    let made = as_agent(&mut ann, &mut ann_edits, codex);
+    let start = body(&made[0]);
+    assert!(start.is_start());
+    assert_eq!(start.origin, Origin::NamedAgent("claude-code".to_owned()));
+    assert_eq!(Body::decode(&start.encode().unwrap()).unwrap(), start);
+    // Its edits say the agent, as before.
+    assert_eq!(body(&made[1]).origin, Origin::Agent);
+    // Every variant before it reads as it did: the name is the last one.
+    let bytes = postcard::to_stdvec(&Origin::NamedAgent("x".to_owned())).unwrap();
+    assert_eq!(bytes, [9, 1, b'x']);
+    // A name past its bound is neither signed for nor read.
+    let long = "a".repeat(MAX_AGENT_NAME + 1);
+    assert!(
+        ann.add_agent(Identity::ephemeral().unwrap(), &long)
+            .is_err()
+    );
+    let too_long = Body {
+        origin: Origin::NamedAgent(long),
+        ..start
+    };
+    assert!(Body::decode(&postcard::to_stdvec(&too_long).unwrap()).is_err());
+    // Taken elsewhere, the start says the same.
+    let (mut bob, mut bob_edits) = author(2);
+    deliver(&mut bob, &mut bob_edits, &made);
+    assert_eq!(
+        bob.journal_agents(),
+        vec![(codex, Some("claude-code".to_owned()))]
+    );
+}
+
+#[test]
+fn a_peers_agent_is_listed_by_its_name_once_its_start_arrives() {
+    let (mut ann, mut ann_edits) = author(1);
+    let agent = ann
+        .add_agent(Identity::ephemeral().unwrap(), "Codex")
+        .unwrap();
+    // Signed for, but no change of its yet: in no journal.
+    assert_eq!(ann.journal_agents(), Vec::new());
+    // An agent writing as the install (no key of its own): the install's
+    // chain, whose start says no agent.
+    ann.begin("edit", Origin::Agent);
+    ann.write(&Key::Comment(1), name("one"), &mut ann_edits);
+    let mine = sealed(ann.commit(&mut ann_edits).unwrap());
+    assert_eq!(body(&mine[0]).origin, Origin::User);
+    let by_agent = as_agent(&mut ann, &mut ann_edits, agent);
+    let listed = vec![(agent, Some("Codex".to_owned()))];
+    assert_eq!(ann.journal_agents(), listed);
+    let (mut bob, mut bob_edits) = author(2);
+    deliver(&mut bob, &mut bob_edits, &mine);
+    assert_eq!(bob.journal_agents(), Vec::new());
+    // Its start alone names it.
+    deliver(&mut bob, &mut bob_edits, &by_agent[..1]);
+    assert_eq!(bob.journal_agents(), listed);
+    deliver(&mut bob, &mut bob_edits, &by_agent[1..]);
+    assert_eq!(bob.journal_agents(), listed);
+}
+
+#[test]
+fn journals_holding_the_same_starts_list_the_same_agents_whatever_order_they_came_in() {
+    let claude = Identity::ephemeral().unwrap();
+    let (mut ann, mut ann_edits) = author(1);
+    let (mut cat, mut cat_edits) = author(3);
+    // One agent signed for by two installs under two names, and another.
+    let key = ann.add_agent(claude.clone(), "Claude Code").unwrap();
+    cat.add_agent(claude, "claude-code").unwrap();
+    let codex = cat
+        .add_agent(Identity::ephemeral().unwrap(), "Codex")
+        .unwrap();
+    let from_ann = as_agent(&mut ann, &mut ann_edits, key);
+    let from_cat = as_agent(&mut cat, &mut cat_edits, key);
+    let from_codex = as_agent(&mut cat, &mut cat_edits, codex);
+    // The name of the earlier start, by time and then chain.
+    let first = [&from_ann, &from_cat]
+        .into_iter()
+        .min_by_key(|made| (body(&made[0]).hlc, made[0].id().chain))
+        .unwrap();
+    let Origin::NamedAgent(name) = body(&first[0]).origin else {
+        panic!("an agent's start that names no agent");
+    };
+    let mut expected = vec![(key, Some(name)), (codex, Some("Codex".to_owned()))];
+    expected.sort();
+    let orders = [
+        [&from_ann, &from_cat, &from_codex],
+        [&from_codex, &from_cat, &from_ann],
+        [&from_cat, &from_ann, &from_codex],
+    ];
+    for order in orders {
+        let (mut bob, mut bob_edits) = author(2);
+        for made in order {
+            deliver(&mut bob, &mut bob_edits, made);
+        }
+        assert_eq!(bob.journal_agents(), expected);
+    }
+}
+
+#[test]
+fn an_agents_start_from_before_agents_were_named_reads_and_lists_it_unnamed() {
+    let (mut ann, mut ann_edits) = author(1);
+    let made = change(&mut ann, &mut ann_edits, &[(Key::Comment(1), name("one"))]);
+    // A start as log 2 wrote an agent's before agents were named: the
+    // agent's own key, `Origin::Agent`.
+    let old = Body {
+        origin: Origin::Agent,
+        ..body(&made[0])
+    };
+    let start = forge(&made[0], &old, 1);
+    assert_eq!(body(&start), old);
+    let (mut bob, mut bob_edits) = author(2);
+    let applied = deliver(&mut bob, &mut bob_edits, &[start]);
+    assert_eq!(applied.refused, Vec::new());
+    assert_eq!(bob.journal_agents(), vec![(ann.author(), None)]);
+}
+
+#[test]
+fn a_change_past_a_start_that_names_an_agent_is_refused() {
+    let (mut ann, mut ann_edits) = author(1);
+    let made = change(&mut ann, &mut ann_edits, &[(Key::Comment(1), name("one"))]);
+    let renamed = Body {
+        origin: Origin::NamedAgent("Codex".to_owned()),
+        ..body(&made[1])
+    };
+    let by_agent = Body {
+        origin: Origin::Agent,
+        ..body(&made[1])
+    };
+    for (said, refused) in [(renamed, 1), (by_agent, 0)] {
+        let forged = forge(&made[1], &said, 1);
+        let (mut bob, mut bob_edits) = author(2);
+        let applied = deliver(&mut bob, &mut bob_edits, &[made[0].clone(), forged]);
+        assert_eq!(applied.refused.len(), refused);
+        assert_eq!(bob.journal_agents(), Vec::new());
+    }
 }
 
 #[test]

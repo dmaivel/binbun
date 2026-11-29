@@ -124,6 +124,18 @@ impl Session {
         self.shared.state().journal.agents()
     }
 
+    /// Every agent the journal holds a chain of, whoever's install signs
+    /// for it: each one's key, by key, and its name as its chain's start
+    /// says it ([`journal::Origin::NamedAgent`], signed by the agent's own
+    /// key; of several starts, the earliest by time, then chain, that
+    /// names it). None for an agent whose starts are from a log written
+    /// before agents were named. The same on every peer holding the same
+    /// changes; an agent whose start has not arrived is not in it (one of
+    /// [`Self::agents`] that has made no change yet included).
+    pub fn journal_agents(&self) -> Vec<(PublicKey, Option<String>)> {
+        self.shared.state().journal.journal_agents()
+    }
+
     /// The identity of agent `key` (one of [`Self::agents`]): what its
     /// card is made of when it joins a shared project.
     pub fn agent_identity(&self, key: PublicKey) -> Option<Identity> {

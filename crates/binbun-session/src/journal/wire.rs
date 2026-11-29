@@ -12,7 +12,7 @@ use binbun::corrections::{Bounds, Data, Item, Unit};
 use binbun_bounded::{Bounded, Bytes, Text};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::MAX_BODY;
+use super::{MAX_AGENT_NAME, MAX_BODY};
 
 /// The most items of a list in a body that nothing else bounds.
 pub(crate) const LIST: usize = 65_535;
@@ -24,6 +24,15 @@ pub(crate) const LIST: usize = 65_535;
 /// The deserializer's; a longer one.
 pub(crate) fn text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Text::<MAX_BODY>::deserialize(d).map(Text::into_string)
+}
+
+/// An agent's name: a string of at most [`MAX_AGENT_NAME`] bytes.
+///
+/// # Errors
+///
+/// The deserializer's; a longer one.
+pub(crate) fn agent_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Text::<MAX_AGENT_NAME>::deserialize(d).map(Text::into_string)
 }
 
 /// An optional string of at most [`MAX_BODY`] bytes.

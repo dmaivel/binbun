@@ -727,7 +727,9 @@ fn function_name_source(source: Option<&FunctionName>, agent: Option<&str>) -> S
         Some(FunctionName::Edit(Origin::Import(from))) => format!("imported from {from}"),
         Some(FunctionName::Edit(Origin::Script(script))) => format!("script {script}"),
         Some(FunctionName::Edit(Origin::Plugin(plugin))) => format!("plugin {plugin}"),
-        Some(FunctionName::Edit(Origin::Agent)) => agent.unwrap_or("an agent").to_owned(),
+        Some(FunctionName::Edit(Origin::Agent | Origin::NamedAgent(_))) => {
+            agent.unwrap_or("an agent").to_owned()
+        }
     }
 }
 

@@ -346,7 +346,7 @@ impl NameSource {
             Self::Debug => "debug",
             Self::Edit(Origin::Script(_)) => "script",
             Self::Edit(Origin::Plugin(_)) => "plugin",
-            Self::Edit(Origin::Agent) => "agent",
+            Self::Edit(Origin::Agent | Origin::NamedAgent(_)) => "agent",
             Self::Edit(
                 Origin::User
                 | Origin::Import(_)

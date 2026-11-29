@@ -27,7 +27,7 @@ use std::sync::Arc;
 use super::store::Read;
 use super::{
     Body, Cause, ChainId, ChangeHash, ChangeId, Conflict, Evidence, ForkProof, FrozenBy,
-    HistoryEntry, Journal, Key, MAX_OPS, MAX_START, Op, OpId, ProjectId, PublicKey, Record,
+    HistoryEntry, Journal, Key, MAX_OPS, MAX_START, Op, OpId, Origin, ProjectId, PublicKey, Record,
     SignedChange, SignedHead, Tip, Verdict, Why, now, owns,
 };
 
@@ -721,15 +721,19 @@ impl Journal {
     }
 
     /// Why change `id`'s body `body`, of `author`, is malformed, if it is:
-    /// a value its key cannot take, too many ops, a binding past a start,
-    /// another's bookmark, a group part that does not continue its group,
-    /// conversation that names itself wrongly or is too long.
+    /// a value its key cannot take, too many ops, a binding or an agent's
+    /// name past a start, another's bookmark, a group part that does not
+    /// continue its group, conversation that names itself wrongly or is
+    /// too long.
     fn malformed(&self, id: ChangeId, author: PublicKey, body: &Body) -> Option<String> {
         if body.ops.len() > MAX_OPS {
             return Some("too many edits in one change".to_owned());
         }
         if body.bound.is_some() {
             return Some("a change past its chain's start that binds it".to_owned());
+        }
+        if matches!(body.origin, Origin::NamedAgent(_)) {
+            return Some("a change past its chain's start that names an agent".to_owned());
         }
         for op in &body.ops {
             if !op.value.fits(&op.key) {

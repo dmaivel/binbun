@@ -1280,10 +1280,12 @@ pub struct HistoryLine {
 /// agent that signs its own changes (`own`) by its name alone: `Codex`.
 fn as_whom(name: &str, origin: &Origin, own: bool) -> String {
     match origin {
-        Origin::Agent if own => name.to_owned(),
-        Origin::Script(_) | Origin::Plugin(_) | Origin::Agent | Origin::Signature(_) => {
-            format!("{name}'s {origin}")
-        }
+        Origin::Agent | Origin::NamedAgent(_) if own => name.to_owned(),
+        Origin::Script(_)
+        | Origin::Plugin(_)
+        | Origin::Agent
+        | Origin::NamedAgent(_)
+        | Origin::Signature(_) => format!("{name}'s {origin}"),
         Origin::User
         | Origin::Import(_)
         | Origin::Undo(_)

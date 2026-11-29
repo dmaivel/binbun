@@ -13,7 +13,10 @@
 //!   ([`ChainId`]): numbered from 1, each naming its predecessor's hash;
 //!   the first is the chain's **start**, which says whose it is and what
 //!   it is of ([`Bound`]: the share, if any, and the binary) and edits
-//!   nothing.
+//!   nothing. An agent's chain's start names the agent
+//!   ([`Origin::NamedAgent`]), signed by the agent's own key, so every
+//!   peer holding it knows the agent by the same name
+//!   ([`Journal::journal_agents`]).
 //! - **Changes from elsewhere** ([`remote`]) are checked before they are
 //!   taken, and in a share's journal judged by an [`Authority`]; a chain
 //!   its author equivocates on or writes what it may never freezes, with
@@ -75,8 +78,8 @@ use crate::project::{Project, write_safely};
 pub use authority::{Authority, Cause, FrozenBy, MAX_WHY, Verdict, Why};
 pub use change::{
     Body, Bound, Canonical, ChangeHash, Evidence, FIRST_HEAD, ForkProof, Group, HEAD, Head,
-    MAX_BODY, MAX_OPS, MAX_PARTS, MAX_PROOF, MAX_SIGNED_HEAD, MAX_START, Malformed, Of, SIG,
-    SignedChange, SignedHead, TIP, Tip, Under,
+    MAX_AGENT_NAME, MAX_BODY, MAX_OPS, MAX_PARTS, MAX_PROOF, MAX_SIGNED_HEAD, MAX_START, Malformed,
+    Of, SIG, SignedChange, SignedHead, TIP, Tip, Under,
 };
 pub(crate) use private::{LABEL as PRIVATE_LABEL, PrivateEdit, holds as private_holds};
 use private::{Private, Step};
@@ -301,6 +304,14 @@ pub enum Origin {
     /// Library signatures applied: the pack and its revision
     /// (`musl-1.2.5@1`).
     Signature(#[serde(deserialize_with = "wire::text")] String),
+    /// An agent's chain begun: the start of the chain of an agent this
+    /// install signs for ([`crate::Session::add_agent`]), naming the agent
+    /// as it reported itself (`claude-code`, `Codex`), at most
+    /// [`MAX_AGENT_NAME`] bytes. Signed by the agent's own key, so no one
+    /// names another's agent; on a start alone (a later change saying it
+    /// is malformed). Last of the variants, so a log written before agents
+    /// were named (whose agents' starts say [`Self::Agent`]) still reads.
+    NamedAgent(#[serde(deserialize_with = "wire::agent_name")] String),
 }
 
 impl Origin {
@@ -329,7 +340,7 @@ impl fmt::Display for Origin {
             Self::User => f.write_str("user"),
             Self::Script(name) => write!(f, "script:{name}"),
             Self::Plugin(id) => write!(f, "plugin:{id}"),
-            Self::Agent => f.write_str("agent"),
+            Self::Agent | Self::NamedAgent(_) => f.write_str("agent"),
             Self::Import(from) => write!(f, "import:{from}"),
             Self::Undo(_) => f.write_str("undo"),
             Self::Redo(_) => f.write_str("redo"),
@@ -618,6 +629,42 @@ struct Chain {
     /// Its last change taken (its start at least): number and hash.
     seq: u64,
     hash: ChangeHash,
+    /// What its start says of the agent it is, if an agent's.
+    agent: Option<AgentStart>,
+}
+
+/// The start of an agent's chain ([`Origin::NamedAgent`], or
+/// [`Origin::Agent`] in a log written before agents were named).
+#[derive(Clone, Debug)]
+struct AgentStart {
+    /// Its time: with the chain, its place in the total order.
+    hlc: Hlc,
+    /// The agent's name; none from a log written before agents were
+    /// named.
+    name: Option<String>,
+}
+
+impl AgentStart {
+    /// What start body `body` says of an agent: none if it is not an
+    /// agent's.
+    fn of(body: &Body) -> Option<Self> {
+        let name = match &body.origin {
+            Origin::NamedAgent(name) => Some(name.clone()),
+            Origin::Agent => None,
+            Origin::User
+            | Origin::Script(_)
+            | Origin::Plugin(_)
+            | Origin::Import(_)
+            | Origin::Undo(_)
+            | Origin::Redo(_)
+            | Origin::Accept(_)
+            | Origin::Signature(_) => return None,
+        };
+        Some(Self {
+            hlc: body.hlc,
+            name,
+        })
+    }
 }
 
 /// A key with more than one leaf: concurrent edits, shown, never silent.
@@ -991,6 +1038,11 @@ impl Journal {
         if key == self.author() {
             return Err("an agent's key is not this install's".to_owned());
         }
+        if name.len() > MAX_AGENT_NAME {
+            return Err(format!(
+                "an agent's name of more than {MAX_AGENT_NAME} bytes"
+            ));
+        }
         if let Some(agent) = self.agents.get_mut(&key) {
             name.clone_into(&mut agent.name);
             return Ok(key);
@@ -1022,6 +1074,34 @@ impl Journal {
         self.agents
             .iter()
             .map(|(&key, agent)| (key, agent.name.clone()))
+            .collect()
+    }
+
+    /// Every agent whose chain this journal holds, whoever's install signs
+    /// for it: each author of a chain whose start is an agent's
+    /// ([`Origin::NamedAgent`]; [`Origin::Agent`] in a log written before
+    /// agents were named), by key, with the name its earliest start that
+    /// names it says, by the total order (time, then chain): none if no
+    /// start held names it. A function of the starts held alone, so every
+    /// peer holding the same ones lists the same; an agent whose start has
+    /// not arrived is not listed, and one start more changes a name only if
+    /// it is earlier.
+    pub(crate) fn journal_agents(&self) -> Vec<(PublicKey, Option<String>)> {
+        let mut agents: BTreeMap<PublicKey, Option<(Hlc, ChainId, &str)>> = BTreeMap::new();
+        for (&chain, known) in &self.chains {
+            let Some(start) = &known.agent else {
+                continue;
+            };
+            let named = agents.entry(known.author).or_default();
+            if let Some(name) = &start.name
+                && named.is_none_or(|(hlc, at, _)| (start.hlc, chain) < (hlc, at))
+            {
+                *named = Some((start.hlc, chain, name));
+            }
+        }
+        agents
+            .into_iter()
+            .map(|(key, named)| (key, named.map(|(_, _, name)| name.to_owned())))
             .collect()
     }
 
@@ -1449,6 +1529,9 @@ impl Journal {
         by: Option<PublicKey>,
         ops: Vec<Op>,
     ) -> Result<Vec<Arc<Record>>, String> {
+        if matches!(origin, Origin::NamedAgent(_)) {
+            return Err("an agent's name is its chain's start's alone".to_owned());
+        }
         let (chain, author) = match by.and_then(|key| Some((key, self.agents.get(&key)?))) {
             Some((key, agent)) => (agent.chain, key),
             None => (self.chain, self.author()),
@@ -1465,6 +1548,7 @@ impl Journal {
             | Origin::Script(_)
             | Origin::Plugin(_)
             | Origin::Agent
+            | Origin::NamedAgent(_)
             | Origin::Import(_)
             | Origin::Accept(_)
             | Origin::Signature(_) => None,
@@ -1479,12 +1563,20 @@ impl Journal {
                 .origins
                 .get(&chain)
                 .ok_or_else(|| format!("what makes chain {chain} is not kept"))?;
+            // A start says whose chain it is: an agent's names the agent;
+            // this install's never says an agent (one writing as the
+            // install), so that it is not taken for one.
+            let begun_by = match self.agents.get(&author) {
+                Some(agent) => Origin::NamedAgent(agent.name.clone()),
+                None if *origin == Origin::Agent => Origin::User,
+                None => origin.clone(),
+            };
             let body = Body {
                 bound: Some(self.binding(author)?),
                 hlc: self.clock,
                 membership: 0,
                 engine: self.engine.clone(),
-                origin: origin.clone(),
+                origin: begun_by,
                 label: String::new(),
                 undoes: None,
                 group: None,
@@ -1661,6 +1753,7 @@ impl Journal {
                         bound: bound.clone(),
                         seq: 1,
                         hash: record.hash,
+                        agent: AgentStart::of(&record.body),
                     },
                 );
             }
@@ -1707,6 +1800,7 @@ impl Journal {
             | Origin::Script(_)
             | Origin::Plugin(_)
             | Origin::Agent
+            | Origin::NamedAgent(_)
             | Origin::Accept(_)
             | Origin::Signature(_) => {
                 if !talk {
@@ -1871,6 +1965,7 @@ impl Journal {
                 | Origin::Script(_)
                 | Origin::Plugin(_)
                 | Origin::Agent
+                | Origin::NamedAgent(_)
                 | Origin::Import(_)
                 | Origin::Accept(_)
                 | Origin::Signature(_) => first,

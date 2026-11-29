@@ -277,6 +277,7 @@ impl Glyph {
             | Origin::Script(_)
             | Origin::Plugin(_)
             | Origin::Agent
+            | Origin::NamedAgent(_)
             | Origin::Import(_)
             | Origin::Accept(_)
             | Origin::Signature(_) => {}
@@ -404,6 +405,7 @@ pub fn rows(
             | Origin::Script(_)
             | Origin::Plugin(_)
             | Origin::Agent
+            | Origin::NamedAgent(_)
             | Origin::Import(_)
             | Origin::Accept(_)
             | Origin::Signature(_) => None,

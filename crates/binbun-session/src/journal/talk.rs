@@ -475,7 +475,9 @@ impl Author {
     /// [`Mention`] names it; none for the person.
     pub fn agent(&self) -> Option<String> {
         match &self.origin {
-            Origin::Script(_) | Origin::Plugin(_) | Origin::Agent => Some(self.origin.to_string()),
+            Origin::Script(_) | Origin::Plugin(_) | Origin::Agent | Origin::NamedAgent(_) => {
+                Some(self.origin.to_string())
+            }
             Origin::User
             | Origin::Import(_)
             | Origin::Undo(_)

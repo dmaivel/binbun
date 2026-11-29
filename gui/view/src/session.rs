@@ -1492,6 +1492,14 @@ impl Session {
         self.inner.agents()
     }
 
+    /// Every agent the journal holds a chain of, whoever's install signs
+    /// for it: each one's key and the name its chain's start says (none
+    /// from a log written before agents were named); the same on every
+    /// peer holding the same changes.
+    pub fn journal_agents(&self) -> Vec<(PublicKey, Option<String>)> {
+        self.inner.journal_agents()
+    }
+
     /// Agent `key`'s identity (its card is made of it when it joins a
     /// shared project), if this install signs for it.
     pub fn agent_identity(&self, key: PublicKey) -> Option<binbun_session::identity::Identity> {

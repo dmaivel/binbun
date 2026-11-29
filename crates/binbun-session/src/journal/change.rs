@@ -40,6 +40,11 @@ pub const MAX_BODY: usize = 1 << 20;
 /// else).
 pub const MAX_START: usize = 512;
 
+/// The most bytes of an agent's name, as its chain's start says it
+/// ([`Origin::NamedAgent`]): within [`MAX_START`] with the rest of the
+/// start.
+pub const MAX_AGENT_NAME: usize = 64;
+
 /// The most ops of one change.
 pub const MAX_OPS: usize = 65_535;
 
@@ -419,7 +424,8 @@ pub struct Body {
     pub membership: u64,
     /// The binbun that made it.
     pub engine: EngineVersion,
-    /// Who or what made it.
+    /// Who or what made it; on a chain's start, whose chain it is (an
+    /// agent's by its name: [`Origin::NamedAgent`]).
     pub origin: Origin,
     /// What it did, for people (`Rename function`, `Undo: …`).
     #[serde(deserialize_with = "wire::text")]

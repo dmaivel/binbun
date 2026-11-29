@@ -274,6 +274,36 @@ impl Colours {
         self
     }
 
+    /// These colours with every agent known given theirs
+    /// ([`Self::with_agents`]): those the journal holds a chain of
+    /// (`journal`: each key and the name its chain's start says, none
+    /// for a start from before agents were named), by that name alone, so
+    /// that every peer holding the same journal colours them alike,
+    /// whatever agents it signs for or has connected; then, of those not
+    /// in it yet, the agents connected or in the session (`connected`, by
+    /// the name each said) and the members of the agent's role
+    /// (`members`, by none: their key's hue).
+    #[must_use]
+    pub fn with_known_agents(
+        self,
+        journal: &[(PublicKey, Option<String>)],
+        connected: &[(PublicKey, &str)],
+        members: &[PublicKey],
+    ) -> Self {
+        let mut agents: BTreeMap<PublicKey, &str> = journal
+            .iter()
+            .map(|(key, name)| (*key, name.as_deref().unwrap_or_default()))
+            .collect();
+        for &(key, name) in connected {
+            agents.entry(key).or_insert(name);
+        }
+        for &key in members {
+            agents.entry(key).or_insert("");
+        }
+        let agents: Vec<(PublicKey, &str)> = agents.into_iter().collect();
+        self.with_agents(&agents)
+    }
+
     /// `key`'s slot: a member's own (an agent's); someone not a member
     /// (yet), the one they would take after the members.
     pub fn slot(&self, key: PublicKey) -> usize {
@@ -2367,6 +2397,39 @@ mod tests {
                 .slot,
             3
         );
+    }
+
+    #[test]
+    fn peers_holding_the_same_journal_colour_its_agents_alike_whatever_agents_they_have() {
+        let people = asking(3, 1);
+        let [claude, codex, old] = [key(1), key(2), key(3)];
+        // As each agent's chain's start names it; `old`'s from before
+        // agents were named.
+        let journal = [
+            (claude, Some("claude-code".to_owned())),
+            (codex, Some("Codex".to_owned())),
+            (old, None),
+        ];
+        // Ann signs for the Claude Code agent and `old`, connected under
+        // the names their clients say now; Bob for the Codex one, also a
+        // member of the agent's role; Cat for none.
+        let ann = Colours::of(&people).with_known_agents(
+            &journal,
+            &[(claude, "Claude Code"), (old, "Codex")],
+            &[],
+        );
+        let bob = Colours::of(&people).with_known_agents(&journal, &[(codex, "codex")], &[codex]);
+        let cat = Colours::of(&people).with_known_agents(&journal, &[], &[]);
+        assert_eq!(ann, cat);
+        assert_eq!(bob, cat);
+        // Brand hues kept, by the journal's names.
+        assert_eq!(cat.agent_avatar(claude, "claude-code").slot, ORANGE);
+        assert_eq!(cat.agent_avatar(codex, "Codex").slot, BLUE);
+        // One not in the journal yet: by the name it said where connected,
+        // a member of the agent's role or not.
+        let new = asking(5, 1)[0];
+        let dan = Colours::of(&people).with_known_agents(&[], &[(new, "Codex")], &[new]);
+        assert_eq!(dan.agent_avatar(new, "Codex").slot, BLUE);
     }
 
     #[test]

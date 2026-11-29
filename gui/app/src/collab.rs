@@ -368,6 +368,10 @@ pub struct CollabUi {
     /// The agents this install signs for (the session's), by key: their
     /// names.
     local_agents: Vec<(PublicKey, String)>,
+    /// Every agent the journal holds a chain of, by key: the name its
+    /// chain's start says (none from before agents were named). What
+    /// agents are coloured by, alike on every peer.
+    journal_agents: Vec<(PublicKey, Option<String>)>,
     /// The agents this owner added as members in this session (once
     /// each).
     added_agents: HashSet<PublicKey>,
@@ -416,10 +420,12 @@ impl CollabUi {
 
     /// Everyone's avatar colours, shared or not: the members' of a
     /// person's role (as the membership chain admitted them, alike on
-    /// every peer), then the agents': those this install signs for, those
-    /// connected or in the session, and the members of the agent's role,
-    /// each by the name it said (one of those members not in the session
-    /// by none: its key's hue).
+    /// every peer), then the agents' ([`Colours::with_known_agents`]):
+    /// those the journal holds a chain of, by the name its start says
+    /// (alike on every peer holding it, whatever agents each signs for),
+    /// then, not in it yet, those connected or in the session by the name
+    /// each said, and the members of the agent's role (by none: its key's
+    /// hue).
     fn recolour(&mut self) {
         let agent = |key: &PublicKey| {
             self.members
@@ -581,6 +587,7 @@ impl CollabUi {
     pub fn forget_agents(&mut self) {
         self.agents.clear();
         self.local_agents.clear();
+        self.journal_agents.clear();
         self.people.retain(|person| person.agent.is_none());
     }
 
@@ -1138,6 +1145,16 @@ impl Workspace {
     /// bar for a while ("Bob renamed v15 → fd").
     pub fn collab_history(&mut self, entries: &[HistoryEntry]) {
         self.refresh_local();
+        // A peer's agent is coloured once its chain's start is held.
+        let known = self
+            .session
+            .as_ref()
+            .map(Session::journal_agents)
+            .unwrap_or_default();
+        if known != self.collab.journal_agents {
+            self.collab.journal_agents = known;
+            self.collab.recolour();
+        }
         if let Some(entry) = entries.iter().find(|entry| !entry.mine) {
             let who = self.person_name(entry.author);
             let edits = self
@@ -1419,13 +1436,11 @@ impl Workspace {
     }
 
     /// Reads the agents this install signs for again (one connected
-    /// first is new).
+    /// first is new), and those the journal holds a chain of.
     pub fn remember_agents(&mut self) {
-        self.collab.local_agents = self
-            .session
-            .as_ref()
-            .map(Session::agents)
-            .unwrap_or_default();
+        let session = self.session.as_ref();
+        self.collab.local_agents = session.map(Session::agents).unwrap_or_default();
+        self.collab.journal_agents = session.map(Session::journal_agents).unwrap_or_default();
         self.collab.recolour();
     }
 
