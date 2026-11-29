@@ -62,9 +62,6 @@ pub struct IrUi {
     tokens: HashMap<(Key, usize, usize), Arc<TokenDiff>>,
 }
 
-/// The alpha of a changed line's tint.
-const TINT: u8 = 0x1c;
-
 /// The alpha of the tint of the tokens a changed line changed.
 const TOKEN_TINT: u8 = 0x38;
 
@@ -112,13 +109,12 @@ fn role_color(theme: &Theme, role: Role) -> u32 {
     }
 }
 
-/// A change's colour: added in the theme's success colour, changed in its
-/// accent, removed in its error colour.
+/// A change's colour: the theme's added, changed and removed colours.
 fn change_color(theme: &Theme, change: Option<Change>) -> u32 {
     match change {
-        Some(Change::Added) => theme.success,
-        Some(Change::Changed) => theme.accent,
-        None => theme.error,
+        Some(Change::Added) => theme.created,
+        Some(Change::Changed) => theme.modified,
+        None => theme.deleted,
     }
 }
 
@@ -231,8 +227,8 @@ impl Workspace {
         let removed = |text: String| Look {
             text,
             sign: Some('\u{2212}'),
-            color: Some(theme.error),
-            tint: Some(theme.error),
+            color: Some(theme.deleted),
+            tint: Some(theme.deleted),
             dimmed: true,
             ..Look::default()
         };
@@ -246,7 +242,7 @@ impl Workspace {
                     diff && change == Some(Change::Changed) && at.is_some_and(|l| l.was.is_some());
                 let color = change.map(|c| {
                     if paired {
-                        theme.success
+                        theme.created
                     } else {
                         change_color(theme, Some(c))
                     }
@@ -284,7 +280,7 @@ impl Workspace {
             ),
             Row::Folded { count, .. } => Look {
                 text: format!("{count} removed"),
-                color: Some(theme.error),
+                color: Some(theme.deleted),
                 quiet: true,
                 ..Look::default()
             },
@@ -736,7 +732,7 @@ impl Workspace {
                     theme.lit()
                 })
             } else {
-                look.tint.map(|c| with_alpha(c, TINT))
+                look.tint.map(|c| theme.wash(c))
             };
             let runs: Vec<TextRun> = if look.quiet {
                 vec![self.text_run(look.text.len(), theme.text_muted, None)]
@@ -975,9 +971,9 @@ impl Workspace {
         div()
             .flex()
             .font_features(tabular())
-            .child(count(added, '+', theme.success))
-            .child(count(changed, '~', theme.accent))
-            .child(count(removed, '-', theme.error))
+            .child(count(added, '+', theme.created))
+            .child(count(changed, '~', theme.modified))
+            .child(count(removed, '-', theme.deleted))
             .into_any_element()
     }
 

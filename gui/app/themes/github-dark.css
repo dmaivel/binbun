@@ -129,6 +129,8 @@
   --active-line-number: var(--fg-default);
   --error: var(--danger-fg);
   --success: var(--success-fg);
+  /* Warnings: Primer's attention colour. */
+  --warning: var(--attention-fg);
 
   /* Highlights. */
   --active-line: #6e76811a;

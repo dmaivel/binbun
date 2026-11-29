@@ -124,6 +124,8 @@
   --active-line-number: #c6c6c6;
   --error: var(--red);
   --success: var(--green);
+  /* Warnings: the palette's orange (its yellow is a yellow-green). */
+  --warning: var(--orange);
 
   /* Highlights. */
   --active-line: var(--line-highlight);

@@ -638,7 +638,7 @@ impl Workspace {
                         .border_color(hsla(if bar.error {
                             theme.error
                         } else {
-                            theme.border_variant
+                            theme.border_control
                         }))
                         .font_family(self.settings.code_font.clone())
                         .child(Input::new(&bar.input).appearance(false).small()),
@@ -1351,7 +1351,7 @@ impl Workspace {
                         .border_color(hsla(if tab.error {
                             theme.error
                         } else {
-                            theme.border_variant
+                            theme.border_control
                         }))
                         .font_family(self.settings.code_font.clone())
                         .child(Input::new(input).appearance(false).small()),

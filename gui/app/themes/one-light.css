@@ -75,6 +75,8 @@
   --active-line-number: #44454b;
   --error: #d36151;
   --success: var(--green);
+  /* Warnings: One's own `warning`. */
+  --warning: var(--yellow);
 
   /* Highlights. */
   --active-line: #ebebecbf;

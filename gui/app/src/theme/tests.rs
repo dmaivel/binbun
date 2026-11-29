@@ -198,18 +198,37 @@ fn before(dark: bool) -> Vec<(&'static str, u32)> {
 fn one_dark_and_one_light_are_as_before() {
     let themes = Themes::new(None);
     for (name, dark) in [("One Dark", true), ("One Light", false)] {
-        let theme = themes.load(name, dark).theme;
+        let loaded = themes.load(name, dark).theme;
+        // As the file gives it, before the checks ([`derive`]).
+        let theme = &resolve(&[sheet(name)], None).0;
         let expected = before(dark);
-        // Every role but the branch-arrow palette and the finer roles
-        // (new with theme files).
-        assert_eq!(expected.len() + 8 + PARENTS.len(), ROLES.len());
+        // Every role but the branch-arrow palette, the finer roles (new
+        // with theme files) and the computed ones (new with the design's
+        // roles).
+        let computed = ROLES
+            .iter()
+            .filter(|r| derive::computed(theme, r).is_some())
+            .count();
+        assert_eq!(expected.len() + 8 + PARENTS.len() + computed, ROLES.len());
         for (role, colour) in expected {
             assert_eq!(theme.by_name(role), Some(colour), "{name} {role}");
         }
         assert_eq!(theme.dark, dark);
+        // The checks move only the roles that fail them.
+        let moved: Vec<&str> = ROLES
+            .iter()
+            .copied()
+            .filter(|r| theme.by_name(r) != loaded.by_name(r))
+            .collect();
+        let listed: Vec<&str> = ONE_MOVED
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(moved, listed, "{name}");
         // Opaque, the window draws them unchanged.
-        let (window, appearance) = theme.for_window(Backdrop::Theme, 1.0);
-        assert_eq!(&window, theme);
+        let (window, appearance) = loaded.for_window(Backdrop::Theme, 1.0);
+        assert_eq!(&window, loaded);
         assert_eq!(appearance, WindowBackgroundAppearance::Opaque);
     }
 }
@@ -264,7 +283,8 @@ const CODE: &[&str] = &[
 /// are (One Dark and One Light as binbun drew them before, its address
 /// roles included: function addresses took the comment colour, code
 /// xrefs the special punctuation). Every other theme's own roles reach
-/// 3:1.
+/// 3:1. The code's colours are the theme's own; the interface's text is
+/// brought to 4.5:1 ([`derive`]), so `--text` is never short.
 const SHORT: &[(&str, &str, f64)] = &[
     ("One Dark", "--comment", 2.32),
     ("One Dark", "--punctuation-special", 2.89),
@@ -282,18 +302,14 @@ const SHORT: &[(&str, &str, f64)] = &[
     ("Catppuccin Latte", "--hint", 1.91),
     ("Nord", "--comment", 2.43),
     ("Alucard", "--hint", 1.56),
-    ("Tokyo Night", "--text", 4.18),
     ("Tokyo Night", "--comment", 2.5),
     ("Tokyo Night", "--comment-doc", 2.5),
-    ("Tokyo Night Storm", "--text", 4.26),
     ("Tokyo Night Storm", "--comment", 2.74),
     ("Tokyo Night Storm", "--comment-doc", 2.74),
     ("Tokyo Night Storm", "--punctuation-special", 2.9),
-    ("Tokyo Night Moon", "--text", 3.74),
     ("Tokyo Night Moon", "--comment", 2.47),
     ("Tokyo Night Moon", "--comment-doc", 2.47),
     ("Tokyo Night Moon", "--hint", 2.12),
-    ("Tokyo Night Day", "--text", 3.8),
     ("Tokyo Night Day", "--editor-foreground", 3.57),
     ("Tokyo Night Day", "--comment", 2.33),
     ("Tokyo Night Day", "--comment-doc", 2.33),
@@ -332,26 +348,29 @@ fn bundled_themes_keep_text_and_code_readable() {
 }
 
 #[test]
-fn a_switch_reads_off_and_on_in_every_dark_theme_and_light_ones_are_kits() {
-    let themes = Themes::new(None);
-    for &(name, dark) in NAMES {
-        let theme = themes.load(name, dark).theme;
-        let Some((track, knob)) = theme.switch_off() else {
-            assert!(!dark, "{name}: a dark theme's switch is its own");
-            continue;
-        };
-        assert!(dark, "{name}: a light theme's switch is GPUI Kit's");
-        // Off, the knob stands out on the track, the track (no stronger
-        // than it needs) under the text; on, the knob on the accent.
+fn a_switch_reads_off_and_on_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let (track, knob) = t.switch_off();
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        // Off, the track stands out on every surface a switch sits on and
+        // the knob on the track; on, the knob on the accent.
+        for &(ground, g) in &surfaces(t)[..3] {
+            let ratio = contrast(track, g);
+            if ratio < SWITCH_CONTRAST {
+                fail(format!("off track on {ground}: {ratio:.2}"));
+            }
+        }
         let off = contrast(knob, track);
-        assert!(
-            (SWITCH_CONTRAST..SWITCH_CONTRAST + 0.2).contains(&off),
-            "{name}: {off}"
-        );
-        assert!(luminance(track) < luminance(solid(theme.text)), "{name}");
-        let on = contrast(knob, solid(theme.accent));
-        assert!(on >= SWITCH_CONTRAST, "{name}: on, {on}");
+        if off < SWITCH_CONTRAST {
+            fail(format!("knob on the off track: {off:.2}"));
+        }
+        let on = contrast(knob, over(t.accent, solid(t.panel)));
+        if on < SWITCH_CONTRAST {
+            fail(format!("knob on the accent: {on:.2}"));
+        }
     }
+    assert!(found.is_empty(), "{found:#?}");
 }
 
 /// A scratch folder of this process's, removed when dropped.
@@ -468,6 +487,324 @@ fn the_graphs_branches_are_a_green_and_a_red_in_every_theme() {
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// A bundled theme's file, by name.
+fn sheet(name: &str) -> Sheet {
+    bundled()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, s)| s.clone())
+        .unwrap()
+}
+
+/// The roles the checks move in the default themes ([`derive`]): what
+/// One Dark and One Light give and fails. One Dark: its placeholder text
+/// (2.99:1 on the title bar), its red and its blue as information (3.10:1
+/// and 4.34:1 on the title and status bars), its focus ring and control
+/// edge (below 3:1), its green (told apart from the lighter red by a
+/// deuteranope); added and removed follow green and red. One Light: the
+/// same, and its links (2.92:1), its amber, and its greens and reds, all
+/// below 4.5:1 (its green 2.30:1) on its surfaces.
+const ONE_MOVED: &[(&str, &str)] = &[
+    ("One Dark", "--border-focused"),
+    ("One Dark", "--text-placeholder"),
+    ("One Dark", "--error"),
+    ("One Dark", "--success"),
+    ("One Dark", "--border-control"),
+    ("One Dark", "--info"),
+    ("One Dark", "--created"),
+    ("One Dark", "--deleted"),
+    ("One Light", "--border-focused"),
+    ("One Light", "--text-placeholder"),
+    ("One Light", "--error"),
+    ("One Light", "--success"),
+    ("One Light", "--agreed"),
+    ("One Light", "--branch-taken"),
+    ("One Light", "--branch-not-taken"),
+    ("One Light", "--border-control"),
+    ("One Light", "--text-accent"),
+    ("One Light", "--warning"),
+    ("One Light", "--info"),
+    ("One Light", "--created"),
+    ("One Light", "--deleted"),
+    ("One Light", "--modified"),
+    ("One Light", "--conflict"),
+];
+
+/// Every bundled theme, as the window draws it.
+fn every_theme() -> Vec<(&'static str, &'static Theme)> {
+    let themes = Themes::new(None);
+    NAMES
+        .iter()
+        .map(|&(name, dark)| (name, themes.load(name, dark).theme))
+        .collect()
+}
+
+/// The opaque surfaces text and controls are drawn on: the editor, the
+/// panel, what floats, the title and status bars.
+fn surfaces(t: &Theme) -> [(&'static str, u32); 4] {
+    [
+        ("editor", solid(t.editor)),
+        ("panel", solid(t.panel)),
+        ("elevated", solid(t.elevated)),
+        ("background", solid(t.background)),
+    ]
+}
+
+#[test]
+fn text_reads_on_every_surface_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let selected = over(t.element_selected, solid(t.panel));
+        let mut grounds = surfaces(t).to_vec();
+        grounds.push(("selected row", selected));
+        for (role, c, least) in [
+            ("--text", t.text, derive::TEXT),
+            ("--text-muted", t.text_muted, derive::TEXT),
+            ("--text-placeholder", t.text_placeholder, derive::NON_TEXT),
+        ] {
+            for &(ground, g) in &grounds {
+                if ground == "selected row" && role != "--text" {
+                    continue;
+                }
+                let ratio = contrast(c, g);
+                if ratio < least {
+                    found.push(format!("{name} {role} on {ground}: {ratio:.2}"));
+                }
+            }
+        }
+        // Links and mentions are text in the accent.
+        for &(ground, g) in &surfaces(t)[..3] {
+            let ratio = contrast(t.text_accent, g);
+            if ratio < derive::TEXT {
+                found.push(format!("{name} --text-accent on {ground}: {ratio:.2}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn adjacent_surfaces_are_apart_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let editor = solid(t.editor);
+        for (what, c) in [("panel", t.panel), ("elevated", t.elevated)] {
+            let apart = derive::delta(solid(c), editor);
+            if apart < derive::SURFACE_STEP {
+                found.push(format!("{name} {what} and editor: ΔE00 {apart:.2}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_control_looks_like_one_at_rest_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let panel = solid(t.panel);
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        // A resting button's edge (secondary) and fill (primary: the
+        // accent) on every surface it sits on; a focus ring likewise.
+        for &(ground, g) in &surfaces(t)[..3] {
+            for (what, c) in [
+                ("--border-control", t.border_control),
+                ("--border-focused", t.border_focused),
+                ("--accent", t.accent),
+            ] {
+                let ratio = contrast(c, g);
+                if ratio < derive::NON_TEXT {
+                    fail(format!("{what} on {ground}: {ratio:.2}"));
+                }
+            }
+        }
+        // What is written on the accent reads.
+        let on = contrast(t.on_accent, over(t.accent, panel));
+        if on < derive::TEXT {
+            fail(format!("--on-accent: {on:.2}"));
+        }
+        // A checkbox or radio mark at rest: GPUI Kit's (unchecked, the
+        // control's edge; checked, the accent's fill and the on-accent
+        // tick) and the square icons Review and the pathfinder draw (off,
+        // the muted text; on, the accent), on every surface.
+        for &(ground, g) in &surfaces(t)[..3] {
+            for (what, c) in [
+                ("an unchecked box's edge", t.border_control),
+                ("an unchecked icon box", t.text_muted),
+                ("a checked box", t.accent),
+            ] {
+                let ratio = contrast(c, g);
+                if ratio < derive::NON_TEXT {
+                    fail(format!("{what} on {ground}: {ratio:.2}"));
+                }
+            }
+        }
+        // Resting (the surface under it), hovered and selected are three
+        // states.
+        let hovered = over(t.element_hover, panel);
+        let selected = over(t.element_selected, panel);
+        for (what, x, y, least) in [
+            (
+                "hovered and the panel",
+                hovered,
+                panel,
+                derive::SURFACE_STEP,
+            ),
+            (
+                "selected and hovered",
+                selected,
+                hovered,
+                derive::SURFACE_STEP,
+            ),
+            ("selected and the panel", selected, panel, derive::WASH_STEP),
+            (
+                "selected and the editor",
+                selected,
+                solid(t.editor),
+                derive::WASH_STEP,
+            ),
+        ] {
+            let apart = derive::delta(x, y);
+            if apart < least {
+                fail(format!("{what}: ΔE00 {apart:.2}"));
+            }
+        }
+        // Disabled is not resting: a faint edge and the placeholder's text
+        // against the control's edge and the text.
+        let faint = derive::delta(over(t.border_variant, panel), solid(t.border_control));
+        let quiet = derive::delta(over(t.text_placeholder, panel), over(t.text, panel));
+        if faint < derive::WASH_STEP || quiet < derive::WASH_STEP {
+            fail(format!(
+                "disabled and resting: ΔE00 {faint:.2} (edge), {quiet:.2} (text)"
+            ));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn meanings_hold_in_every_theme() {
+    use derive::Meaning::{Amber, Blue, Green, Red};
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        // Of their meaning's hue, and readable as text wherever status is
+        // written; the graph's edges as marks.
+        for (role, c, meaning, least) in [
+            ("--error", t.error, Red, derive::TEXT),
+            ("--deleted", t.deleted, Red, derive::TEXT),
+            ("--success", t.success, Green, derive::TEXT),
+            ("--created", t.created, Green, derive::TEXT),
+            ("--agreed", t.agreed, Green, derive::TEXT),
+            ("--warning", t.warning, Amber, derive::TEXT),
+            ("--modified", t.modified, Amber, derive::TEXT),
+            ("--conflict", t.conflict, Amber, derive::TEXT),
+            ("--info", t.info, Blue, derive::TEXT),
+            ("--branch-taken", t.branch_taken, Green, derive::NON_TEXT),
+            (
+                "--branch-not-taken",
+                t.branch_not_taken,
+                Red,
+                derive::NON_TEXT,
+            ),
+        ] {
+            if !meaning.holds(solid(c)) {
+                let (h, chroma) = derive::hue(solid(c));
+                fail(format!(
+                    "{role} is not {meaning:?}: hue {h:.0}, chroma {chroma:.0}"
+                ));
+            }
+            let branch = role.starts_with("--branch");
+            for (ground, g) in surfaces(t) {
+                if branch && ground == "elevated" {
+                    continue;
+                }
+                let ratio = contrast(c, g);
+                if ratio < least {
+                    fail(format!("{role} on {ground}: {ratio:.2}"));
+                }
+            }
+        }
+        // The pairs told apart, by everyone and by a deuteranope.
+        for (pair, green, red) in [
+            ("success and error", t.success, t.error),
+            ("added and removed", t.created, t.deleted),
+            ("taken and not taken", t.branch_taken, t.branch_not_taken),
+        ] {
+            let (green, red) = (solid(green), solid(red));
+            let apart = derive::delta(green, red);
+            let deutan = derive::delta(derive::deutan(green), derive::deutan(red));
+            if apart < derive::PAIR_APART || deutan < derive::PAIR_APART_DEUTAN {
+                fail(format!(
+                    "{pair}: ΔE00 {apart:.1}, as a deuteranope {deutan:.1}"
+                ));
+            }
+        }
+        // The washes that carry a meaning are seen and not taken for one
+        // another; the text on them reads.
+        let editor = solid(t.editor);
+        let selection = over(t.selection, editor);
+        let search = over(t.search_match, editor);
+        let current = over(t.active_match, editor);
+        for (what, x, y) in [
+            ("the selection on the editor", selection, editor),
+            ("a search match on the editor", search, editor),
+            ("a search match and the selection", search, selection),
+            ("the current match on the editor", current, editor),
+            ("the current match and a search match", current, search),
+        ] {
+            let apart = derive::delta(x, y);
+            if apart < derive::WASH_STEP {
+                fail(format!("{what}: ΔE00 {apart:.2}"));
+            }
+        }
+        for (role, c) in [
+            ("--created", t.created),
+            ("--deleted", t.deleted),
+            ("--modified", t.modified),
+        ] {
+            for (ground, g) in [("editor", editor), ("panel", solid(t.panel))] {
+                let washed = over(t.wash(c), g);
+                let apart = derive::delta(washed, g);
+                let text = contrast(t.text, washed);
+                if apart < derive::WASH_STEP || text < derive::TEXT {
+                    fail(format!(
+                        "{role}'s wash on the {ground}: ΔE00 {apart:.2}, text {text:.2}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn the_checks_keep_what_passes_and_settle() {
+    for (name, t) in every_theme() {
+        // Adjusting an adjusted theme changes nothing: a user's theme
+        // falling back on the default adjusts it once.
+        let mut again = t.clone();
+        derive::adjust(&mut again);
+        assert_eq!(&again, t, "{name}");
+    }
+    // A colour that passes is drawn as the theme sets it.
+    let mut passing = default_theme(true).clone();
+    passing.error = 0xffa0_a0ff;
+    derive::adjust(&mut passing);
+    assert_eq!(passing.error, 0xffa0_a0ff);
+    // A meaning of the wrong hue takes the meaning's own colour; one too
+    // faint is moved along its lightness, its hue kept.
+    let mut wrong = default_theme(true).clone();
+    wrong.success = 0x4488_ffff;
+    wrong.error = 0x6020_20ff;
+    derive::adjust(&mut wrong);
+    assert!(derive::Meaning::Green.holds(wrong.success));
+    assert!(contrast(wrong.error, solid(wrong.background)) >= derive::TEXT);
+    let (before, _) = derive::hue(0x6020_20ff);
+    let (after, _) = derive::hue(wrong.error);
+    assert!((before - after).abs() < 3.0, "{before} {after}");
 }
 
 impl Scratch {
@@ -645,14 +982,13 @@ fn a_new_user_gets_one_dark() {
     assert_eq!(named, Some(DEFAULT_DARK));
 }
 
-/// A theme file setting every role but the finer ones, from `theme`'s
-/// colours, with `extra` declarations after them.
+/// A theme file setting every role but the finer and the computed ones,
+/// from `theme`'s colours, with `extra` declarations after them.
 fn parents_only(theme: &Theme, extra: &str) -> String {
     let mut text = String::from(":root {\n  --name: \"Plain\";\n  --appearance: light;\n");
-    for role in ROLES
-        .iter()
-        .filter(|r| !PARENTS.iter().any(|(child, _)| child == *r))
-    {
+    for role in ROLES.iter().filter(|r| {
+        !PARENTS.iter().any(|(child, _)| child == *r) && derive::computed(theme, r).is_none()
+    }) {
         let colour = theme.by_name(role).unwrap();
         let _ = writeln!(text, "  {role}: #{colour:08x};");
     }
@@ -669,12 +1005,24 @@ fn finer_roles_left_out_are_their_parents() {
     let themes = Themes::new(Some(scratch.0.clone()));
     let plain = themes.load("Plain", false);
     assert_eq!(plain.problems, Vec::<String>::new());
+    // As the file gives them, before the checks move any.
+    let raw = resolve(
+        &themes.chain(themes.user[0].sheet.clone(), None).0,
+        Some(default_theme(false)),
+    )
+    .0;
     for &(child, parent) in PARENTS {
         assert_eq!(
-            plain.theme.by_name(child),
-            plain.theme.by_name(parent),
+            raw.by_name(child),
+            raw.by_name(parent),
             "{child} is {parent}"
         );
+    }
+    // The computed ones are computed from this theme, not the default's.
+    for role in ROLES {
+        if let Some(c) = derive::computed(&raw, role) {
+            assert_eq!(raw.by_name(role), Some(c), "{role}");
+        }
     }
     assert_eq!(
         plain.theme.auto_name_alpha.to_bits(),

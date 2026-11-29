@@ -109,6 +109,8 @@
   --active-line-number: #c2c2bf;
   --error: var(--pink);
   --success: var(--green);
+  /* Warnings: the palette's orange (its yellow is the strings'). */
+  --warning: var(--orange);
 
   /* Highlights. */
   --active-line: #3e3d32;

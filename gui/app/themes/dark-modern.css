@@ -111,6 +111,8 @@
   --active-line-number: var(--fg);
   --error: #F85149;
   --success: #81b88b;
+  /* Warnings: editorWarning.foreground. */
+  --warning: #cca700;
 
   /* Highlights. */
   --active-line: #282828;

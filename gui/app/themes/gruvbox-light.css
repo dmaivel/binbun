@@ -132,6 +132,8 @@
   --active-line-number: #0b216f;
   --error: var(--faded-red);
   --success: var(--neutral-green);
+  /* Warnings: the faded yellow. */
+  --warning: var(--faded-yellow);
 
   /* Highlights. */
   --active-line: #ebdbb260;

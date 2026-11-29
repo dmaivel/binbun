@@ -1323,7 +1323,7 @@ impl Workspace {
                 .flex_none()
                 .whitespace_nowrap()
                 .px(self.z(8.0))
-                .when_some(color, |d, c| d.bg(hsla(with_alpha(c, 0x24))))
+                .when_some(color, |d, c| d.bg(hsla(theme.wash(c))))
                 .child(
                     div()
                         .flex_none()
@@ -1354,10 +1354,10 @@ impl Workspace {
                     if *n == 1 { "line" } else { "lines" }
                 )),
             DiffLine::Removed(parts) => {
-                row("\u{2212}", Some(theme.error)).children(pieces(parts, theme.error))
+                row("\u{2212}", Some(theme.deleted)).children(pieces(parts, theme.deleted))
             }
             DiffLine::Added(parts) => {
-                row("+", Some(theme.success)).children(pieces(parts, theme.success))
+                row("+", Some(theme.created)).children(pieces(parts, theme.created))
             }
         }
     }

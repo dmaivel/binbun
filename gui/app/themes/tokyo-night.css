@@ -71,8 +71,8 @@
  * --address-data, --data-xref take #646e9c (the theme's emphasised
  * doc-comment and inlay-hint colour, 3.46:1), the nearest palette colour
  * of that hue reaching 3:1.
- * The graph's taken branches take the green (--branch-taken): --success
- * is the git-add teal.
+ * --success and the graph's taken branches (--branch-taken) take the
+ * green: the theme's git-add teal reads as a blue, not as success.
  */
 
 :root {
@@ -125,7 +125,10 @@
   --line-number: #363b54;
   --active-line-number: #787c99;
   --error: var(--red1);
-  --success: var(--git-add);
+  /* Success: the palette's green (the git-added teal reads as blue). */
+  --success: var(--green);
+  /* Warnings: the palette's yellow. */
+  --warning: var(--yellow);
 
   /* Highlights. */
   --active-line: #1e202e;

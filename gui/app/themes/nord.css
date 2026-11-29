@@ -121,6 +121,8 @@
   --active-line-number: var(--nord4);
   --error: var(--nord11);
   --success: var(--nord14);
+  /* Warnings: nord13, as Nord's colour roles have them. */
+  --warning: var(--nord13);
 
   /* Highlights. */
   --active-line: var(--nord1);

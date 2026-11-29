@@ -123,6 +123,8 @@
   --active-line-number: #567983;
   --error: #A1260D;
   --success: var(--green);
+  /* Warnings: the palette's yellow. */
+  --warning: var(--yellow);
 
   /* Highlights. */
   --active-line: var(--base2);

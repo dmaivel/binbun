@@ -131,6 +131,8 @@
   --active-line-number: #c6c6c6;
   --error: var(--bright-red);
   --success: var(--neutral-green);
+  /* Warnings: the bright yellow. */
+  --warning: var(--bright-yellow);
 
   /* Highlights. */
   --active-line: #3c383660;

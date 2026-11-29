@@ -464,7 +464,7 @@ impl Workspace {
             .border_color(hsla(if focused {
                 theme.border_focused
             } else {
-                theme.border
+                theme.border_control
             }))
             .rounded(self.z(4.0))
             .bg(hsla(solid(theme.editor)))

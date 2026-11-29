@@ -752,7 +752,10 @@ impl Workspace {
             .child(text.into())
     }
 
-    /// A small button of the panel.
+    /// A small button of the panel : `strong`, the
+    /// primary (the accent's fill); else a secondary (the control's edge);
+    /// off (a faint edge, the placeholder's text, no pointer) unless
+    /// `enabled`.
     pub(crate) fn talk_button(
         &self,
         id: impl Into<ElementId>,
@@ -769,15 +772,22 @@ impl Workspace {
             .h(self.z(ICON_BUTTON))
             .px(self.z(8.0))
             .rounded(self.z(4.0))
-            .text_color(hsla(if enabled {
-                theme.text
-            } else {
-                theme.text_placeholder
-            }))
-            .when(strong && enabled, |d| d.bg(hsla(theme.element_selected)))
-            .when(enabled, |d| {
-                d.hover(|s| s.bg(hsla(theme.element_hover)))
-                    .cursor_pointer()
+            .border_1()
+            .map(|d| match (enabled, strong) {
+                (false, _) => d
+                    .border_color(hsla(theme.border_variant))
+                    .text_color(hsla(theme.text_placeholder)),
+                (true, true) => d
+                    .bg(hsla(theme.accent))
+                    .border_color(hsla(theme.accent))
+                    .text_color(hsla(theme.on_accent))
+                    .hover(|s| s.opacity(0.85))
+                    .cursor_pointer(),
+                (true, false) => d
+                    .border_color(hsla(theme.border_control))
+                    .text_color(hsla(theme.text))
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+                    .cursor_pointer(),
             })
             .child(label.to_owned())
     }
@@ -865,14 +875,18 @@ impl Workspace {
             .flex()
             .gap(self.z(2.0))
             .child(
-                self.talk_button("talk-scope-function", "Function", !self.threads.every, true)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.threads.every = false;
-                        cx.notify();
-                    })),
+                self.choice_button(
+                    "talk-scope-function",
+                    "Function".to_owned(),
+                    !self.threads.every,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.threads.every = false;
+                    cx.notify();
+                })),
             )
             .child(
-                self.talk_button("talk-scope-all", "All", self.threads.every, true)
+                self.choice_button("talk-scope-all", "All".to_owned(), self.threads.every)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.threads.every = true;
                         cx.notify();
@@ -1547,7 +1561,7 @@ impl Workspace {
                                     }))
                                     .child(self.quiet(row.what.clone()))
                                     .when(row.moved, |d| {
-                                        d.child(self.tag("moved since", theme.error))
+                                        d.child(self.tag("moved since", theme.warning))
                                     }),
                             )
                             .child(
@@ -1615,7 +1629,7 @@ impl Workspace {
                     .rounded(self.z(6.0))
                     .border_1()
                     .border_color(hsla(if stale {
-                        theme.error
+                        theme.warning
                     } else {
                         theme.border_variant
                     }))
@@ -1638,7 +1652,7 @@ impl Workspace {
                                 }
                             }))
                             .child(div().flex_1().min_w_0().child(row.what.clone()))
-                            .when(stale, |d| d.child(self.tag("stale", theme.error))),
+                            .when(stale, |d| d.child(self.tag("stale", theme.warning))),
                     )
                     .children(row.quote.clone().map(|q| {
                         self.code_quote(&q)
@@ -1657,7 +1671,11 @@ impl Workspace {
                             .border_t_1()
                             .border_color(hsla(theme.border_variant))
                             .child(self.quiet("now"))
-                            .child(self.code_quote(&now).flex_1().text_color(hsla(theme.error)))
+                            .child(
+                                self.code_quote(&now)
+                                    .flex_1()
+                                    .text_color(hsla(theme.warning)),
+                            )
                     }))
             }))
     }
@@ -1721,7 +1739,7 @@ impl Workspace {
                     .rounded(self.z(4.0))
                     .bg(hsla(theme.editor))
                     .border_1()
-                    .border_color(hsla(theme.border))
+                    .border_color(hsla(theme.border_control))
                     .child(Input::new(&input).appearance(false))
             }))
             .child(

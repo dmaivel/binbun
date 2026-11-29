@@ -16,7 +16,8 @@
  * the subtler hairlines (editorWidget.border #454545), line numbers
  * (#858585), the scrollbar slider (#797979 at 40%) and find matches
  * (#515C6A, others #EA5C0055). The accent is button.background (no link
- * colour). The theme's error foreground is its own pale #ffeaea. The gap
+ * colour). Errors take the palette's red: the theme's error foreground is
+ * a pale #ffeaea, which does not read as an error. The gap
  * is the darkest surface (side bar and status bar, #00212B); hairlines
  * are the panel border (editorGroup.border equals the side bar). Code
  * scopes resolve as VS Code resolves them (a scope with no rule of its
@@ -61,8 +62,8 @@
  * Deviation: the comment colour, base01, is 2.79:1 against the editor,
  * so function addresses take base00, the nearest Solarized grey that
  * reaches 3:1.
- * The graph's branches not taken take the red (--branch-not-taken):
- * --error is the theme's pale #ffeaea.
+ * The graph's branches not taken take the red (--branch-not-taken), as
+ * errors do.
  */
 
 :root {
@@ -111,8 +112,12 @@
   --editor-foreground: var(--base0);
   --line-number: #858585;
   --active-line-number: #949494;
-  --error: #ffeaea;
+  /* Errors: the palette's red (the theme's errorForeground, #ffeaea, is
+   * a near-white that does not read as an error). */
+  --error: var(--red);
   --success: var(--green);
+  /* Warnings: the palette's yellow. */
+  --warning: var(--yellow);
 
   /* Highlights. */
   --active-line: var(--base02);

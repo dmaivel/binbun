@@ -1803,7 +1803,9 @@ impl Workspace {
 
     // ---- dialogs ----
 
-    /// A button of the dialogs and the panel.
+    /// A button of the dialogs and the panel : `strong`,
+    /// the primary (the accent's fill); else a secondary (the control's
+    /// edge), either seen as a button at rest.
     fn collab_button(
         &self,
         id: impl Into<ElementId>,
@@ -1819,9 +1821,54 @@ impl Workspace {
             .h(self.z(ICON_BUTTON))
             .px(self.z(10.0))
             .rounded(self.z(4.0))
-            .text_color(hsla(theme.text))
-            .when(strong, |d| d.bg(hsla(theme.element_selected)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+            .border_1()
+            .when(strong, |d| {
+                d.bg(hsla(theme.accent))
+                    .border_color(hsla(theme.accent))
+                    .text_color(hsla(theme.on_accent))
+                    .hover(|s| s.opacity(0.85))
+            })
+            .when(!strong, |d| {
+                d.border_color(hsla(theme.border_control))
+                    .text_color(hsla(theme.text))
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+            })
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(label)
+    }
+
+    /// One choice of a group (the reach, a role, a scope): the control's
+    /// edge at rest, `chosen` filled as a selected row and in the text's
+    /// colour, the others in the muted text's.
+    pub(crate) fn choice_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: String,
+        chosen: bool,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(self.z(ICON_BUTTON))
+            .px(self.z(10.0))
+            .rounded(self.z(4.0))
+            .border_1()
+            .border_color(hsla(theme.border_control))
+            .when(chosen, |d| {
+                d.bg(hsla(theme.element_selected))
+                    .text_color(hsla(theme.text))
+            })
+            .when(!chosen, |d| {
+                d.text_color(hsla(theme.text_muted))
+                    .hover(|s| s.bg(hsla(theme.element_hover)).text_color(hsla(theme.text)))
+            })
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -1925,7 +1972,7 @@ impl Workspace {
     /// only.
     fn render_modes(&self, cx: &mut Context<Self>) -> AnyElement {
         let modes = [Mode::Relay, Mode::NoRelay, Mode::Lan].map(|mode| {
-            self.collab_button(
+            self.choice_button(
                 ("collab-mode", mode as usize),
                 mode.label(&self.settings.collab_relay).to_owned(),
                 self.collab.mode == mode,
@@ -1972,7 +2019,7 @@ impl Workspace {
                             .px(self.z(4.0))
                             .rounded(self.z(4.0))
                             .border_1()
-                            .border_color(hsla(theme.border))
+                            .border_color(hsla(theme.border_control))
                             .child(Input::new(name).appearance(false)),
                     );
             }
@@ -2108,7 +2155,7 @@ impl Workspace {
     pub(crate) fn card_role_buttons(&self, cx: &mut Context<Self>) -> Div {
         let viewer = self.collab.card_viewer;
         let button = |id: &'static str, label: &str, this_one: bool, set: bool| {
-            self.collab_button(id, label.to_owned(), this_one)
+            self.choice_button(id, label.to_owned(), this_one)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.collab.card_viewer = set;
                     cx.notify();
@@ -2164,7 +2211,7 @@ impl Workspace {
                         .px(self.z(4.0))
                         .rounded(self.z(4.0))
                         .border_1()
-                        .border_color(hsla(theme.border))
+                        .border_color(hsla(theme.border_control))
                         .child(Input::new(input).appearance(false)),
                 )
                 .child(self.card_role_buttons(cx))
@@ -2495,7 +2542,7 @@ impl Workspace {
                 .px(self.z(4.0))
                 .rounded(self.z(4.0))
                 .border_1()
-                .border_color(hsla(theme.border))
+                .border_color(hsla(theme.border_control))
                 .child(Input::new(input).appearance(false))
         };
         let about = match self.session.as_ref().map(Session::file_name) {
@@ -2870,7 +2917,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let set = |id: &'static str, label: &str, to: Role| {
-            self.collab_button((id, i), label.to_owned(), role == Some(to))
+            self.choice_button((id, i), label.to_owned(), role == Some(to))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(net) = &this.collab.net
                         && let Err(error) = net.set_role(key, to)

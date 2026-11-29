@@ -1331,7 +1331,7 @@ impl Workspace {
                     .rounded(self.z(4.0))
                     .bg(hsla(theme.editor))
                     .border_1()
-                    .border_color(hsla(theme.border))
+                    .border_color(hsla(theme.border_control))
                     .child(Input::new(&asking.input).appearance(false)),
             )
             .child(

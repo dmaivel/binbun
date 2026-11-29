@@ -59,7 +59,7 @@ impl Workspace {
     pub fn card(&self) -> Div {
         let theme = self.theme;
         div()
-            .bg(hsla(solid(theme.panel)))
+            .bg(hsla(solid(theme.elevated)))
             .border_1()
             .border_color(hsla(theme.border))
             .rounded(self.z(6.0))
@@ -984,7 +984,7 @@ impl Workspace {
                         .max_h_full()
                         .flex()
                         .flex_col()
-                        .bg(hsla(solid(theme.panel)))
+                        .bg(hsla(solid(theme.elevated)))
                         .border_1()
                         .border_color(hsla(if error {
                             theme.error

@@ -16,7 +16,16 @@
 //! paints [`Theme::under`], and what floats over them (popovers, cards,
 //! fields, graph nodes) paints [`solid`] colours.
 //!
+//! The roles: surfaces by level, a
+//! control's states, borders by strength, text by tier, the accent, and
+//! the meanings. A theme need not set them all (the finer ones fall back
+//! on a parent, a few are computed), and every theme is brought to the
+//! checks those roles need ([`derive`]): what a theme sets and passes is
+//! drawn as it is.
+//!
 //! Colours are `0xRRGGBBAA`.
+
+mod derive;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,6 +84,10 @@ macro_rules! theme {
             /// How strongly a cast's parentheses and type are drawn, 0 to 1
             /// (`--cast-alpha`, [`CAST_ALPHA`] when unset).
             pub cast_alpha: f32,
+            /// The alpha of an added, removed or changed line's wash
+            /// ([`Theme::wash`]): computed, the least that shows on the
+            /// editor and the panel.
+            pub wash_alpha: u8,
             $($(#[$doc])* pub $field: u32,)*
         }
 
@@ -89,6 +102,7 @@ macro_rules! theme {
                 translucent: false,
                 auto_name_alpha: AUTO_NAME_ALPHA,
                 cast_alpha: CAST_ALPHA,
+                wash_alpha: derive::WASH_ALPHA,
                 $($field: 0,)*
             };
 
@@ -151,7 +165,7 @@ theme! {
     active_line_number: "--active-line-number",
     /// Errors.
     error: "--error",
-    /// What went well (an IR stage's added lines).
+    /// What went well: done, confirmed.
     success: "--success",
     /// The cursor's line.
     active_line: "--active-line",
@@ -285,6 +299,31 @@ theme! {
     /// The graph's edges of branches not taken: a red of the theme's (else
     /// `--error`).
     branch_not_taken: "--branch-not-taken",
+    /// What floats: menus, popovers, tooltips, dialogs (else `--panel`).
+    /// Kept apart from the editor, as a menu over code must be.
+    elevated: "--elevated",
+    /// A resting control's edge: buttons, fields, checkboxes, at least
+    /// 3:1 on every surface (else `--border`, made so). A resting control
+    /// has no fill of its own; hovered it takes `--element-hover`.
+    border_control: "--border-control",
+    /// Links and mentions as text (else `--accent`, made readable).
+    text_accent: "--text-accent",
+    /// Text and icons on an accent fill (else the editor's colour or the
+    /// text's, whichever reads on it).
+    on_accent: "--on-accent",
+    /// Warnings: stale evidence, view-only, edits not yet shared (else an
+    /// amber).
+    warning: "--warning",
+    /// Information (else `--accent`).
+    info: "--info",
+    /// Added lines and what was created (else `--success`).
+    created: "--created",
+    /// Removed lines and what was deleted (else `--error`).
+    deleted: "--deleted",
+    /// Changed lines (else `--warning`).
+    modified: "--modified",
+    /// Conflicting edits (else `--warning`).
+    conflict: "--conflict",
 }
 
 impl Theme {
@@ -314,6 +353,12 @@ impl Theme {
         }
     }
 
+    /// The wash of a line that `c` marks (added, removed, changed): `c`
+    /// at the theme's [`Theme::wash_alpha`].
+    pub fn wash(&self, c: u32) -> u32 {
+        with_alpha(c, self.wash_alpha)
+    }
+
     /// The feature map's colour of `feature`.
     pub fn feature(&self, feature: Feature) -> u32 {
         match feature {
@@ -337,23 +382,27 @@ impl Theme {
         self.lit_band
     }
 
-    /// A switch's knob and its track when off, on a dark theme (`None`:
-    /// a light theme's are GPUI Kit's own): the knob the editor's colour,
-    /// as it is on the accent when on; the track the text over the editor,
-    /// just strong enough that the knob stands out on it by
-    /// [`SWITCH_CONTRAST`] (a dark grey track under a near-black knob does
-    /// not read).
-    pub fn switch_off(&self) -> Option<(u32, u32)> {
-        if !self.dark {
-            return None;
-        }
+    /// A switch's track when off and its knob: the knob the editor's
+    /// colour, as it is on the accent when on; the track the text over the
+    /// knob, just strong enough that the knob stands out on it and it
+    /// stands out on every surface a switch sits on (the editor, the panel,
+    /// what floats) by [`SWITCH_CONTRAST`]: a pale track on a pale dialog,
+    /// or a dark grey one under a near-black knob, does not read as a
+    /// control.
+    pub fn switch_off(&self) -> (u32, u32) {
         let knob = solid(self.editor);
         let text = solid(self.text);
+        let surfaces = [self.editor, self.panel, self.elevated].map(solid);
         let track = (0..=u8::MAX)
             .map(|alpha| over(with_alpha(text, alpha), knob))
-            .find(|&track| contrast(track, knob) >= SWITCH_CONTRAST)
+            .find(|&track| {
+                contrast(track, knob) >= SWITCH_CONTRAST
+                    && surfaces
+                        .iter()
+                        .all(|&s| contrast(track, s) >= SWITCH_CONTRAST)
+            })
             .unwrap_or(text);
-        Some((track, knob))
+        (track, knob)
     }
 
     /// The wash of the listing's instructions behind the C's cursor line
@@ -471,7 +520,7 @@ impl Theme {
             c.background = hsla(self.under(self.editor));
             c.foreground = hsla(self.text);
             c.border = hsla(self.border);
-            c.input = hsla(self.border_variant);
+            c.input = hsla(self.border_control);
             c.ring = hsla(self.border_focused);
             c.caret = hsla(self.accent);
             c.selection = hsla(self.selection);
@@ -479,15 +528,15 @@ impl Theme {
             c.accent_foreground = hsla(self.text);
             c.muted = hsla(solid(self.panel));
             c.muted_foreground = hsla(self.text_muted);
-            c.popover = hsla(solid(self.panel));
+            c.popover = hsla(solid(self.elevated));
             c.popover_foreground = hsla(self.text);
-            c.list = hsla(solid(self.panel));
+            c.list = hsla(solid(self.elevated));
             c.list_hover = hsla(self.element_hover);
             c.list_active = hsla(self.element_selected);
             c.list_active_border = hsla(self.element_selected);
             c.primary = hsla(self.accent);
-            c.primary_foreground = hsla(solid(self.editor));
-            c.link = hsla(self.accent);
+            c.primary_foreground = hsla(self.on_accent);
+            c.link = hsla(self.text_accent);
             c.danger = hsla(self.error);
             c.drag_border = hsla(self.border_focused);
             c.scrollbar = hsla(self.under(self.panel));
@@ -498,10 +547,9 @@ impl Theme {
             c.secondary_hover = hsla(self.element_hover);
             c.secondary_active = hsla(self.element_selected);
             c.secondary_foreground = hsla(self.text);
-            if let Some((track, knob)) = self.switch_off() {
-                c.switch = hsla(track);
-                c.switch_thumb = hsla(knob);
-            }
+            let (track, knob) = self.switch_off();
+            c.switch = hsla(track);
+            c.switch_thumb = hsla(knob);
         });
     }
 }
@@ -680,6 +728,13 @@ const PARENTS: &[(&str, &str)] = &[
     ("--map-unexplored", "--number"),
     ("--branch-taken", "--success"),
     ("--branch-not-taken", "--error"),
+    ("--elevated", "--panel"),
+    ("--text-accent", "--accent"),
+    ("--info", "--accent"),
+    ("--created", "--success"),
+    ("--deleted", "--error"),
+    ("--modified", "--warning"),
+    ("--conflict", "--warning"),
 ];
 
 /// `n` (a checked fraction, 0 to 1) as an `f32`.
@@ -737,9 +792,18 @@ static LISTED: LazyLock<Vec<Listed>> = LazyLock::new(|| {
         .collect()
 });
 
-/// A theme built from its layers, base first: every role its layers set,
-/// the rest `fallback`'s; the problems, in the files and the roles unset.
+/// A theme built from its layers, base first ([`resolve`]), brought to
+/// the checks its roles need ([`derive`]).
 fn build(layers: &[Sheet], fallback: Option<&Theme>) -> (Theme, Vec<Diagnostic>) {
+    let (mut theme, diagnostics) = resolve(layers, fallback);
+    derive::adjust(&mut theme);
+    (theme, diagnostics)
+}
+
+/// A theme as its layers (base first) give it: every role they set, the
+/// finer ones they leave out their parents', the computed ones computed,
+/// the rest `fallback`'s; the problems, in the files and the roles unset.
+fn resolve(layers: &[Sheet], fallback: Option<&Theme>) -> (Theme, Vec<Diagnostic>) {
     let mut resolver = Resolver::new(layers, kind);
     let appearance = resolver.get("--appearance");
     let dark = !matches!(&appearance, Some(Value::Keyword(k)) if k == "light");
@@ -753,11 +817,13 @@ fn build(layers: &[Sheet], fallback: Option<&Theme>) -> (Theme, Vec<Diagnostic>)
     for &role in ROLES {
         let value = match resolver.get(role) {
             Some(Value::Color(c)) => Some(c),
-            // A finer role the file leaves out is its parent's, silently.
+            // A finer role the file leaves out is its parent's, a computed
+            // one computed, silently.
             Some(_) | None => PARENTS
                 .iter()
                 .find(|(child, _)| *child == role)
-                .and_then(|&(_, parent)| theme.by_name(parent)),
+                .and_then(|&(_, parent)| theme.by_name(parent))
+                .or_else(|| derive::computed(&theme, role)),
         };
         match (value, theme.by_name_mut(role)) {
             (Some(c), Some(field)) => *field = c,

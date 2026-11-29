@@ -897,13 +897,15 @@ impl Workspace {
                         ),
                 )
                 .children(version.map(|version| {
-                    div()
-                        .text_color(hsla(if other { theme.error } else { theme.text_muted }))
-                        .child(if other {
-                            format!("{version}: another build, view-only")
-                        } else {
-                            version
-                        })
+                    let (color, text) = if other {
+                        (
+                            theme.warning,
+                            format!("{version}: another build, view-only"),
+                        )
+                    } else {
+                        (theme.text_muted, version)
+                    };
+                    div().text_color(hsla(color)).child(text)
                 }))
                 .children(cursor.map(|cursor| {
                     let location = self.whereabouts(&cursor);
@@ -912,7 +914,7 @@ impl Workspace {
                 }))
                 .children(person.view_only.clone().map(|why| {
                     div()
-                        .text_color(hsla(theme.error))
+                        .text_color(hsla(theme.warning))
                         .child(format!("View-only: {why}"))
                 }))
                 .child(self.muted(format!("Fingerprint {}", fingerprint(key))))
@@ -1128,7 +1130,7 @@ impl Workspace {
                         .px(self.z(4.0))
                         .rounded(self.z(4.0))
                         .border_1()
-                        .border_color(hsla(theme.border))
+                        .border_color(hsla(theme.border_control))
                         .child(Input::new(input).appearance(false)),
                 )
                 .child(self.card_role_buttons(cx))
@@ -1652,15 +1654,22 @@ impl Workspace {
         }
         let session = net.map(|net| self.status_session(net.hosting(), cx));
         let item = |id: &'static str| self.status_item(id);
+        // Each counter in its meaning: conflicts and edits kept apart ask
+        // for attention, refused edits failed.
         let counter = |id: &'static str, glyph: IconName, n: usize, label: &str, tab: Tab| {
+            let color = match tab {
+                Tab::Conflicts => theme.conflict,
+                Tab::Local => theme.warning,
+                Tab::Refused | Tab::Chat => theme.error,
+            };
             (n > 0).then(|| {
                 item(id)
-                    .text_color(hsla(theme.error))
+                    .text_color(hsla(color))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_panel(Panel::Session(tab));
                         cx.notify();
                     }))
-                    .child(icon(glyph, self.z(ICON), hsla(theme.error)))
+                    .child(icon(glyph, self.z(ICON), hsla(color)))
                     .child(format!("{n} {label}"))
             })
         };

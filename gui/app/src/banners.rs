@@ -131,7 +131,7 @@ impl Workspace {
                 | Kind::Python,
             ) => (IconName::Info, theme.text_muted),
             (Tone::Busy, _) => (IconName::LoaderCircle, theme.text_muted),
-            (Tone::Warning, _) => (IconName::ShieldAlert, theme.error),
+            (Tone::Warning, _) => (IconName::ShieldAlert, theme.warning),
             (Tone::Error, _) => (IconName::CircleAlert, theme.error),
         };
         let mut glyph = icon(glyph, self.z(ICON), hsla(color));

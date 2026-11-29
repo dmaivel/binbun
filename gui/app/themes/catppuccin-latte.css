@@ -152,6 +152,8 @@
   --active-line-number: var(--ctp-mauve);
   --error: var(--ctp-red);
   --success: var(--ctp-green);
+  /* Warnings: yellow, as Catppuccin's style guide has them. */
+  --warning: var(--ctp-yellow);
 
   /* Highlights. */
   --active-line: #4c4f6912; /* text at alpha 0x12 */
