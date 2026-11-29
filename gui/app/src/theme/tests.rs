@@ -501,9 +501,9 @@ fn sheet(name: &str) -> Sheet {
 /// The roles the checks move in the default themes ([`derive`]): what
 /// One Dark and One Light give and fails. One Dark: its placeholder text
 /// (2.99:1 on the title bar), its red and its blue as information (3.10:1
-/// and 4.34:1 on the title and status bars), its focus ring and a
-/// checkbox's edge (below 3:1), its hover (too near the resting fill),
-/// its green (told apart from the lighter red by a
+/// and 4.34:1 on the title and status bars), its focus ring (below 3:1),
+/// its hover (too near the resting fill), its green (told apart from the
+/// lighter red by a
 /// deuteranope); added and removed follow green and red. One Light: the
 /// same, and its links (2.92:1), its amber, and its greens and reds, all
 /// below 4.5:1 (its green 2.30:1) on its surfaces.
@@ -516,7 +516,6 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--info"),
     ("One Dark", "--created"),
     ("One Dark", "--deleted"),
-    ("One Dark", "--border-emphasis"),
     ("One Light", "--border-focused"),
     ("One Light", "--element-hover"),
     ("One Light", "--text-placeholder"),
@@ -532,7 +531,6 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Light", "--deleted"),
     ("One Light", "--modified"),
     ("One Light", "--conflict"),
-    ("One Light", "--border-emphasis"),
 ];
 
 /// Every bundled theme, as the window draws it.
@@ -603,6 +601,37 @@ fn adjacent_surfaces_are_apart_in_every_theme() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
+/// The loudest a pane's edge (`--border`, which labelled controls share)
+/// may be on the panel and the editor, WCAG contrast. The themes' norm is
+/// about 1.4:1 (One Dark 1.43, One Light 1.39, GitHub Light 1.35;
+/// Catppuccin's and Dracula's own Zed ports 1.3 to 1.5), the loudest of
+/// the others GitHub Dark Dimmed's 1.88; at 3:1 an edge alone marks a
+/// control (a checkbox, the focus ring), so a pane's must stay well under
+/// it: Dracula's purple (6.55:1) and Catppuccin's surface2 (2.5 to 2.6:1)
+/// drew panes and buttons louder than the code.
+const PANE_EDGE_LOUDEST: f64 = 2.0;
+
+#[test]
+fn a_panes_edge_is_quiet_but_there_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        for (ground, g) in [("panel", solid(t.panel)), ("editor", solid(t.editor))] {
+            let drawn = over(t.border, g);
+            // Seen at least as a surface step (CIEDE2000, as contrast
+            // understates dark lines on dark grounds): a menu over a panel
+            // of its own colour has no other edge.
+            let apart = derive::delta(drawn, g);
+            let ratio = contrast(t.border, g);
+            if apart < derive::SURFACE_STEP || ratio > PANE_EDGE_LOUDEST {
+                found.push(format!(
+                    "{name} --border on the {ground}: ΔE00 {apart:.1}, {ratio:.2}:1"
+                ));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 #[test]
 fn a_control_looks_like_one_at_rest_in_every_theme() {
     let mut found = Vec::new();
@@ -647,14 +676,13 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
         if on < derive::TEXT {
             fail(format!("--on-accent: {on:.2}"));
         }
-        // A checkbox or radio mark at rest, whose edge is its only cue:
-        // GPUI Kit's (unchecked, the emphasis edge; checked, the accent's
-        // fill and the on-accent tick) and the square icons Review and the
-        // pathfinder draw (off, the muted text; on, the accent), on every
-        // surface.
+        // A checkbox at rest, whose edge is its only cue: binbun's own
+        // (`ui::checkbox`, Review's and the pathfinder's), a square icon in
+        // the muted text, checked in the accent, on every surface. No
+        // widget relies on GPUI Kit's `input` colour (the panes' quiet edge)
+        // for one.
         for &(ground, g) in &surfaces(t)[..3] {
             for (what, c) in [
-                ("an unchecked box's edge", t.border_emphasis),
                 ("an unchecked icon box", t.text_muted),
                 ("a checked box", t.accent),
             ] {

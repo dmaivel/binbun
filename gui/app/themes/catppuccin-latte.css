@@ -25,7 +25,8 @@
  *   widget.border (VS Code would fall back to its own grey, not a
  *   Catppuccin colour) and makes input.border transparent; its widget
  *   borders (editorHoverWidget.border, editorSuggestWidget.border) are
- *   surface2, so that.
+ *   surface2. binbun takes surface0 for both borders, as Catppuccin's
+ *   Zed port does (see the Surfaces block).
  * - keyword / keyword-control: keyword holds C's non-control keywords
  *   (storage.modifier, storage.type.struct|union|enum, keyword.other),
  *   keyword-control the control flow (keyword.control); Catppuccin gives
@@ -134,8 +135,11 @@
   --tab-bar: var(--ctp-crust);
   --panel: var(--ctp-mantle);
   --editor: var(--ctp-base);
-  --border: var(--ctp-surface2);
-  --border-variant: var(--ctp-surface2);
+  /* Pane and control edges: surface0, as Catppuccin's own Zed port has
+     them and as the darker flavours do (the VS Code port's surface2, 1.76:1
+     on the panel). */
+  --border: var(--ctp-surface0);
+  --border-variant: var(--ctp-surface0);
   --border-focused: var(--ctp-mauve);
   --element-hover: #ccd0da80; /* surface0 at alpha 0x80 */
   --element-selected: var(--ctp-surface0);

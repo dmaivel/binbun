@@ -115,7 +115,10 @@
   --tab-bar: var(--bg-dark);
   --panel: var(--bg-dark);
   --editor: var(--bg);
-  --border: #1b1e2e;
+  /* Pane and control edges: the gutter's colour (1.62:1 on the panel).
+     The theme's own border, #1b1e2e, is the panel's colour all but
+     exactly (CIEDE2000 1.3): a menu over a panel had no edge. */
+  --border: var(--fg-gutter);
   --border-variant: #1b1e2e;
   --border-focused: #545c7e33;
   --element-hover: #1b1e2e;

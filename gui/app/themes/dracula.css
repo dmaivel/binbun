@@ -14,7 +14,8 @@
  *
  * Mapping: the UI roles are the theme's workbench colours (title bar,
  * tab bar and status bar (the darkest surface), side bar, editor group
- * and panel border (purple), input border, focus border, list hover and
+ * and panel border (purple; binbun's pane edge is the Current Line grey
+ * instead, see the Surfaces block), input border, focus border, list hover and
  * selection, overview-ruler border, the input placeholder, line numbers,
  * errorForeground, selection, find matches); the code roles are its
  * tokenColors resolved for the C grammar's scopes as VS Code ranks them
@@ -106,7 +107,12 @@
   --tab-bar: var(--bg-darker);
   --panel: var(--bg-dark);
   --editor: var(--bg);
-  --border: var(--purple);
+  /* Pane and control edges: Dracula's Current Line (#44475a), as quiet
+     as the other themes' (1.73:1 on the panel); the theme's panel border
+     is its purple (6.55:1), which drew every pane and control edge
+     louder than the code. Dracula's own Zed theme edges in a dark grey
+     too (#3c324b). */
+  --border: var(--dracula-selection);
   --border-variant: var(--bg-darker);
   --border-focused: var(--dracula-comment);
   --element-hover: var(--line-highlight);

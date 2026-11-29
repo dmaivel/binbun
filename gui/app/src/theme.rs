@@ -330,10 +330,6 @@ theme! {
     /// least alpha that sets it a surface step off it). Translucent, so it
     /// sits on any surface.
     element: "--element",
-    /// The edge of a control whose edge is its only cue: an unchecked
-    /// checkbox or radio, at least 3:1 on every surface (else `--border`,
-    /// made so).
-    border_emphasis: "--border-emphasis",
 }
 
 impl Theme {
@@ -530,7 +526,11 @@ impl Theme {
             c.background = hsla(self.under(self.editor));
             c.foreground = hsla(self.text);
             c.border = hsla(self.border);
-            c.input = hsla(self.border_emphasis);
+            // GPUI Kit draws every input-like widget's edge in `input`
+            // (its fields, selects, text areas, its default button): the
+            // labelled controls' quiet edge. A checkbox is binbun's own
+            // (`ui::checkbox`), never Kit's.
+            c.input = hsla(self.border_control);
             c.ring = hsla(self.border_focused);
             c.caret = hsla(self.accent);
             c.selection = hsla(self.selection);

@@ -117,7 +117,6 @@ impl Meaning {
 /// so the roles it reads are set.
 pub(super) fn computed(theme: &Theme, role: &str) -> Option<u32> {
     match role {
-        "--border-emphasis" => Some(theme.border),
         "--element" => Some(tint_apart(
             with_alpha(theme.text, 0),
             &[theme.editor, theme.panel, theme.elevated].map(solid),
@@ -235,9 +234,8 @@ pub(super) fn adjust(theme: &mut Theme) {
         t.on_accent = on(t.accent, panel, [t.editor, t.text]);
     }
 
-    // What alone shows a control (an unchecked box's edge), and focus.
+    // Focus: the ring alone shows it.
     let edges = surfaces.map(|g| (g, NON_TEXT));
-    t.border_emphasis = readable(t.border_emphasis, &edges, dark);
     t.border_focused = readable(t.border_focused, &edges, dark);
 }
 
