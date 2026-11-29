@@ -1,0 +1,965 @@
+//! Call frames of a stopped thread, on x86-64: frame 0 from its registers,
+//! each caller from its module's call frame information (`.eh_frame`, then
+//! `.debug_frame`, read with `gimli`), else from the stack pointer's offset
+//! an analysis knows at a pc of the main image ([`StackOffsets`]), else
+//! from the frame-pointer chain. Each frame says how it was found ([`How`]).
+//!
+//! Each next frame's pc is the return address of the one before; its rules
+//! are looked up at that address less one (inside the call), as unwinders
+//! do, unless the frame before is a signal trampoline's (its caller was
+//! interrupted, not calling). Unwinding stops at a frame no rule unwinds,
+//! at a return address of 0 or none (the outermost frame, whose CFI makes
+//! the return address undefined), at a CFA or stack pointer that does not
+//! grow, or at the limit; nothing is guessed by scanning the stack.
+//!
+//! Modules are the main image (the launch's program, its file read from
+//! the path the launch gave) and the libraries by the paths the dynamic
+//! linker's list names (gdbserver on this machine: the same files). Each
+//! file is read once per target, its frame description entries indexed
+//! then; a file that does not read (the vDSO, which has none) gives no
+//! rules, and its frames go by the fallbacks.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use binbun_semantics::core::Memory;
+use gdb_remote::Request;
+use gdb_remote::request::ThreadOp;
+use gdb_remote::thread::{Id, ThreadId};
+use gimli::{
+    BaseAddresses, CfaRule, CieOrFde, DebugFrame, EhFrame, Encoding, EndianSlice, EvaluationResult,
+    Expression, Location, Piece, Reader, Register, RegisterRule, RunTimeEndian, UnwindContext,
+    UnwindSection, Value,
+};
+use object::{Object, ObjectSection, ObjectSegment};
+
+use crate::Error;
+use crate::registers::RegisterCache;
+use crate::target::{Target, ok};
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// What an analysis knows of the stack pointer in the main image.
+pub trait StackOffsets {
+    /// How far the stack pointer is below its value at the function's entry
+    /// at the static address `pc` of the main image, if the analysis knows.
+    ///
+    /// Asked for frame 0 at its pc, and for a caller at its return address
+    /// (the instruction after the call: the call's push popped again).
+    fn sp_offset(&self, pc: u64) -> Option<u64>;
+}
+
+/// A call frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// Its live pc: the thread's for frame 0, a return address after.
+    pub pc: u64,
+    /// Its canonical frame address (the stack pointer in its caller before
+    /// the call), by the rule that unwound it; where none did, its stack
+    /// pointer.
+    pub cfa: u64,
+    /// Where it returns to: none at the outermost frame, or where no rule
+    /// unwinds it.
+    pub return_address: Option<u64>,
+    /// The path of the module its pc is in (the main image's is the
+    /// launch's program), if it is in one whose file was read.
+    pub module: Option<String>,
+    /// How it was found.
+    pub how: How,
+}
+
+/// How a frame was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum How {
+    /// Frame 0: the thread's registers.
+    Registers,
+    /// The frame below it unwound by its module's call frame information.
+    Cfi,
+    /// The frame below it unwound by the stack pointer's offset an analysis
+    /// knows ([`StackOffsets`]): the CFA at the stack pointer plus the
+    /// offset plus 8, the return address just below the CFA.
+    Analysis,
+    /// The frame below it unwound by its frame pointer: the saved `rbp` at
+    /// `rbp`, the return address at `rbp + 8`.
+    FramePointer,
+}
+
+/// The registers an unwinder follows, by their DWARF numbers on x86-64
+/// (the return address column, 16, is the pc).
+const NAMES: [&str; REGISTERS] = [
+    "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15", "rip",
+];
+const REGISTERS: usize = 17;
+const RBP: usize = 6;
+const RSP: usize = 7;
+const RIP: usize = 16;
+/// What a callee keeps for its caller (System V): unchanged unless a rule
+/// says where it saved them.
+const CALLEE_SAVED: [usize; 6] = [3, RBP, 12, 13, 14, 15];
+/// The most steps one DWARF expression may take.
+const EXPRESSION_STEPS: u32 = 1 << 12;
+
+/// Register values in a frame, by DWARF number; none where unknown.
+type Registers = [Option<u64>; REGISTERS];
+
+/// The module files read for a target, by path (none: it did not read),
+/// and the main image's slide if the target was launched without it.
+#[derive(Debug, Default)]
+pub(crate) struct UnwindFiles {
+    files: HashMap<String, Option<Arc<ModuleFile>>>,
+    main_slide: MainSlide,
+}
+
+/// The main image's slide, as the unwinder read it.
+#[derive(Clone, Copy, Debug, Default)]
+enum MainSlide {
+    #[default]
+    Unread,
+    Read(Option<u64>),
+}
+
+impl UnwindFiles {
+    fn file(&mut self, path: &str) -> Option<Arc<ModuleFile>> {
+        if let Some(file) = self.files.get(path) {
+            return file.clone();
+        }
+        let file = std::fs::read(path)
+            .ok()
+            .and_then(|data| ModuleFile::parse(&data))
+            .map(Arc::new);
+        self.files.insert(path.to_owned(), file.clone());
+        file
+    }
+}
+
+/// What the unwinder keeps of a module's file: its segments, and its call
+/// frame information indexed by address (static addresses).
+#[derive(Debug)]
+struct ModuleFile {
+    entry: u64,
+    /// Its loaded segments, `[start, end)`.
+    segments: Vec<(u64, u64)>,
+    endian: RunTimeEndian,
+    address_size: u8,
+    bases: BaseAddresses,
+    eh_frame: Option<Table>,
+    debug_frame: Option<Table>,
+}
+
+/// A call frame information section and its entries by address.
+#[derive(Debug)]
+struct Table {
+    data: Vec<u8>,
+    /// Sorted by start.
+    entries: Vec<Entry>,
+}
+
+/// A frame description entry's range and offset in its section.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    start: u64,
+    end: u64,
+    offset: usize,
+}
+
+impl Table {
+    fn find(&self, address: u64) -> Option<Entry> {
+        let after = self.entries.partition_point(|entry| entry.start <= address);
+        let entry = *self.entries.get(after.checked_sub(1)?)?;
+        (address < entry.end).then_some(entry)
+    }
+}
+
+type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
+
+impl ModuleFile {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let file = object::File::parse(data).ok()?;
+        let endian = if file.is_little_endian() {
+            RunTimeEndian::Little
+        } else {
+            RunTimeEndian::Big
+        };
+        let address_size = if file.is_64() { 8 } else { 4 };
+        let segments = file
+            .segments()
+            .map(|segment| {
+                let start = segment.address();
+                (start, start.saturating_add(segment.size()))
+            })
+            .filter(|(start, end)| start < end)
+            .collect();
+        let mut bases = BaseAddresses::default();
+        if let Some(text) = file.section_by_name(".text") {
+            bases = bases.set_text(text.address());
+        }
+        if let Some(got) = file.section_by_name(".got") {
+            bases = bases.set_got(got.address());
+        }
+        let eh_frame = file
+            .section_by_name(".eh_frame")
+            .and_then(|section| Some((section.address(), section.data().ok()?.to_vec())));
+        let eh_frame = eh_frame.map(|(address, data)| {
+            bases = bases.clone().set_eh_frame(address);
+            let mut section = EhFrame::new(&data, endian);
+            section.set_address_size(address_size);
+            let entries = index(&section, &bases);
+            Table { data, entries }
+        });
+        let debug_frame = file
+            .section_by_name(".debug_frame")
+            .and_then(|section| Some(section.uncompressed_data().ok()?.into_owned()))
+            .map(|data| {
+                let mut section = DebugFrame::new(&data, endian);
+                section.set_address_size(address_size);
+                let entries = index(&section, &bases);
+                Table { data, entries }
+            });
+        Some(Self {
+            entry: file.entry(),
+            segments,
+            endian,
+            address_size,
+            bases,
+            eh_frame,
+            debug_frame,
+        })
+    }
+
+    /// The frame at static address `at` unwound by the call frame
+    /// information, the module placed at `base`: none if no entry covers
+    /// it, or its rules do not evaluate (a register unknown, memory that
+    /// does not read, an operation not supported).
+    fn cfi<M: Memory + ?Sized>(
+        &self,
+        at: u64,
+        base: u64,
+        registers: &Registers,
+        memory: &M,
+    ) -> Option<Unwound> {
+        let context = Context {
+            base,
+            registers,
+            memory,
+        };
+        let by_eh_frame = || {
+            let table = self.eh_frame.as_ref()?;
+            let entry = table.find(at)?;
+            let mut section = EhFrame::new(&table.data, self.endian);
+            section.set_address_size(self.address_size);
+            cfi_unwind(&section, &self.bases, entry.offset, at, &context)
+        };
+        let by_debug_frame = || {
+            let table = self.debug_frame.as_ref()?;
+            let entry = table.find(at)?;
+            let mut section = DebugFrame::new(&table.data, self.endian);
+            section.set_address_size(self.address_size);
+            cfi_unwind(&section, &self.bases, entry.offset, at, &context)
+        };
+        by_eh_frame().or_else(by_debug_frame)
+    }
+}
+
+/// `section`'s frame description entries with a range, sorted by start;
+/// up to the first that does not parse.
+fn index<'a, S: UnwindSection<Slice<'a>>>(section: &S, bases: &BaseAddresses) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut iter = section.entries(bases);
+    while let Ok(Some(entry)) = iter.next() {
+        let CieOrFde::Fde(partial) = entry else {
+            continue;
+        };
+        let Ok(fde) = partial.parse(S::cie_from_offset) else {
+            continue;
+        };
+        if fde.len() == 0 {
+            continue;
+        }
+        let start = fde.initial_address();
+        entries.push(Entry {
+            start,
+            end: start.saturating_add(fde.len()),
+            offset: fde.offset(),
+        });
+    }
+    entries.sort_by_key(|entry| entry.start);
+    entries
+}
+
+/// A rule broke: the step is not taken.
+struct Broken;
+
+/// What expressions and rules read: the module's base (for relocated
+/// addresses), the frame's registers, memory.
+struct Context<'r, M: ?Sized> {
+    base: u64,
+    registers: &'r Registers,
+    memory: &'r M,
+}
+
+impl<M: Memory + ?Sized> Context<'_, M> {
+    fn register(&self, register: Register) -> Option<u64> {
+        self.registers
+            .get(usize::from(register.0))
+            .copied()
+            .flatten()
+    }
+
+    /// The top of the stack `expression` leaves, `cfa` pushed first if
+    /// given (as register rules have it).
+    fn evaluate<R: Reader>(
+        &self,
+        expression: Expression<R>,
+        encoding: Encoding,
+        cfa: Option<u64>,
+    ) -> Option<u64> {
+        let mut evaluation = expression.evaluation(encoding);
+        evaluation.set_max_iterations(EXPRESSION_STEPS);
+        if let Some(cfa) = cfa {
+            evaluation.set_initial_value(cfa);
+        }
+        let mut state = evaluation.evaluate().ok()?;
+        loop {
+            state = match state {
+                EvaluationResult::Complete => break,
+                EvaluationResult::RequiresMemory {
+                    address,
+                    size,
+                    space: None,
+                    ..
+                } => {
+                    let value = read(self.memory, address, usize::from(size))?;
+                    evaluation.resume_with_memory(Value::Generic(value)).ok()?
+                }
+                EvaluationResult::RequiresRegister { register, .. } => {
+                    let value = self.register(register)?;
+                    evaluation
+                        .resume_with_register(Value::Generic(value))
+                        .ok()?
+                }
+                EvaluationResult::RequiresRelocatedAddress(address) => evaluation
+                    .resume_with_relocated_address(address.wrapping_add(self.base))
+                    .ok()?,
+                EvaluationResult::RequiresCallFrameCfa => {
+                    evaluation.resume_with_call_frame_cfa(cfa?).ok()?
+                }
+                EvaluationResult::RequiresMemory { .. }
+                | EvaluationResult::RequiresWasmLocal { .. }
+                | EvaluationResult::RequiresWasmGlobal { .. }
+                | EvaluationResult::RequiresWasmStack { .. }
+                | EvaluationResult::RequiresFrameBase
+                | EvaluationResult::RequiresTls(_)
+                | EvaluationResult::RequiresAtLocation(_)
+                | EvaluationResult::RequiresEntryValue(_)
+                | EvaluationResult::RequiresParameterRef(_)
+                | EvaluationResult::RequiresIndexedAddress { .. }
+                | EvaluationResult::RequiresBaseType(_) => return None,
+            };
+        }
+        match evaluation.result().as_slice() {
+            [
+                Piece {
+                    location: Location::Address { address },
+                    ..
+                },
+            ] => Some(*address),
+            [
+                Piece {
+                    location: Location::Value { value },
+                    ..
+                },
+            ] => value.to_u64(u64::MAX).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// The frame at static address `at` unwound by `section`'s entry at
+/// `offset` (none if its rules do not evaluate).
+fn cfi_unwind<'a, S, M>(
+    section: &S,
+    bases: &BaseAddresses,
+    offset: usize,
+    at: u64,
+    context: &Context<'_, M>,
+) -> Option<Unwound>
+where
+    S: UnwindSection<Slice<'a>>,
+    M: Memory + ?Sized,
+{
+    let fde = section
+        .fde_from_offset(bases, S::Offset::from(offset), S::cie_from_offset)
+        .ok()?;
+    let mut unwind = UnwindContext::new();
+    let row = fde
+        .unwind_info_for_address(section, bases, &mut unwind, at)
+        .ok()?;
+    let cie = fde.cie();
+    let encoding = cie.encoding();
+    let cfa = match row.cfa() {
+        CfaRule::RegisterAndOffset { register, offset } => context
+            .register(*register)
+            .and_then(|value| value.checked_add_signed(*offset)),
+        CfaRule::Expression(expression) => expression
+            .get(section)
+            .ok()
+            .and_then(|expression| context.evaluate(expression, encoding, None)),
+    }?;
+    let mut caller = [None; REGISTERS];
+    for (number, slot) in caller.iter_mut().enumerate() {
+        let column = if number == RIP {
+            cie.return_address_register()
+        } else {
+            Register(u16::try_from(number).unwrap_or(u16::MAX))
+        };
+        let Some(rule) = row.register(column) else {
+            // Unsaid: the stack pointer is the CFA, what the callee keeps
+            // is unchanged, the rest (and a return address) unknown.
+            *slot = if number == RSP {
+                Some(cfa)
+            } else if CALLEE_SAVED.contains(&number) {
+                context.registers.get(number).copied().flatten()
+            } else {
+                None
+            };
+            continue;
+        };
+        if number == RIP && matches!(rule, RegisterRule::Undefined) {
+            // The outermost frame.
+            return Some(Unwound {
+                cfa,
+                caller: None,
+                how: How::Cfi,
+                signal: false,
+            });
+        }
+        *slot = apply(number, &rule, cfa, encoding, section, context).ok()?;
+    }
+    caller[RIP]?;
+    Some(Unwound {
+        cfa,
+        caller: Some(caller),
+        how: How::Cfi,
+        signal: fde.is_signal_trampoline(),
+    })
+}
+
+/// Register `number`'s value in the caller by `rule`: none if unknown.
+fn apply<'a, S, M>(
+    number: usize,
+    rule: &RegisterRule<usize>,
+    cfa: u64,
+    encoding: Encoding,
+    section: &S,
+    context: &Context<'_, M>,
+) -> std::result::Result<Option<u64>, Broken>
+where
+    S: UnwindSection<Slice<'a>>,
+    M: Memory + ?Sized,
+{
+    let at = |offset: i64| cfa.checked_add_signed(offset).ok_or(Broken);
+    let word = |address: u64| read(context.memory, address, 8).ok_or(Broken);
+    let expression = |expression: &gimli::UnwindExpression<usize>, cfa: u64| {
+        expression
+            .get(section)
+            .ok()
+            .and_then(|expression| context.evaluate(expression, encoding, Some(cfa)))
+            .ok_or(Broken)
+    };
+    Ok(match rule {
+        RegisterRule::Undefined | RegisterRule::Architectural => None,
+        RegisterRule::SameValue => context.registers.get(number).copied().flatten(),
+        RegisterRule::Offset(offset) => Some(word(at(*offset)?)?),
+        RegisterRule::ValOffset(offset) => Some(at(*offset)?),
+        RegisterRule::Register(register) => context.register(*register),
+        RegisterRule::Expression(rule) => Some(word(expression(rule, cfa)?)?),
+        RegisterRule::ValExpression(rule) => Some(expression(rule, cfa)?),
+        RegisterRule::Constant(value) => Some(*value),
+    })
+}
+
+/// `size` bytes (up to 8) at `address`, little-endian, if they all read.
+fn read<M: Memory + ?Sized>(memory: &M, address: u64, size: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    let into = bytes.get_mut(..size)?;
+    if memory.read(address, into).ok()? < size {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// A module where the program has it.
+#[derive(Debug)]
+struct Placed {
+    name: String,
+    base: u64,
+    file: Arc<ModuleFile>,
+}
+
+impl Placed {
+    /// The static address of `live`, if it is in one of the module's
+    /// segments.
+    fn to_static(&self, live: u64) -> Option<u64> {
+        let at = live.checked_sub(self.base)?;
+        self.file
+            .segments
+            .iter()
+            .any(|&(start, end)| start <= at && at < end)
+            .then_some(at)
+    }
+}
+
+/// A frame unwound: its CFA, its caller's registers (none: it is the
+/// outermost), how.
+struct Unwound {
+    cfa: u64,
+    caller: Option<Registers>,
+    how: How,
+    signal: bool,
+}
+
+/// Walks a thread's frames.
+struct Unwinder<'a, M: ?Sized> {
+    modules: &'a [Placed],
+    /// The main image, if placed: the one [`StackOffsets`] knows.
+    main: Option<&'a Placed>,
+    offsets: Option<&'a dyn StackOffsets>,
+    memory: &'a M,
+}
+
+impl<M: Memory + ?Sized> Unwinder<'_, M> {
+    fn walk(&self, mut registers: Registers, limit: usize) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let mut how = How::Registers;
+        let mut exact = true;
+        while frames.len() < limit {
+            let (Some(pc), Some(sp)) = (registers[RIP], registers[RSP]) else {
+                break;
+            };
+            let at = if exact { pc } else { pc.wrapping_sub(1) };
+            let module = self
+                .modules
+                .iter()
+                .find_map(|module| Some((module, module.to_static(at)?)));
+            let mut frame = Frame {
+                pc,
+                cfa: sp,
+                return_address: None,
+                module: module.map(|(module, _)| module.name.clone()),
+                how,
+            };
+            let Some(unwound) = self.unwind(module, &registers, pc, sp) else {
+                frames.push(frame);
+                break;
+            };
+            frame.cfa = unwound.cfa;
+            let Some(caller) = unwound.caller else {
+                frames.push(frame);
+                break;
+            };
+            frame.return_address = caller[RIP].filter(|&address| address != 0);
+            let end = frame.return_address.is_none();
+            frames.push(frame);
+            if end {
+                break;
+            }
+            registers = caller;
+            how = unwound.how;
+            exact = unwound.signal;
+        }
+        frames
+    }
+
+    /// The frame at `pc` (in `module` at a static address) unwound by the
+    /// first rule that works; none if none does, or its CFA or its
+    /// caller's stack pointer does not grow.
+    fn unwind(
+        &self,
+        module: Option<(&Placed, u64)>,
+        registers: &Registers,
+        pc: u64,
+        sp: u64,
+    ) -> Option<Unwound> {
+        let unwound = self
+            .by_cfi(module, registers)
+            .or_else(|| self.by_analysis(module, registers, pc, sp))
+            .or_else(|| by_frame_pointer(self.memory, registers, sp))?;
+        let grows = unwound.cfa > sp
+            && unwound
+                .caller
+                .is_none_or(|caller| caller[RSP].is_some_and(|caller_sp| caller_sp > sp));
+        grows.then_some(unwound)
+    }
+
+    fn by_cfi(&self, module: Option<(&Placed, u64)>, registers: &Registers) -> Option<Unwound> {
+        let (module, at) = module?;
+        module.file.cfi(at, module.base, registers, self.memory)
+    }
+
+    fn by_analysis(
+        &self,
+        module: Option<(&Placed, u64)>,
+        registers: &Registers,
+        pc: u64,
+        sp: u64,
+    ) -> Option<Unwound> {
+        let (module, _) = module?;
+        let main = self.main?;
+        if !std::ptr::eq(module, main) {
+            return None;
+        }
+        let offset = self.offsets?.sp_offset(pc.checked_sub(main.base)?)?;
+        let cfa = sp.checked_add(offset)?.checked_add(8)?;
+        let return_address = read(self.memory, cfa - 8, 8)?;
+        let mut caller = kept(registers);
+        caller[RSP] = Some(cfa);
+        caller[RIP] = Some(return_address);
+        Some(Unwound {
+            cfa,
+            caller: Some(caller),
+            how: How::Analysis,
+            signal: false,
+        })
+    }
+}
+
+/// The frame unwound by its frame pointer: `rbp` at or above the stack
+/// pointer and aligned, the caller's `rbp` saved at it, the return address
+/// above.
+fn by_frame_pointer<M: Memory + ?Sized>(
+    memory: &M,
+    registers: &Registers,
+    sp: u64,
+) -> Option<Unwound> {
+    let rbp = registers[RBP]?;
+    if rbp < sp || rbp % 8 != 0 {
+        return None;
+    }
+    let saved = read(memory, rbp, 8)?;
+    let return_address = read(memory, rbp.checked_add(8)?, 8)?;
+    let cfa = rbp.checked_add(16)?;
+    let mut caller = kept(registers);
+    caller[RBP] = Some(saved);
+    caller[RSP] = Some(cfa);
+    caller[RIP] = Some(return_address);
+    Some(Unwound {
+        cfa,
+        caller: Some(caller),
+        how: How::FramePointer,
+        signal: false,
+    })
+}
+
+/// What the caller has of `registers` without a rule: what callees keep.
+fn kept(registers: &Registers) -> Registers {
+    let mut caller = [None; REGISTERS];
+    for (number, (slot, value)) in caller.iter_mut().zip(registers).enumerate() {
+        if CALLEE_SAVED.contains(&number) {
+            *slot = *value;
+        }
+    }
+    caller
+}
+
+impl Target {
+    /// The call frames of `thread` (none: the thread that stopped) at the
+    /// current stop, innermost first, at most `limit`; `offsets` the
+    /// analysis's stack-pointer offsets in the main image, if any. Empty if
+    /// the thread's pc or stack pointer is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] off x86-64; [`Error::Refused`] if the stub
+    /// refuses to select `thread`; [`Error::Protocol`] if the library list
+    /// does not read; [`Error::Running`], [`Error::Exited`]; else the
+    /// connection's.
+    pub fn frames(
+        &mut self,
+        thread: Option<ThreadId>,
+        limit: usize,
+        offsets: Option<&dyn StackOffsets>,
+    ) -> Result<Vec<Frame>> {
+        let stopped = self.stopped()?.thread;
+        if !self.register_infos().iter().any(|info| info.name == "rip") {
+            return Err(Error::Unsupported("frames off x86-64"));
+        }
+        let registers = match thread {
+            Some(thread) if Some(thread) != stopped => self.registers_of(thread, stopped)?,
+            Some(_) | None => self.frame_registers()?,
+        };
+        let (modules, has_main) = self.placed()?;
+        let memory = self.memory()?;
+        let unwinder = Unwinder {
+            main: modules.first().filter(|_| has_main),
+            modules: &modules,
+            offsets,
+            memory: &memory,
+        };
+        Ok(unwinder.walk(registers, limit))
+    }
+
+    /// The registers the unwinder follows, of the thread the stub's
+    /// register requests go to.
+    fn frame_registers(&mut self) -> Result<Registers> {
+        let mut registers = [None; REGISTERS];
+        for (slot, name) in registers.iter_mut().zip(NAMES) {
+            *slot = self.register(name)?.and_then(|value| value.to_u64());
+        }
+        Ok(registers)
+    }
+
+    /// `thread`'s registers: register requests sent to it (`Hg`), then
+    /// back to the thread that stopped (any, if the stub did not say).
+    fn registers_of(&mut self, thread: ThreadId, stopped: Option<ThreadId>) -> Result<Registers> {
+        let select = |thread| Request::SetThread {
+            op: ThreadOp::General,
+            thread,
+        };
+        let reply = self.exchange(&select(thread))?;
+        ok("Hg", &reply)?;
+        self.registers = RegisterCache::default();
+        let registers = self.frame_registers();
+        let back = stopped.unwrap_or(ThreadId {
+            process: None,
+            thread: Id::Any,
+        });
+        let reply = self.exchange(&select(back));
+        self.registers = RegisterCache::default();
+        let registers = registers?;
+        ok("Hg", &reply?)?;
+        Ok(registers)
+    }
+
+    /// The modules whose files read, placed: the main image first if its
+    /// slide is known (said at launch, else from the auxiliary vector and
+    /// its file's entry), then the libraries.
+    fn placed(&mut self) -> Result<(Vec<Placed>, bool)> {
+        let mut placed = Vec::new();
+        let program = self.program.clone();
+        if let Some(file) = self.unwind.file(&program) {
+            let slide = match (self.slide, self.unwind.main_slide) {
+                (Some(slide), _) => Some(slide),
+                (None, MainSlide::Read(slide)) => slide,
+                (None, MainSlide::Unread) => {
+                    let slide = self.read_slide(Some(file.entry))?;
+                    self.unwind.main_slide = MainSlide::Read(slide);
+                    slide
+                }
+            };
+            if let Some(base) = slide {
+                placed.push(Placed {
+                    name: program,
+                    base,
+                    file,
+                });
+            }
+        }
+        let has_main = !placed.is_empty();
+        for library in self.modules()?.libraries {
+            if let Some(file) = self.unwind.file(&library.name) {
+                placed.push(Placed {
+                    name: library.name,
+                    base: library.base,
+                    file,
+                });
+            }
+        }
+        Ok((placed, has_main))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use binbun_semantics::core::memory::Flat;
+
+    use super::*;
+
+    const STACK: u64 = 0x7000;
+
+    /// Little-endian words at [`STACK`], `(offset, value)`.
+    fn stack(words: &[(u64, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x200];
+        for &(offset, value) in words {
+            let at = usize::try_from(offset).unwrap_or(usize::MAX);
+            if let Some(slot) = bytes.get_mut(at..at + 8) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn registers(pc: u64, sp: u64, rbp: u64) -> Registers {
+        let mut registers = [None; REGISTERS];
+        registers[RIP] = Some(pc);
+        registers[RSP] = Some(sp);
+        registers[RBP] = Some(rbp);
+        registers[3] = Some(0xb0b);
+        registers
+    }
+
+    fn walk(
+        memory: &Flat<'_>,
+        modules: &[Placed],
+        offsets: Option<&dyn StackOffsets>,
+        from: &Registers,
+        limit: usize,
+    ) -> Vec<Frame> {
+        Unwinder {
+            modules,
+            main: modules.first(),
+            offsets,
+            memory,
+        }
+        .walk(*from, limit)
+    }
+
+    fn summary(frames: &[Frame]) -> Vec<(u64, u64, Option<u64>, How)> {
+        frames
+            .iter()
+            .map(|frame| (frame.pc, frame.cfa, frame.return_address, frame.how))
+            .collect()
+    }
+
+    #[test]
+    fn the_frame_pointer_chain_is_followed_to_a_return_address_of_0() {
+        // rbp at 0x7010 → 0x7040 → 0x7080, whose return address is 0.
+        let bytes = stack(&[
+            (0x10, STACK + 0x40),
+            (0x18, 0x2000),
+            (0x40, STACK + 0x80),
+            (0x48, 0x3000),
+            (0x80, 0),
+            (0x88, 0),
+        ]);
+        let memory = Flat::new(STACK, &bytes);
+        let from = registers(0x1000, STACK, STACK + 0x10);
+        let frames = walk(&memory, &[], None, &from, 16);
+        assert_eq!(
+            summary(&frames),
+            [
+                (0x1000, STACK + 0x20, Some(0x2000), How::Registers),
+                (0x2000, STACK + 0x50, Some(0x3000), How::FramePointer),
+                (0x3000, STACK + 0x90, None, How::FramePointer),
+            ]
+        );
+        assert!(frames.iter().all(|frame| frame.module.is_none()));
+        // The limit cuts it short.
+        let frames = walk(&memory, &[], None, &from, 2);
+        assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn a_frame_pointer_that_goes_down_or_is_unaligned_or_unreadable_ends_the_walk() {
+        // The saved rbp points back below the caller's stack pointer: the
+        // chain goes down, and ends there.
+        let bytes = stack(&[
+            (0x40, STACK + 0x10),
+            (0x48, 0x2000),
+            (0x10, STACK + 0x08),
+            (0x18, 0x3000),
+        ]);
+        let memory = Flat::new(STACK, &bytes);
+        let from = registers(0x1000, STACK, STACK + 0x40);
+        let frames = walk(&memory, &[], None, &from, 16);
+        assert_eq!(
+            summary(&frames),
+            [
+                (0x1000, STACK + 0x50, Some(0x2000), How::Registers),
+                (0x2000, STACK + 0x50, None, How::FramePointer),
+            ]
+        );
+        // Unaligned, below the stack pointer, outside memory: no rule.
+        for rbp in [STACK + 0x13, STACK - 0x10, STACK + 0x1f8] {
+            let frames = walk(&memory, &[], None, &registers(0x1000, STACK, rbp), 16);
+            assert_eq!(summary(&frames), [(0x1000, STACK, None, How::Registers)]);
+        }
+    }
+
+    /// Knows one pc of the main image.
+    struct Known(u64, u64);
+
+    impl StackOffsets for Known {
+        fn sp_offset(&self, pc: u64) -> Option<u64> {
+            (pc == self.0).then_some(self.1)
+        }
+    }
+
+    fn main_image(base: u64) -> Placed {
+        Placed {
+            name: "/main".to_owned(),
+            base,
+            file: Arc::new(ModuleFile {
+                entry: 0x1000,
+                segments: vec![(0x1000, 0x2000)],
+                endian: RunTimeEndian::Little,
+                address_size: 8,
+                bases: BaseAddresses::default(),
+                eh_frame: None,
+                debug_frame: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn stack_offsets_unwind_the_main_image_before_the_frame_pointer() {
+        const BASE: u64 = 0x5000_0000;
+        // At 0x1100 the stack pointer is 0x18 below its entry value: the
+        // return address at sp + 0x18. The caller, at 0x1800, is known to
+        // the frame pointer only.
+        let bytes = stack(&[(0x18, BASE + 0x1800), (0x40, 0), (0x48, 0x4000)]);
+        let memory = Flat::new(STACK, &bytes);
+        let modules = [main_image(BASE)];
+        let offsets = Known(0x1100, 0x18);
+        let from = registers(BASE + 0x1100, STACK, STACK + 0x40);
+        let frames = walk(&memory, &modules, Some(&offsets), &from, 16);
+        assert_eq!(
+            summary(&frames),
+            [
+                (
+                    BASE + 0x1100,
+                    STACK + 0x20,
+                    Some(BASE + 0x1800),
+                    How::Registers
+                ),
+                (BASE + 0x1800, STACK + 0x50, Some(0x4000), How::Analysis),
+                (0x4000, STACK + 0x50, None, How::FramePointer),
+            ]
+        );
+        assert_eq!(frames[0].module.as_deref(), Some("/main"));
+        assert_eq!(frames[1].module.as_deref(), Some("/main"));
+        assert_eq!(frames[2].module, None);
+        // Without the offsets, the frame pointer: rbp is the caller's.
+        let frames = walk(&memory, &modules, None, &from, 16);
+        assert_eq!(
+            summary(&frames)[..1],
+            [(BASE + 0x1100, STACK + 0x50, Some(0x4000), How::Registers)]
+        );
+    }
+
+    #[test]
+    fn entries_are_found_by_range() {
+        let table = Table {
+            data: Vec::new(),
+            entries: vec![
+                Entry {
+                    start: 0x10,
+                    end: 0x20,
+                    offset: 1,
+                },
+                Entry {
+                    start: 0x30,
+                    end: 0x40,
+                    offset: 2,
+                },
+            ],
+        };
+        let found = |address| table.find(address).map(|entry| entry.offset);
+        assert_eq!(found(0x0f), None);
+        assert_eq!(found(0x10), Some(1));
+        assert_eq!(found(0x1f), Some(1));
+        assert_eq!(found(0x20), None);
+        assert_eq!(found(0x3f), Some(2));
+        assert_eq!(found(0x40), None);
+    }
+}

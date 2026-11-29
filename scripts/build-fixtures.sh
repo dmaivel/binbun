@@ -18,7 +18,9 @@
 #
 #   debuggee-x86_64.elf  GCC, -O2, PIE: binbun-debugger's program under
 #                        gdbserver (a breakpoint on parse_header, a handled
-#                        SIGALRM, a fault at 0x10 with `crash`)
+#                        SIGALRM, a fault at 0x10 with `crash`, a fault in
+#                        libc's memset with `crash-libc`, a chain of three
+#                        calls for frames)
 #
 # and from exceptions.cpp:
 #

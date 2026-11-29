@@ -17,6 +17,9 @@
 //!   [`breakpoints`], [`signals`], [`threads`] and [`modules`]. What is
 //!   read belongs to one stop: every resume starts a new generation, and
 //!   the caches of the one before are dropped.
+//! - **Frames** ([`frames`]): a thread's call frames at a stop, by its
+//!   modules' call frame information, else an analysis's stack-pointer
+//!   offsets, else the frame-pointer chain.
 //!
 //! # What the stub offers, and what is used
 //!
@@ -66,6 +69,7 @@ use std::io;
 
 pub mod breakpoints;
 pub mod connection;
+pub mod frames;
 pub mod helper;
 pub mod launch;
 pub mod memory;

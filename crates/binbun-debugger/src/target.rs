@@ -24,6 +24,7 @@ use gdb_remote::xfer::Auxv;
 
 use crate::breakpoints::{Breakpoint, Breakpoints};
 use crate::connection::{self, Connection, Handshake, MAX_PACKET};
+use crate::frames::UnwindFiles;
 use crate::launch::{self, Launch, Launched, Output, Stdin};
 use crate::memory::MemoryCache;
 use crate::registers::{self, Layout, RegisterCache};
@@ -113,6 +114,8 @@ pub struct Target {
     pub(crate) write_single: Option<bool>,
     pub(crate) program: String,
     pub(crate) slide: Option<u64>,
+    /// The module files the unwinder read.
+    pub(crate) unwind: UnwindFiles,
 }
 
 /// Interrupts the running program from any thread: its stop, which
@@ -202,6 +205,7 @@ impl Target {
                 .map(|program| program.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             slide: None,
+            unwind: UnwindFiles::default(),
         };
         target.negotiate()?;
         target.first_stop(&entry)?;
@@ -682,7 +686,7 @@ impl Target {
 
     /// The main image's slide: where the auxiliary vector says its entry
     /// is, less where its file does.
-    fn read_slide(&mut self, static_entry: Option<u64>) -> Result<Option<u64>> {
+    pub(crate) fn read_slide(&mut self, static_entry: Option<u64>) -> Result<Option<u64>> {
         let Some(static_entry) = static_entry else {
             return Ok(None);
         };
