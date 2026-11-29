@@ -7,7 +7,8 @@
 //!   data item, a C line by the first instruction it was made from), the
 //!   line's text kept as its quote. The thread is made with its first post.
 //! - **The threads panel** (`Ctrl+K D`): the function's threads or all,
-//!   the suggestions waiting, detached threads by their quotes. A thread:
+//!   the suggestions waiting, detached threads by their quotes (findings'
+//!   threads are the Review's: opening one opens its finding). A thread:
 //!   where it is (a click goes there), its posts grouped by author as the
 //!   chat groups messages, the reply box (Enter sends, Shift+Enter breaks
 //!   the line; `@` offers the participants), each post's menu (Edit and
@@ -30,6 +31,7 @@ use std::time::Instant;
 
 use binbun_gui_view::collab::{avatar_rgb, local_clock, local_full};
 use binbun_gui_view::commands::{self, Command};
+use binbun_gui_view::findings::marked;
 use binbun_gui_view::listing::{LineKind, Role as TokenRole};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{
@@ -39,7 +41,9 @@ use binbun_gui_view::talk::{
 };
 use binbun_gui_view::{FunctionId, View};
 use binbun_session::journal::{OpId, PublicKey};
-use binbun_session::talk::{Anchor, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread};
+use binbun_session::talk::{
+    Anchor, Evidence, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
+};
 use binbun_session::{Located, Rechecked};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{TextSelection, Textarea};
@@ -218,11 +222,13 @@ impl Workspace {
         true
     }
 
-    /// The thread shown in the panel, if any.
+    /// The thread shown in the panel, else the thread of the finding the
+    /// Review shows, if any.
     fn thread_shown(&self) -> Option<OpId> {
         self.panel_shown(Panel::Threads)
             .then_some(self.threads.open)
             .flatten()
+            .or_else(|| self.finding_thread_shown())
     }
 
     /// The threads, suggestions and the review's changes taken again from
@@ -239,9 +245,10 @@ impl Workspace {
         self.take_talk(&talked.threads);
     }
 
-    /// The threads and suggestions taken again from the session,
+    /// The threads, suggestions and findings taken again from the session,
     /// `talked` the threads with something new.
     fn take_talk(&mut self, talked: &[OpId]) {
+        self.take_findings();
         let Some(session) = &self.session else {
             self.threads.all.clear();
             self.threads.pending.clear();
@@ -271,12 +278,16 @@ impl Workspace {
     fn typing_talk(&self, window: &Window, cx: &Context<Self>) -> bool {
         let focused =
             |input: &Entity<TextareaState>| input.read(cx).focus_handle(cx).is_focused(window);
-        self.threads.reply.as_ref().is_some_and(focused)
-            || self
-                .threads
-                .editing
-                .as_ref()
-                .is_some_and(|(_, input)| focused(input))
+        self.threads.reply.as_ref().is_some_and(focused) || self.editing_post(window, cx)
+    }
+
+    /// Whether a post's edit box (the threads panel's, a finding's) has
+    /// the focus.
+    pub(crate) fn editing_post(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.threads
+            .editing
+            .as_ref()
+            .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// Who `key` is, as the conversation names them: this person by the
@@ -307,7 +318,7 @@ impl Workspace {
 
     /// Who can be mentioned: the others in the session, and every person,
     /// script or agent who wrote here (oneself as the person aside).
-    fn participants(&self) -> Vec<Participant> {
+    pub(crate) fn participants(&self) -> Vec<Participant> {
         let me = self.session.as_ref().map(Session::identity);
         let mut out: Vec<Participant> = self
             .collab
@@ -437,8 +448,12 @@ impl Workspace {
     }
 
     /// Opens thread `id` in the panel: what is new in it seen, the reply box
-    /// focused.
+    /// focused; a finding's thread opens the finding in the Review.
     pub fn open_thread(&mut self, id: OpId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(finding) = self.finding_of_thread(id).map(|f| f.id) {
+            self.open_finding(finding, window, cx);
+            return;
+        }
         self.open_panel(Panel::Threads);
         self.threads.open = Some(id);
         self.threads.card = None;
@@ -1000,7 +1015,7 @@ impl Workspace {
     }
 
     /// Where `thread` is now, as its title shows it.
-    fn anchor_of(&self, thread: &Thread) -> AnchorShown {
+    pub(crate) fn anchor_of(&self, thread: &Thread) -> AnchorShown {
         let located = self
             .session
             .as_ref()
@@ -1009,7 +1024,8 @@ impl Workspace {
     }
 
     /// The panel's list: the suggestions waiting, the threads (the
-    /// function's or all), the detached ones by their quotes.
+    /// function's or all; not findings'), the detached ones by their
+    /// quotes.
     fn render_thread_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let entry = self
@@ -1025,7 +1041,9 @@ impl Workspace {
         };
         let shown: Vec<(Thread, AnchorShown)> = scoped
             .into_iter()
-            .filter(|t| !matches!(t.anchor, Anchor::Suggestion(_)))
+            .filter(|t| {
+                !matches!(t.anchor, Anchor::Suggestion(_)) && self.finding_of_thread(t.id).is_none()
+            })
             .map(|t| {
                 let anchor = self.anchor_of(&t);
                 (t, anchor)
@@ -1287,7 +1305,12 @@ impl Workspace {
 
     /// An author's posts under their header, their text selectable; each
     /// post's menu on a right click; the one being edited as its box.
-    fn render_group(&self, i: usize, group: &PostGroup, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_group(
+        &self,
+        i: usize,
+        group: &PostGroup,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let (face, header) = self.author_header(
             ("post-time", i),
@@ -1426,7 +1449,11 @@ impl Workspace {
                 d.child(div().child(s.rationale.clone()))
             })
             .child(self.render_edits(&s, cx))
-            .child(self.render_evidence(&s, cx))
+            .child({
+                let rechecked = self.threads.rechecked.get(&s.id).map(AsRef::as_ref);
+                let asking = rechecked.is_none() && !s.evidence.items.is_empty();
+                self.evidence_list(&s.evidence, rechecked, asking, None, cx)
+            })
             .children((s.state == SuggestionState::Pending).then(|| self.render_decision(&s, cx)))
             .into_any_element()
     }
@@ -1514,16 +1541,20 @@ impl Workspace {
             }))
     }
 
-    /// A card's evidence: each item (a click goes to what it cites), its
-    /// quote, stale ones marked with what they say now.
-    fn render_evidence(&self, s: &Suggestion, cx: &mut Context<Self>) -> Div {
+    /// Evidence (a card's, a finding's): each item (a click goes to what
+    /// it cites), its quote, stale ones marked with what `rechecked` says
+    /// now; a spinner by its title while `asking` it again, `recheck` (a
+    /// button) at the title's right.
+    pub(crate) fn evidence_list(
+        &self,
+        evidence: &Evidence,
+        rechecked: Option<&[Rechecked]>,
+        asking: bool,
+        recheck: Option<Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
-        let rechecked = self.threads.rechecked.get(&s.id);
-        let rows: Vec<EvidenceRow> =
-            evidence_rows(&s.evidence, rechecked.map(AsRef::as_ref), &|a| {
-                self.place_name(a)
-            });
-        let asking = rechecked.is_none() && !rows.is_empty();
+        let rows: Vec<EvidenceRow> = evidence_rows(evidence, rechecked, &|a| self.place_name(a));
         div()
             .flex()
             .flex_col()
@@ -1544,7 +1575,8 @@ impl Workspace {
                                 self.z(12.0),
                                 hsla(theme.text_muted),
                             ))
-                        }),
+                        })
+                        .children(recheck.map(|b| b.ml_auto().font_weight(FontWeight::NORMAL))),
                 )
             })
             .children(rows.into_iter().enumerate().map(|(i, row)| {
@@ -1689,6 +1721,9 @@ impl Workspace {
     /// The gutter's mark of a line `threads` are about: a speech mark
     /// (muted when all are resolved, the accent when one has a mention not
     /// seen), their first posts in its tooltip; a click opens the first.
+    /// One of them a finding's: the finding's (an open one first), in its
+    /// status's tone, its title and status in the tooltip; a click opens it
+    /// in the Review.
     pub fn thread_mark(
         &self,
         id: impl Into<ElementId>,
@@ -1697,6 +1732,9 @@ impl Workspace {
         (x, row_h): (f32, f32),
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(finding) = marked(threads, &self.review.findings.all) {
+            return self.finding_mark(id, finding, (x, row_h), cx);
+        }
         let theme = self.theme;
         let unread = threads.iter().any(|t| self.threads.unread.has(*t));
         let color = if unread {

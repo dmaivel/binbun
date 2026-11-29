@@ -10,7 +10,9 @@
 //! - **Activity** ([`activity_line`]): who did what to a finding, a title,
 //!   kind or severity from anyone but its author said not to count.
 //! - **Marks** ([`marked`]): the finding a gutter mark of threads shows,
-//!   colored by its status.
+//!   colored by its status, its tooltip ([`mark_tip`]).
+//! - **Moves** ([`moves`]): the status buttons a finding offers, which
+//!   ask a reason ([`Move::asks`]), Close's quick picks ([`CLOSE_PICKS`]).
 
 use std::collections::BTreeSet;
 
@@ -116,6 +118,96 @@ pub const fn kind_text(kind: FindingKind) -> &'static str {
         FindingKind::Claim => "Claim",
         FindingKind::Structure => "Structure",
         FindingKind::Vulnerability => "Vulnerability",
+    }
+}
+
+/// Every kind, as the kind menus offer them.
+pub const KINDS: [FindingKind; 3] = [
+    FindingKind::Claim,
+    FindingKind::Structure,
+    FindingKind::Vulnerability,
+];
+
+/// Every severity, the worst first, as the severity menu offers them.
+pub const SEVERITIES: [Severity; 5] = [
+    Severity::Critical,
+    Severity::High,
+    Severity::Medium,
+    Severity::Low,
+    Severity::Info,
+];
+
+/// A change of a finding's status, as its button offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// Confirmed: shown to hold.
+    Confirm,
+    /// Rejected, with why.
+    Reject,
+    /// Closed (reported, fixed, done), with how.
+    Close,
+    /// Open again.
+    Reopen,
+}
+
+impl Move {
+    /// Its button's title (one asking a reason with an ellipsis).
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Confirm => "Confirm",
+            Self::Reject => "Reject\u{2026}",
+            Self::Close => "Close\u{2026}",
+            Self::Reopen => "Reopen",
+        }
+    }
+
+    /// Whether it asks a reason first.
+    pub const fn asks(self) -> bool {
+        match self {
+            Self::Reject | Self::Close => true,
+            Self::Confirm | Self::Reopen => false,
+        }
+    }
+
+    /// The status it sets, `reason` saying why (rejected) or how
+    /// (closed), trimmed.
+    pub fn status(self, reason: &str) -> FindingStatus {
+        let reason = reason.trim().to_owned();
+        match self {
+            Self::Confirm => FindingStatus::Confirmed,
+            Self::Reject => FindingStatus::Rejected(reason),
+            Self::Close => FindingStatus::Closed(reason),
+            Self::Reopen => FindingStatus::Open,
+        }
+    }
+}
+
+/// Close's quick picks, besides a reason typed.
+pub const CLOSE_PICKS: [&str; 3] = ["Reported", "Fixed", "Done"];
+
+/// The moves a finding of `status` offers: each that changes it, in the
+/// order Confirm, Reject, Close, Reopen.
+pub fn moves(status: &FindingStatus) -> Vec<Move> {
+    let now = |status: &FindingStatus| match status {
+        FindingStatus::Open => Move::Reopen,
+        FindingStatus::Confirmed => Move::Confirm,
+        FindingStatus::Rejected(_) => Move::Reject,
+        FindingStatus::Closed(_) => Move::Close,
+    };
+    [Move::Confirm, Move::Reject, Move::Close, Move::Reopen]
+        .into_iter()
+        .filter(|m| *m != now(status))
+        .collect()
+}
+
+/// The tooltip of a gutter mark showing `finding`: its title, its status
+/// (and why).
+pub fn mark_tip(finding: &Finding) -> String {
+    let status = status_shown(&finding.status);
+    let title = shown_name(&finding.title);
+    match status.reason {
+        Some(reason) => format!("{title}\n{}: {reason}", status.text),
+        None => format!("{title}\n{}", status.text),
     }
 }
 
@@ -331,5 +423,34 @@ mod tests {
             activity_line(&activity(FindingOp::Evidence(evidence), true), "Bob"),
             "Bob added 2 items of evidence"
         );
+    }
+
+    #[test]
+    fn the_moves_are_those_that_change_the_status_with_the_reason_trimmed() {
+        assert_eq!(
+            moves(&FindingStatus::Open),
+            [Move::Confirm, Move::Reject, Move::Close]
+        );
+        assert_eq!(
+            moves(&FindingStatus::Rejected("no".into())),
+            [Move::Confirm, Move::Close, Move::Reopen]
+        );
+        assert_eq!(
+            moves(&FindingStatus::Confirmed),
+            [Move::Reject, Move::Close, Move::Reopen]
+        );
+        assert_eq!(
+            Move::Close.status(" Fixed "),
+            FindingStatus::Closed("Fixed".into())
+        );
+        assert_eq!(Move::Reopen.status("x"), FindingStatus::Open);
+    }
+
+    #[test]
+    fn a_marks_tip_says_the_title_and_the_status_with_its_reason() {
+        let mut f = finding(1, 1, FindingKind::Claim, FindingStatus::Open);
+        assert_eq!(mark_tip(&f), "finding 1\nOpen");
+        f.status = FindingStatus::Rejected("not reachable".into());
+        assert_eq!(mark_tip(&f), "finding 1\nRejected: not reachable");
     }
 }

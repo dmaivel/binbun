@@ -101,6 +101,9 @@ pub struct SavedRight {
     pub split: f32,
     /// Whether it is shown.
     pub shown: bool,
+    /// Whether it was read from a layout saved with the History panel
+    /// (`history`): the Review opens on its Changes then. Never written.
+    pub from_history: bool,
 }
 
 /// A tab as saved.
@@ -421,14 +424,19 @@ fn right_table(right: &SavedRight) -> Table {
 /// The right dock read back (a panel it does not know skipped, the one in
 /// front kept among its half's); `None` without a panel.
 fn read_right(table: &Table) -> Option<SavedRight> {
-    let half = |key: &str| {
-        let panels: Vec<SavedPanel> = table
+    let names = |key: &str| {
+        table
             .get(key)
             .and_then(Item::as_array)
             .into_iter()
             .flat_map(Array::iter)
-            .filter_map(|value| value.as_str().and_then(SavedPanel::named))
-            .collect();
+            .filter_map(Value::as_str)
+    };
+    let from_history = ["top", "bottom"]
+        .iter()
+        .any(|key| names(key).any(|name| name == "history"));
+    let half = |key: &str| {
+        let panels: Vec<SavedPanel> = names(key).filter_map(SavedPanel::named).collect();
         let active = table
             .get(&format!("{key}_active"))
             .and_then(Item::as_integer)
@@ -452,6 +460,7 @@ fn read_right(table: &Table) -> Option<SavedRight> {
         halves,
         split,
         shown: table.get("shown").and_then(Item::as_bool).unwrap_or(true),
+        from_history,
     })
 }
 
@@ -1556,6 +1565,7 @@ tabs = [{ kind = "strings" }]
             ],
             split: 0.375,
             shown: false,
+            from_history: false,
         };
         before.right = Some(right.clone());
         let text = before.to_toml();
@@ -1578,11 +1588,13 @@ tabs = [{ kind = "strings" }]
         assert_eq!(SavedLayout::from_toml(&none).unwrap().right, None);
 
         // A layout saved with the History panel opens the Review in its
-        // place, saved as `review` from then on.
+        // place (on its Changes), saved as `review` from then on.
         assert!(text.contains("\"review\""), "{text}");
         let old = text.replace("\"review\"", "\"history\"");
         let after = SavedLayout::from_toml(&old).unwrap();
-        assert_eq!(after.right, before.right);
+        let mut read = before.right.unwrap();
+        read.from_history = true;
+        assert_eq!(after.right, Some(read));
         assert_eq!(after.to_toml(), text);
     }
 }

@@ -27,6 +27,7 @@ use gpui_kit::{
 use crate::collab::Tab;
 use crate::context_menu::OwnItem;
 use crate::facts_view::ORIGIN_WIDTH;
+use crate::findings_view::Side;
 use crate::icons::icon;
 use crate::panes::measured;
 use crate::pathfinder_view::PATHFINDER_WIDTH;
@@ -309,6 +310,7 @@ impl RightDock {
             halves,
             split: self.split,
             shown,
+            from_history: false,
         })
     }
 
@@ -358,13 +360,16 @@ impl Workspace {
         self.panel_opened(panel);
     }
 
-    /// What panel `panel` shows, taken when it opens: the threads and the
-    /// changes from the session, the Pathfinder's question from the
-    /// project.
+    /// What panel `panel` shows, taken when it opens: the threads, the
+    /// findings and the changes from the session, the Pathfinder's
+    /// question from the project.
     fn panel_opened(&mut self, panel: Panel) {
         match panel {
             Panel::Threads => self.refresh_talk(),
-            Panel::Review => self.review_history(),
+            Panel::Review => {
+                self.take_findings();
+                self.review_history();
+            }
             Panel::Pathfinder => self.pathfinder_opened(),
             Panel::Session(_) | Panel::Origin => {}
         }
@@ -372,8 +377,13 @@ impl Workspace {
 
     /// The saved panels opened again with the binary's layout, each where
     /// it was; the dock shown if it was, or if it already shows a panel.
+    /// The History panel of an older layout opens the Review on its
+    /// changes.
     pub fn restore_right_dock(&mut self, saved: &SavedRight) {
         let showing = self.right_sidebar && !self.right_dock.is_empty();
+        if saved.from_history {
+            self.review.side = Side::Changes;
+        }
         self.right_dock.restore(saved);
         for half in &saved.halves {
             for &panel in &half.panels {
@@ -797,7 +807,11 @@ impl Workspace {
                 let reply = self.reply_box(window, cx);
                 self.render_threads(&reply, cx)
             }
-            Panel::Review => self.render_review(cx),
+            Panel::Review => {
+                let focus = self.findings_focus(cx);
+                let reply = self.finding_reply_box(window, cx);
+                self.render_review(&focus, &reply, window, cx)
+            }
             Panel::Session(tab) => self.render_session_body(tab, window, cx),
             Panel::Origin => self
                 .render_origin(cx)

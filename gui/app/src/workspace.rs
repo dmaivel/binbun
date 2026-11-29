@@ -1388,8 +1388,8 @@ impl Workspace {
                 // The map's folders, the gutters and the feature map read
                 // them as they draw.
                 Event::Bookmarks => self.refresh_sidebar(),
-                Event::Rechecked { suggestion, items } => {
-                    self.threads.rechecked.insert(suggestion, items);
+                Event::Rechecked { of, items } => {
+                    self.threads.rechecked.insert(of, items);
                 }
                 Event::Answer {
                     request,

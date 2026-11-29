@@ -1,6 +1,8 @@
-//! The review panel in the right dock (`Ctrl+K H`): the changes of the
-//! program, newest first, one author's steps in a row under one heading,
-//! an undo or a redo under the step it undid or made again.
+//! The review panel in the right dock (`Ctrl+K H`), switched at its top
+//! between the findings (`findings_view`, first) and the changes of the
+//! program: newest first, one author's steps in a row under one heading,
+//! an undo or a redo under the step it undid or made again. A layout saved
+//! with the History panel opens it on the changes.
 //!
 //! - **A row**: what it did (an agent call's intent), when, how many
 //!   edits, a check if this person reviewed it, the others who did as
@@ -17,6 +19,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use binbun_gui_view::View;
@@ -30,14 +33,17 @@ use binbun_gui_view::talk::{Goes, history_line};
 use binbun_session::HistoryEntry;
 use binbun_session::journal::{ChangeId, PublicKey};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    Stateful, div,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
+    MouseDownEvent, SharedString, Stateful, Window, div,
 };
 
 use crate::context_menu::OwnItem;
+use crate::context_menu::Run as MenuRun;
+use crate::findings_view::{FindingsUi, Side};
 use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::theme::{hsla, with_alpha};
@@ -59,6 +65,10 @@ enum Before {
 /// The review panel's state.
 #[derive(Debug, Default)]
 pub struct ReviewUi {
+    /// The side shown: the findings or the changes.
+    pub side: Side,
+    /// The findings' side.
+    pub findings: FindingsUi,
     /// The history, newest first, as of the last event while it shows.
     history: Vec<HistoryEntry>,
     /// Who marked each change reviewed.
@@ -109,6 +119,7 @@ impl Workspace {
     /// The review opened on the changes of the function at `entry`.
     fn review_function(&mut self, entry: u64) {
         self.review.filters.function = Some(entry);
+        self.review.side = Side::Changes;
         self.open_panel(Panel::Review);
     }
 
@@ -227,10 +238,56 @@ impl Workspace {
 
     // ---- drawing ----
 
-    /// The review panel: the filters over the changes, the last write's
-    /// error under them.
-    pub(crate) fn render_review(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
+    /// The review panel: Findings | Changes over the side shown (`focus`
+    /// the findings' keys, `reply` their comment box).
+    pub(crate) fn render_review(
+        &self,
+        focus: &FocusHandle,
+        reply: &Entity<TextareaState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let switch = self.review_switch(cx);
+        match self.review.side {
+            Side::Findings => self.render_findings(switch, focus, reply, window, cx),
+            Side::Changes => self.render_changes(switch, cx),
+        }
+    }
+
+    /// Findings | Changes, the side shown lit.
+    fn review_switch(&self, cx: &mut Context<Self>) -> Div {
+        let side = self.review.side;
+        let button = |id: &'static str, label: &str, to: Side| {
+            self.talk_button(id, label, side == to, true)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.review.side = to;
+                    match to {
+                        Side::Findings => this.take_findings(),
+                        Side::Changes => this.review_history(),
+                    }
+                    cx.notify();
+                }))
+        };
+        self.dock_toolbar()
+            .gap(self.z(2.0))
+            .child(button("review-side-findings", "Findings", Side::Findings))
+            .child(button("review-side-changes", "Changes", Side::Changes))
+    }
+
+    /// The last write's error, under a side of the panel.
+    pub(crate) fn review_error(&self) -> Option<Div> {
+        self.threads.error.clone().map(|e| {
+            div()
+                .px(self.z(10.0))
+                .pb(self.z(6.0))
+                .text_color(hsla(self.theme.error))
+                .child(e)
+        })
+    }
+
+    /// The changes: the filters over them, the last write's error under
+    /// them; `switch` on top.
+    fn render_changes(&self, switch: Div, cx: &mut Context<Self>) -> AnyElement {
         let me = self.session.as_ref().map(Session::identity);
         let runs = me
             .map(|me| {
@@ -261,6 +318,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .child(switch)
             .child(self.review_header(&runs, cx))
             .child(
                 div()
@@ -271,13 +329,7 @@ impl Workspace {
                     .p(self.z(10.0))
                     .child(list),
             )
-            .children(self.threads.error.clone().map(|e| {
-                div()
-                    .px(self.z(10.0))
-                    .pb(self.z(6.0))
-                    .text_color(hsla(theme.error))
-                    .child(e)
-            }))
+            .children(self.review_error())
             .into_any_element()
     }
 
@@ -387,6 +439,30 @@ impl Workspace {
         choices: Vec<(String, bool, Filters)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let choices = choices
+            .into_iter()
+            .map(|(title, on, filters)| {
+                let run: MenuRun = Rc::new(
+                    move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                        this.review.filters = filters.clone();
+                    },
+                );
+                (title, on, run)
+            })
+            .collect();
+        self.dock_menu(id, label, choices, cx)
+    }
+
+    /// A menu's button of the dock: `label` and a chevron, opening a menu
+    /// of `choices` (each one's title, whether it is the one set, what it
+    /// runs).
+    pub(crate) fn dock_menu(
+        &self,
+        id: &'static str,
+        label: &str,
+        choices: Vec<(String, bool, MenuRun)>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = self.theme;
         self.talk_button(id, label, false, true)
             .gap(self.z(2.0))
@@ -399,10 +475,10 @@ impl Workspace {
                     cx.stop_propagation();
                     let items = choices
                         .iter()
-                        .map(|(title, on, filters)| {
-                            let filters = filters.clone();
-                            let mut item = OwnItem::new(title.clone(), move |this, _, cx| {
-                                this.review.filters = filters.clone();
+                        .map(|(title, on, run)| {
+                            let run = Rc::clone(run);
+                            let mut item = OwnItem::new(title.clone(), move |this, window, cx| {
+                                run(this, window, cx);
                                 cx.notify();
                             });
                             item.checked = *on;
@@ -765,8 +841,8 @@ impl Workspace {
             .child(div().text_color(hsla(theme.text)).child(after))
     }
 
-    /// A small title over a part of an open change.
-    fn review_section(&self, title: &str) -> Div {
+    /// A small title over a part of an open change or finding.
+    pub(crate) fn review_section(&self, title: &str) -> Div {
         div()
             .pt(self.z(4.0))
             .text_size(self.z(11.0))

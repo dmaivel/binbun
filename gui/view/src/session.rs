@@ -61,7 +61,9 @@ use binbun_session::journal::{ChangeId, Key as JournalKey, OpId, PublicKey, Valu
 use binbun_session::number::{Radix, Written, by_name};
 use binbun_session::signatures::NameSource;
 use binbun_session::signatures::Options as SignatureOptions;
-use binbun_session::talk::{Anchor, Mentioned, Say, Suggestion, Talked, Thread};
+use binbun_session::talk::{
+    Anchor, Evidence, Finding, FindingOp, FindingStatus, Mentioned, Say, Suggestion, Talked, Thread,
+};
 use binbun_session::{
     Answer, Asked, CError, Change, Conflict, Download, Event as SessionEvent, GlobalTable,
     GlobalTyped, HistoryEntry, Lineage, Located, MemberEdit, NumberForm, Options, Question,
@@ -170,11 +172,11 @@ pub enum Event {
     /// Others' bookmarks or this person's private ones changed
     /// ([`Session::others_bookmarks`], [`Session::private_bookmarks`]).
     Bookmarks,
-    /// A suggestion's evidence asked again ([`Session::recheck`]), item by
-    /// item.
+    /// A suggestion's or a finding's evidence asked again
+    /// ([`Session::recheck`], [`Session::recheck_finding`]), item by item.
     Rechecked {
-        /// The suggestion.
-        suggestion: OpId,
+        /// The suggestion or finding.
+        of: OpId,
         /// Its items now.
         items: Arc<[Rechecked]>,
     },
@@ -1639,19 +1641,65 @@ impl Session {
         let Some(suggestion) = self.inner.suggestion(id) else {
             return;
         };
+        self.recheck_evidence(id, suggestion.evidence);
+    }
+
+    /// Asks finding `id`'s evidence again on a thread of its own (the
+    /// answers anew): [`Event::Rechecked`] when done.
+    pub fn recheck_finding(&self, id: OpId) {
+        let Some(finding) = self.inner.finding(id) else {
+            return;
+        };
+        self.recheck_evidence(id, finding.evidence);
+    }
+
+    /// Asks `evidence` (suggestion or finding `of`'s) again on a thread of
+    /// its own: [`Event::Rechecked`] when done.
+    fn recheck_evidence(&self, of: OpId, evidence: Evidence) {
         let core = Arc::clone(&self.inner);
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake);
         let _ = thread::Builder::new()
             .name("binbun-recheck".to_owned())
             .spawn(move || {
-                let items = core.recheck(&suggestion.evidence, Some(RECHECK));
+                let items = core.recheck(&evidence, Some(RECHECK));
                 let _ = sender.send(Event::Rechecked {
-                    suggestion: id,
+                    of,
                     items: items.into(),
                 });
                 wake();
             });
+    }
+
+    /// Every finding, in the order filed.
+    pub fn findings(&self) -> Vec<Finding> {
+        self.inner.findings()
+    }
+
+    /// Finding `id`, if filed.
+    pub fn finding(&self, id: OpId) -> Option<Finding> {
+        self.inner.finding(id)
+    }
+
+    /// Sets finding `id`'s status.
+    ///
+    /// # Errors
+    ///
+    /// The session refuses it (a viewer, a reason too long).
+    pub fn set_finding_status(&self, id: OpId, status: FindingStatus) -> Result<(), String> {
+        self.as_user(|inner| inner.set_finding_status(id, status))?
+            .map_err(|error| error.to_string())
+    }
+
+    /// Changes finding `id`'s title, kind or severity (its author's own
+    /// only), or adds to its evidence (`op`).
+    ///
+    /// # Errors
+    ///
+    /// Another's title, kind or severity; the session refuses it.
+    pub fn change_finding(&self, id: OpId, op: FindingOp) -> Result<(), String> {
+        self.as_user(|inner| inner.change_finding(id, op))?
+            .map_err(|error| error.to_string())
     }
 
     /// The changes, newest first: every author's.

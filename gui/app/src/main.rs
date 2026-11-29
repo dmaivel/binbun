@@ -51,6 +51,7 @@ mod corrections;
 mod facts_view;
 mod feature_map_view;
 mod files_and_folders;
+mod findings_view;
 mod folder_view;
 mod fonts;
 mod graph_view;
