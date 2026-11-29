@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use binbun_debugger::Error;
 use binbun_debugger::connection::Connection;
 use binbun_debugger::helper::Helper;
 use binbun_debugger::launch::{self, Launch, Launched, Output};
@@ -96,6 +97,25 @@ fn run(launch: &Launch, input: &[u8]) -> (u8, Output, String) {
         log = launched.server_log();
     }
     (status, launched.finish(), log)
+}
+
+#[test]
+fn a_gdbserver_that_cannot_run_is_told_at_once() {
+    // No gdbserver needed: the missing one is the point.
+    let mut launch = launch_of(vec!["/bin/true".into()]);
+    launch.gdbserver = Some(PathBuf::from("/nonexistent/gdbserver"));
+    let started = Instant::now();
+    let mut launched = launch::launch(&launch).unwrap();
+    let error = launched.ready(Duration::from_secs(30)).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, Error::Launch(why) if why.contains("No such file")),
+        "{error}"
+    );
 }
 
 #[test]

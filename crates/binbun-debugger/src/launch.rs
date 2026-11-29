@@ -140,6 +140,9 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
         // gdbserver's startup shell reads the wrapper: a POSIX one,
         // whatever the user's is (the spec gives the program theirs back).
         .env("SHELL", "/bin/sh")
+        // gdbserver's lines untranslated, so [`Launched::ready`] reads them
+        // (the spec gives the program the user's `LC_ALL` back).
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,17 +181,20 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
 }
 
 /// The spec of `launch`'s program, its stderr the FIFO at `fifo`, the
-/// user's `SHELL` given back first (gdbserver's is `/bin/sh`).
+/// user's `SHELL` and `LC_ALL` given back first (gdbserver's are `/bin/sh`
+/// and `C`).
 fn spec(launch: &Launch, fifo: &Path) -> Spec {
     let bytes = |text: &OsStr| text.as_bytes().to_vec();
-    let shell = (
-        b"SHELL".to_vec(),
-        std::env::var_os("SHELL").map(|shell| bytes(&shell)),
-    );
+    let users = |name: &str| {
+        (
+            name.as_bytes().to_vec(),
+            std::env::var_os(name).map(|value| bytes(&value)),
+        )
+    };
     Spec {
         argv: launch.argv.iter().map(|arg| bytes(arg)).collect(),
         cwd: launch.cwd.as_ref().map(|cwd| bytes(cwd.as_os_str())),
-        env: [shell]
+        env: [users("SHELL"), users("LC_ALL")]
             .into_iter()
             .chain(
                 launch
@@ -239,6 +245,41 @@ impl Launched {
     pub fn connected(&mut self) {
         if let Some(pty) = &mut self.pty {
             pty.release_slave();
+        }
+    }
+
+    /// Waits until gdbserver has opened its end of the pty (it says
+    /// "Remote debugging using"), so that a gdbserver that cannot start
+    /// the program, or cannot run at all, is told at once rather than by a
+    /// handshake that times out (this process holds the slave until then,
+    /// so the master does not hang up).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Launch`] with what gdbserver said if it ended first;
+    /// [`Error::Timeout`] if `timeout` passed.
+    pub fn ready(&mut self, timeout: Duration) -> Result<(), Error> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.server_log().contains("Remote debugging using") {
+                return Ok(());
+            }
+            let ended = self
+                .gdbserver
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten());
+            if let Some(status) = ended {
+                // Its last lines may still be in the pipe.
+                thread::sleep(Duration::from_millis(50));
+                return Err(Error::Launch(format!(
+                    "gdbserver ended ({status}): {}",
+                    self.server_log().trim()
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 

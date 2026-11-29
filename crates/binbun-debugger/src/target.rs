@@ -163,6 +163,7 @@ impl Target {
     /// or target descriptions; else the connection's.
     pub fn launch(launch: &Launch, options: Options) -> Result<Self> {
         let mut launched = launch::launch(launch)?;
+        launched.ready(options.timeout)?;
         let mut connection = Connection::new(launched.stream()?, MAX_PACKET);
         let handshake = match connection.handshake(&FEATURES, options.timeout) {
             Ok(handshake) => handshake,
