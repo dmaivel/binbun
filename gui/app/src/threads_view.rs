@@ -1,5 +1,4 @@
-//! Conversation in the window: the threads panel and the history panel in
-//! the right dock,
+//! Conversation in the window: the threads panel in the right dock,
 //! a thread started on the cursor's line, the mentions' badge.
 //!
 //! - **Starting a thread** (Start Thread, `Ctrl+K C`, the code's context
@@ -24,8 +23,6 @@
 //!   new threads and replies in threads one is part of, red for a mention;
 //!   a click opens the newest mention's thread, else the newest unread
 //!   one. A thread's are seen once it shows in the panel.
-//! - **The history panel** (`Ctrl+K H`): every change, newest first, by
-//!   whom, and for an accepted suggestion who suggested it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,13 +34,13 @@ use binbun_gui_view::listing::{LineKind, Role as TokenRole};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{
     AnchorShown, Chosen, EvidenceRow, Goes, Participant, PostGroup, PostText, ThreadsUnread,
-    anchor_shown, complete, completions, edit_rows, evidence_rows, group_posts, history_line,
-    may_decide, mention_at, mentions_in, quote_of, state_text,
+    anchor_shown, complete, completions, edit_rows, evidence_rows, group_posts, may_decide,
+    mention_at, mentions_in, quote_of, state_text,
 };
 use binbun_gui_view::{FunctionId, View};
 use binbun_session::journal::{OpId, PublicKey};
 use binbun_session::talk::{Anchor, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread};
-use binbun_session::{HistoryEntry, Located, Rechecked};
+use binbun_session::{Located, Rechecked};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{TextSelection, Textarea};
 use gpui_kit::component::Disableable as _;
@@ -67,11 +64,8 @@ use crate::start_page::unix_now;
 use crate::theme::hsla;
 use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace};
 
-/// The right dock's width while the threads or the history are in it.
+/// The right dock's width while the threads or the review are in it.
 pub const DOCK_WIDTH: f32 = 380.0;
-
-/// The most history rows drawn (newest first).
-const HISTORY_ROWS: usize = 400;
 
 /// A thread being started: where, its quote, its title.
 #[derive(Clone, Debug)]
@@ -155,8 +149,6 @@ pub struct ThreadsUi {
     pub all: Vec<Thread>,
     /// The suggestions waiting, as of the last event.
     pub pending: Vec<Suggestion>,
-    /// The history, newest first, as of the last event.
-    pub history: Vec<HistoryEntry>,
     /// What is not seen of the threads (the threads button's dot).
     pub unread: ThreadsUnread,
     /// The thread open in the panel.
@@ -218,7 +210,7 @@ impl Workspace {
     ) -> bool {
         match command {
             Command::Threads => self.toggle_panel(Panel::Threads),
-            Command::History => self.toggle_panel(Panel::History),
+            Command::Review => self.toggle_panel(Panel::Review),
             Command::StartThread => self.start_thread(window, cx),
             _ => return false,
         }
@@ -233,9 +225,12 @@ impl Workspace {
             .flatten()
     }
 
-    /// The threads, suggestions and history taken again from the session.
+    /// The threads, suggestions and the review's changes taken again from
+    /// the session (its functions too: the binary may be analysed anew).
     pub fn refresh_talk(&mut self) {
         self.take_talk(&[]);
+        self.review.facts.clear();
+        self.review_history();
     }
 
     /// Conversation came: taken again, what is new in `talked`'s threads
@@ -244,35 +239,22 @@ impl Workspace {
         self.take_talk(&talked.threads);
     }
 
-    /// The threads, suggestions and history taken again from the session,
+    /// The threads and suggestions taken again from the session,
     /// `talked` the threads with something new.
     fn take_talk(&mut self, talked: &[OpId]) {
         let Some(session) = &self.session else {
             self.threads.all.clear();
             self.threads.pending.clear();
-            self.threads.history.clear();
             self.threads.unread = ThreadsUnread::default();
             return;
         };
         self.threads.all = session.threads();
         self.threads.pending = session.pending_suggestions();
         let me = session.identity();
-        if self.right_dock.is_open(Panel::History) {
-            self.threads.history = session.history();
-        }
         let open = self.thread_shown();
         self.threads
             .unread
             .take(&self.threads.all, talked, me, open);
-    }
-
-    /// The history grew: kept if its panel is open.
-    pub fn talk_history(&mut self) {
-        if self.right_dock.is_open(Panel::History)
-            && let Some(session) = &self.session
-        {
-            self.threads.history = session.history();
-        }
     }
 
     /// A post mentions this person: unread until its thread shows (at
@@ -711,7 +693,7 @@ impl Workspace {
     /// Goes where `goes` says: an address, or a C line (its first
     /// instruction, the focused C pane on that line if it shows the
     /// function).
-    fn talk_go(&mut self, goes: Goes, cx: &mut Context<Self>) {
+    pub(crate) fn talk_go(&mut self, goes: Goes, cx: &mut Context<Self>) {
         match goes {
             Goes::Address(address) => self.jump(address, cx),
             Goes::Line {
@@ -742,14 +724,14 @@ impl Workspace {
     // ---- drawing ----
 
     /// A muted line of the panel.
-    fn quiet(&self, text: impl Into<SharedString>) -> Div {
+    pub(crate) fn quiet(&self, text: impl Into<SharedString>) -> Div {
         div()
             .text_color(hsla(self.theme.text_muted))
             .child(text.into())
     }
 
     /// A small button of the panel.
-    fn talk_button(
+    pub(crate) fn talk_button(
         &self,
         id: impl Into<ElementId>,
         label: &str,
@@ -779,7 +761,7 @@ impl Workspace {
     }
 
     /// A small tag (`agent`, `detached`, `stale`, `moved`) in `color`.
-    fn tag(&self, text: &str, color: u32) -> Div {
+    pub(crate) fn tag(&self, text: &str, color: u32) -> Div {
         div()
             .flex_none()
             .px(self.z(4.0))
@@ -793,7 +775,7 @@ impl Workspace {
     }
 
     /// The user's time zone, and now in Unix milliseconds.
-    fn talk_clock(&self) -> (TimeZone, u64) {
+    pub(crate) fn talk_clock(&self) -> (TimeZone, u64) {
         let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
         (zone, unix_now().saturating_mul(1000))
     }
@@ -1002,7 +984,7 @@ impl Workspace {
     }
 
     /// A line's text as a thread keeps it, in the code font.
-    fn code_quote(&self, quote: &str) -> Div {
+    pub(crate) fn code_quote(&self, quote: &str) -> Div {
         let theme = self.theme;
         div()
             .px(self.z(6.0))
@@ -1700,74 +1682,6 @@ impl Workspace {
         self.threads.subs.push(sub);
         self.threads.reason = Some(input);
         cx.notify();
-    }
-
-    /// The history panel: every change, newest first, by whom, and who
-    /// suggested what was accepted.
-    pub(crate) fn render_history(&self) -> AnyElement {
-        let theme = self.theme;
-        let (zone, now) = self.talk_clock();
-        let rows = self
-            .threads
-            .history
-            .iter()
-            .take(HISTORY_ROWS)
-            .enumerate()
-            .map(|(i, entry)| {
-                let line =
-                    history_line(entry, &|key| self.talk_name(key), &|key| self.is_agent(key));
-                let name = self.talk_name(entry.author);
-                let face = self.face(entry.author, &name);
-                let time = entry.time.millis();
-                let full = local_full(time, &zone);
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(self.z(8.0))
-                    .py(self.z(3.0))
-                    .child(self.avatar_circle(&face, 18.0).flex_none())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(self.z(6.0))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(line.who))
-                                    .child(
-                                        div()
-                                            .id(("history-time", i))
-                                            .ml_auto()
-                                            .text_size(self.z(11.0))
-                                            .text_color(hsla(theme.text_muted))
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(full.clone()).build(window, cx)
-                                            })
-                                            .child(local_clock(time, now, &zone)),
-                                    ),
-                            )
-                            .child(div().child(line.what)),
-                    )
-            });
-        div()
-            .id("history")
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("history-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(self.z(10.0))
-                    .children(rows),
-            )
-            .into_any_element()
     }
 
     // ---- marks ----

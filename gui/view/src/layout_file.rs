@@ -52,8 +52,9 @@ pub const FORMAT: i64 = 2;
 pub enum SavedPanel {
     /// The threads.
     Threads,
-    /// The history.
-    History,
+    /// The review of changes (saved before it as `history`, the panel it
+    /// replaced).
+    Review,
     /// The Pathfinder (its question is the project's own file).
     Pathfinder,
 }
@@ -63,14 +64,17 @@ impl SavedPanel {
     fn name(self) -> &'static str {
         match self {
             Self::Threads => "threads",
-            Self::History => "history",
+            Self::Review => "review",
             Self::Pathfinder => "pathfinder",
         }
     }
 
-    /// The panel named `name`, if it is one.
+    /// The panel named `name`, if it is one: `history` is the review.
     fn named(name: &str) -> Option<Self> {
-        [Self::Threads, Self::History, Self::Pathfinder]
+        if name == "history" {
+            return Some(Self::Review);
+        }
+        [Self::Threads, Self::Review, Self::Pathfinder]
             .into_iter()
             .find(|panel| panel.name() == name)
     }
@@ -1546,7 +1550,7 @@ tabs = [{ kind = "strings" }]
                     active: 1,
                 },
                 SavedHalf {
-                    panels: vec![SavedPanel::History],
+                    panels: vec![SavedPanel::Review],
                     active: 0,
                 },
             ],
@@ -1570,7 +1574,15 @@ tabs = [{ kind = "strings" }]
         let none = text
             .replace("\"threads\", ", "")
             .replace("\"pathfinder\"", "")
-            .replace("\"history\"", "");
+            .replace("\"review\"", "");
         assert_eq!(SavedLayout::from_toml(&none).unwrap().right, None);
+
+        // A layout saved with the History panel opens the Review in its
+        // place, saved as `review` from then on.
+        assert!(text.contains("\"review\""), "{text}");
+        let old = text.replace("\"review\"", "\"history\"");
+        let after = SavedLayout::from_toml(&old).unwrap();
+        assert_eq!(after.right, before.right);
+        assert_eq!(after.to_toml(), text);
     }
 }

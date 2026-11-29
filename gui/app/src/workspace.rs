@@ -67,6 +67,7 @@ use crate::hex_view::HexUi;
 use crate::ir_view::IrUi;
 use crate::project_files::ProjectsUi;
 use crate::python_setup::PythonUi;
+use crate::review_view::ReviewUi;
 use crate::right_dock::{Panel, RightDock};
 use crate::scrolling::{Area, AreaScroll};
 use crate::search_view::SearchUi;
@@ -692,8 +693,10 @@ pub struct Workspace {
     pub banners: BannerUi,
     /// The shared session: its dialogs, panel, people, follow mode.
     pub collab: CollabUi,
-    /// Conversation: the threads and history panels, mentions unread.
+    /// Conversation: the threads panel, mentions unread.
     pub threads: ThreadsUi,
+    /// The review panel: the changes listed, filtered, opened.
+    pub review: ReviewUi,
     /// The Python console, wherever its tab is.
     pub console: ConsoleUi,
     /// The terminals, wherever their tabs are.
@@ -886,6 +889,7 @@ impl Workspace {
             banners: BannerUi::default(),
             collab: CollabUi::default(),
             threads: ThreadsUi::default(),
+            review: ReviewUi::default(),
             console: ConsoleUi::default(),
             terminals: TerminalsUi::default(),
             python: PythonUi::default(),
@@ -1377,7 +1381,7 @@ impl Workspace {
                 }
                 Event::History(entries) => {
                     self.collab_history(&entries);
-                    self.talk_history();
+                    self.review_history();
                 }
                 Event::Talked(talked) => self.on_talked(&talked),
                 Event::Mentioned(mentioned) => self.on_mentioned(&mentioned),
@@ -2424,7 +2428,7 @@ impl Workspace {
             live: self.collab.live(),
             session_panel: self.panel_shown(Panel::Session(Tab::Chat)),
             threads_panel: self.panel_shown(Panel::Threads),
-            history_panel: self.panel_shown(Panel::History),
+            review_panel: self.panel_shown(Panel::Review),
             threadable: self.threadable(),
             view_only: self.edits_off().is_some(),
             share: self.share_open(),
@@ -2570,7 +2574,7 @@ impl Workspace {
             // Taken by `talk_command`.
             | Command::Threads
             | Command::StartThread
-            | Command::History
+            | Command::Review
             // Taken by `search_command`.
             | Command::Find
             | Command::FindNext

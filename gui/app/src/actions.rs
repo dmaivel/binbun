@@ -67,7 +67,7 @@ command_actions!(
     InsertLocation,
     Conflicts,
     Threads,
-    History,
+    Review,
     Close,
     Quit,
     Undo,

@@ -67,6 +67,7 @@ mod pathfinder_view;
 mod popup;
 mod project_files;
 mod python_setup;
+mod review_view;
 mod right_dock;
 mod scrolling;
 mod search_view;

@@ -1,4 +1,4 @@
-//! The right dock: the panels beside the code as tabs (Threads, History,
+//! The right dock: the panels beside the code as tabs (Threads, Review,
 //! the session's Chat, Conflicts, Refused changes and Your edits, the
 //! Origin panel, the Pathfinder). One shows at a time, or two stacked: a
 //! tab dragged onto the dock's lower part (or Move Below in its menu)
@@ -6,7 +6,7 @@
 //! dragged. A panel reopens in the half it was last in. The dock's width
 //! drags at its left edge; its › hides it with its panels kept, as View ›
 //! Right Dock does. Its tabs stay in it (they are panels, not panes).
-//! The panels that restore from the project alone (Threads, History, the
+//! The panels that restore from the project alone (Threads, Review, the
 //! Pathfinder) are saved with the layout, as they were placed; the
 //! binary's panels close with it.
 
@@ -43,8 +43,8 @@ const SESSION_WIDTH: f32 = 320.0;
 pub enum Panel {
     /// The threads and suggestions.
     Threads,
-    /// Every change, newest first.
-    History,
+    /// The changes of the program, newest first, to review.
+    Review,
     /// The session's chat, or a list of the status bar's counters.
     Session(Tab),
     /// Where a value comes from (or goes).
@@ -58,7 +58,7 @@ impl Panel {
     fn title(self) -> &'static str {
         match self {
             Self::Threads => "Threads",
-            Self::History => "History",
+            Self::Review => "Review",
             Self::Session(Tab::Chat) => "Chat",
             Self::Session(Tab::Conflicts) => "Conflicts",
             Self::Session(Tab::Refused) => "Refused",
@@ -72,7 +72,7 @@ impl Panel {
     fn icon(self) -> IconName {
         match self {
             Self::Threads => IconName::MessageSquareText,
-            Self::History => IconName::FileClock,
+            Self::Review => IconName::ListChecks,
             Self::Session(Tab::Chat) => IconName::MessageSquare,
             Self::Session(Tab::Conflicts) => IconName::GitMergeConflict,
             Self::Session(Tab::Refused) => IconName::Ban,
@@ -86,7 +86,7 @@ impl Panel {
     /// not dragged.
     fn width(self) -> f32 {
         match self {
-            Self::Threads | Self::History => DOCK_WIDTH,
+            Self::Threads | Self::Review => DOCK_WIDTH,
             Self::Session(_) => SESSION_WIDTH,
             Self::Origin => ORIGIN_WIDTH,
             Self::Pathfinder => PATHFINDER_WIDTH,
@@ -97,7 +97,7 @@ impl Panel {
     fn saved(self) -> Option<SavedPanel> {
         match self {
             Self::Threads => Some(SavedPanel::Threads),
-            Self::History => Some(SavedPanel::History),
+            Self::Review => Some(SavedPanel::Review),
             Self::Pathfinder => Some(SavedPanel::Pathfinder),
             Self::Session(_) | Self::Origin => None,
         }
@@ -107,7 +107,7 @@ impl Panel {
     fn restored(saved: SavedPanel) -> Self {
         match saved {
             SavedPanel::Threads => Self::Threads,
-            SavedPanel::History => Self::History,
+            SavedPanel::Review => Self::Review,
             SavedPanel::Pathfinder => Self::Pathfinder,
         }
     }
@@ -359,11 +359,12 @@ impl Workspace {
     }
 
     /// What panel `panel` shows, taken when it opens: the threads and the
-    /// history from the session, the Pathfinder's question from the
+    /// changes from the session, the Pathfinder's question from the
     /// project.
     fn panel_opened(&mut self, panel: Panel) {
         match panel {
-            Panel::Threads | Panel::History => self.refresh_talk(),
+            Panel::Threads => self.refresh_talk(),
+            Panel::Review => self.review_history(),
             Panel::Pathfinder => self.pathfinder_opened(),
             Panel::Session(_) | Panel::Origin => {}
         }
@@ -387,7 +388,7 @@ impl Workspace {
     pub fn close_binary_panels(&mut self) {
         for panel in [
             Panel::Threads,
-            Panel::History,
+            Panel::Review,
             Panel::Origin,
             Panel::Pathfinder,
         ] {
@@ -403,7 +404,7 @@ impl Workspace {
         match panel {
             Panel::Origin => self.facts.origin = None,
             Panel::Pathfinder => self.pathfinder_closed(),
-            Panel::Threads | Panel::History | Panel::Session(_) => {}
+            Panel::Threads | Panel::Review | Panel::Session(_) => {}
         }
         if self.right_dock.is_empty() {
             self.right_sidebar = false;
@@ -612,7 +613,7 @@ impl Workspace {
             let dot = match panel {
                 Panel::Session(Tab::Chat) => self.collab.unread.dot(),
                 Panel::Threads => self.threads.unread.dot(),
-                Panel::History | Panel::Session(_) | Panel::Origin | Panel::Pathfinder => None,
+                Panel::Review | Panel::Session(_) | Panel::Origin | Panel::Pathfinder => None,
             }
             .filter(|_| !on)
             .map(|dot| {
@@ -796,7 +797,7 @@ impl Workspace {
                 let reply = self.reply_box(window, cx);
                 self.render_threads(&reply, cx)
             }
-            Panel::History => self.render_history(),
+            Panel::Review => self.render_review(cx),
             Panel::Session(tab) => self.render_session_body(tab, window, cx),
             Panel::Origin => self
                 .render_origin(cx)
@@ -856,8 +857,8 @@ mod tests {
         dock.open(CHAT);
         dock.open(Panel::Pathfinder);
         dock.open(Panel::Origin);
-        dock.open(Panel::History);
-        dock.move_to(Panel::History, 1, 0);
+        dock.open(Panel::Review);
+        dock.move_to(Panel::Review, 1, 0);
         dock.open(CHAT);
         dock.split = 0.3;
         let saved = dock.saved(false).unwrap();
@@ -867,7 +868,7 @@ mod tests {
             names(0),
             (vec![SavedPanel::Threads, SavedPanel::Pathfinder], 0)
         );
-        assert_eq!(names(1), (vec![SavedPanel::History], 0));
+        assert_eq!(names(1), (vec![SavedPanel::Review], 0));
 
         let mut after = RightDock::default();
         after.open(CHAT);
@@ -876,13 +877,13 @@ mod tests {
             halves(&after),
             vec![
                 (vec![CHAT, Panel::Threads, Panel::Pathfinder], 1),
-                (vec![Panel::History], 0),
+                (vec![Panel::Review], 0),
             ]
         );
         assert!((after.split - 0.3).abs() < 1e-6);
-        // History reopens below.
-        after.close(Panel::History);
-        after.open(Panel::History);
+        // Review reopens below.
+        after.close(Panel::Review);
+        after.open(Panel::Review);
         assert!(after.stacked());
     }
 

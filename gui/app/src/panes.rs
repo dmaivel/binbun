@@ -1085,6 +1085,7 @@ impl Workspace {
                 row = row.children(self.compare_chip(id, cx));
                 row = row.children(self.state_selector(id, cx));
             }
+            row = row.children(self.review_button(id, cx));
         }
         if matches!(self.layout.active(id), Some(TabKind::Listing)) {
             row = row.children(self.unified_tools(id, cx));

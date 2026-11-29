@@ -60,9 +60,9 @@ pub enum Command {
     Threads,
     /// Starts a thread on the cursor's line (listing, C, graph).
     StartThread,
-    /// Shows or hides the history panel (the right dock's): every change,
-    /// by whom, newest first.
-    History,
+    /// Shows or hides the review panel (the right dock's): the changes of
+    /// the program, by whom, newest first, to revert or mark reviewed.
+    Review,
     /// Closes the binary.
     Close,
     /// Quits.
@@ -784,9 +784,11 @@ pub const COMMANDS: &[Info] = &[
         Window,
     ),
     info(
-        C::History,
+        C::Review,
+        // The History panel's id, which it replaced: key maps keep
+        // binding it.
         "window.history",
-        "History",
+        "Review",
         Some(M::Window),
         &["secondary-k h"],
         Window,
@@ -2342,8 +2344,8 @@ pub struct Facts {
     pub session_panel: bool,
     /// The right dock shows the threads.
     pub threads_panel: bool,
-    /// The right dock shows the history.
-    pub history_panel: bool,
+    /// The right dock shows the review.
+    pub review_panel: bool,
     /// A thread can start at the cursor (a listing, C or graph line).
     pub threadable: bool,
     /// This window is view-only in the shared session (a viewer, or
@@ -2614,7 +2616,7 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::SessionPanel => pane_toggle(facts.session_panel),
         C::InsertLocation => on(facts.live && facts.address),
         C::Threads => pane_toggle(facts.threads_panel),
-        C::History => pane_toggle(facts.history_panel),
+        C::Review => pane_toggle(facts.review_panel),
         C::StartThread => on(analysed && facts.threadable),
         C::ToggleConsole => pane_toggle(facts.console),
         C::ToggleFeatureMap => pane_toggle(facts.feature_map),

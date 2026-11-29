@@ -57,7 +57,7 @@ use binbun_ast::ir::VarId;
 use binbun_print::style::Style;
 use binbun_protocol::Host;
 use binbun_session::journal::Origin;
-use binbun_session::journal::{Key as JournalKey, OpId, PublicKey, Value};
+use binbun_session::journal::{ChangeId, Key as JournalKey, OpId, PublicKey, Value};
 use binbun_session::number::{Radix, Written, by_name};
 use binbun_session::signatures::NameSource;
 use binbun_session::signatures::Options as SignatureOptions;
@@ -66,7 +66,7 @@ use binbun_session::{
     Answer, Asked, CError, Change, Conflict, Download, Event as SessionEvent, GlobalTable,
     GlobalTyped, HistoryEntry, Lineage, Located, MemberEdit, NumberForm, Options, Question,
     Rechecked, Refused, Stage, StructLayout, SymbolState, Symbols, Synthesised, TypeLayout, Typed,
-    View,
+    Undone, View,
 };
 pub use binbun_session::{Project, project};
 
@@ -1657,6 +1657,52 @@ impl Session {
     /// The changes, newest first: every author's.
     pub fn history(&self) -> Vec<HistoryEntry> {
         self.inner.history()
+    }
+
+    /// The edits change `id` made: each key, the value it gave, the value
+    /// the key showed before.
+    pub fn edits_of(&self, id: ChangeId) -> Vec<(JournalKey, Value, Value)> {
+        self.inner.edits_of(id)
+    }
+
+    /// The functions change `id`'s edits are in, by entry.
+    pub fn functions_of(&self, id: ChangeId) -> Vec<u64> {
+        self.inner.functions_of(id)
+    }
+
+    /// Who marked each change reviewed, by change.
+    pub fn reviews(&self) -> BTreeMap<ChangeId, Vec<PublicKey>> {
+        self.inner.reviews()
+    }
+
+    /// Reverts change `id`: of its edits (numbered as [`Self::edits_of`]
+    /// lists them) those `chosen` (none: all), a key changed since kept
+    /// and said in what it did; `None` if there was nothing to revert (an
+    /// undo or a redo is not reverted). Analysed again if it corrected.
+    ///
+    /// # Errors
+    ///
+    /// The session refuses it.
+    pub fn undo_change(
+        &mut self,
+        id: ChangeId,
+        chosen: Option<&[usize]>,
+    ) -> Result<Option<Undone>, String> {
+        let undone = self
+            .as_user(|inner| inner.undo_change(id, chosen))?
+            .map_err(|error| error.to_string())?;
+        self.edited();
+        Ok(undone)
+    }
+
+    /// Marks changes `ids` reviewed by this person, or not: one change.
+    ///
+    /// # Errors
+    ///
+    /// The session refuses it.
+    pub fn mark_reviewed(&self, ids: &[ChangeId], reviewed: bool) -> Result<(), String> {
+        self.as_user(|inner| inner.mark_reviewed(ids, reviewed))?
+            .map_err(|error| error.to_string())
     }
 }
 

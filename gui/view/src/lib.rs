@@ -72,6 +72,9 @@
 //! - [`talk`]: conversation as the window shows it: threads' marks and
 //!   anchors, posts grouped, mentions completed and unread, suggestions'
 //!   rows, choices and evidence, the history's lines.
+//! - [`review`]: the Review panel's changes: the steps that change the
+//!   program as rows (undos folded, authors' runs), its filters, a
+//!   change's edits by kind, the diff of a function's C before it.
 //! - [`updates`]: update checks, once agreed: the first launch's
 //!   question, the hourly check, the offer, skipped versions.
 //! - [`recent`]: the binaries opened before.
@@ -103,6 +106,7 @@ pub mod corrections;
 mod crash_safe;
 pub mod facts;
 pub mod feature_map;
+pub mod findings;
 pub mod folder;
 pub mod fuzzy;
 pub mod graph;
@@ -121,6 +125,7 @@ pub mod peek;
 pub mod projects;
 pub mod python_env;
 pub mod recent;
+pub mod review;
 pub mod scroll;
 pub mod search;
 pub mod selection;

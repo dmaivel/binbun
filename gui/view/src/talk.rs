@@ -657,24 +657,38 @@ pub fn edit_rows(
         .iter()
         .enumerate()
         .map(|(n, edit)| {
-            let (what, address) = key_text(&edit.key);
-            let proposed = row_value(&edit.value).unwrap_or_else(|| "(removed)".to_owned());
-            let now = edit
-                .now
-                .as_ref()
-                .and_then(row_value)
-                .or_else(|| engine_name(&edit.key))
-                .unwrap_or_else(|| "(none)".to_owned());
-            EditRow {
-                n,
-                what,
-                address,
-                now: (now != proposed).then_some(now),
-                proposed,
-                moved: edit.moved && pending,
-            }
+            let mut row = edit_row(n, &edit.key, &edit.value, edit.now.as_ref(), engine_name);
+            row.moved = edit.moved && pending;
+            row
         })
         .collect()
+}
+
+/// Edit `n`, writing `value` to `key`, as its row shows it: `now` what
+/// the key shows besides (none, or a removal: the engine's name
+/// `engine_name` gives, if any), unless it is the same. A suggestion's
+/// proposal against now, a change's value against the one before it.
+pub fn edit_row(
+    n: usize,
+    key: &Key,
+    value: &Value,
+    now: Option<&Value>,
+    engine_name: &dyn Fn(&Key) -> Option<String>,
+) -> EditRow {
+    let (what, address) = key_text(key);
+    let proposed = row_value(value).unwrap_or_else(|| "(removed)".to_owned());
+    let now = now
+        .and_then(row_value)
+        .or_else(|| engine_name(key))
+        .unwrap_or_else(|| "(none)".to_owned());
+    EditRow {
+        n,
+        what,
+        address,
+        now: (now != proposed).then_some(now),
+        proposed,
+        moved: false,
+    }
 }
 
 /// Which of a suggestion's edits are chosen to accept: all at first.
