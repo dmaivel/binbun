@@ -14,6 +14,12 @@
 #   callbacks-x86_64.elf  GCC, -O2, PIE: calls through pointers, one
 #                         setting an argument, one setting none
 #
+# and from debuggee.c:
+#
+#   debuggee-x86_64.elf  GCC, -O2, PIE: binbun-debugger's program under
+#                        gdbserver (a breakpoint on parse_header, a handled
+#                        SIGALRM, a fault at 0x10 with `crash`)
+#
 # and from exceptions.cpp:
 #
 #   exceptions-x86_64.elf  G++, -O2, PIE: a catch block reached only through
@@ -406,6 +412,7 @@ fi
 cc -O2 -g0 -o program-x86_64.elf program.c
 cc -O2 -g0 -o stacked-x86_64.elf stacked.c
 gcc -O2 -g0 -o callbacks-x86_64.elf callbacks.c
+gcc -O2 -g0 -o debuggee-x86_64.elf debuggee.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o program-x86_64.exe program.c
 i686-w64-mingw32-gcc -O2 -g0 -o program-i686.exe program.c
 c++ -O2 -g0 -o exceptions-x86_64.elf exceptions.cpp

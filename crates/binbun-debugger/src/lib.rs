@@ -12,14 +12,70 @@
 //! - **The connection** ([`connection`]): requests and their replies,
 //!   acknowledgements until no-ack mode, resends, the interrupt byte,
 //!   deadlines, every length the stub sends capped.
+//! - **The target** ([`target`]): a launched program in live addresses;
+//!   run control and its [`stop`]s, [`registers`], [`memory`],
+//!   [`breakpoints`], [`signals`], [`threads`] and [`modules`]. What is
+//!   read belongs to one stop: every resume starts a new generation, and
+//!   the caches of the one before are dropped.
+//!
+//! # What the stub offers, and what is used
+//!
+//! gdbserver 17.2 on x86-64 Linux, as it answers this crate's
+//! `qSupported` (`multiprocess+`, `swbreak+`, `hwbreak+`,
+//! `vContSupported+`, `no-resumed+`, `error-message+`,
+//! `xmlRegisters=i386`). *Needed*: the target refuses a stub without it.
+//! *Optional*: used when offered, else the fallback said. *Lacking*: not
+//! used by D0-D3 (the slice that would take it, if one does).
+//!
+//! | What | gdbserver 17.2 | Here |
+//! |---|---|---|
+//! | `PacketSize`, `QStartNoAckMode` | 0x2001f, yes | optional (D0): the limit lowered to it; acknowledgements kept without |
+//! | `?`, `vCont?` with `c`, `s` | yes (`c;C;t;s;S;r`) | needed (D1); `C`/`S` needed to deliver a signal |
+//! | `vCont` `t`, `r` (stop, range step) | yes | lacking (D3 range steps may take `r`) |
+//! | `multiprocess+` | yes | optional (D1): the process id for `vKill` and `/proc/<pid>/maps`; else `k` and no mappings |
+//! | `swbreak+`, `hwbreak+` | yes | optional (D1): stops attributed by the pc alone without them |
+//! | `qXfer:features:read` (`target.xml`) | yes, no includes | needed (D1); includes followed through the stub, capped |
+//! | `g` / `G` | yes | needed / optional (D1): registers read whole, written whole |
+//! | `p` / `P` | no / no | optional (D1): used when the stub answers them |
+//! | `m` / `x` (`binary-upload+`) | yes / yes | needed / optional (D1): `x` when offered |
+//! | `M` / `X` | yes / yes | needed / optional (D1): `X` until the stub says it lacks it |
+//! | `Z0` / `Z1` | yes / yes | D1 |
+//! | `Z2` / `Z4` (write, access watch) | yes / yes; up to 8 bytes, an unaligned range split over registers, 16 refused (`E01`) | D1: one slot each, of 1, 2, 4 or 8 aligned bytes |
+//! | `Z3` (read watch) | no on x86 | optional (D1): refused as unsupported |
+//! | `QPassSignals` | yes | optional (D1): GDB's default policy; without it every signal stops |
+//! | `QProgramSignals` | yes | lacking: every signal may be delivered |
+//! | `qXfer:siginfo:read` | yes | optional (D1): a fault's code and address |
+//! | `qXfer:siginfo:write` | yes | lacking |
+//! | `qXfer:threads:read` | yes | optional (D1): else `qfThreadInfo` |
+//! | `qXfer:auxv:read` | yes | optional (D1): the main image's slide |
+//! | `qXfer:libraries-svr4:read` | yes | optional (D1): the libraries |
+//! | `qXfer:memory-map:read` | no | lacking: `/proc/<pid>/maps` through `vFile` instead |
+//! | `vFile` (host I/O) | yes | optional (D1): the mappings |
+//! | `qXfer:exec-file:read` | yes | lacking: the main image is the launch's `argv[0]` |
+//! | `QDisableRandomization` | yes | lacking: gdbserver's `--no-disable-randomization` instead (D0) |
+//! | `QStartupWithShell`, `QEnvironment*`, `QSetWorkingDir` | yes | lacking: the exec helper's spec instead (D0) |
+//! | `QNonStop`, `QThreadEvents`, `QThreadOptions` | yes | lacking: all-stop only |
+//! | `fork-events`, `vfork-events`, `exec-events` | yes | lacking |
+//! | `QCatchSyscalls` | yes | lacking |
+//! | tracepoints, `QAgent`, `Qbtrace*`, `qXfer:btrace*` | yes | lacking |
+//! | `ConditionalBreakpoints`, `BreakpointCommands` | yes | lacking: conditions run in the client (D2) |
+//! | `qXfer:osdata:read` | yes | lacking |
 
 use std::fmt;
 use std::io;
 
+pub mod breakpoints;
 pub mod connection;
 pub mod helper;
 pub mod launch;
+pub mod memory;
+pub mod modules;
 mod pty;
+pub mod registers;
+pub mod signals;
+pub mod stop;
+pub mod target;
+pub mod threads;
 
 /// What went wrong running a program or talking to its stub.
 #[derive(Debug)]
@@ -37,10 +93,20 @@ pub enum Error {
     Lost,
     /// The program is running: only an interrupt may be sent.
     Running,
+    /// The program has ended: there is nothing left to read or resume.
+    Exited,
     /// The caller asked what the connection's state does not allow (a
     /// wait with nothing running, a resume with a request that does not
     /// resume): what.
     Misuse(&'static str),
+    /// The stub answered a request with an error: the request, and the
+    /// error.
+    Refused(String),
+    /// The stub lacks what was asked: what.
+    Unsupported(&'static str),
+    /// A breakpoint the hardware cannot hold, said before the stub is
+    /// asked.
+    Breakpoint(breakpoints::Refusal),
 }
 
 impl fmt::Display for Error {
@@ -52,7 +118,11 @@ impl fmt::Display for Error {
             Self::Timeout => f.write_str("the stub did not answer in time"),
             Self::Lost => f.write_str("the stub went away without saying the program ended"),
             Self::Running => f.write_str("the program is running: interrupt it first"),
+            Self::Exited => f.write_str("the program has ended"),
             Self::Misuse(what) => write!(f, "{what}"),
+            Self::Refused(what) => write!(f, "the stub refused {what}"),
+            Self::Unsupported(what) => write!(f, "the stub does not support {what}"),
+            Self::Breakpoint(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -66,7 +136,11 @@ impl std::error::Error for Error {
             | Self::Timeout
             | Self::Lost
             | Self::Running
-            | Self::Misuse(_) => None,
+            | Self::Exited
+            | Self::Misuse(_)
+            | Self::Refused(_)
+            | Self::Unsupported(_)
+            | Self::Breakpoint(_) => None,
         }
     }
 }

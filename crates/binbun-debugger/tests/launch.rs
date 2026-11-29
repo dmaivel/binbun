@@ -87,7 +87,14 @@ fn run(launch: &Launch, input: &[u8]) -> (u8, Output, String) {
         panic!("not an exit: {}", body.escape_ascii());
     };
     drop(connection);
-    let log = launched.server_log();
+    // gdbserver writes its exit line about when it sends `W`: its pump
+    // may not have read it yet.
+    let deadline = Instant::now() + LONG;
+    let mut log = launched.server_log();
+    while !log.contains("Child exited") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        log = launched.server_log();
+    }
     (status, launched.finish(), log)
 }
 

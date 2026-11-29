@@ -502,6 +502,8 @@ dependencies = [
 name = "binbun-debugger"
 version = "0.1.0"
 dependencies = [
+ "binbun-loader",
+ "binbun-semantics",
  "gdb-remote",
  "getrandom 0.4.3",
  "rustix",

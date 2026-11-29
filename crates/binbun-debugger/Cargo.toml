@@ -11,6 +11,8 @@ readme = "../README.md"
 publish = false
 
 [dependencies]
+# `LiveMemory` is an address space as binbun's analyses read one.
+binbun-semantics.workspace = true
 gdb-remote.workspace = true
 getrandom.workspace = true
 # The pty gdbserver speaks RSP on, raw; gdbserver made a session leader;
@@ -18,6 +20,10 @@ getrandom.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "process", "pty", "stdio", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# The fixture's symbols.
+binbun-loader.workspace = true
 
 [lints]
 workspace = true
