@@ -8,8 +8,8 @@
 //! wherever it is in the history, in whole or in part, a key changed
 //! since kept; review marks each reviewer's own, and the history saying
 //! which changes edit the program and which functions they are in; the
-//! C before a change printed beside today's; evidence citing a C line by
-//! its first instruction.
+//! C before a change and after it, later changes in neither; evidence
+//! citing a C line by its first instruction.
 
 mod common;
 
@@ -219,7 +219,7 @@ fn review_marks_are_each_reviewers_and_the_history_says_what_edits_the_program_a
 }
 
 #[test]
-fn the_c_before_a_rename_calls_the_old_name_and_a_mark_has_no_c_before() {
+fn a_renames_c_before_and_after_differ_by_it_alone_and_a_mark_has_none() {
     let dir = Scratch::new("review-before");
     let session = open(&dir);
     let classify = entry(&session, "classify");
@@ -227,17 +227,20 @@ fn the_c_before_a_rename_calls_the_old_name_and_a_mark_has_no_c_before() {
     let function = session.database().unwrap().function_at(checked).unwrap();
     session.rename_function(classify, Some("sign")).unwrap();
     let renamed = session.history()[0].id;
-    let (then, now) = session
-        .document_before(function, View::Exact, renamed)
+    // Renamed again since: the first rename's C still shows its own.
+    session.rename_function(classify, Some("later")).unwrap();
+    let (before, after) = session
+        .change_documents(function, View::Exact, renamed)
         .unwrap()
         .unwrap();
-    assert!(then.text.contains("classify(") && !then.text.contains("sign("));
-    assert!(now.text.contains("sign(") && !now.text.contains("classify("));
+    assert!(before.text.contains("classify(") && !before.text.contains("sign("));
+    assert!(after.text.contains("sign(") && !after.text.contains("classify("));
+    assert!(!before.text.contains("later(") && !after.text.contains("later("));
     session.mark_reviewed(&[renamed], true).unwrap();
     let marked = session.history()[0].id;
     assert!(
         session
-            .document_before(function, View::Exact, marked)
+            .change_documents(function, View::Exact, marked)
             .unwrap()
             .is_none()
     );

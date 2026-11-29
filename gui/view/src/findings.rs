@@ -3,12 +3,14 @@
 //!
 //! - **The list** ([`listed`]): the open findings, this person's, or all,
 //!   of a kind or any, in the function at the cursor or anywhere; newest
-//!   first.
+//!   first; how many each of Open, Mine and All shows ([`tally`]); how
+//!   long ago each was filed ([`ago`]).
 //! - **Moving** ([`step`]): the row J/K or the arrows select.
 //! - **Tags** ([`status_shown`], [`kind_text`], [`severity_text`]): a
 //!   status as its tag says it and is colored, with its reason.
-//! - **Activity** ([`activity_line`]): who did what to a finding, a title,
-//!   kind or severity from anyone but its author said not to count.
+//! - **Activity** ([`activity_text`], [`activity_mark`]): what someone did
+//!   to a finding and its mark on the timeline, a title, kind or severity
+//!   from anyone but its author said not to count.
 //! - **Marks** ([`marked`]): the finding a gutter mark of threads shows,
 //!   colored by its status, its tooltip ([`mark_tip`]).
 //! - **Moves** ([`moves`]): the status buttons a finding offers, which
@@ -55,6 +57,66 @@ pub fn listed<'a>(
         .filter(|finding| kind.is_none_or(|kind| finding.kind == kind))
         .filter(|finding| within.is_none_or(|threads| threads.contains(&finding.thread)))
         .collect()
+}
+
+/// How many findings Open, Mine and All show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Those open.
+    pub open: usize,
+    /// This person's.
+    pub mine: usize,
+    /// Every one.
+    pub all: usize,
+}
+
+impl Tally {
+    /// How many `shown` shows.
+    pub const fn of(self, shown: Shown) -> usize {
+        match shown {
+            Shown::Open => self.open,
+            Shown::Mine => self.mine,
+            Shown::All => self.all,
+        }
+    }
+}
+
+/// How many findings each of Open, Mine and All would list, the kind and
+/// the function filtered as [`listed`] does.
+pub fn tally(
+    findings: &[Finding],
+    kind: Option<FindingKind>,
+    within: Option<&BTreeSet<OpId>>,
+    me: PublicKey,
+) -> Tally {
+    let count = |shown| listed(findings, shown, kind, within, me).len();
+    Tally {
+        open: count(Shown::Open),
+        mine: count(Shown::Mine),
+        all: count(Shown::All),
+    }
+}
+
+/// How long before `now_ms` `ms` was (Unix milliseconds), as a row says
+/// it: `now`, `12m ago`, `3h ago`, `yesterday`, `4d ago`, then `5w ago`.
+pub fn ago(ms: u64, now_ms: u64) -> String {
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let gone = now_ms.saturating_sub(ms);
+    if gone < MINUTE {
+        "now".to_owned()
+    } else if gone < HOUR {
+        format!("{}m ago", gone / MINUTE)
+    } else if gone < DAY {
+        format!("{}h ago", gone / HOUR)
+    } else if gone < 2 * DAY {
+        "yesterday".to_owned()
+    } else if gone < 14 * DAY {
+        format!("{}d ago", gone / DAY)
+    } else {
+        format!("{}w ago", gone / (7 * DAY))
+    }
 }
 
 /// The row selected after one step `down` (else up) from `selected` in
@@ -237,11 +299,10 @@ pub const fn severity_text(severity: Severity) -> &'static str {
     }
 }
 
-/// `activity` as the finding's activity lists it, `who` naming its
-/// author as the conversation does; a title, kind or severity by anyone
-/// but the finding's author said not to count.
-pub fn activity_line(activity: &Activity, who: &str) -> String {
-    let who = shown_name(who);
+/// What `activity` did, as the finding's timeline says it after who did
+/// it; a title, kind or severity by anyone but the finding's author said
+/// not to count.
+pub fn activity_text(activity: &Activity) -> String {
     let did = match &activity.op {
         FindingOp::Open(_) => "filed it".to_owned(),
         FindingOp::Status(FindingStatus::Open) => "reopened it".to_owned(),
@@ -264,9 +325,35 @@ pub fn activity_line(activity: &Activity, who: &str) -> String {
         },
     };
     if activity.counts {
-        format!("{who} {did}")
+        did
     } else {
-        format!("{who} {did} (not counted: only its author changes this)")
+        format!("{did} (not counted: only its author changes this)")
+    }
+}
+
+/// What a step of a finding's timeline is marked with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Filed.
+    Filed,
+    /// Its status set, in that status's tone.
+    Status(Tone),
+    /// Retitled.
+    Title,
+    /// Its kind or severity changed.
+    Kind,
+    /// Evidence added.
+    Evidence,
+}
+
+/// The mark of a step `op` on a finding's timeline.
+pub fn activity_mark(op: &FindingOp) -> Mark {
+    match op {
+        FindingOp::Open(_) => Mark::Filed,
+        FindingOp::Status(status) => Mark::Status(status_shown(status).tone),
+        FindingOp::Title(_) => Mark::Title,
+        FindingOp::Kind(_) | FindingOp::Severity(_) => Mark::Kind,
+        FindingOp::Evidence(_) => Mark::Evidence,
     }
 }
 
@@ -352,6 +439,31 @@ mod tests {
             ids(listed(&findings, Shown::All, None, Some(&function), me)),
             [id(4), id(2)]
         );
+        assert_eq!(
+            tally(&findings, None, None, me),
+            Tally {
+                open: 2,
+                mine: 2,
+                all: 4
+            }
+        );
+        let claims = tally(&findings, Some(FindingKind::Claim), None, me);
+        assert_eq!((claims.open, claims.mine, claims.all), (1, 2, 2));
+    }
+
+    #[test]
+    fn an_age_says_the_largest_unit_gone_by() {
+        const MINUTE: u64 = 60_000;
+        let now = 1_000 * 24 * 60 * MINUTE;
+        let age = |minutes: u64| ago(now - minutes * MINUTE, now);
+        assert_eq!(age(0), "now");
+        assert_eq!(age(59), "59m ago");
+        assert_eq!(age(60), "1h ago");
+        assert_eq!(age(24 * 60 - 1), "23h ago");
+        assert_eq!(age(24 * 60), "yesterday");
+        assert_eq!(age(2 * 24 * 60), "2d ago");
+        assert_eq!(age(14 * 24 * 60), "2w ago");
+        assert_eq!(ago(now + MINUTE, now), "now", "a clock ahead");
     }
 
     #[test]
@@ -400,15 +512,12 @@ mod tests {
             counts,
         };
         assert_eq!(
-            activity_line(
-                &activity(FindingOp::Status(FindingStatus::Confirmed), true),
-                "Bob"
-            ),
-            "Bob confirmed it"
+            activity_text(&activity(FindingOp::Status(FindingStatus::Confirmed), true)),
+            "confirmed it"
         );
         assert_eq!(
-            activity_line(&activity(FindingOp::Title("Mine".into()), false), "Bob"),
-            "Bob retitled it \u{201c}Mine\u{201d} (not counted: only its author changes this)"
+            activity_text(&activity(FindingOp::Title("Mine".into()), false)),
+            "retitled it \u{201c}Mine\u{201d} (not counted: only its author changes this)"
         );
         let evidence = Evidence {
             items: vec![
@@ -420,9 +529,14 @@ mod tests {
             ],
         };
         assert_eq!(
-            activity_line(&activity(FindingOp::Evidence(evidence), true), "Bob"),
-            "Bob added 2 items of evidence"
+            activity_text(&activity(FindingOp::Evidence(evidence), true)),
+            "added 2 items of evidence"
         );
+        assert_eq!(
+            activity_mark(&FindingOp::Status(FindingStatus::Rejected("no".into()))),
+            Mark::Status(Tone::Rejected)
+        );
+        assert_eq!(activity_mark(&FindingOp::Severity(None)), Mark::Kind);
     }
 
     #[test]

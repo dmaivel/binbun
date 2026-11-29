@@ -1257,38 +1257,40 @@ impl Session {
         worker::document(&self.shared, database, function, view)
     }
 
-    /// Function `function`'s C in `view` before change `id`, and now:
-    /// its kept decompilation printed with the edits as they are but each
-    /// name, comment and number form `id` wrote as it was before `id`,
-    /// and as it prints. `None` if `id` wrote none of those (a type, a
-    /// definition or a correction changes the decompilation itself, which
-    /// is not kept from before). Made on the calling thread, as
-    /// [`Session::document_here`].
+    /// Function `function`'s C in `view` before change `id` and after it:
+    /// its kept decompilation printed twice with the edits as they are,
+    /// each name, comment and number form `id` wrote holding its value from
+    /// before `id`, then the value `id` wrote. What later changes did to
+    /// other keys prints the same in both, so the two differ by `id` alone.
+    /// `None` if `id` wrote none of those (a type, a definition or a
+    /// correction changes the decompilation itself, which is not kept from
+    /// before). Made on the calling thread, as [`Session::document_here`].
     ///
     /// # Errors
     ///
     /// The functions are not recovered yet, or the function does not
     /// decompile or print in `view`.
-    pub fn document_before(
+    pub fn change_documents(
         &self,
         function: FunctionId,
         view: View,
         id: journal::ChangeId,
-    ) -> Result<Option<(Document, Arc<Document>)>, String> {
+    ) -> Result<Option<(Document, Document)>, String> {
         let database = self
             .database()
             .ok_or_else(|| Error::NotAnalysed.to_string())?;
-        let mut before = self.edits();
+        let (mut before, mut after) = (self.edits(), self.edits());
         let mut printed = false;
-        for (key, _, prior) in self.edits_of(id) {
+        for (key, written, prior) in self.edits_of(id) {
             printed |= journal::print_value(&key, Some(&prior), &mut before);
+            journal::print_value(&key, Some(&written), &mut after);
         }
         if !printed {
             return Ok(None);
         }
-        let now = worker::document(&self.shared, database, function, view)?;
         let then = worker::print_with(&self.shared, database, function, view, &before)?;
-        Ok(Some((then, now)))
+        let after = worker::print_with(&self.shared, database, function, view, &after)?;
+        Ok(Some((then, after)))
     }
 
     /// Asks `question` of function `function` in `view`; what cancels it.

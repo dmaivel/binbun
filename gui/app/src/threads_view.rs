@@ -35,12 +35,12 @@ use binbun_gui_view::findings::marked;
 use binbun_gui_view::listing::{LineKind, Role as TokenRole};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{
-    AnchorShown, Chosen, EvidenceRow, Goes, Participant, PostGroup, PostText, ThreadsUnread,
+    AnchorShown, Chosen, EvidenceRow, Goes, Names, Participant, PostGroup, PostText, ThreadsUnread,
     anchor_shown, complete, completions, edit_rows, evidence_rows, group_posts, may_decide,
     mention_at, mentions_in, quote_of, state_text,
 };
 use binbun_gui_view::{FunctionId, View};
-use binbun_session::journal::{OpId, PublicKey};
+use binbun_session::journal::{Key, OpId, PublicKey};
 use binbun_session::talk::{
     Anchor, Evidence, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
 };
@@ -301,17 +301,24 @@ impl Workspace {
         self.person_name(key)
     }
 
-    /// What an address is called: a function by its name, else where it
-    /// is (`main+58`).
+    /// What an address is called: a function by the name it shows, an
+    /// address past a function's entry by that name and its offset
+    /// (`main+58`), else where it is as cross-references say it.
     pub fn place_name(&self, address: u64) -> String {
         let (Some(listing), Some(session)) = (&self.listing, &self.session) else {
             return format!("{address:X}");
         };
         let entry = listing.function_of(address).map(|(_, entry)| entry);
-        if entry == Some(address)
-            && let Some(name) = listing.shown_name(address, session.overlay())
+        // The function by the name it shows now (renamed since: the new
+        // one), an address inside it by its offset there.
+        if let Some(entry) = entry
+            && let Some(offset) = address.checked_sub(entry)
+            && let Some(name) = listing.shown_name(entry, session.overlay())
         {
-            return name.to_owned();
+            return match offset {
+                0 => name.to_owned(),
+                offset => format!("{name}+{offset:X}"),
+            };
         }
         listing.describe(address)
     }
@@ -1311,78 +1318,12 @@ impl Workspace {
         group: &PostGroup,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme;
         let (face, header) = self.author_header(
             ("post-time", i),
             group.author,
             group.agent.as_deref(),
             group.time,
         );
-        let posts = group.posts.iter().enumerate().map(|(j, line)| {
-            if let Some((editing, input)) = &self.threads.editing
-                && *editing == line.id
-            {
-                return div()
-                    .px(self.z(6.0))
-                    .rounded(self.z(4.0))
-                    .bg(hsla(theme.editor))
-                    .border_1()
-                    .border_color(hsla(theme.border_focused))
-                    .child(Textarea::new(input))
-                    .into_any_element();
-            }
-            let post = line.id;
-            let mine = line.mine;
-            let gone = line.text.gone();
-            let shown = SharedString::from(line.text.shown().to_owned());
-            let whole = shown.to_string();
-            let marks = (line.edited || line.evidence > 0).then(|| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(self.z(4.0))
-                    .when(line.edited, |d| d.child(self.quiet("(edited)")))
-                    .when(line.evidence > 0, |d| {
-                        d.child(self.tag(
-                            &format!(
-                                "{} {}",
-                                line.evidence,
-                                if line.evidence == 1 {
-                                    "item of evidence"
-                                } else {
-                                    "items of evidence"
-                                }
-                            ),
-                            theme.text_muted,
-                        ))
-                    })
-            });
-            // The text wraps, selected as the chat's is; its marks under it.
-            let text = SelectableText::new(
-                ("post-text", i * 1000 + j),
-                shown.clone(),
-                StyledText::new(shown),
-                hsla(theme.selection),
-                |text| text,
-            );
-            div()
-                .id(("post", i * 1000 + j))
-                .flex()
-                .flex_col()
-                .gap(self.z(2.0))
-                .when(gone, |d| d.italic().text_color(hsla(theme.text_muted)))
-                .when(!gone, |d| {
-                    d.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            this.post_menu(post, mine, &whole, e, window, cx);
-                        }),
-                    )
-                })
-                .child(text)
-                .children(marks)
-                .into_any_element()
-        });
         div()
             .flex()
             .gap(self.z(8.0))
@@ -1395,9 +1336,90 @@ impl Workspace {
                     .min_w_0()
                     .gap(self.z(2.0))
                     .child(header)
-                    .children(posts),
+                    .children(self.render_posts(i, group, cx)),
             )
             .into_any_element()
+    }
+
+    /// Group `i`'s posts without their header: their text selectable, each
+    /// post's menu on a right click, the one being edited as its box.
+    pub(crate) fn render_posts(
+        &self,
+        i: usize,
+        group: &PostGroup,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = self.theme;
+        group
+            .posts
+            .iter()
+            .enumerate()
+            .map(|(j, line)| {
+                if let Some((editing, input)) = &self.threads.editing
+                    && *editing == line.id
+                {
+                    return div()
+                        .px(self.z(6.0))
+                        .rounded(self.z(4.0))
+                        .bg(hsla(theme.editor))
+                        .border_1()
+                        .border_color(hsla(theme.border_focused))
+                        .child(Textarea::new(input))
+                        .into_any_element();
+                }
+                let post = line.id;
+                let mine = line.mine;
+                let gone = line.text.gone();
+                let shown = SharedString::from(line.text.shown().to_owned());
+                let whole = shown.to_string();
+                let marks = (line.edited || line.evidence > 0).then(|| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(self.z(4.0))
+                        .when(line.edited, |d| d.child(self.quiet("(edited)")))
+                        .when(line.evidence > 0, |d| {
+                            d.child(self.tag(
+                                &format!(
+                                    "{} {}",
+                                    line.evidence,
+                                    if line.evidence == 1 {
+                                        "item of evidence"
+                                    } else {
+                                        "items of evidence"
+                                    }
+                                ),
+                                theme.text_muted,
+                            ))
+                        })
+                });
+                // The text wraps, selected as the chat's is; its marks under it.
+                let text = SelectableText::new(
+                    ("post-text", i * 1000 + j),
+                    shown.clone(),
+                    StyledText::new(shown),
+                    hsla(theme.selection),
+                    |text| text,
+                );
+                div()
+                    .id(("post", i * 1000 + j))
+                    .flex()
+                    .flex_col()
+                    .gap(self.z(2.0))
+                    .when(gone, |d| d.italic().text_color(hsla(theme.text_muted)))
+                    .when(!gone, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                this.post_menu(post, mine, &whole, e, window, cx);
+                            }),
+                        )
+                    })
+                    .child(text)
+                    .children(marks)
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// Suggestion `id`'s card.
@@ -1462,7 +1484,15 @@ impl Workspace {
     /// proposed, moved since marked.
     fn render_edits(&self, s: &Suggestion, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        let rows = edit_rows(s, &|key| self.engine_name(key));
+        let engine = |key: &Key| self.engine_name(key);
+        let place = |address: u64| self.place_name(address);
+        let rows = edit_rows(
+            s,
+            &Names {
+                engine: &engine,
+                place: &place,
+            },
+        );
         let chosen = self.threads.chosen.get(&s.id).cloned().unwrap_or_default();
         let pending = s.state == SuggestionState::Pending;
         let id = s.id;
@@ -1541,10 +1571,10 @@ impl Workspace {
             }))
     }
 
-    /// Evidence (a card's, a finding's): each item (a click goes to what
-    /// it cites), its quote, stale ones marked with what `rechecked` says
-    /// now; a spinner by its title while `asking` it again, `recheck` (a
-    /// button) at the title's right.
+    /// Evidence (a card's, a finding's): each item a hairline card of what
+    /// it cites (a click goes there) over its quote in the code font, stale
+    /// ones marked with what `rechecked` says now; a spinner by its title
+    /// while `asking` it again, `recheck` (a button) at the title's right.
     pub(crate) fn evidence_list(
         &self,
         evidence: &Evidence,
@@ -1558,17 +1588,14 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap(self.z(4.0))
+            .gap(self.z(6.0))
             .when(!rows.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(self.z(6.0))
-                        .text_size(self.z(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla(theme.text_muted))
-                        .child("Evidence")
+                        .child(self.review_section("Evidence"))
                         .when(asking, |d| {
                             d.child(icon(
                                 IconName::LoaderCircle,
@@ -1576,21 +1603,31 @@ impl Workspace {
                                 hsla(theme.text_muted),
                             ))
                         })
-                        .children(recheck.map(|b| b.ml_auto().font_weight(FontWeight::NORMAL))),
+                        .children(recheck.map(Styled::ml_auto)),
                 )
             })
             .children(rows.into_iter().enumerate().map(|(i, row)| {
                 let goes = row.goes;
+                let stale = row.stale.is_some();
                 div()
                     .flex()
                     .flex_col()
-                    .gap(self.z(2.0))
+                    .rounded(self.z(6.0))
+                    .border_1()
+                    .border_color(hsla(if stale {
+                        theme.error
+                    } else {
+                        theme.border_variant
+                    }))
+                    .overflow_hidden()
                     .child(
                         div()
                             .id(("evidence", i))
                             .flex()
                             .items_center()
                             .gap(self.z(6.0))
+                            .px(self.z(8.0))
+                            .py(self.z(4.0))
                             .when(goes.is_some(), |d| {
                                 d.cursor_pointer()
                                     .hover(|s| s.text_color(hsla(theme.accent)))
@@ -1600,16 +1637,25 @@ impl Workspace {
                                     this.talk_go(goes, cx);
                                 }
                             }))
-                            .child(div().child(row.what.clone()))
-                            .when(row.stale.is_some(), |d| {
-                                d.child(self.tag("stale", theme.error))
-                            }),
+                            .child(div().flex_1().min_w_0().child(row.what.clone()))
+                            .when(stale, |d| d.child(self.tag("stale", theme.error))),
                     )
-                    .children(row.quote.clone().map(|q| self.code_quote(&q)))
+                    .children(row.quote.clone().map(|q| {
+                        self.code_quote(&q)
+                            .rounded(self.z(0.0))
+                            .px(self.z(8.0))
+                            .py(self.z(4.0))
+                            .border_t_1()
+                            .border_color(hsla(theme.border_variant))
+                    }))
                     .children(row.stale.map(|now| {
                         div()
                             .flex()
                             .gap(self.z(4.0))
+                            .px(self.z(8.0))
+                            .py(self.z(4.0))
+                            .border_t_1()
+                            .border_color(hsla(theme.border_variant))
                             .child(self.quiet("now"))
                             .child(self.code_quote(&now).flex_1().text_color(hsla(theme.error)))
                     }))

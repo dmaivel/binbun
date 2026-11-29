@@ -39,10 +39,10 @@ use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceRef, Mention, Mentioned, Post, Suggestion, SuggestionState,
     Thread,
 };
-use binbun_session::{Located, View};
+use binbun_session::{Located, Typed, View};
 
 use crate::cdoc::CDocument;
-use crate::collab::{Role, key_text, value_text};
+use crate::collab::{Role, value_text};
 
 /// How long apart two posts of one author may be and share a header.
 const GROUPED_MS: u64 = 5 * 60 * 1000;
@@ -602,6 +602,72 @@ impl ThreadsUnread {
     }
 }
 
+/// What an [`EditRow`] says a key showed when it showed nothing (no
+/// value, no engine name).
+pub const NOTHING: &str = "(none)";
+
+/// How the app names what edits are about, for their rows and titles.
+pub struct Names<'a> {
+    /// The name the engine gives a key nobody named (`v15`, `sub_1E720`),
+    /// or a variable's name as the C shows it, if known.
+    pub engine: &'a dyn Fn(&Key) -> Option<String>,
+    /// An address as a place: a function's entry by the function's name,
+    /// an address inside one as `loop_sum+12`, else the address.
+    pub place: &'a dyn Fn(u64) -> String,
+}
+
+impl std::fmt::Debug for Names<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Names").finish_non_exhaustive()
+    }
+}
+
+/// What `key` is about, by name and place rather than address (`names`
+/// naming them), and its address if it has one: `Function`, `Global`,
+/// `loop_sum` (a variable of it), `Comment at loop_sum+12`, `loop_sum's
+/// prototype`, `Type of i in loop_sum`.
+pub fn key_place(key: &Key, names: &Names<'_>) -> (String, Option<u64>) {
+    let place = names.place;
+    match key {
+        Key::FunctionName(a) => ("Function".to_owned(), Some(*a)),
+        Key::GlobalName(a) => ("Global".to_owned(), Some(*a)),
+        Key::VariableName(v) => (place(v.function), Some(v.function)),
+        Key::Slot(entry, offset) => (
+            format!("{} frame slot {offset:+#x}", place(*entry)),
+            Some(*entry),
+        ),
+        Key::Comment(a) => (format!("Comment at {}", place(*a)), Some(*a)),
+        Key::Bookmark(_, a) => (format!("Bookmark at {}", place(*a)), Some(*a)),
+        Key::Number(a, v) => (format!("Form of {v:#x} at {}", place(*a)), Some(*a)),
+        Key::Type(Typed::Prototype(entry)) => {
+            (format!("{}'s prototype", place(*entry)), Some(*entry))
+        }
+        Key::Type(Typed::Global(a)) => (format!("Type of {}", place(*a)), Some(*a)),
+        Key::Type(Typed::Variable(v)) => {
+            let name = (names.engine)(&Key::VariableName(v.clone()))
+                .unwrap_or_else(|| "a variable".to_owned());
+            (
+                format!("Type of {name} in {}", place(v.function)),
+                Some(v.function),
+            )
+        }
+        Key::Type(Typed::Struct { function, k }) => (
+            format!("Struct {k} of {}", place(*function)),
+            Some(*function),
+        ),
+        Key::Definition(name) => (format!("Definition of {name}"), None),
+        Key::Item(a) => (format!("Correction at {}", place(*a)), Some(*a)),
+        Key::Bounds(a) => (format!("Bounds of {}", place(*a)), Some(*a)),
+        Key::Signature(a) => (format!("Signature match of {}", place(*a)), Some(*a)),
+        Key::DebugFile => ("Debug file".to_owned(), None),
+        Key::Thread(_) => ("Thread".to_owned(), None),
+        Key::Post(_) => ("Post".to_owned(), None),
+        Key::Suggestion(_) => ("Suggestion".to_owned(), None),
+        Key::Finding(_) => ("Finding".to_owned(), None),
+        Key::Reviewed(..) => ("Review mark".to_owned(), None),
+    }
+}
+
 /// A proposed edit as its row shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditRow {
@@ -645,19 +711,15 @@ fn row_value(value: &Value) -> Option<String> {
     }
 }
 
-/// `suggestion`'s edits as rows; `engine_name` names a key nobody named
-/// (`v15`), if known.
-pub fn edit_rows(
-    suggestion: &Suggestion,
-    engine_name: &dyn Fn(&Key) -> Option<String>,
-) -> Vec<EditRow> {
+/// `suggestion`'s edits as rows, `names` naming what they are about.
+pub fn edit_rows(suggestion: &Suggestion, names: &Names<'_>) -> Vec<EditRow> {
     let pending = suggestion.state == SuggestionState::Pending;
     suggestion
         .edits
         .iter()
         .enumerate()
         .map(|(n, edit)| {
-            let mut row = edit_row(n, &edit.key, &edit.value, edit.now.as_ref(), engine_name);
+            let mut row = edit_row(n, &edit.key, &edit.value, edit.now.as_ref(), names);
             row.moved = edit.moved && pending;
             row
         })
@@ -666,21 +728,22 @@ pub fn edit_rows(
 
 /// Edit `n`, writing `value` to `key`, as its row shows it: `now` what
 /// the key shows besides (none, or a removal: the engine's name
-/// `engine_name` gives, if any), unless it is the same. A suggestion's
-/// proposal against now, a change's value against the one before it.
+/// `names` gives, if any, else [`NOTHING`]), unless it is the same; what
+/// it is about by name and place ([`key_place`]). A suggestion's proposal
+/// against now, a change's value against the one before it.
 pub fn edit_row(
     n: usize,
     key: &Key,
     value: &Value,
     now: Option<&Value>,
-    engine_name: &dyn Fn(&Key) -> Option<String>,
+    names: &Names<'_>,
 ) -> EditRow {
-    let (what, address) = key_text(key);
+    let (what, address) = key_place(key, names);
     let proposed = row_value(value).unwrap_or_else(|| "(removed)".to_owned());
     let now = now
         .and_then(row_value)
-        .or_else(|| engine_name(key))
-        .unwrap_or_else(|| "(none)".to_owned());
+        .or_else(|| (names.engine)(key))
+        .unwrap_or_else(|| NOTHING.to_owned());
     EditRow {
         n,
         what,
@@ -1287,7 +1350,21 @@ mod tests {
         let s = suggestion();
         let engine =
             |key: &Key| matches!(key, Key::FunctionName(_)).then(|| "sub_1E720".to_owned());
-        let rows = edit_rows(&s, &engine);
+        let place = |address: u64| match address {
+            0x1e720 => "push_stream".to_owned(),
+            0x1e730 => "push_stream+10".to_owned(),
+            _ => format!("{address:X}"),
+        };
+        let names = Names {
+            engine: &engine,
+            place: &place,
+        };
+        let rows = edit_rows(&s, &names);
+        let what: Vec<&str> = rows.iter().map(|r| r.what.as_str()).collect();
+        assert_eq!(
+            what,
+            vec!["Function", "Comment at push_stream+10", "Global"]
+        );
         let shown: Vec<(Option<&str>, &str, bool)> = rows
             .iter()
             .map(|r| (r.now.as_deref(), r.proposed.as_str(), r.moved))
@@ -1305,7 +1382,7 @@ mod tests {
         taken.state = SuggestionState::Accepted(vec![0]);
         taken.edits[0].now = Some(taken.edits[0].value.clone());
         taken.edits[0].moved = true;
-        let rows_taken = edit_rows(&taken, &engine);
+        let rows_taken = edit_rows(&taken, &names);
         assert_eq!(rows_taken[0].now, None);
         assert!(rows_taken.iter().all(|r| !r.moved));
         assert_eq!(rows[0].address, Some(0x1e720));

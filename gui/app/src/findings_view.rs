@@ -3,17 +3,20 @@
 //!
 //! - **The list**: the open findings, this person's or all; of a kind or
 //!   any; in the function at the cursor or anywhere; newest first. A row:
-//!   its status and kind (a vulnerability's severity), its title, where it
-//!   is, who filed it (an agent marked), how long ago. J/K or Down/Up move
-//!   the row selected while the panel has the focus (not a text field);
-//!   Enter or a click opens it.
+//!   its status's icon in its tone and its title, over its kind (a
+//!   vulnerability's severity in its color), where it is, who filed it (a
+//!   small avatar, an agent named), how long ago. Open | Mine | All say
+//!   how many each shows. J/K or Down/Up move the row selected while the
+//!   panel has the focus (not a text field); Enter or a click opens it.
 //! - **A finding open** (Escape or the back button goes back to the list,
-//!   its row kept selected): its title (its author retitles it in place),
-//!   its status with why and who set it; Confirm, Reject… and Close… (each
-//!   asking why, Close offering Reported, Fixed, Done), Reopen; its kind
-//!   and a vulnerability's severity (menus for its author); where it is (a
-//!   click goes there); its body; its evidence with Recheck; its activity;
-//!   its comments and the reply box (`@` offers the participants).
+//!   its row kept selected): its title (its author retitles it in place);
+//!   its properties in two columns: its status with why, and Confirm,
+//!   Reject… and Close… (each asking why, Close offering Reported, Fixed,
+//!   Done), Reopen; its kind and a vulnerability's severity (menus for its
+//!   author); where it is (a click goes there); who filed it and who set
+//!   its status. Then its body; its evidence as cards with Recheck; its
+//!   activity as a timeline; its comments as cards and the reply box (`@`
+//!   offers the participants).
 //! - **Marks**: a gutter mark of a finding's thread is the finding's, in
 //!   its status's tone; a click opens it here.
 //!
@@ -22,14 +25,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
-use binbun_gui_view::collab::{local_clock, local_full, shown_name};
+use binbun_gui_view::collab::{local_full, shown_name};
 use binbun_gui_view::findings::{
-    self, CLOSE_PICKS, KINDS, Move, SEVERITIES, Shown, Tone, activity_line, kind_text, mark_tip,
-    moves, severity_text, status_shown,
+    self, CLOSE_PICKS, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text,
+    ago, kind_text, mark_tip, moves, severity_text, status_shown,
 };
 use binbun_gui_view::session::Session;
-use binbun_gui_view::talk::{group_posts, mentions_in};
-use binbun_session::journal::OpId;
+use binbun_gui_view::talk::{PostGroup, group_posts, mentions_in};
+use binbun_session::journal::{OpId, PublicKey};
 use binbun_session::talk::{
     Author, Finding, FindingKind, FindingOp, FindingStatus, Say, Severity, Thread,
 };
@@ -39,11 +42,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, Keystroke, MouseButton, ScrollHandle, Stateful, Subscription, Window, div, px,
+    HighlightStyle, KeyDownEvent, Keystroke, MouseButton, ScrollHandle, Stateful, StyledText,
+    Subscription, Window, div, px,
 };
 
 use crate::context_menu::Run as MenuRun;
 use crate::icons::icon;
+use crate::review_view::{CONTROL, FACE, META};
 use crate::right_dock::Panel;
 use crate::theme::hsla;
 use crate::threads_view::Completion;
@@ -208,13 +213,30 @@ impl Workspace {
             return Vec::new();
         };
         let f = &self.review.findings;
-        let within: Option<BTreeSet<OpId>> = f.function.then(|| {
+        let within = self.finding_within(session);
+        findings::listed(&f.all, f.shown, f.kind, within.as_ref(), session.identity())
+    }
+
+    /// The threads of the function at the cursor while the list keeps to
+    /// it (none: anywhere).
+    fn finding_within(&self, session: &Session) -> Option<BTreeSet<OpId>> {
+        self.review.findings.function.then(|| {
             self.current_address()
                 .and_then(|a| self.listing.as_ref()?.function_of(a))
                 .map(|(_, entry)| session.threads_of(entry).iter().map(|t| t.id).collect())
                 .unwrap_or_default()
-        });
-        findings::listed(&f.all, f.shown, f.kind, within.as_ref(), session.identity())
+        })
+    }
+
+    /// How many findings Open, Mine and All show, of the kind and where
+    /// the list keeps to.
+    fn finding_tally(&self) -> findings::Tally {
+        let Some(session) = &self.session else {
+            return findings::Tally::default();
+        };
+        let f = &self.review.findings;
+        let within = self.finding_within(session);
+        findings::tally(&f.all, f.kind, within.as_ref(), session.identity())
     }
 
     /// The ids of the rows the list shows.
@@ -585,12 +607,37 @@ impl Workspace {
         }
     }
 
-    /// `author` as the conversation names them (an agent after its
-    /// person's name).
+    /// The icon of a status's `tone`.
+    const fn tone_icon(tone: Tone) -> IconName {
+        match tone {
+            Tone::Open => IconName::CircleDot,
+            Tone::Confirmed => IconName::CircleCheck,
+            Tone::Rejected => IconName::CircleX,
+            Tone::Closed => IconName::CircleMinus,
+        }
+    }
+
+    /// The icon of a status's `tone` in its color, `size` square.
+    fn tone_mark(&self, tone: Tone, size: f32) -> gpui_kit::Svg {
+        icon(
+            Self::tone_icon(tone),
+            self.z(size),
+            hsla(self.tone_color(tone)),
+        )
+    }
+
+    /// `agent`, the script or agent that acted for `key`, kept unless
+    /// `key` is an agent's own (its name says it already).
+    fn acted_for(&self, key: PublicKey, agent: Option<String>) -> Option<String> {
+        agent.filter(|_| !self.is_agent(key))
+    }
+
+    /// `author` as the conversation names them (an agent acting for a
+    /// person after their name).
     fn author_name(&self, author: &Author) -> String {
         let name = self.talk_name(author.key);
-        match author.agent() {
-            Some(agent) => format!("{name} \u{b7} {agent}"),
+        match self.acted_for(author.key, author.agent()) {
+            Some(agent) => format!("{name} \u{2022} {agent}"),
             None => name,
         }
     }
@@ -611,6 +658,7 @@ impl Workspace {
             Some(finding) => vec![self.render_finding(finding, cx)],
             None => self.finding_list(focus.is_focused(window), cx),
         };
+        let listing = open.is_none();
         let input = open.map(|_| self.finding_composer(reply, cx));
         div()
             .id("review")
@@ -632,12 +680,12 @@ impl Workspace {
                     .id("findings-body")
                     .flex()
                     .flex_col()
-                    .gap(self.z(4.0))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.review.findings.scroll)
-                    .p(self.z(10.0))
+                    .when(listing, |d| d.p(self.z(4.0)))
+                    .when(!listing, |d| d.px(self.z(12.0)).py(self.z(10.0)))
                     .children(body),
             )
             .children(self.review_error())
@@ -645,9 +693,9 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The list's filters: Open | Mine | All, the kind, Function | All.
+    /// The list's filters: Open | Mine | All with their counts; the kind,
+    /// Function | All.
     fn findings_header(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
         let f = &self.review.findings;
         let mut kinds: Vec<(String, bool, MenuRun)> = vec![(
             "Any".to_owned(),
@@ -664,8 +712,9 @@ impl Workspace {
         let label = f.kind.map_or("Any kind", kind_text);
         let kind = self.dock_menu("findings-kind", label, kinds, cx);
         let shown = f.shown;
+        let tally = self.finding_tally();
         let view = |id: &'static str, label: &str, to: Shown| {
-            self.talk_button(id, label, shown == to, true)
+            self.segment(id, label, Some(tally.of(to)), shown == to)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.review.findings.shown = to;
                     cx.notify();
@@ -673,38 +722,35 @@ impl Workspace {
         };
         let function = f.function;
         let scope = |id: &'static str, label: &str, to: bool| {
-            self.talk_button(id, label, function == to, true)
+            self.segment(id, label, None, function == to)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.review.findings.function = to;
                     cx.notify();
                 }))
         };
-        div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(self.z(4.0))
-            .px(self.z(10.0))
-            .py(self.z(4.0))
-            .border_b_1()
-            .border_color(hsla(theme.border_variant))
+        self.review_filter_bar()
             .child(
-                div()
-                    .flex()
-                    .gap(self.z(2.0))
-                    .child(view("findings-open", "Open", Shown::Open))
-                    .child(view("findings-mine", "Mine", Shown::Mine))
-                    .child(view("findings-all", "All", Shown::All)),
+                self.segment_bar([
+                    view("findings-open", "Open", Shown::Open),
+                    view("findings-mine", "Mine", Shown::Mine),
+                    view("findings-all", "All", Shown::All),
+                ])
+                .w_full(),
             )
-            .child(kind)
             .child(
                 div()
                     .flex()
-                    .gap(self.z(2.0))
-                    .ml_auto()
-                    .child(scope("findings-function", "Function", true))
-                    .child(scope("findings-anywhere", "All", false)),
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.z(4.0))
+                    .child(kind)
+                    .child(
+                        self.segment_bar([
+                            scope("findings-function", "Function", true),
+                            scope("findings-anywhere", "Anywhere", false),
+                        ])
+                        .ml_auto(),
+                    ),
             )
     }
 
@@ -722,7 +768,12 @@ impl Workspace {
             } else {
                 "No findings"
             };
-            return vec![self.quiet(why).into_any_element()];
+            return vec![
+                self.quiet(why)
+                    .px(self.z(6.0))
+                    .py(self.z(12.0))
+                    .into_any_element(),
+            ];
         }
         let selected = self.review.findings.selected;
         rows.iter()
@@ -733,16 +784,22 @@ impl Workspace {
             .collect()
     }
 
-    /// A finding's kind tag, and a vulnerability's severity's.
-    fn kind_tags(&self, finding: &Finding) -> Vec<Div> {
-        let theme = self.theme;
-        let mut tags = vec![self.tag(kind_text(finding.kind), theme.text_muted)];
-        if finding.kind == FindingKind::Vulnerability
-            && let Some(severity) = finding.severity
-        {
-            tags.push(self.tag(severity_text(severity), self.severity_color(severity)));
-        }
-        tags
+    /// A finding's kind, and a vulnerability's severity in its color, as
+    /// a row's second line says them.
+    fn kind_words(&self, finding: &Finding) -> Div {
+        let severity = finding
+            .severity
+            .filter(|_| finding.kind == FindingKind::Vulnerability);
+        div()
+            .flex()
+            .flex_none()
+            .gap(self.z(4.0))
+            .child(kind_text(finding.kind))
+            .children(severity.map(|severity| {
+                div()
+                    .text_color(hsla(self.severity_color(severity)))
+                    .child(severity_text(severity))
+            }))
     }
 
     /// The color of a severity's tag: the error's for the worst.
@@ -754,31 +811,43 @@ impl Workspace {
         }
     }
 
-    /// An agent's mark after its person's name.
-    fn agent_mark(&self, agent: &str) -> Div {
-        let theme = self.theme;
+    /// Who `author` is as a second line says it: a small avatar, their
+    /// name, `•` and the agent that acted for them if one did.
+    fn author_words(&self, author: &Author) -> Div {
+        let name = self.talk_name(author.key);
+        let face = self.face(author.key, &name);
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(self.z(3.0))
-            .child(icon(IconName::Bot, self.z(12.0), hsla(theme.text_muted)))
-            .child(self.tag(agent, theme.text_muted))
+            .gap(self.z(4.0))
+            .child(self.avatar_circle(&face, FACE))
+            .child(name)
+            .children(self.acted_for(author.key, author.agent()).map(|agent| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(self.z(4.0))
+                    .child(self.meta_dot())
+                    .child(icon(
+                        IconName::Bot,
+                        self.z(12.0),
+                        hsla(self.theme.text_muted),
+                    ))
+                    .child(agent)
+            }))
     }
 
-    /// How long ago `time` (Unix milliseconds) was, its full time in the
-    /// tooltip.
+    /// How long ago `time` (Unix milliseconds) was (`3h ago`), its full
+    /// time in the tooltip.
     fn finding_time(&self, id: impl Into<ElementId>, time: u64) -> Stateful<Div> {
         let (zone, now) = self.talk_clock();
         let full = local_full(time, &zone);
         div()
             .id(id)
             .flex_none()
-            .ml_auto()
-            .text_size(self.z(11.0))
-            .text_color(hsla(self.theme.text_muted))
             .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-            .child(local_clock(time, now, &zone))
+            .child(ago(time, now))
     }
 
     /// The thread of `finding`, if taken.
@@ -786,8 +855,9 @@ impl Workspace {
         self.threads.all.iter().find(|t| t.id == finding.thread)
     }
 
-    /// A row of the list: status, kind, title; who, where, when. A click
-    /// opens it.
+    /// A row of the list: its status's icon and its title over its kind,
+    /// where, who and when; lit when selected, edged while the panel has
+    /// the keys. A click opens it.
     fn finding_row(
         &self,
         i: usize,
@@ -800,15 +870,21 @@ impl Workspace {
         let id = finding.id;
         let status = status_shown(&finding.status);
         let place = self.thread_of(finding).map(|t| self.anchor_of(t).text);
-        let name = self.talk_name(finding.author.key);
-        let face = self.face(finding.author.key, &name);
-        let agent = finding.author.agent();
+        let tip = match &status.reason {
+            Some(reason) => format!("{}: {reason}", status.text),
+            None => status.text.to_owned(),
+        };
         let title = div()
             .flex()
             .items_center()
             .gap(self.z(6.0))
-            .child(self.tag(status.text, self.tone_color(status.tone)))
-            .children(self.kind_tags(finding))
+            .child(
+                div()
+                    .id(("finding-status", i))
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(self.tone_mark(status.tone, ICON)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -816,27 +892,34 @@ impl Workspace {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(status.tone == Tone::Closed, |d| {
+                        d.text_color(hsla(theme.text_muted))
+                    })
                     .child(shown_name(&finding.title)),
             );
         let by = div()
             .flex()
             .items_center()
-            .gap(self.z(6.0))
-            .text_size(self.z(11.0))
+            .gap(self.z(4.0))
+            .pl(self.z(ICON + 6.0))
+            .min_w_0()
+            .whitespace_nowrap()
+            .text_size(self.z(META))
             .text_color(hsla(theme.text_muted))
-            .child(self.avatar_circle(&face, 14.0).flex_none())
-            .child(div().flex_none().child(name))
-            .children(agent.map(|agent| self.agent_mark(&agent)))
-            .children(place.map(|place| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(place)
+            .child(self.kind_words(finding))
+            .children(place.into_iter().flat_map(|place| {
+                [
+                    self.meta_dot(),
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(place),
+                ]
             }))
+            .child(self.meta_dot())
+            .child(self.author_words(&finding.author))
+            .child(self.meta_dot())
             .child(self.finding_time(("finding-age", i), finding.time.millis()));
         div()
             .id(("finding-row", i))
@@ -844,16 +927,17 @@ impl Workspace {
             .flex_none()
             .flex_col()
             .gap(self.z(2.0))
-            .p(self.z(6.0))
+            .px(self.z(6.0))
+            .py(self.z(5.0))
             .rounded(self.z(4.0))
             .border_1()
             .border_color(hsla(if selected && focused {
                 theme.border_focused
             } else {
-                theme.border
+                0
             }))
             .when(selected, |d| d.bg(hsla(theme.element_selected)))
-            .hover(|d| d.bg(hsla(theme.element_hover)))
+            .when(!selected, |d| d.hover(|d| d.bg(hsla(theme.element_hover))))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.open_finding(id, window, cx);
@@ -863,8 +947,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The finding open: title, status and its moves, kind and severity,
-    /// where, body, evidence, activity, comments.
+    /// The finding open: its title over its properties (and the reason
+    /// asked), its body, its evidence, its activity, its comments.
     fn render_finding(&self, finding: &Finding, cx: &mut Context<Self>) -> AnyElement {
         let mine = self
             .session
@@ -885,62 +969,112 @@ impl Workspace {
             .unwrap_or_default();
         let body = body
             .iter()
-            .map(|group| self.render_group(0, group, cx))
+            .flat_map(|group| self.render_posts(0, group, cx))
             .collect::<Vec<_>>();
-        let filed = body.is_empty().then(|| self.finding_filed(finding));
+        let asking = self
+            .review
+            .findings
+            .asking
+            .as_ref()
+            .filter(|a| a.finding == finding.id);
         div()
             .flex()
             .flex_col()
-            .gap(self.z(10.0))
-            .child(self.finding_title(finding, mine, cx))
-            .child(self.finding_status(finding, cx))
-            .child(self.finding_facts(finding, mine, thread, cx))
-            .children(filed)
-            .children(body)
-            .child(self.finding_evidence(finding, cx))
-            .child(self.finding_activity(finding))
+            .gap(self.z(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(self.z(12.0))
+                    .child(self.finding_title(finding, mine, cx))
+                    .child(self.finding_properties(finding, mine, thread, cx))
+                    .children(asking.map(|a| self.finding_reason(a, cx))),
+            )
+            .when(!body.is_empty(), |d| {
+                d.child(div().flex().flex_col().gap(self.z(6.0)).children(body))
+            })
+            .when(!finding.evidence.items.is_empty(), |d| {
+                d.child(self.finding_evidence(finding, cx))
+            })
+            .children(self.finding_activity(finding))
             .when(!comments.is_empty(), |d| {
-                d.child(self.review_section("Comments")).children(
-                    comments
-                        .iter()
-                        .enumerate()
-                        .map(|(i, group)| self.render_group(i + 1, group, cx)),
-                )
+                d.child(self.finding_comments(&comments, cx))
             })
             .into_any_element()
     }
 
-    /// Who filed a finding filed without a body, and when.
-    fn finding_filed(&self, finding: &Finding) -> Div {
-        let name = self.talk_name(finding.author.key);
-        let face = self.face(finding.author.key, &name);
+    /// The comments under a finding: each an author's posts as a hairline
+    /// card, its author, the agent they acted with and when atop.
+    fn finding_comments(&self, comments: &[PostGroup], cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let cards = comments.iter().enumerate().map(|(k, group)| {
+            let i = k + 1;
+            let name = self.talk_name(group.author);
+            let face = self.face(group.author, &name);
+            let agent = self.acted_for(group.author, group.agent.clone());
+            div()
+                .flex()
+                .flex_col()
+                .gap(self.z(4.0))
+                .px(self.z(10.0))
+                .py(self.z(8.0))
+                .rounded(self.z(6.0))
+                .border_1()
+                .border_color(hsla(theme.border_variant))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(self.z(4.0))
+                        .text_size(self.z(META))
+                        .text_color(hsla(theme.text_muted))
+                        .child(self.avatar_circle(&face, FACE))
+                        .child(div().text_color(hsla(theme.text)).child(name))
+                        .children(agent.map(|agent| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(self.z(4.0))
+                                .child("with")
+                                .child(icon(IconName::Bot, self.z(12.0), hsla(theme.text_muted)))
+                                .child(div().text_color(hsla(theme.text)).child(agent))
+                        }))
+                        .child(self.finding_time(("comment-time", i), group.time).ml_auto()),
+                )
+                .children(self.render_posts(i, group, cx))
+        });
+        let posts: usize = comments.iter().map(|group| group.posts.len()).sum();
         div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap(self.z(6.0))
-            .child(self.avatar_circle(&face, 22.0).flex_none())
-            .child(div().font_weight(FontWeight::BOLD).child(name))
-            .children(finding.author.agent().map(|agent| self.agent_mark(&agent)))
-            .child(self.finding_time("finding-filed", finding.time.millis()))
+            .child(
+                div()
+                    .flex()
+                    .gap(self.z(4.0))
+                    .child(self.review_section("Comments"))
+                    .child(self.quiet(posts.to_string()).text_size(self.z(META))),
+            )
+            .children(cards)
     }
 
-    /// The back button and the title (its author's box while retitling;
-    /// a click on it retitles).
+    /// The way back to the list over the title, large (its author's box
+    /// while retitling; a click on it retitles).
     fn finding_title(&self, finding: &Finding, mine: bool, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        let back = div()
-            .id("finding-back")
-            .flex_none()
-            .cursor_pointer()
+        let back = self
+            .quiet_button(
+                "finding-back",
+                IconName::ChevronLeft,
+                "Findings",
+                false,
+                true,
+            )
+            .ml(self.z(-6.0))
             .tooltip(|window, cx| Tooltip::new("Back to the findings (Escape)").build(window, cx))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.finding_back(window, cx);
-            }))
-            .child(icon(
-                IconName::ChevronLeft,
-                self.z(ICON),
-                hsla(theme.text_muted),
-            ));
+            }));
         let editing = self
             .review
             .findings
@@ -949,8 +1083,7 @@ impl Workspace {
             .filter(|(id, _)| *id == finding.id);
         let title = if let Some((_, input)) = editing {
             div()
-                .flex_1()
-                .min_w_0()
+                .w_full()
                 .px(self.z(6.0))
                 .rounded(self.z(4.0))
                 .bg(hsla(theme.editor))
@@ -963,9 +1096,10 @@ impl Workspace {
             let now = finding.title.clone();
             div()
                 .id("finding-title")
-                .flex_1()
-                .min_w_0()
-                .font_weight(FontWeight::BOLD)
+                .w_full()
+                .text_size(self.z(16.0))
+                .line_height(self.z(22.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(shown_name(&finding.title))
                 .when(mine, |d| {
                     d.cursor_pointer()
@@ -979,27 +1113,121 @@ impl Workspace {
         };
         div()
             .flex()
+            .flex_col()
             .items_start()
-            .gap(self.z(6.0))
+            .gap(self.z(4.0))
             .child(back)
             .child(title)
     }
 
-    /// The status's tag with why and who set it, the moves offered, the
-    /// reason asked.
+    /// The properties under the title, a label column beside a value
+    /// column: its status and moves, kind, a vulnerability's severity,
+    /// where it is, who filed it, who set its status.
+    fn finding_properties(
+        &self,
+        finding: &Finding,
+        mine: bool,
+        thread: Option<&Thread>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = finding.id;
+        let kind = if mine {
+            let choices = KINDS
+                .iter()
+                .map(|&kind| {
+                    (
+                        kind_text(kind).to_owned(),
+                        kind == finding.kind,
+                        run(move |this| this.change_finding(id, FindingOp::Kind(kind))),
+                    )
+                })
+                .collect();
+            self.dock_menu("finding-kind", kind_text(finding.kind), choices, cx)
+                .ml(self.z(-6.0))
+                .into_any_element()
+        } else {
+            div().child(kind_text(finding.kind)).into_any_element()
+        };
+        let vulnerability = finding.kind == FindingKind::Vulnerability;
+        let severity = vulnerability.then(|| self.finding_severity(finding, mine, cx));
+        let filed = self
+            .author_words(&finding.author)
+            .gap(self.z(4.0))
+            .child(self.meta_dot())
+            .child(
+                self.finding_time("finding-filed", finding.time.millis())
+                    .text_color(hsla(self.theme.text_muted)),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.z(2.0))
+            .child(self.property("Status", self.finding_status(finding, cx)))
+            .child(self.property("Kind", kind))
+            .children(severity.map(|severity| self.property("Severity", severity)))
+            .children(thread.map(|thread| self.property("Place", self.finding_place(thread, cx))))
+            .child(self.property("Filed by", filed))
+            .children(
+                finding
+                    .status_by
+                    .as_ref()
+                    .map(|by| self.property("Status set by", self.author_words(by))),
+            )
+    }
+
+    /// A property: `label` muted in the label column, `value` beside it.
+    fn property(&self, label: &str, value: impl IntoElement) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .gap(self.z(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(self.z(84.0))
+                    .h(self.z(CONTROL))
+                    .text_size(self.z(META))
+                    .text_color(hsla(self.theme.text_muted))
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(self.z(CONTROL))
+                    .child(value),
+            )
+    }
+
+    /// The icon of a move's button: the status it sets.
+    const fn move_icon(verdict: Move) -> IconName {
+        match verdict {
+            Move::Confirm => IconName::CircleCheck,
+            Move::Reject => IconName::CircleX,
+            Move::Close => IconName::CircleMinus,
+            Move::Reopen => IconName::CircleDot,
+        }
+    }
+
+    /// The status in its tone with why, over the moves offered (the one
+    /// asking its reason lit).
     fn finding_status(&self, finding: &Finding, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let id = finding.id;
         let status = status_shown(&finding.status);
-        let by = finding.status_by.as_ref().map(|a| self.author_name(a));
         let line = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(self.z(6.0))
-            .child(self.tag(status.text, self.tone_color(status.tone)))
-            .children(status.reason.map(|reason| div().child(reason)))
-            .children(by.map(|by| self.quiet(format!("by {by}"))));
+            .gap(self.z(4.0))
+            .min_h(self.z(CONTROL))
+            .text_color(hsla(self.tone_color(status.tone)))
+            .child(self.tone_mark(status.tone, 13.0))
+            .child(status.text);
         let asking = self
             .review
             .findings
@@ -1011,20 +1239,34 @@ impl Workspace {
             .enumerate()
             .map(|(k, verdict)| {
                 let lit = asking.is_some_and(|a| a.verdict == verdict);
-                self.talk_button(("finding-move", k), verdict.title(), lit, true)
-                    .border_1()
-                    .border_color(hsla(theme.border_variant))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.move_finding(id, verdict, window, cx);
-                    }))
+                self.quiet_button(
+                    ("finding-move", k),
+                    Self::move_icon(verdict),
+                    verdict.title(),
+                    lit,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.move_finding(id, verdict, window, cx);
+                }))
             });
         div()
             .flex()
             .flex_col()
-            .gap(self.z(6.0))
             .child(line)
-            .child(div().flex().flex_wrap().gap(self.z(4.0)).children(buttons))
-            .children(asking.map(|a| self.finding_reason(a, cx)))
+            .children(
+                status
+                    .reason
+                    .map(|reason| div().text_color(hsla(theme.text_muted)).child(reason)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(self.z(2.0))
+                    .ml(self.z(-6.0))
+                    .children(buttons),
+            )
     }
 
     /// The reason asked: Close's quick picks, its box, Cancel and the
@@ -1033,19 +1275,15 @@ impl Workspace {
         let theme = self.theme;
         let typed = !asking.input.read(cx).value().trim().is_empty();
         let close = asking.verdict == Move::Close;
-        let picks =
-            close.then(|| {
-                div().flex().flex_wrap().gap(self.z(4.0)).children(
-                    CLOSE_PICKS.iter().enumerate().map(|(k, &pick)| {
-                        self.talk_button(("finding-pick", k), pick, false, true)
-                            .border_1()
-                            .border_color(hsla(theme.border_variant))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.give_reason(pick, window, cx);
-                            }))
-                    }),
-                )
-            });
+        let picks = close.then(|| {
+            self.segment_bar(CLOSE_PICKS.iter().enumerate().map(|(k, &pick)| {
+                self.segment(("finding-pick", k), pick, None, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.give_reason(pick, window, cx);
+                    }))
+            }))
+            .self_start()
+        });
         let done = self
             .talk_button(
                 "finding-reason-done",
@@ -1076,11 +1314,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(self.z(6.0))
-            .p(self.z(8.0))
+            .px(self.z(10.0))
+            .py(self.z(8.0))
             .rounded(self.z(6.0))
             .border_1()
-            .border_color(hsla(theme.border))
-            .child(self.quiet(if close {
+            .border_color(hsla(theme.border_variant))
+            .child(self.review_section(if close {
                 "How was it closed?"
             } else {
                 "Why is it wrong?"
@@ -1105,95 +1344,54 @@ impl Workspace {
             )
     }
 
-    /// Its kind and a vulnerability's severity (menus for its author,
-    /// tags for the others), and where it is (a click goes there) over
+    /// Where the finding is (a click goes there), a pin before it, over
     /// its line's text.
-    fn finding_facts(
-        &self,
-        finding: &Finding,
-        mine: bool,
-        thread: Option<&Thread>,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn finding_place(&self, thread: &Thread, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        let id = finding.id;
-        let kind = if mine {
-            let choices = KINDS
-                .iter()
-                .map(|&kind| {
-                    (
-                        kind_text(kind).to_owned(),
-                        kind == finding.kind,
-                        run(move |this| this.change_finding(id, FindingOp::Kind(kind))),
-                    )
-                })
-                .collect();
-            self.dock_menu("finding-kind", kind_text(finding.kind), choices, cx)
-                .into_any_element()
-        } else {
-            self.tag(kind_text(finding.kind), theme.text_muted)
-                .into_any_element()
-        };
-        let vulnerability = finding.kind == FindingKind::Vulnerability;
-        let severity = vulnerability.then(|| self.finding_severity(finding, mine, cx));
-        let place = thread.map(|thread| {
-            let anchor = self.anchor_of(thread);
-            let goes = anchor.goes;
-            let quote = (!thread.quote.trim().is_empty()).then(|| self.code_quote(&thread.quote));
-            div()
-                .flex()
-                .flex_col()
-                .gap(self.z(4.0))
-                .child(
-                    div()
-                        .id("finding-place")
-                        .flex()
-                        .items_center()
-                        .gap(self.z(6.0))
-                        .min_w_0()
-                        .when(goes.is_some(), |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.text_color(hsla(theme.accent)))
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(goes) = goes {
-                                this.talk_go(goes, cx);
-                            }
-                        }))
-                        .child(icon(IconName::MapPin, self.z(12.0), hsla(theme.text_muted)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(anchor.text),
-                        )
-                        .when(anchor.detached, |d| {
-                            d.child(self.tag("detached", theme.text_muted))
-                        }),
-                )
-                .children(quote)
-        });
+        let anchor = self.anchor_of(thread);
+        let goes = anchor.goes;
+        let quote = (!thread.quote.trim().is_empty()).then(|| self.code_quote(&thread.quote));
         div()
             .flex()
             .flex_col()
-            .gap(self.z(6.0))
+            .gap(self.z(4.0))
+            .min_w_0()
             .child(
                 div()
+                    .id("finding-place")
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap(self.z(4.0))
-                    .child(kind)
-                    .children(severity),
+                    .min_w_0()
+                    .min_h(self.z(CONTROL))
+                    .when(goes.is_some(), |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.text_color(hsla(theme.accent)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(goes) = goes {
+                            this.talk_go(goes, cx);
+                        }
+                    }))
+                    .child(icon(IconName::MapPin, self.z(12.0), hsla(theme.text_muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(anchor.text),
+                    )
+                    .when(anchor.detached, |d| {
+                        d.child(self.tag("detached", theme.text_muted))
+                    }),
             )
-            .children(place)
+            .children(quote)
     }
 
     /// A vulnerability's severity: its author's menu (None among them),
-    /// the others' tag.
+    /// in its color for the others.
     fn finding_severity(
         &self,
         finding: &Finding,
@@ -1206,7 +1404,10 @@ impl Workspace {
             let color = finding
                 .severity
                 .map_or(self.theme.text_muted, |s| self.severity_color(s));
-            return self.tag(label, color).into_any_element();
+            return div()
+                .text_color(hsla(color))
+                .child(label)
+                .into_any_element();
         }
         let set = |severity: Option<Severity>| {
             run(move |this| this.change_finding(id, FindingOp::Severity(severity)))
@@ -1223,6 +1424,10 @@ impl Workspace {
             .collect();
         choices.push(("None".to_owned(), finding.severity.is_none(), set(None)));
         self.dock_menu("finding-severity", label, choices, cx)
+            .ml(self.z(-6.0))
+            .when_some(finding.severity, |d, severity| {
+                d.text_color(hsla(self.severity_color(severity)))
+            })
             .into_any_element()
     }
 
@@ -1233,7 +1438,13 @@ impl Workspace {
         let rechecked = self.threads.rechecked.get(&id).map(AsRef::as_ref);
         let asking = rechecked.is_none() && self.review.findings.asked.contains(&id);
         let recheck = self
-            .talk_button("finding-recheck", "Recheck", false, !asking)
+            .quiet_button(
+                "finding-recheck",
+                IconName::RotateCw,
+                "Recheck",
+                false,
+                !asking,
+            )
             .tooltip(|window, cx| {
                 Tooltip::new(
                     "Ask the evidence again: what no longer says what was quoted is marked",
@@ -1249,28 +1460,86 @@ impl Workspace {
         self.evidence_list(&finding.evidence, rechecked, asking, Some(recheck), cx)
     }
 
-    /// Its activity: who did what, when.
-    fn finding_activity(&self, finding: &Finding) -> Div {
+    /// The icon and color of a step's `mark` on the timeline.
+    fn activity_glyph(&self, mark: Mark) -> (IconName, u32) {
+        let muted = self.theme.text_muted;
+        match mark {
+            Mark::Filed => (IconName::CirclePlus, muted),
+            Mark::Status(tone) => (Self::tone_icon(tone), self.tone_color(tone)),
+            Mark::Title => (IconName::Pencil, muted),
+            Mark::Kind => (IconName::Shapes, muted),
+            Mark::Evidence => (IconName::Quote, muted),
+        }
+    }
+
+    /// Its activity as a timeline (none if it has none): each step its
+    /// mark on a hairline joining them, who and what they did, how long
+    /// ago.
+    fn finding_activity(&self, finding: &Finding) -> Option<Div> {
+        let theme = self.theme;
+        let last = finding.activity.len().checked_sub(1)?;
         let rows = finding.activity.iter().enumerate().map(|(k, activity)| {
+            let (glyph, color) = self.activity_glyph(activity_mark(&activity.op));
+            let more = k < last;
+            // Who in the text color, what they did muted, wrapping as one.
+            let who = self.author_name(&activity.by);
+            let text = format!("{who} {}", activity_text(activity));
+            let name = HighlightStyle {
+                color: Some(hsla(theme.text)),
+                ..HighlightStyle::default()
+            };
             div()
                 .flex()
-                .items_start()
-                .gap(self.z(6.0))
+                .gap(self.z(8.0))
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .w(self.z(14.0))
+                        .child(div().flex().items_center().h(self.z(18.0)).child(icon(
+                            glyph,
+                            self.z(12.0),
+                            hsla(color),
+                        )))
+                        .when(more, |d| {
+                            d.child(div().w(px(1.0)).flex_1().bg(hsla(theme.border)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .child(activity_line(activity, &self.author_name(&activity.by))),
+                        .items_start()
+                        .gap(self.z(6.0))
+                        .when(more, |d| d.pb(self.z(6.0)))
+                        .line_height(self.z(18.0))
+                        .text_size(self.z(META))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(hsla(theme.text_muted))
+                                .child(
+                                    StyledText::new(text).with_highlights([(0..who.len(), name)]),
+                                ),
+                        )
+                        .child(
+                            self.finding_time(("finding-activity", k), activity.time.millis())
+                                .text_color(hsla(theme.text_muted)),
+                        ),
                 )
-                .child(self.finding_time(("finding-activity", k), activity.time.millis()))
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(self.z(2.0))
-            .when(!finding.activity.is_empty(), |d| {
-                d.child(self.review_section("Activity")).children(rows)
-            })
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(self.z(6.0))
+                .child(self.review_section("Activity"))
+                .child(div().flex().flex_col().children(rows)),
+        )
     }
 
     /// The reply box under the finding open, the `@` completion over it.
