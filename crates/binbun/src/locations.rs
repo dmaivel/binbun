@@ -20,8 +20,9 @@
 //!   known.
 //! - **Variables in registers and stack slots, by the current-value
 //!   rule**: a variable's members are the L1 values of its origins
-//!   (`Origin::Value`, lowering's values coalesced into it; a parameter's
-//!   or environment register's entry value by its `Origin::Register`),
+//!   (`Origin::Value`; a parameter's or environment register's entry
+//!   value by its `Origin::Register`) and a parameter's values lowering
+//!   coalesced into it ([`Mapping::members`]),
 //!   seen through the copies lowering sees through
 //!   ([`Mapping::canon`]). On arrival at an instruction its current
 //!   value is the member defined last on every path there (a forward
@@ -59,6 +60,7 @@
 //!
 //! [`Mapping::accesses`]: binbun_decompile::mapping::Mapping::accesses
 //! [`Mapping::canon`]: binbun_decompile::mapping::Mapping::canon
+//! [`Mapping::members`]: binbun_decompile::mapping::Mapping::members
 //! [`Mapping::parameters`]: binbun_decompile::mapping::Mapping::parameters
 
 pub use binbun_ssa::locations::{Base, Row, Save};
@@ -811,11 +813,9 @@ impl<'k> Members<'k> {
             let Some(variable) = l2.var(var) else {
                 continue;
             };
+            let position = l2.parameters.iter().position(|&parameter| parameter == var);
             let entered = match variable.kind {
-                VarKind::Parameter => l2
-                    .parameters
-                    .iter()
-                    .position(|&parameter| parameter == var)
+                VarKind::Parameter => position
                     .and_then(|index| kept.mapping.parameters.get(index))
                     .is_some_and(
                         |source| matches!(source, Source::Register(piece) if piece.offset == 0),
@@ -834,6 +834,14 @@ impl<'k> Members<'k> {
             };
             let index = members.vars.len();
             members.vars.push((var, width));
+            // A parameter's values, beside its origins.
+            let held = position
+                .and_then(|at| kept.mapping.members.get(at))
+                .map_or(&[][..], Vec::as_slice);
+            for &value in held {
+                let value = canon.get(&value).copied().unwrap_or(value);
+                members.of.entry(value).or_default().push(index);
+            }
             for origin in &variable.origins {
                 match *origin {
                     Origin::Value(value) => {

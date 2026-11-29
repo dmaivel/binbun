@@ -14,8 +14,9 @@
 //! is checked: its place (a register's bits in the machine's registers, a
 //! stack place's bytes in its memory) holds the value its variable has in
 //! the run: the value of the variable's member L1 defined last (its
-//! members as the rows take them: `Origin::Value`s seen through
-//! `Mapping::canon`, a register parameter's entry value), or what a store
+//! members as the rows take them: `Origin::Value`s and a parameter's
+//! `Mapping::members` seen through `Mapping::canon`, a register
+//! parameter's entry value), or what a store
 //! to one of its slots stored last; a stack parameter its bytes at the
 //! entry until then. And where the instruction before, in the same L1
 //! block, defined a variable's member and changed a register to its value
@@ -239,6 +240,13 @@ impl Oracle {
             };
             if let Some(&Source::Stack { offset, bytes }) = source {
                 oracle.stacked.insert(var, (offset, bytes));
+            }
+            let held = parameter
+                .and_then(|index| kept.mapping.members.get(index))
+                .map_or(&[][..], Vec::as_slice);
+            for &value in held {
+                let value = oracle.canon.get(&value).copied().unwrap_or(value);
+                oracle.members.entry(value).or_default().push(var);
             }
             for origin in &variable.origins {
                 match *origin {

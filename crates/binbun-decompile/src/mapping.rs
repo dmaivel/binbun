@@ -118,6 +118,12 @@ pub struct Mapping {
     /// The loads and stores of the function's own stack at known offsets
     /// (but a call's push of its return address), by L1 instruction.
     pub accesses: Vec<StackAccess>,
+    /// One per L2 parameter (as [`Self::parameters`]): the L1 values
+    /// lowering coalesced into its variable (its class's members), for
+    /// where it is at each instruction. Not among its origins, which name
+    /// it for the user's edits (its register, its stack slot) and must
+    /// not change when what it holds is found.
+    pub members: Vec<Vec<Value>>,
     /// Each L1 value lowering sees through to another, with that other
     /// (the one a variable's `Origin::Value` names): a block parameter
     /// that only gets one value, the low or high part of a concatenation

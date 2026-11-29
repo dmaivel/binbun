@@ -512,3 +512,141 @@ fn a_thousand_edits_commit_as_one_change_at_the_cost_of_a_save() {
     assert!(log / 2000 < 64, "{log} bytes for 2,000 renames");
     session.close();
 }
+
+/// Renames of variables as a project made before the location table
+/// (S1's slot identities, S2's registers) keyed them: a register
+/// parameter by its register, a local by its values, a stack parameter by
+/// its slot, a slot's local by its slot, two reuses of one stack slot by
+/// the slot and their ordinal (`reuses_slot`'s, which its C does not
+/// print). Per fixture: the project file, and the names its C prints.
+const OLD_KEYS: &[(&str, &str, &[&str])] = &[
+    (
+        "program-x86_64.elf",
+        r#"format = 1
+
+[[variable]]
+function = "0x11f0"
+origins = ["register rdi"]
+name = "count"
+
+[[variable]]
+function = "0x11f0"
+origins = ["value 327", "value 332", "value 86"]
+name = "total"
+"#,
+        &["count", "total"],
+    ),
+    (
+        "debuggee-x86_64.elf",
+        r#"format = 1
+
+[[variable]]
+function = "0x14b0"
+origins = ["slot 8"]
+name = "pushed"
+
+[[variable]]
+function = "0x14c3"
+origins = ["slot -16"]
+name = "tripled"
+
+[[variable]]
+function = "0x14c3"
+origins = ["slot -16"]
+ordinal = 1
+name = "weighed"
+
+[[variable]]
+function = "0x1700"
+origins = ["register rdi"]
+name = "req"
+"#,
+        &["pushed", "req"],
+    ),
+    (
+        "debuggee-O0-x86_64.elf",
+        r#"format = 1
+
+[[variable]]
+function = "0x14cd"
+origins = ["slot -16"]
+name = "total"
+
+[[variable]]
+function = "0x14cd"
+origins = ["register rsi"]
+name = "scale"
+"#,
+        &["total", "scale"],
+    ),
+    (
+        "stacked-x86_64.elf",
+        r#"format = 1
+
+[[variable]]
+function = "0x1150"
+origins = ["slot 8"]
+name = "seventh_argument"
+"#,
+        &["seventh_argument"],
+    ),
+];
+
+#[test]
+fn renames_keyed_before_the_location_table_still_name_their_variables() {
+    for (index, &(binary, text, printed)) in OLD_KEYS.iter().enumerate() {
+        let dir = scratch(&format!("old-keys-{index}"));
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("project.toml"), text).unwrap();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/{binary}"));
+        let session = open(&path, &project, &dir.join("identity"));
+        let entries: std::collections::BTreeSet<u64> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("function = \"0x"))
+            .filter_map(|hex| u64::from_str_radix(hex.trim_end_matches('"'), 16).ok())
+            .collect();
+        let mut texts = String::new();
+        for entry in entries {
+            let (id, _) = session
+                .database()
+                .unwrap()
+                .functions()
+                .find(|(_, function)| function.entry == entry)
+                .unwrap_or_else(|| panic!("{binary}: no function at {entry:#x}"));
+            let document = session.document(id).unwrap();
+            // Every name finds its variable: none is left unresolved.
+            assert_eq!(document.unresolved, [], "{binary} {entry:#x}");
+            texts.push_str(&document.text);
+        }
+        for name in printed {
+            assert!(texts.contains(name), "{binary}: {name}\n{texts}");
+        }
+        session.close();
+    }
+}
+
+#[test]
+fn a_rename_of_a_reuse_past_those_of_its_slot_names_none() {
+    let dir = scratch("old-keys-past");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    // `reuses_slot` has two locals of the slot at -16: a third is none.
+    let text = "format = 1\n\n[[variable]]\nfunction = \"0x14c3\"\norigins = [\"slot -16\"]\nordinal = 2\nname = \"third\"\n";
+    fs::write(project.join("project.toml"), text).unwrap();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/debuggee-x86_64.elf");
+    let session = open(&path, &project, &dir.join("identity"));
+    let id = session
+        .database()
+        .unwrap()
+        .functions()
+        .find(|(_, function)| function.entry == 0x14c3)
+        .map(|(id, _)| id)
+        .unwrap();
+    let document = session.document(id).unwrap();
+    assert_eq!(document.unresolved.len(), 1, "{:?}", document.unresolved);
+    assert!(!document.text.contains("third"));
+    session.close();
+}

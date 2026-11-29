@@ -627,6 +627,7 @@ fn call_mapping(callee: ir::Value) -> Mapping {
         declared: Vec::new(),
         saves: Vec::new(),
         accesses: Vec::new(),
+        members: Vec::new(),
         canon: BTreeMap::new(),
     }
 }
