@@ -5,7 +5,6 @@
 //! toggles), and the peek card (a name's C
 //! or typed bytes, its kind and address, its xrefs numbered 1–9).
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use binbun_gui_view::NumberForm;
@@ -14,6 +13,7 @@ use binbun_gui_view::cdoc::identifier;
 use binbun_gui_view::commands::{self, COMMANDS, key_label};
 use binbun_gui_view::corrections::Op;
 use binbun_gui_view::fuzzy::{Query, filter, parse_address};
+use binbun_gui_view::goto::{self, Candidate, Candidates};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::Role;
 use binbun_gui_view::peek::{Kind as PeekKind, XREFS, peek, provenance};
@@ -23,6 +23,7 @@ use binbun_gui_view::session::project;
 use binbun_gui_view::settings::{Kind as SettingKind, SETTINGS, Setting, Theme as Mode};
 use binbun_gui_view::slices;
 use binbun_gui_view::structedit::StructTarget;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -32,11 +33,13 @@ use gpui_kit::{
 
 use crate::corrections::{address_typed, array_count_typed};
 use crate::highlight::Highlight;
+use crate::icons::icon;
 use crate::scrolling::Area;
 use crate::theme::{hsla, solid};
+use crate::ui::scale::space;
 use crate::workspace::{
-    Candidate, ICON, PaletteItem, PeekCard, Picker, PickerKind, Prompt, PromptKind, TabKind,
-    Workspace, f, same_file,
+    ICON, PaletteItem, PeekCard, Picker, PickerKind, Prompt, PromptKind, TabKind, Workspace, f,
+    same_file,
 };
 
 /// The most go-anywhere rows.
@@ -302,8 +305,10 @@ impl Workspace {
     pub fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let collab = self.close_collab_dialog();
         let folders = self.files_and_folders.close();
+        let details = self.banners.close_details();
         let open = collab
             || folders
+            || details
             || self.prompt.is_some()
             || self.picker.is_some()
             || self.field.is_some()
@@ -520,7 +525,8 @@ impl Workspace {
     }
 
     /// Every name go anywhere knows: the user's, functions', symbols' and
-    /// strings', each address once per name.
+    /// strings', each address once per name; the binary's own name for
+    /// what the user renamed that row's alias, not a row.
     fn goto_candidates(&self) -> Vec<Candidate> {
         let (Some(listing), Some(session)) = (&self.listing, &self.session) else {
             return Vec::new();
@@ -529,19 +535,9 @@ impl Workspace {
             return Vec::new();
         };
         let overlay = session.overlay();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut add = |name: &str, address: u64, badge: &'static str| {
-            if seen.insert((address, name.to_owned())) {
-                out.push(Candidate {
-                    name: name.to_owned(),
-                    address,
-                    badge,
-                });
-            }
-        };
+        let mut out = Candidates::default();
         for (&address, name) in &overlay.bookmarks {
-            add(name, address, "mark");
+            out.add(name, address, "mark");
         }
         for (&address, name) in &overlay.names {
             let badge = if db.function_at(address).is_some() {
@@ -549,11 +545,11 @@ impl Workspace {
             } else {
                 "data"
             };
-            add(name, address, badge);
+            out.renamed(name, address, badge);
         }
         for &(entry, _) in &self.functions {
             if let Some(name) = listing.shown_name(entry, overlay) {
-                add(name, entry, "fn");
+                out.add(name, entry, "fn");
             }
         }
         for (&address, name) in db.names() {
@@ -562,14 +558,14 @@ impl Workspace {
             } else {
                 "sym"
             };
-            add(name, address, badge);
+            out.symbol(name, address, badge);
         }
         for s in self.strings.iter() {
             if let Some(name) = listing.name(s.address) {
-                add(name, s.address, "str");
+                out.symbol(name, s.address, "str");
             }
         }
-        out
+        out.into_vec()
     }
 
     /// The palette's items, in order: commands ([`commands::in_palette`]:
@@ -613,11 +609,7 @@ impl Workspace {
                 let rows = if query.is_empty() {
                     Vec::new()
                 } else {
-                    filter(
-                        &query,
-                        self.candidates.iter().map(|c| c.name.as_str()),
-                        GOTO_ROWS,
-                    )
+                    goto::filter(&query, &self.candidates, GOTO_ROWS)
                 };
                 picker.rows = rows.into_iter().map(|(i, m)| (i, m.positions)).collect();
             }
@@ -1173,24 +1165,51 @@ impl Workspace {
             );
             index += 1;
         }
-        for (i, positions) in &picker.rows {
+        // Which of a row's names matched: its current one, or the former
+        // one shown muted after it.
+        let query = Query::new(&picker.input.read(cx).value());
+        for (i, _) in &picker.rows {
             let Some(c) = self.candidates.get(*i) else {
                 continue;
             };
+            let hit = c.hit(&query);
+            let (on_name, on_alias) = match &hit {
+                Some(hit) if hit.in_alias => (&[][..], hit.matched.positions.as_slice()),
+                Some(hit) => (hit.matched.positions.as_slice(), &[][..]),
+                None => (&[][..], &[][..]),
+            };
+            let alias = c.alias.as_ref().map(|alias| {
+                let was = "was ";
+                let shifted: Vec<usize> = on_alias.iter().map(|p| p + was.len()).collect();
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(self.matched(&format!("{was}{alias}"), &shifted, theme.text_muted))
+            });
             out.push(
                 self.picker_row(index, cx)
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(self.z(8.0))
+                            .min_w_0()
                             .overflow_hidden()
+                            .whitespace_nowrap()
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(self.z(28.0))
                                     .text_color(hsla(theme.text_muted))
                                     .child(c.badge),
                             )
-                            .child(self.matched(&c.name, positions, theme.text)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .child(self.matched(&c.name, on_name, theme.text)),
+                            )
+                            .children(alias),
                     )
                     .child(muted(format!("{:X}", c.address)))
                     .into_any_element(),
@@ -1207,6 +1226,7 @@ impl Workspace {
         };
         let items = Self::palette_items();
         let facts = self.facts();
+        let ui = self.ui();
         // Show a window of rows around the selection.
         let shown = 14;
         let start = picker.selected.saturating_sub(shown - 1);
@@ -1219,38 +1239,49 @@ impl Workspace {
             .filter_map(|(index, (i, positions))| {
                 let item = *items.get(*i)?;
                 let label = Self::palette_label(item);
-                let (right, enabled): (String, bool) = match item {
+                // At the right: why it is off, a check for a toggle that is
+                // on (nothing for one that is off), its keys; a setting's
+                // value.
+                let (note, checked, keys, enabled) = match item {
                     PaletteItem::Command(c) => {
                         let state = commands::state(c, &facts);
-                        let key = key_label(&self.keymap, c).unwrap_or_default();
-                        let right = match state.checked {
-                            Some(true) => format!("on  {key}"),
-                            Some(false) => format!("off  {key}"),
-                            None => key,
-                        };
                         // Off for a reason the window does not make plain:
                         // the reason, before the key.
-                        let right = match commands::reason(c, &facts) {
-                            Some(why) if !state.enabled => format!("{why}  {right}"),
-                            Some(_) | None => right,
-                        };
-                        (right, state.enabled)
+                        let why = commands::reason(c, &facts)
+                            .filter(|_| !state.enabled)
+                            .map(str::to_owned);
+                        let keys = key_label(&self.keymap, c);
+                        (why, state.checked == Some(true), keys, state.enabled)
                     }
-                    PaletteItem::Setting(key) => (self.setting_value(key), true),
+                    PaletteItem::Setting(key) => {
+                        if let Some(Setting::Bool(on)) = self.settings.get(key) {
+                            (None, on, None, true)
+                        } else {
+                            let value = self.setting_value(key);
+                            ((!value.is_empty()).then_some(value), false, None, true)
+                        }
+                    }
                 };
                 let base = if enabled {
                     theme.text
                 } else {
                     theme.text_placeholder
                 };
+                let right = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(ui.z(space::S8))
+                    .text_color(hsla(theme.text_muted))
+                    .children(note)
+                    .when(checked, |d| {
+                        d.child(icon(IconName::Check, ui.z(ICON), hsla(theme.accent)))
+                    })
+                    .children(keys.map(|keys| ui.key_label(keys)));
                 Some(
                     self.picker_row(index, cx)
                         .child(self.matched(&label, positions, base))
-                        .child(
-                            div()
-                                .text_color(hsla(theme.text_muted))
-                                .child(right.trim().to_owned()),
-                        )
+                        .child(right)
                         .into_any_element(),
                 )
             })

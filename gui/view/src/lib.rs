@@ -88,6 +88,8 @@
 //! - [`symbol_cache`]: binbun's own symbol cache: its path, its size,
 //!   clearing it.
 //! - [`fuzzy`]: matching for go-anywhere, the palette and the lists.
+//! - [`goto`]: go anywhere's names, a renamed thing's former symbol an
+//!   alias on its row.
 //! - [`search`]: finding text, bytes and immediates (the session's
 //!   searches), a pane's matches as they come.
 //! - [`scroll`]: 64-bit scroll anchors and smooth wheel scrolling.
@@ -109,6 +111,7 @@ pub mod feature_map;
 pub mod findings;
 pub mod folder;
 pub mod fuzzy;
+pub mod goto;
 pub mod graph;
 pub mod graph_memory;
 pub mod hex;

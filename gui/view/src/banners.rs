@@ -116,7 +116,8 @@ pub struct Banner {
     /// What it says, as far as putting it away goes: once closed it
     /// stays away until this changes.
     pub about: String,
-    /// Its one line.
+    /// What it says: its first line on the bar ([`Banner::line`]), the
+    /// rest behind Details ([`Banner::details`]).
     pub text: String,
     /// Its icon and colour.
     pub tone: Tone,
@@ -124,6 +125,35 @@ pub struct Banner {
     pub buttons: Vec<Button>,
     /// Whether it has a close button.
     pub closable: bool,
+}
+
+impl Banner {
+    /// The line the bar shows: the text's first that says something (a
+    /// message of several lines, as a parse error quoting the lines it
+    /// failed on, clamped to it).
+    pub fn line(&self) -> &str {
+        clamp(&self.text).0
+    }
+
+    /// The rest of the text, which Details shows under the line; none when
+    /// the line is all of it.
+    pub fn details(&self) -> Option<&str> {
+        clamp(&self.text).1
+    }
+}
+
+/// `text`'s first line that says something, and what follows it, blank
+/// lines around it left out (a quoted line's indent kept).
+fn clamp(text: &str) -> (&str, Option<&str>) {
+    let text = text.trim_start();
+    let (line, mut rest) = text.split_once('\n').unwrap_or((text, ""));
+    while let Some((first, after)) = rest.split_once('\n')
+        && first.trim().is_empty()
+    {
+        rest = after;
+    }
+    let rest = rest.trim_end();
+    (line.trim_end(), (!rest.trim().is_empty()).then_some(rest))
 }
 
 /// The banner of the settings file's problems (`message`): closed, it
@@ -335,5 +365,32 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_banner_of_several_lines_shows_its_first_and_details_the_rest() {
+        let error = settings_error(
+            "/home/a/settings.toml: TOML parse error at line 10, column 2\n   \
+             |\n10 | [window]\n   | ^^^^^^^\ninvalid table header\n",
+        );
+        assert_eq!(
+            error.line(),
+            "/home/a/settings.toml: TOML parse error at line 10, column 2"
+        );
+        assert_eq!(
+            error.details(),
+            Some("   |\n10 | [window]\n   | ^^^^^^^\ninvalid table header")
+        );
+        // One line: all of it on the bar, no details.
+        let one = settings_error("unknown key `colour`\n");
+        assert_eq!((one.line(), one.details()), ("unknown key `colour`", None));
+        // Blank lines around the first are not lines, nor is a blank rest.
+        let padded = settings_error("\n  \nfirst\r\n\n   \n  second\n\n");
+        assert_eq!(
+            (padded.line(), padded.details()),
+            ("first", Some("  second"))
+        );
+        let blank_rest = settings_error("first\n \n\t\n");
+        assert_eq!((blank_rest.line(), blank_rest.details()), ("first", None));
     }
 }

@@ -285,17 +285,6 @@ pub struct Prompt {
     pub(crate) _sub: Subscription,
 }
 
-/// A go-anywhere candidate.
-#[derive(Clone, Debug)]
-pub struct Candidate {
-    /// The name.
-    pub name: String,
-    /// The address.
-    pub address: u64,
-    /// Its kind's badge.
-    pub badge: &'static str,
-}
-
 /// An open picker: go anywhere, or the command palette.
 pub struct Picker {
     /// Which.
@@ -573,7 +562,7 @@ pub struct Workspace {
     /// The binary whose project the project picker asks for.
     pub choosing: Option<Choosing>,
     /// Go anywhere's candidates (built when it opens).
-    pub candidates: Vec<Candidate>,
+    pub candidates: Vec<binbun_gui_view::goto::Candidate>,
     /// Go anywhere's last query (preselected when it opens again).
     pub last_goto: String,
     /// The enumeration pickers' rows (built when one opens): each name,

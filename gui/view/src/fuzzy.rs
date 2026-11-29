@@ -395,9 +395,24 @@ pub fn filter<'a>(
             })
             .collect();
     }
+    best(
+        candidates
+            .into_iter()
+            .map(|candidate| query.score(candidate)),
+        limit,
+    )
+}
+
+/// The best `limit` of `matches` (one per candidate, none where it did not
+/// match), best first, ties by index, as [`filter`] keeps them: in a
+/// bounded heap, so a small limit never sorts every match.
+pub fn best(scored: impl IntoIterator<Item = Option<Match>>, limit: usize) -> Vec<(usize, Match)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut kept: BinaryHeap<Ranked> = BinaryHeap::with_capacity(limit.min(4096));
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let Some(matched) = query.score(candidate) else {
+    for (index, matched) in scored.into_iter().enumerate() {
+        let Some(matched) = matched else {
             continue;
         };
         let ranked = Ranked { index, matched };

@@ -2,8 +2,10 @@
 //! (`binbun_gui_view::banners`): each one line, a notification's look,
 //! dense, never blocking: an icon, the line, its buttons, a close
 //! button where it can be put away; two at most, the rest behind a
-//! "+N more" line that expands them. Its banners: the symbol server's
-//! (`symbols_bar`), the settings file's problems, the first launch's
+//! "+N more" line that expands them. A text of several lines shows its
+//! first, and Details opens the rest in a popover under it. Its
+//! banners: the symbol server's (`symbols_bar`), the settings file's
+//! problems, the first launch's
 //! update question, the update offer (`binbun_gui_view::updates`) and
 //! binbun's setup offered to a coding agent in a terminal (`terminal_view`),
 //! and binbun's Python unable to run binbun (`python_setup`).
@@ -14,7 +16,7 @@
 //! silent, and every window draws the offer when it changes.
 
 use std::f32::consts::TAU;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use binbun_gui_view::banners::{self, Action, Banner, Kind, Shown, Stack, Tone, more_text};
 use binbun_gui_view::session::Session;
@@ -23,14 +25,22 @@ use binbun_gui_view::updates::{self, Updates};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Global, MouseButton, SharedString, Stateful, Transformation,
-    Window, div, px, radians,
+    AnyElement, ClickEvent, Context, FontWeight, Global, MouseButton, SharedString, Transformation,
+    Window, deferred, div, px, radians,
 };
 
 use crate::STARTED;
 use crate::icons::icon;
 use crate::theme::hsla;
-use crate::workspace::{ICON, ICON_BUTTON, STATUS_PAD, TOOLBAR_PAD, Workspace};
+use crate::ui::button::Kind as ButtonKind;
+use crate::ui::popover::Dismiss;
+use crate::ui::scale::{CODE_CARD, CONTROL_INSET, ICON_BUTTON, space};
+use crate::workspace::{ICON, STATUS_PAD, Workspace};
+
+/// A banner's Details popover's width.
+const DETAILS_WIDTH: f32 = 560.0;
+/// The most of it shown before it scrolls.
+const DETAILS_HEIGHT: f32 = 320.0;
 
 /// The banners of one window.
 #[derive(Debug, Default)]
@@ -39,6 +49,33 @@ pub struct BannerUi {
     stack: Stack,
     /// The process's update offer last drawn ([`Updates::generation`]).
     seen: u64,
+    /// The banner whose Details are open.
+    details: Option<Kind>,
+    /// The Details last closed by a press outside them, and when: a press
+    /// on their own button closes them, not again open.
+    dismissed: Option<(Kind, Instant)>,
+}
+
+impl BannerUi {
+    /// Closes the Details open (Escape); whether they were.
+    pub fn close_details(&mut self) -> bool {
+        self.details.take().is_some()
+    }
+
+    /// Details pressed: open, unless this very press closed them.
+    fn toggle_details(&mut self, kind: Kind) {
+        let just = self
+            .dismissed
+            .is_some_and(|(was, at)| was == kind && at.elapsed() < Duration::from_millis(300));
+        self.details = (self.details != Some(kind) && !just).then_some(kind);
+    }
+
+    /// A press outside the Details.
+    fn dismiss_details(&mut self) {
+        if let Some(kind) = self.details.take() {
+            self.dismissed = Some((kind, Instant::now()));
+        }
+    }
 }
 
 /// The process's update checks, shared by its windows.
@@ -140,45 +177,23 @@ impl Workspace {
             let turn = STARTED.elapsed().as_secs_f32().fract();
             glyph = glyph.with_transformation(Transformation::rotate(radians(turn * TAU)));
         }
-        let buttons: Vec<AnyElement> = banner
-            .buttons
-            .iter()
-            .enumerate()
-            .map(|(at, button)| {
-                let action = button.action.clone();
-                self.bar_field(format!("banner-{index}-{at}"))
-                    .px(self.z(8.0))
-                    .text_color(hsla(theme.text))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.banner_action(&action, window, cx);
-                    }))
-                    .child(SharedString::from(button.label.clone()))
-                    .into_any_element()
-            })
-            .collect();
-        let close = banner.closable.then(|| {
-            let closed = banner.clone();
-            self.bar_field(format!("banner-{index}-close"))
-                .justify_center()
-                .w(self.z(ICON_BUTTON))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.close_banner(&closed);
-                    cx.notify();
-                }))
-                .child(icon(IconName::X, self.z(ICON), hsla(theme.text_muted)))
-                .into_any_element()
-        });
+        let ui = self.ui();
+        let details = banner
+            .details()
+            .filter(|_| self.banners.details == Some(banner.kind))
+            .map(|rest| self.banner_details(banner.line(), rest, cx));
+        // A toolbar: its controls one inset from its top, its bottom line
+        // and the window's edge, its text on one line.
         div()
             .id(SharedString::from(format!("banner-{index}")))
+            .relative()
             .flex()
             .flex_none()
             .items_center()
-            .gap(self.z(6.0))
-            .h(self.bar(TOOLBAR_PAD))
-            .pl(self.z(10.0))
-            .pr(self.z(4.0))
-            // Its items centred on the bar as drawn, its bottom line in it.
-            .pt(px(1.0))
+            .gap(ui.z(space::S6))
+            .h(ui.z(ICON_BUTTON + 2.0 * CONTROL_INSET) + px(1.0))
+            .pl(ui.z(space::S10))
+            .pr(ui.z(CONTROL_INSET))
             .bg(hsla(theme.tab_bar))
             .border_b_1()
             .border_color(hsla(theme.border))
@@ -191,11 +206,118 @@ impl Workspace {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_color(hsla(theme.text))
-                    .child(banner.text.clone()),
+                    .child(banner.line().to_owned()),
             )
-            .children(buttons)
-            .children(close)
+            .children(self.banner_buttons(index, banner, cx))
+            .children(details)
             .into_any_element()
+    }
+
+    /// A banner's buttons: Details where its text has more than its line,
+    /// its own, its close button where it can be put away.
+    fn banner_buttons(
+        &self,
+        index: usize,
+        banner: &Banner,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ui = self.ui();
+        let details = banner.details().is_some().then(|| {
+            let kind = banner.kind;
+            ui.button(
+                SharedString::from(format!("banner-{index}-details")),
+                ButtonKind::Secondary,
+            )
+            .label("Details")
+            .keeps_focus()
+            .build()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.banners.toggle_details(kind);
+                cx.notify();
+            }))
+            .into_any_element()
+        });
+        let buttons: Vec<AnyElement> = banner
+            .buttons
+            .iter()
+            .enumerate()
+            .map(|(at, button)| {
+                let action = button.action.clone();
+                ui.button(
+                    SharedString::from(format!("banner-{index}-{at}")),
+                    ButtonKind::Secondary,
+                )
+                .label(button.label.clone())
+                .keeps_focus()
+                .build()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.banner_action(&action, window, cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        let close = banner.closable.then(|| {
+            let closed = banner.clone();
+            ui.icon_button(
+                SharedString::from(format!("banner-{index}-close")),
+                IconName::X,
+            )
+            .keeps_focus()
+            .build()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.close_banner(&closed);
+                cx.notify();
+            }))
+            .into_any_element()
+        });
+        details.into_iter().chain(buttons).chain(close).collect()
+    }
+
+    /// A banner's Details: its `line` over the `rest` of its text (in the
+    /// code font, as a parse error quotes lines), in a popover under the
+    /// bar's right end; a press outside or Escape closes it.
+    fn banner_details(&self, line: &str, rest: &str, cx: &mut Context<Self>) -> AnyElement {
+        let ui = self.ui();
+        let weak = cx.entity().downgrade();
+        let popover = ui
+            .popover()
+            .id("banner-details")
+            .w(ui.z(DETAILS_WIDTH))
+            .dismissed_by(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.banners.dismiss_details();
+                    cx.notify();
+                });
+            })
+            .child(
+                ui.popover_section(true)
+                    .id("banner-details-text")
+                    .max_h(ui.z(DETAILS_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(line.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .font_family(self.settings.code_font.clone())
+                            .text_size(ui.z(CODE_CARD))
+                            .child(rest.to_owned()),
+                    ),
+            );
+        // Under the bar, a step apart from its bottom line, its right edge
+        // the bar's controls'.
+        let below = ICON_BUTTON + 2.0 * CONTROL_INSET + space::S4;
+        deferred(
+            div()
+                .absolute()
+                .top(ui.z(below) + px(1.0))
+                .right(ui.z(CONTROL_INSET))
+                .child(popover),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 
     /// The "+N more" line under the banners shown: expands the rest, or
@@ -232,23 +354,6 @@ impl Workspace {
             .child(icon(chevron, self.z(ICON), hsla(theme.text_muted)))
             .child(more_text(shown))
             .into_any_element()
-    }
-
-    /// A clickable field of a banner's height for buttons.
-    fn bar_field(&self, id: String) -> Stateful<gpui_kit::Div> {
-        let theme = self.theme;
-        div()
-            .id(SharedString::from(id))
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(self.z(ICON_BUTTON))
-            .rounded(self.z(4.0))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
     }
 
     /// A banner's button.
