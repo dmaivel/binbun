@@ -695,10 +695,6 @@ impl Workspace {
 
     /// The card of the avatar clicked: who, their role and binbun; Follow,
     /// and for the owner their role controls.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the person's card: who, where, their role, follow and remove"
-    )]
     pub fn render_avatar_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Popover::Person(key)) = self.collab.popover else {
             return None;
@@ -730,12 +726,10 @@ impl Workspace {
         // The owner's say over the others: a row of its own.
         let roles = (owner && person.role.is_some_and(|r| r != Role::Owner)).then(|| {
             div()
-                .flex()
-                .gap(self.z(4.0))
                 .pt(self.z(6.0))
                 .border_t_1()
                 .border_color(hsla(theme.border))
-                .children(self.role_buttons(0, key, person.role, person.agent.is_some(), cx))
+                .child(self.role_buttons(0, key, person.role, person.agent.is_some(), cx))
         });
         Some(
             div()

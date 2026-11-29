@@ -751,7 +751,7 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(self.z(space::S4))
+                    .gap(self.z(space::S6))
                     .child(kind)
                     .child(
                         ui.segmented([

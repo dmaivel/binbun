@@ -1871,40 +1871,21 @@ impl Workspace {
             .child(label)
     }
 
-    /// One choice of a group (the reach, a role, a scope): the control's
-    /// edge at rest, `chosen` filled as a selected row and in the text's
-    /// colour, the others in the muted text's.
+    /// One choice of a group (the reach, a role), a segment of a
+    /// [`crate::ui::Ui::segmented`] control; a press keeps the focus
+    /// where it is (the card's field).
     pub(crate) fn choice_button(
         &self,
         id: impl Into<ElementId>,
-        label: String,
+        label: impl AsRef<str>,
         chosen: bool,
     ) -> Stateful<Div> {
-        let theme = self.theme;
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(self.z(ICON_BUTTON))
-            .px(self.z(10.0))
-            .rounded(self.z(4.0))
-            .border_1()
-            .border_color(hsla(theme.border_control))
-            .when(chosen, |d| {
-                d.bg(hsla(theme.element_selected))
-                    .text_color(hsla(theme.text))
-            })
-            .when(!chosen, |d| {
-                d.text_color(hsla(theme.text_muted))
-                    .hover(|s| s.bg(hsla(theme.element_hover)).text_color(hsla(theme.text)))
-            })
-            .cursor_pointer()
+        self.ui()
+            .segment(id, label.as_ref(), None, chosen)
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .child(label)
     }
 
     /// A muted line.
@@ -2004,7 +1985,7 @@ impl Workspace {
         let modes = [Mode::Relay, Mode::NoRelay, Mode::Lan].map(|mode| {
             self.choice_button(
                 ("collab-mode", mode as usize),
-                mode.label(&self.settings.collab_relay).to_owned(),
+                mode.label(&self.settings.collab_relay),
                 self.collab.mode == mode,
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2015,9 +1996,9 @@ impl Workspace {
         div()
             .flex()
             .items_center()
-            .gap(self.z(4.0))
-            .child(self.muted("Reach:").mr(self.z(4.0)))
-            .children(modes)
+            .gap(self.z(8.0))
+            .child(self.muted("Reach:"))
+            .child(self.ui().segmented(modes))
             .into_any_element()
     }
 
@@ -2185,18 +2166,16 @@ impl Workspace {
     pub(crate) fn card_role_buttons(&self, cx: &mut Context<Self>) -> Div {
         let viewer = self.collab.card_viewer;
         let button = |id: &'static str, label: &str, this_one: bool, set: bool| {
-            self.choice_button(id, label.to_owned(), this_one)
+            self.choice_button(id, label, this_one)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.collab.card_viewer = set;
                     cx.notify();
                 }))
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(self.z(2.0))
-            .child(button("collab-card-editor", "Editor", !viewer, false))
-            .child(button("collab-card-viewer", "Viewer", viewer, true))
+        self.ui().segmented([
+            button("collab-card-editor", "Editor", !viewer, false),
+            button("collab-card-viewer", "Viewer", viewer, true),
+        ])
     }
 
     /// Before sharing: the members to add, each by name, fingerprint and
@@ -2936,8 +2915,8 @@ impl Workspace {
         self.collab.placed.push((text, address));
     }
 
-    /// The owner's buttons for member `key`: editor, viewer, agent (an
-    /// agent's), remove.
+    /// The owner's controls for member `key`: its role (editor, viewer,
+    /// agent for an agent) as one segmented control, then Remove.
     pub(crate) fn role_buttons(
         &self,
         i: usize,
@@ -2945,9 +2924,9 @@ impl Workspace {
         role: Option<Role>,
         agent: bool,
         cx: &mut Context<Self>,
-    ) -> Vec<Stateful<Div>> {
+    ) -> Div {
         let set = |id: &'static str, label: &str, to: Role| {
-            self.choice_button((id, i), label.to_owned(), role == Some(to))
+            self.choice_button((id, i), label, role == Some(to))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(net) = &this.collab.net
                         && let Err(error) = net.set_role(key, to)
@@ -2958,26 +2937,30 @@ impl Workspace {
                     cx.notify();
                 }))
         };
-        let mut buttons = vec![
+        let mut roles = vec![
             set("as-editor", "Editor", Role::Editor),
             set("as-viewer", "Viewer", Role::Viewer),
         ];
         if agent {
-            buttons.push(set("as-agent", "Agent", Role::Agent));
+            roles.push(set("as-agent", "Agent", Role::Agent));
         }
-        buttons.push(
-            self.collab_button(("remove", i), "Remove".to_owned(), false)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(net) = &this.collab.net
-                        && let Err(error) = net.remove(key)
-                    {
-                        this.collab.status = Some(error);
-                    }
-                    this.refresh_people();
-                    cx.notify();
-                })),
-        );
-        buttons
+        div()
+            .flex()
+            .items_center()
+            .gap(self.z(6.0))
+            .child(self.ui().segmented(roles))
+            .child(
+                self.collab_button(("remove", i), "Remove".to_owned(), false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(net) = &this.collab.net
+                            && let Err(error) = net.remove(key)
+                        {
+                            this.collab.status = Some(error);
+                        }
+                        this.refresh_people();
+                        cx.notify();
+                    })),
+            )
     }
 
     /// The conflicts tab: each conflict's card, its values to keep or

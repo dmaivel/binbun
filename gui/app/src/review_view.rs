@@ -306,16 +306,16 @@ impl Workspace {
         })
     }
 
-    /// The filters' bar of a side: its rows of controls, a hairline under
-    /// it.
+    /// The filters' bar of a side: its rows of controls, the panel's inset
+    /// from every edge (the tabs' hairline above as its sides), a hairline
+    /// under it; controls 6 apart.
     pub(crate) fn review_filter_bar(&self) -> Div {
         div()
             .flex()
             .flex_none()
             .flex_col()
             .gap(self.z(space::S6))
-            .px(self.z(INSET))
-            .py(self.z(space::S8))
+            .p(self.z(INSET))
             .border_b_1()
             .border_color(hsla(self.theme.border_variant))
     }
@@ -520,7 +520,7 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(self.z(space::S2))
+                    .gap(self.z(space::S6))
                     .text_color(hsla(theme.text))
                     .child(self.review_menu("review-author", &author, authors, cx))
                     .child(self.review_menu("review-kind", filters.kind.title(), kinds, cx))
@@ -953,7 +953,7 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap(self.z(space::S4))
+                .gap(self.z(space::S6))
                 .child(
                     div()
                         .flex()
@@ -1004,7 +1004,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap(self.z(space::S4))
+            .gap(self.z(space::S6))
             .children(rows)
     }
 
