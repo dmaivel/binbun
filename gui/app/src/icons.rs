@@ -99,6 +99,7 @@ icon_assets!(
         SquareTerminal,
         Terminal,
         Undo2,
+        Upload,
         Users,
         X,
     ]
