@@ -302,9 +302,10 @@ theme! {
     /// What floats: menus, popovers, tooltips, dialogs (else `--panel`).
     /// Kept apart from the editor, as a menu over code must be.
     elevated: "--elevated",
-    /// A resting control's edge: buttons, fields, checkboxes, at least
-    /// 3:1 on every surface (else `--border`, made so). A resting control
-    /// has no fill of its own; hovered it takes `--element-hover`.
+    /// A labelled control's edge: buttons, segmented controls, dropdowns,
+    /// fields (else `--border`): as quiet as the panes' edges. Its label
+    /// identifies it and its fill (`--element`, a field's the editor's)
+    /// shows it at rest, so no floor; hovered it takes `--element-hover`.
     border_control: "--border-control",
     /// Links and mentions as text (else `--accent`, made readable).
     text_accent: "--text-accent",
@@ -324,6 +325,15 @@ theme! {
     modified: "--modified",
     /// Conflicting edits (else `--warning`).
     conflict: "--conflict",
+    /// A labelled control's resting fill: a secondary button, an unchosen
+    /// segment, a dropdown (else computed: the text over each surface at the
+    /// least alpha that sets it a surface step off it). Translucent, so it
+    /// sits on any surface.
+    element: "--element",
+    /// The edge of a control whose edge is its only cue: an unchecked
+    /// checkbox or radio, at least 3:1 on every surface (else `--border`,
+    /// made so).
+    border_emphasis: "--border-emphasis",
 }
 
 impl Theme {
@@ -520,7 +530,7 @@ impl Theme {
             c.background = hsla(self.under(self.editor));
             c.foreground = hsla(self.text);
             c.border = hsla(self.border);
-            c.input = hsla(self.border_control);
+            c.input = hsla(self.border_emphasis);
             c.ring = hsla(self.border_focused);
             c.caret = hsla(self.accent);
             c.selection = hsla(self.selection);
@@ -735,6 +745,7 @@ const PARENTS: &[(&str, &str)] = &[
     ("--deleted", "--error"),
     ("--modified", "--warning"),
     ("--conflict", "--warning"),
+    ("--border-control", "--border"),
 ];
 
 /// `n` (a checked fraction, 0 to 1) as an `f32`.

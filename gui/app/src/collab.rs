@@ -1834,8 +1834,8 @@ impl Workspace {
     // ---- dialogs ----
 
     /// A button of the dialogs and the panel : `strong`,
-    /// the primary (the accent's fill); else a secondary (the control's
-    /// edge), either seen as a button at rest.
+    /// the primary (the accent's fill); else a secondary (the resting fill
+    /// and the panes' edge), either seen as a button at rest.
     fn collab_button(
         &self,
         id: impl Into<ElementId>,
@@ -1859,7 +1859,8 @@ impl Workspace {
                     .hover(|s| s.opacity(0.85))
             })
             .when(!strong, |d| {
-                d.border_color(hsla(theme.border_control))
+                d.bg(hsla(theme.element))
+                    .border_color(hsla(theme.border_control))
                     .text_color(hsla(theme.text))
                     .hover(|s| s.bg(hsla(theme.element_hover)))
             })

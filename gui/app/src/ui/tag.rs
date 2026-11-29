@@ -112,7 +112,10 @@ impl Ui {
             .text_color(hsla(theme.text_muted))
             .cursor_pointer()
             .when(open, |d| d.bg(hsla(theme.element_selected)))
-            .when(!open, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
+            .when(!open, |d| {
+                d.bg(hsla(theme.element))
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+            })
             .child(icon(glyph, self.z(ICON_SMALL), hsla(theme.text_muted)))
             .child(
                 div()

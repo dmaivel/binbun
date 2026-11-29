@@ -19,8 +19,10 @@ use super::{Theme, contrast, over, solid, with_alpha};
 /// 1.4.3).
 pub const TEXT: f64 = 4.5;
 /// The least contrast of secondary text (times, counts, key bindings,
-/// placeholders) and of what identifies a control or carries a meaning
-/// as a mark: a button's edge, a focus ring, a graph's edge (1.4.11).
+/// placeholders) and of what alone identifies a control or carries a
+/// meaning as a mark: a checkbox's edge, a switch's track, a focus ring, a
+/// graph's edge (1.4.11). A labelled control needs none on its edge: its
+/// label identifies it (WCAG's Understanding 1.4.11), its fill shows it.
 pub const NON_TEXT: f64 = 3.0;
 /// The least CIEDE2000 difference between adjacent surface levels (the
 /// panel and the editor, a menu and the code under it), and between a
@@ -30,6 +32,10 @@ pub const NON_TEXT: f64 = 3.0;
 /// screen. Zed's One Dark and One Light, whose hierarchy reads, are 3.0
 /// and 3.1.
 pub const SURFACE_STEP: f64 = 2.0;
+/// The least CIEDE2000 difference between a hovered control and the same
+/// control at rest: the change happens under the eye, where about one step
+/// (the least difference seen side by side) is seen.
+pub const HOVER_STEP: f64 = 1.0;
 /// The least CIEDE2000 difference between a wash that carries a meaning
 /// (the selection, a search match, the current match, a selected row, an
 /// added or removed line) and its ground, or another such wash it must not
@@ -111,7 +117,11 @@ impl Meaning {
 /// so the roles it reads are set.
 pub(super) fn computed(theme: &Theme, role: &str) -> Option<u32> {
     match role {
-        "--border-control" => Some(theme.border),
+        "--border-emphasis" => Some(theme.border),
+        "--element" => Some(tint_apart(
+            with_alpha(theme.text, 0),
+            &[theme.editor, theme.panel, theme.elevated].map(solid),
+        )),
         "--on-accent" => Some(on(
             theme.accent,
             solid(theme.panel),
@@ -144,30 +154,7 @@ pub(super) fn adjust(theme: &mut Theme) {
     );
     let (panel, elevated, background) = (solid(t.panel), solid(t.elevated), solid(t.background));
     let surfaces = [editor, panel, elevated];
-
-    // A control's states: resting (the panel under it), hovered,
-    // selected, each apart (as drawn on the panel; one moved is drawn
-    // opaque, toward the text). Selected is a meaning on the surfaces, a
-    // step from hovered.
-    let state = |c: u32, from: &[(u32, f64)]| {
-        let drawn = over(c, panel);
-        if from.iter().all(|&(f, least)| delta(drawn, f) >= least) {
-            c
-        } else {
-            apart(drawn, from, dark)
-        }
-    };
-    t.element_hover = state(t.element_hover, &[(panel, SURFACE_STEP)]);
-    let hovered = over(t.element_hover, panel);
-    t.element_selected = state(
-        t.element_selected,
-        &[
-            (panel, WASH_STEP),
-            (editor, WASH_STEP),
-            (hovered, SURFACE_STEP),
-        ],
-    );
-    let selected = over(t.element_selected, panel);
+    let selected = control_states(t, surfaces);
 
     // The meanings: of their hue, readable as text wherever status is
     // written (the status bar included); the graph's edges as marks on
@@ -208,16 +195,21 @@ pub(super) fn adjust(theme: &mut Theme) {
     t.wash_alpha = wash_alpha(t, &[editor, panel]);
 
     // Text by tier, on every surface it is drawn on; the text on a
-    // selected row and on an added, removed or changed line too.
+    // selected row, on a control's resting fill and on an added, removed
+    // or changed line too.
+    let on_fills = surfaces.map(|g| (over(t.element, g), TEXT));
     let mut on_washes = every(TEXT).to_vec();
     on_washes.push((selected, TEXT));
+    on_washes.extend(on_fills);
     for c in [t.created, t.deleted, t.modified] {
         for g in [editor, panel] {
             on_washes.push((over(t.wash(c), g), TEXT));
         }
     }
     t.text = readable(t.text, &on_washes, dark);
-    t.text_muted = readable(t.text_muted, &every(TEXT), dark);
+    let mut muted = every(TEXT).to_vec();
+    muted.extend(on_fills);
+    t.text_muted = readable(t.text_muted, &muted, dark);
     t.text_placeholder = readable(t.text_placeholder, &every(NON_TEXT), dark);
 
     // The accent: a fill and a mark on every surface a control sits on,
@@ -243,10 +235,60 @@ pub(super) fn adjust(theme: &mut Theme) {
         t.on_accent = on(t.accent, panel, [t.editor, t.text]);
     }
 
-    // Controls at rest, and focus.
+    // What alone shows a control (an unchecked box's edge), and focus.
     let edges = surfaces.map(|g| (g, NON_TEXT));
-    t.border_control = readable(t.border_control, &edges, dark);
+    t.border_emphasis = readable(t.border_emphasis, &edges, dark);
     t.border_focused = readable(t.border_focused, &edges, dark);
+}
+
+/// A control's states on `surfaces` (the editor, the panel, what floats),
+/// each apart; the selected one as drawn on the panel.
+///
+/// A labelled control's resting fill is a surface step off every surface
+/// it sits on: a translucent one gains alpha, an opaque one moves. Then
+/// resting, hovered and selected are drawn on the panel and kept apart
+/// (one moved is drawn opaque, toward the text); selected is a meaning on
+/// the surfaces, a step from resting and hovered.
+fn control_states(t: &mut Theme, surfaces: [u32; 3]) -> u32 {
+    let (dark, [editor, panel, _]) = (t.dark, surfaces);
+    if surfaces
+        .iter()
+        .any(|&g| delta(over(t.element, g), g) < SURFACE_STEP)
+    {
+        t.element = if t.element & 0xff == 0xff {
+            apart(
+                t.element,
+                &surfaces.map(|g| (g, SURFACE_STEP)),
+                lies_up(t.element, panel, dark),
+            )
+        } else {
+            tint_apart(t.element, &surfaces)
+        };
+    }
+    let resting = over(t.element, panel);
+    let state = |c: u32, from: &[(u32, f64)]| {
+        let drawn = over(c, panel);
+        if from.iter().all(|&(f, least)| delta(drawn, f) >= least) {
+            c
+        } else {
+            apart(drawn, from, dark)
+        }
+    };
+    t.element_hover = state(
+        t.element_hover,
+        &[(panel, SURFACE_STEP), (resting, HOVER_STEP)],
+    );
+    let hovered = over(t.element_hover, panel);
+    t.element_selected = state(
+        t.element_selected,
+        &[
+            (panel, WASH_STEP),
+            (editor, WASH_STEP),
+            (hovered, SURFACE_STEP),
+            (resting, SURFACE_STEP),
+        ],
+    );
+    over(t.element_selected, panel)
 }
 
 /// The colour of text on an accent fill (`accent` over `ground`): the
@@ -373,6 +415,19 @@ fn apart(c: u32, from: &[(u32, f64)], up: bool) -> u32 {
         }
     }
     with_lightness(c, if up { 100.0 } else { 0.0 })
+}
+
+/// `c` at the least alpha (from its own) that sets it a surface step off
+/// each of the opaque `grounds` it is drawn over; opaque if none does.
+fn tint_apart(c: u32, grounds: &[u32]) -> u32 {
+    (c & 0xff..=0xff)
+        .map(|alpha| with_alpha(c, u8::try_from(alpha).unwrap_or(u8::MAX)))
+        .find(|&tint| {
+            grounds
+                .iter()
+                .all(|&g| delta(over(tint, g), g) >= SURFACE_STEP)
+        })
+        .unwrap_or_else(|| solid(c))
 }
 
 /// A wash over `ground` made strong enough to be seen on it and told from

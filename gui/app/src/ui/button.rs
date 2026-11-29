@@ -1,7 +1,9 @@
 //! Buttons, by family: what each kind is for, how it
-//! looks at rest (an edge or a fill: a control looks like one before the
-//! pointer reaches it), and disabled (a faint edge or none, the
-//! placeholder's text, no hover, no pointer).
+//! looks at rest (a fill a step off its surface, or the accent's: a
+//! control looks like one before the pointer reaches it, its label says
+//! what it is, and its edge is as quiet as the panes'), and disabled (a
+//! faint edge or none, no fill, the placeholder's text, no hover, no
+//! pointer).
 //!
 //! - [`Kind::Primary`]: the one action a dialog or form is for.
 //! - [`Kind::Secondary`]: every other action in dialogs, forms and cards.
@@ -29,7 +31,7 @@ use crate::theme::{hsla, solid, with_alpha};
 pub enum Kind {
     /// The accent's fill, its label on it.
     Primary,
-    /// The control's edge, a text label.
+    /// The resting fill (`--element`), the panes' edge, a text label.
     Secondary,
     /// No edge: an icon (and a label) in the muted text.
     Ghost,
@@ -87,7 +89,7 @@ impl Ui {
 
     /// One choice of a [`Ui::segmented`] control: `label`, then `count` in
     /// the placeholder's colour; the chosen one (`on`) in the selected
-    /// fill and the text, the others muted.
+    /// fill and the text, the others muted on the resting fill.
     pub fn segment(
         self,
         id: impl Into<ElementId>,
@@ -109,7 +111,10 @@ impl Ui {
             .cursor_pointer()
             .text_color(hsla(if on { theme.text } else { theme.text_muted }))
             .when(on, |d| d.bg(hsla(theme.element_selected)))
-            .when(!on, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
+            .when(!on, |d| {
+                d.bg(hsla(theme.element))
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+            })
             .child(label.to_owned())
             .children(count.map(|n| {
                 div()
@@ -119,7 +124,8 @@ impl Ui {
             }))
     }
 
-    /// Exclusive choices ([`Ui::segment`]) joined in one control edge.
+    /// Exclusive choices ([`Ui::segment`]) joined in one edge, the
+    /// panes'.
     pub fn segmented(self, segments: impl IntoIterator<Item = Stateful<Div>>) -> Div {
         div()
             .flex()
@@ -148,7 +154,8 @@ impl Ui {
             .child(text.into())
     }
 
-    /// A dropdown: `label` and a chevron, lit while its menu is `open`.
+    /// A dropdown: `label` and a chevron on the resting fill, lit while
+    /// its menu is `open`.
     pub fn dropdown(self, id: impl Into<ElementId>, label: &str, open: bool) -> Stateful<Div> {
         let theme = self.theme;
         div()
@@ -162,7 +169,11 @@ impl Ui {
             .rounded(self.z(RADIUS))
             .whitespace_nowrap()
             .cursor_pointer()
-            .when(open, |d| d.bg(hsla(theme.element_selected)))
+            .bg(hsla(if open {
+                theme.element_selected
+            } else {
+                theme.element
+            }))
             .hover(|s| s.bg(hsla(theme.element_hover)))
             .child(label.to_owned())
             .child(icon(
@@ -172,9 +183,9 @@ impl Ui {
             ))
     }
 
-    /// A dropdown framed as a form's field: the editor's fill, the
-    /// control's edge (the focus ring's while its menu is `open`), its
-    /// value and the chevron at the field's ends.
+    /// A dropdown framed as a form's field: the editor's fill, the panes'
+    /// edge (the focus ring's while its menu is `open`), its value and the
+    /// chevron at the field's ends.
     pub fn dropdown_field(
         self,
         id: impl Into<ElementId>,
@@ -317,6 +328,7 @@ impl Button {
                     .border_color(hsla(theme.accent))
                     .hover(|s| s.opacity(PRIMARY_HOVER)),
                 (true, Kind::Secondary) => d
+                    .bg(hsla(theme.element))
                     .border_color(hsla(theme.border_control))
                     .hover(|s| s.bg(hsla(theme.element_hover))),
                 (true, Kind::Danger) => d

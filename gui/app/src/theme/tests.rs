@@ -501,28 +501,30 @@ fn sheet(name: &str) -> Sheet {
 /// The roles the checks move in the default themes ([`derive`]): what
 /// One Dark and One Light give and fails. One Dark: its placeholder text
 /// (2.99:1 on the title bar), its red and its blue as information (3.10:1
-/// and 4.34:1 on the title and status bars), its focus ring and control
-/// edge (below 3:1), its green (told apart from the lighter red by a
+/// and 4.34:1 on the title and status bars), its focus ring and a
+/// checkbox's edge (below 3:1), its hover (too near the resting fill),
+/// its green (told apart from the lighter red by a
 /// deuteranope); added and removed follow green and red. One Light: the
 /// same, and its links (2.92:1), its amber, and its greens and reds, all
 /// below 4.5:1 (its green 2.30:1) on its surfaces.
 const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--border-focused"),
+    ("One Dark", "--element-hover"),
     ("One Dark", "--text-placeholder"),
     ("One Dark", "--error"),
     ("One Dark", "--success"),
-    ("One Dark", "--border-control"),
     ("One Dark", "--info"),
     ("One Dark", "--created"),
     ("One Dark", "--deleted"),
+    ("One Dark", "--border-emphasis"),
     ("One Light", "--border-focused"),
+    ("One Light", "--element-hover"),
     ("One Light", "--text-placeholder"),
     ("One Light", "--error"),
     ("One Light", "--success"),
     ("One Light", "--agreed"),
     ("One Light", "--branch-taken"),
     ("One Light", "--branch-not-taken"),
-    ("One Light", "--border-control"),
     ("One Light", "--text-accent"),
     ("One Light", "--warning"),
     ("One Light", "--info"),
@@ -530,6 +532,7 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Light", "--deleted"),
     ("One Light", "--modified"),
     ("One Light", "--conflict"),
+    ("One Light", "--border-emphasis"),
 ];
 
 /// Every bundled theme, as the window draws it.
@@ -606,11 +609,30 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
     for (name, t) in every_theme() {
         let panel = solid(t.panel);
         let mut fail = |what: String| found.push(format!("{name} {what}"));
-        // A resting button's edge (secondary) and fill (primary: the
-        // accent) on every surface it sits on; a focus ring likewise.
+        // A labelled control at rest (a secondary button, an unchosen
+        // segment, a dropdown) shows by its fill, a surface step off every
+        // surface it sits on, and its label (the text, or the muted text)
+        // reads on that fill. Its edge is the panes' (`--border-control`
+        // falls back on `--border`): no floor, the label identifies it.
+        for &(ground, g) in &surfaces(t)[..3] {
+            let fill = over(t.element, g);
+            let apart = derive::delta(fill, g);
+            if apart < derive::SURFACE_STEP {
+                fail(format!("resting fill on {ground}: ΔE00 {apart:.2}"));
+            }
+            for (what, c) in [("label", t.text), ("muted label", t.text_muted)] {
+                let ratio = contrast(c, fill);
+                if ratio < derive::TEXT {
+                    fail(format!(
+                        "{what} on the resting fill on {ground}: {ratio:.2}"
+                    ));
+                }
+            }
+        }
+        // The primary button's fill (the accent) and the focus ring on
+        // every surface.
         for &(ground, g) in &surfaces(t)[..3] {
             for (what, c) in [
-                ("--border-control", t.border_control),
                 ("--border-focused", t.border_focused),
                 ("--accent", t.accent),
             ] {
@@ -625,13 +647,14 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
         if on < derive::TEXT {
             fail(format!("--on-accent: {on:.2}"));
         }
-        // A checkbox or radio mark at rest: GPUI Kit's (unchecked, the
-        // control's edge; checked, the accent's fill and the on-accent
-        // tick) and the square icons Review and the pathfinder draw (off,
-        // the muted text; on, the accent), on every surface.
+        // A checkbox or radio mark at rest, whose edge is its only cue:
+        // GPUI Kit's (unchecked, the emphasis edge; checked, the accent's
+        // fill and the on-accent tick) and the square icons Review and the
+        // pathfinder draw (off, the muted text; on, the accent), on every
+        // surface.
         for &(ground, g) in &surfaces(t)[..3] {
             for (what, c) in [
-                ("an unchecked box's edge", t.border_control),
+                ("an unchecked box's edge", t.border_emphasis),
                 ("an unchecked icon box", t.text_muted),
                 ("a checked box", t.accent),
             ] {
@@ -641,8 +664,8 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
                 }
             }
         }
-        // Resting (the surface under it), hovered and selected are three
-        // states.
+        // Resting, hovered and selected are three states.
+        let resting = over(t.element, panel);
         let hovered = over(t.element_hover, panel);
         let selected = over(t.element_selected, panel);
         for (what, x, y, least) in [
@@ -652,10 +675,17 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
                 panel,
                 derive::SURFACE_STEP,
             ),
+            ("hovered and resting", hovered, resting, derive::HOVER_STEP),
             (
                 "selected and hovered",
                 selected,
                 hovered,
+                derive::SURFACE_STEP,
+            ),
+            (
+                "selected and resting",
+                selected,
+                resting,
                 derive::SURFACE_STEP,
             ),
             ("selected and the panel", selected, panel, derive::WASH_STEP),
@@ -671,14 +701,12 @@ fn a_control_looks_like_one_at_rest_in_every_theme() {
                 fail(format!("{what}: ΔE00 {apart:.2}"));
             }
         }
-        // Disabled is not resting: a faint edge and the placeholder's text
-        // against the control's edge and the text.
-        let faint = derive::delta(over(t.border_variant, panel), solid(t.border_control));
+        // Disabled is not resting: no fill (the resting fill is a step off
+        // the surface, above) and the placeholder's text against the
+        // text.
         let quiet = derive::delta(over(t.text_placeholder, panel), over(t.text, panel));
-        if faint < derive::WASH_STEP || quiet < derive::WASH_STEP {
-            fail(format!(
-                "disabled and resting: ΔE00 {faint:.2} (edge), {quiet:.2} (text)"
-            ));
+        if quiet < derive::WASH_STEP {
+            fail(format!("disabled and resting text: ΔE00 {quiet:.2}"));
         }
     }
     assert!(found.is_empty(), "{found:#?}");
