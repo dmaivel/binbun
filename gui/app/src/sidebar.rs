@@ -1,11 +1,20 @@
 //! The left sidebar: the binary's map (`binbun_gui_view::map`), drawn as
-//! a file tree: rows flush from the top, a kind icon, the name, the
-//! address right-aligned in muted tabular figures (unless the name already
-//! says it: `sub_180001000`); folders open and close
-//! in place. Keyboard first: arrows move, Left and Right close and open,
-//! Enter goes there (or opens the folder); typing filters (`Ctrl+F` shows
-//! the filter's field first, empty), Escape clears the filter, then
-//! closes its field, then gives the focus back to the code. A click opens an
+//! a file tree of [`crate::ui::tree_row`]s: a folder's chevron in a slot
+//! of its own (a click on it opens or closes the folder alone), a kind
+//! icon, the name (ellipsized first), the address at the right in the
+//! code font (unless the name already says it: `sub_180001000`), a
+//! folder's count; indent guides under each open folder's chevron, the
+//! selected row's parent's stronger. The selected row has the selected
+//! fill, and the focus ring only while the map has the keys (else the
+//! row selected is the cursor's function). Folders open and close in
+//! place. Keyboard first: arrows move, Left and Right close and open,
+//! Enter goes there (or opens the folder). The filter's field is always
+//! at the top, its keys at its right; typing filters (`Ctrl+F` or a click
+//! on the field gives it the caret first, empty): the matched letters in
+//! the text accent, each counted folder saying how many of its items
+//! match ("1 of 16"), the field how many rows matched. Escape clears the
+//! filter, then takes the caret from the field, then gives the focus back
+//! to the code. A click opens an
 //! item in the code pane's preview tab, the focus kept here (a double
 //! click pins it and gives it the focus; Ctrl+click or a middle click: a
 //! new tab). The bookmarks are a folder pinned at the top (Delete removes
@@ -16,9 +25,11 @@
 //! menu opens it as a tab.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::map::{self, Group, Input, Kind, Map};
 use binbun_gui_view::scroll::Scroller;
 use binbun_gui_view::session::Session;
@@ -27,8 +38,8 @@ use binbun_session::journal::PublicKey;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, FontFeatures, KeyDownEvent, MouseButton, MouseDownEvent,
-    ScrollEvent, StyledText, TextRun, Window, div, font, px,
+    AnyElement, ClickEvent, Context, Div, Font, FontFeatures, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, ScrollEvent, StyledText, TextRun, Window, div, font, px,
 };
 
 use crate::context_menu::OwnItem;
@@ -37,7 +48,9 @@ use crate::panes::measured;
 use crate::scrolling::wheel;
 use crate::tabs::row_click;
 use crate::theme::hsla;
-use crate::workspace::{ICON, ROW_PAD, Sidebar, Workspace, whole_rows_in};
+use crate::ui::scale::{DOT, ICON, ROW, ROW_OUTSIDE};
+use crate::ui::tree_row::{Disclosure, TreeRow};
+use crate::workspace::{Sidebar, Workspace, whole_rows_in};
 
 /// The sidebar's width at first (logical).
 pub const WIDTH: f32 = 240.0;
@@ -45,8 +58,6 @@ pub const WIDTH: f32 = 240.0;
 pub const MIN_WIDTH: f32 = 160.0;
 /// The widest its edge drags it to.
 pub const MAX_WIDTH: f32 = 720.0;
-/// One level of the tree's indent (logical).
-const INDENT: f32 = 16.0;
 
 /// The icon of a node of `kind` (open: a folder shown open).
 pub fn kind_icon(kind: Kind, open: bool) -> IconName {
@@ -281,6 +292,35 @@ impl Workspace {
         self.layout_map();
     }
 
+    /// A click on the chevron of row `k`'s folder: opened or closed as
+    /// its chevron shows, nothing opened (a filter cleared, as a click on
+    /// the row clears it); closed over the selected row, selecting it.
+    fn map_toggle(&mut self, k: usize) {
+        let Some(s) = &mut self.sidebar else {
+            return;
+        };
+        let Some(row) = s.rows.get(k) else {
+            return;
+        };
+        let Some(node) = s.map.node(row.node).filter(|n| n.kind.is_folder()) else {
+            return;
+        };
+        if row.open {
+            s.open.remove(&node.key);
+            let inside = s
+                .rows
+                .get(k + 1..=s.selected)
+                .is_some_and(|below| below.iter().all(|r| r.depth > row.depth));
+            if inside {
+                s.selected = k;
+            }
+        } else {
+            s.open.insert(node.key.clone());
+        }
+        s.query.clear();
+        self.layout_map();
+    }
+
     fn map_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let rows = usize::try_from(self.sidebar_rows()).unwrap_or(10);
         let m = e.keystroke.modifiers;
@@ -487,7 +527,7 @@ impl Workspace {
             .is_some_and(|s| s.focus.is_focused(window))
     }
 
-    /// `Ctrl+F` in the map: its filter's field shows, for typing into.
+    /// `Ctrl+F` in the map: its filter's field takes the caret.
     pub fn open_map_filter(&mut self) {
         if let Some(s) = &mut self.sidebar {
             s.filtering = true;
@@ -510,26 +550,19 @@ impl Workspace {
             .sidebar
             .as_ref()
             .map_or(0.0, |s| f32::from(s.bounds.get().size.height));
-        whole_rows_in(h.max(1.0), self.row(self.ui_line() + ROW_PAD))
+        whole_rows_in(h.max(1.0), self.row(ROW))
     }
 
     /// The left sidebar.
-    #[expect(clippy::too_many_lines, reason = "filter, rows, their parts")]
     pub fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let ui = self.ui();
         let theme = self.theme;
         let rows = usize::try_from(self.sidebar_rows()).unwrap_or(0);
         let Some(sidebar) = &self.sidebar else {
             return div().into_any_element();
         };
         let focused = sidebar.focus.is_focused(window);
-        // Unfocused, the map marks the cursor's function; focused, its own
-        // selection.
-        let here = self
-            .current_address()
-            .and_then(|a| self.listing.as_ref()?.function_of(a))
-            .map(|(_, entry)| entry);
-        let ui = font(self.settings.ui_font.clone());
-        let row_h = self.row(self.ui_line() + ROW_PAD);
+        let row_h = self.row(ROW);
         let list_bounds = Rc::clone(&sidebar.bounds);
         let visible = rows as u64;
         let list = div()
@@ -546,11 +579,13 @@ impl Workspace {
                 cx.notify();
             }))
             .child(measured(list_bounds).absolute().size_full());
+        let selected = self.map_selected(focused);
+        let guide = selected.and_then(|k| parent_guide(&sidebar.rows, k));
         // The rows from the anchor's, moved up by its offset.
         let mut shown = div()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(ui.z(ROW_OUTSIDE))
+            .right(ui.z(ROW_OUTSIDE))
             .top(px(-sidebar.scroll.anchor.offset));
         let first = usize::try_from(sidebar.scroll.anchor.line).unwrap_or(usize::MAX);
         // The whole rows, the one partly shown under them, and the one
@@ -559,81 +594,17 @@ impl Workspace {
             let Some(node) = sidebar.map.node(row.node) else {
                 continue;
             };
-            let selected = if focused {
-                k == sidebar.selected
-            } else {
-                node.kind == Kind::Function && node.address.is_some() && node.address == here
-            };
-            let label_color = if node.kind == Kind::File || matches!(node.kind, Kind::Group(_)) {
-                theme.text
-            } else if node.kind == Kind::String {
-                theme.string
-            } else {
-                theme.editor_foreground
-            };
-            let mut runs = Vec::new();
-            let mut at = 0;
-            let mut push = |len: usize, color: u32| {
-                if len > 0 {
-                    runs.push(TextRun {
-                        len,
-                        font: ui.clone(),
-                        color: hsla(color),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
-                }
-            };
-            for &p in &row.positions {
-                let Some(c) = node.name.get(p..).and_then(|s| s.chars().next()) else {
-                    continue;
-                };
-                push(p.saturating_sub(at), label_color);
-                push(c.len_utf8(), theme.accent);
-                at = p + c.len_utf8();
-            }
-            push(node.name.len().saturating_sub(at), label_color);
-            let indent = 8.0 + INDENT * f32::from(u16::try_from(row.depth).unwrap_or(u16::MAX));
-            // Another person's folder: their colour's dot for its icon.
-            let glyph = match (node.kind, node.author) {
-                (Kind::Person, Some(author)) => div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(self.z(ICON))
-                    .child(
-                        div()
-                            .size(self.z(8.0))
-                            .rounded_full()
-                            .bg(self.person_color(author)),
-                    )
-                    .into_any_element(),
-                _ => icon(
-                    kind_icon(node.kind, row.open),
-                    self.z(ICON),
-                    hsla(theme.text_muted),
-                )
-                .into_any_element(),
-            };
+            let guide = guide
+                .as_ref()
+                .filter(|(rows, _)| rows.contains(&k))
+                .map(|&(_, level)| level);
+            let tree_row = self
+                .map_row(k, row, node, guide, cx)
+                .selected(selected == Some(k))
+                .focused(focused);
             shown = shown.child(
-                div()
-                    .id(("map-row", k))
-                    .h(px(row_h))
-                    .pl(self.z(indent))
-                    .pr(self.z(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(self.z(6.0))
-                    .border_1()
-                    .border_color(hsla(if selected && focused {
-                        theme.border_focused
-                    } else {
-                        0
-                    }))
-                    .when(selected, |d| d.bg(hsla(theme.element_selected)))
-                    .hover(|s| s.bg(hsla(theme.element_hover)))
+                tree_row
+                    .build()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -657,73 +628,10 @@ impl Workspace {
                             let opening = row_click(e, cx).on_row();
                             this.map_activate(k, opening, window, cx);
                         }
-                    }))
-                    .child(glyph)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(StyledText::new(node.name.clone()).with_runs(runs)),
-                    )
-                    .when_some(
-                        node.address.filter(|&a| !says_address(&node.name, a)),
-                        |d, address| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(hsla(theme.text_placeholder))
-                                    .font_features(tabular())
-                                    .child(format!("{address:X}")),
-                            )
-                        },
-                    )
-                    .when_some(node.count, |d, count| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_color(hsla(theme.text_placeholder))
-                                .font_features(tabular())
-                                .child(count.to_string()),
-                        )
-                    }),
+                    })),
             );
         }
         let list = list.child(shown);
-        // The field: shown while there is a filter, or while it is open and
-        // the map has the focus; its caret while the map has the focus.
-        let filter = (!sidebar.query.is_empty() || (sidebar.filtering && focused)).then(|| {
-            let caret = focused.then(|| {
-                div()
-                    .flex_none()
-                    .w(px(1.0))
-                    .h(self.z(ICON))
-                    .bg(hsla(theme.accent))
-            });
-            let text = div().flex().items_center().min_w_0().overflow_hidden();
-            let text = if sidebar.query.is_empty() {
-                text.children(caret).child(
-                    div()
-                        .text_color(hsla(theme.text_placeholder))
-                        .child("Filter"),
-                )
-            } else {
-                text.child(sidebar.query.clone()).children(caret)
-            };
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(self.z(6.0))
-                .h(px(row_h))
-                .px(self.z(8.0))
-                .border_b_1()
-                .border_color(hsla(theme.border_variant))
-                .child(icon(IconName::Search, self.z(ICON), hsla(theme.text_muted)))
-                .child(text)
-        });
         div()
             .id("sidebar")
             .key_context("Sidebar")
@@ -736,8 +644,204 @@ impl Workspace {
             .capture_key_down(
                 cx.listener(|this, e: &KeyDownEvent, window, cx| this.map_keys(e, window, cx)),
             )
-            .children(filter)
+            .child(self.map_filter(focused, cx))
             .child(list)
             .into_any_element()
     }
+
+    /// The row shown selected: focused (`focused`), the map's own
+    /// selection; else the cursor's function's.
+    fn map_selected(&self, focused: bool) -> Option<usize> {
+        let s = self.sidebar.as_ref()?;
+        if focused {
+            return Some(s.selected);
+        }
+        let (_, here) = self
+            .current_address()
+            .and_then(|a| self.listing.as_ref()?.function_of(a))?;
+        s.rows.iter().position(|r| {
+            s.map
+                .node(r.node)
+                .is_some_and(|n| n.kind == Kind::Function && n.address == Some(here))
+        })
+    }
+
+    /// Row `k` (showing `node`), `guide` the level of the selected row's
+    /// parent's guide when it runs through it; its chevron's click
+    /// opening or closing it.
+    fn map_row(
+        &self,
+        k: usize,
+        row: &map::Row,
+        node: &map::Node,
+        guide: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> TreeRow {
+        let ui = self.ui();
+        // Another person's folder: their colour's dot for its icon.
+        let glyph = match (node.kind, node.author) {
+            (Kind::Person, Some(author)) => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .child(
+                    div()
+                        .size(ui.z(DOT))
+                        .rounded_full()
+                        .bg(self.person_color(author)),
+                )
+                .into_any_element(),
+            _ => icon(
+                kind_icon(node.kind, row.open),
+                ui.z(ICON),
+                hsla(self.theme.text_muted),
+            )
+            .into_any_element(),
+        };
+        let disclosure = match (node.kind.is_folder(), row.open) {
+            (false, _) => Disclosure::Leaf,
+            (true, false) => Disclosure::Closed,
+            (true, true) => Disclosure::Open,
+        };
+        // The root and its folders side by side: no guide runs under the
+        // root.
+        let tree_row = ui
+            .tree_row(("map-row", k), row.depth.saturating_sub(1))
+            .disclosure(disclosure)
+            .icon(glyph)
+            .name(self.map_label(node, &row.positions))
+            .guide(guide)
+            .on_toggle(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.map_toggle(k);
+                cx.notify();
+            }));
+        match self.map_end(node, row) {
+            Some(end) => tree_row.end(end),
+            None => tree_row,
+        }
+    }
+
+    /// The filter's field, always there: its caret while the map has the
+    /// focus (`focused`) and is filtering; its keys at rest, how many
+    /// match while filtering. A click on it gives it the caret.
+    fn map_filter(&self, focused: bool, cx: &mut Context<Self>) -> Div {
+        let Some(sidebar) = &self.sidebar else {
+            return div();
+        };
+        let end = if sidebar.query.is_empty() {
+            commands::key_label(&self.keymap, Command::Find)
+        } else {
+            Some(match map::matched(&sidebar.rows) {
+                1 => "1 match".to_owned(),
+                n => format!("{n} matches"),
+            })
+        };
+        self.ui()
+            .filter_field(sidebar.query.clone(), "Filter")
+            .caret(focused && (sidebar.filtering || !sidebar.query.is_empty()))
+            .end(end)
+            .build()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.open_map_filter();
+                    if let Some(s) = &this.sidebar {
+                        window.focus(&s.focus, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// A row's label: the matched letters (`positions`) in the text
+    /// accent and semibold; the file's name semibold.
+    fn map_label(&self, node: &map::Node, positions: &[usize]) -> StyledText {
+        let theme = self.theme;
+        let mut base = font(self.settings.ui_font.clone());
+        if node.kind == Kind::File {
+            base.weight = FontWeight::SEMIBOLD;
+        }
+        let strong = Font {
+            weight: FontWeight::SEMIBOLD,
+            ..base.clone()
+        };
+        let color = if node.kind == Kind::File || matches!(node.kind, Kind::Group(_)) {
+            theme.text
+        } else if node.kind == Kind::String {
+            theme.string
+        } else {
+            theme.editor_foreground
+        };
+        let mut runs = Vec::new();
+        let mut at = 0;
+        let mut push = |len: usize, font: &Font, color: u32| {
+            if len > 0 {
+                runs.push(TextRun {
+                    len,
+                    font: font.clone(),
+                    color: hsla(color),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        };
+        for &p in positions {
+            let Some(c) = node.name.get(p..).and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            push(p.saturating_sub(at), &base, color);
+            push(c.len_utf8(), &strong, theme.text_accent);
+            at = p + c.len_utf8();
+        }
+        push(node.name.len().saturating_sub(at), &base, color);
+        StyledText::new(node.name.clone()).with_runs(runs)
+    }
+
+    /// A row's right column: an item's address in the code font (unless
+    /// its name says it); a counted folder's count, "1 of 16" while
+    /// filtering.
+    fn map_end(&self, node: &map::Node, row: &map::Row) -> Option<AnyElement> {
+        if let Some(address) = node.address.filter(|&a| !says_address(&node.name, a)) {
+            return Some(
+                div()
+                    .font_family(self.settings.code_font.clone())
+                    .font_features(tabular())
+                    .child(format!("{address:X}"))
+                    .into_any_element(),
+            );
+        }
+        let count = node.count?;
+        let count = match row.matches {
+            Some(matches) => format!("{matches} of {count}"),
+            None => count.to_string(),
+        };
+        Some(
+            div()
+                .font_features(tabular())
+                .child(count)
+                .into_any_element(),
+        )
+    }
+}
+
+/// The guide of row `selected`'s parent, drawn stronger: the rows it runs
+/// down (the parent's below it) and its level. None under the root, whose
+/// folders sit beside it.
+fn parent_guide(rows: &[map::Row], selected: usize) -> Option<(Range<usize>, usize)> {
+    let depth = rows.get(selected)?.depth;
+    let parent = rows
+        .get(..selected)?
+        .iter()
+        .rposition(|r| r.depth < depth)?;
+    let parent_depth = rows.get(parent)?.depth;
+    let level = parent_depth.checked_sub(1)?;
+    let end = rows
+        .iter()
+        .skip(parent + 1)
+        .position(|r| r.depth <= parent_depth)
+        .map_or(rows.len(), |n| parent + 1 + n);
+    Some((parent + 1..end, level))
 }

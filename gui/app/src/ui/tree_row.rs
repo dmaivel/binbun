@@ -4,15 +4,22 @@
 //! (ellipsized first) and a right column (a count, an address) in the
 //! placeholder's colour. Indent guides run down under each open parent's
 //! chevron, the selected row's own ancestor's darker.
+//!
+//! The chevron's slot is a click target of its own ([`TreeRow::on_toggle`]):
+//! it opens or closes the parent and nothing else, the row's own click
+//! (selecting, opening the item) not run.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Div, ElementId, Stateful, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Div, ElementId, Stateful, Window, div, px};
 
 use super::Ui;
 use super::scale::{ICON, ICON_GAP, ICON_SMALL, INDENT, RADIUS, ROW, ROW_INSIDE, SMALL};
 use crate::icons::icon;
 use crate::theme::hsla;
+
+/// What a click on a chevron runs.
+type Toggle = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// A tree row's disclosure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +45,7 @@ pub struct TreeRow {
     guide: Option<usize>,
     selected: bool,
     focused: bool,
+    toggle: Option<Toggle>,
 }
 
 impl std::fmt::Debug for TreeRow {
@@ -64,6 +72,7 @@ impl Ui {
             guide: None,
             selected: false,
             focused: false,
+            toggle: None,
         }
     }
 }
@@ -119,6 +128,16 @@ impl TreeRow {
         self
     }
 
+    /// What a click on its chevron runs (a parent's): it alone, the row's
+    /// click not.
+    pub fn on_toggle(
+        mut self,
+        toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.toggle = Some(Box::new(toggle));
+        self
+    }
+
     /// The row, for its caller's click and menu.
     pub fn build(self) -> Stateful<Div> {
         let Self {
@@ -132,6 +151,7 @@ impl TreeRow {
             guide,
             selected,
             focused,
+            toggle,
         } = self;
         let theme = ui.theme;
         let inset = ROW_INSIDE - 1.0;
@@ -153,6 +173,7 @@ impl TreeRow {
             Disclosure::Closed => Some(IconName::ChevronRight),
             Disclosure::Open => Some(IconName::ChevronDown),
         };
+        let toggle = toggle.filter(|_| chevron.is_some());
         #[expect(clippy::cast_precision_loss, reason = "a tree's depth")]
         let indent = INDENT * depth as f32;
         div()
@@ -176,12 +197,20 @@ impl TreeRow {
             .children(guides)
             .child(
                 div()
+                    .id("disclosure")
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
                     .w(ui.z(INDENT))
-                    .children(chevron.map(|c| icon(c, ui.z(ICON_SMALL), hsla(theme.text_muted)))),
+                    .h_full()
+                    .children(chevron.map(|c| icon(c, ui.z(ICON_SMALL), hsla(theme.text_muted))))
+                    .when_some(toggle, |d, toggle| {
+                        d.cursor_pointer().on_click(move |e, window, cx| {
+                            cx.stop_propagation();
+                            toggle(e, window, cx);
+                        })
+                    }),
             )
             .child(
                 div()

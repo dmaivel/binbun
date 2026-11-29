@@ -77,6 +77,10 @@ pub const ROW_TWO: f32 = 41.0;
 pub const MENU_ITEM: f32 = 24.0;
 /// A control: a segmented control, a ghost button, a dropdown.
 pub const CONTROL: f32 = 20.0;
+/// A control's distance from every edge it faces (a bar's border, a
+/// divider, a panel's edge): a toolbar is its control and this above
+/// and below.
+pub const CONTROL_INSET: f32 = space::S6;
 /// An icon in a meta line, a chevron, a gutter mark.
 pub const ICON_SMALL: f32 = 12.0;
 /// A tree row's indent per level, and its disclosure's slot.

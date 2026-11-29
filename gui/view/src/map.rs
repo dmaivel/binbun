@@ -274,6 +274,9 @@ pub struct Row {
     pub open: bool,
     /// The filter's matched byte positions in its label.
     pub positions: Vec<usize>,
+    /// While filtering, a folder's: how many items under it match (its
+    /// count's "1 of 16").
+    pub matches: Option<usize>,
 }
 
 /// How the functions are grouped.
@@ -455,7 +458,8 @@ impl Map {
 
     /// The rows shown. Without a filter: every node whose folders are all
     /// in `open`. With one: the nodes whose label matches it, under their
-    /// folders shown open.
+    /// folders shown open, each folder with how many items under it
+    /// match ([`Row::matches`]).
     pub fn rows<S: BuildHasher>(&self, open: &HashSet<String, S>, filter: &str) -> Vec<Row> {
         let mut out = Vec::new();
         if self.nodes.is_empty() {
@@ -486,6 +490,7 @@ impl Map {
             depth,
             open: is_open,
             positions: Vec::new(),
+            matches: None,
         });
         if is_open {
             for &c in &node.children {
@@ -494,11 +499,16 @@ impl Map {
         }
     }
 
-    /// Pushes the rows under `i` that match; whether any did.
-    fn walk_filtered(&self, i: usize, depth: usize, query: &Query, out: &mut Vec<Row>) -> bool {
-        let Some(node) = self.nodes.get(i) else {
-            return false;
-        };
+    /// Pushes the rows under `i` that match; if any did (or `i` is the
+    /// root), how many items, folders' below too, matched.
+    fn walk_filtered(
+        &self,
+        i: usize,
+        depth: usize,
+        query: &Query,
+        out: &mut Vec<Row>,
+    ) -> Option<usize> {
+        let node = self.nodes.get(i)?;
         let at = out.len();
         let matched = if i == 0 {
             None
@@ -513,19 +523,26 @@ impl Map {
                 .as_ref()
                 .map(|m| m.positions.clone())
                 .unwrap_or_default(),
+            matches: None,
         });
+        let folder = node.kind.is_folder();
         let mut any = false;
+        let mut items = usize::from(!folder && matched.is_some());
         for &c in &node.children {
-            any |= self.walk_filtered(c, depth + 1, query, out);
+            if let Some(n) = self.walk_filtered(c, depth + 1, query, out) {
+                any = true;
+                items += n;
+            }
         }
         if let Some(row) = out.get_mut(at) {
             row.open = any;
+            row.matches = folder.then_some(items);
         }
         if any || matched.is_some() || i == 0 {
-            true
+            Some(items)
         } else {
             out.truncate(at);
-            false
+            None
         }
     }
 
@@ -810,6 +827,12 @@ fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
     prefix.map_or(0, |p| p.rfind(['/', '\\']).map_or(0, |i| i + 1))
 }
 
+/// How many of `rows` (as [`Map::rows`] gave them) the filter matched,
+/// folders and items: what its field says.
+pub fn matched(rows: &[Row]) -> usize {
+    rows.iter().filter(|r| !r.positions.is_empty()).count()
+}
+
 /// The image's format and architecture as the status bar says them
 /// (`x86-64 ELF`).
 pub fn format_label(image: &Image<'_>) -> String {
@@ -1083,7 +1106,7 @@ mod tests {
     use binbun_session::journal::PublicKey;
 
     use super::{
-        Function, Group, Import, Input, Item, Kind, Map, Row, Shelf, TypeNames, demangle,
+        Function, Group, Import, Input, Item, Kind, Map, Row, Shelf, TypeNames, demangle, matched,
         person_key, split_scope,
     };
 
@@ -1515,6 +1538,66 @@ mod tests {
         assert!(rows[..4].iter().all(|r| r.open));
         assert_eq!(rows[4].positions, vec![0, 1, 2, 3]);
         assert_eq!(map.rows(&Map::default_open(), "zzzz").len(), 1);
+    }
+
+    #[test]
+    fn while_filtering_each_folder_counts_the_items_under_it_that_match() {
+        let item = |name: &str, address: u64| Item {
+            name: name.to_owned(),
+            address,
+        };
+        let input = Input {
+            file: "a.out".to_owned(),
+            functions: vec![
+                function("std::locale::locale()", 0x40, None),
+                function("std::locale::name() const", 0x50, None),
+                function("std::ios_base::rename()", 0x60, None),
+                function("abort_message", 0x10, None),
+                function("main", 0x20, None),
+            ],
+            data: vec![item("names", 0x4000), item("table", 0x4100)],
+            strings: vec![item("\"usage\"", 0x2000)],
+            ..Input::default()
+        };
+        let map = Map::build(&input);
+        let rows = map.rows(&HashSet::<String>::new(), "name");
+        let counted: Vec<(String, Option<usize>, Option<usize>)> = rows
+            .iter()
+            .map(|r| {
+                let node = map.node(r.node).unwrap();
+                (
+                    format!("{}{}", "  ".repeat(r.depth), node.name),
+                    r.matches,
+                    node.count,
+                )
+            })
+            .collect();
+        let row = |label: &str, matches: Option<usize>, count: Option<usize>| {
+            (label.to_owned(), matches, count)
+        };
+        assert_eq!(
+            counted,
+            [
+                row("a.out", Some(3), None),
+                // "2 of 5": the folders' matches below it counted too.
+                row("  Functions", Some(2), Some(5)),
+                row("    std", Some(2), None),
+                row("      ios_base", Some(1), None),
+                row("        rename()", None, None),
+                row("      locale", Some(1), None),
+                row("        name() const", None, None),
+                row("  Data", Some(1), Some(3)),
+                row("    Globals", Some(1), Some(2)),
+                row("      names", None, None),
+            ]
+        );
+        // The field counts what matched: items and folders alike.
+        assert_eq!(matched(&rows), 3);
+        let rows = map.rows(&HashSet::<String>::new(), "glob");
+        assert_eq!(shown(&map, &rows), ["a.out", "  Data", "    Globals"]);
+        // A folder matched by its own name holds no matching item.
+        assert_eq!(rows[2].matches, Some(0));
+        assert_eq!(matched(&rows), 1);
     }
 
     /// A synthesised struct of key `key`, born in `main`.

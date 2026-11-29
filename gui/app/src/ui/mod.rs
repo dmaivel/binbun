@@ -12,6 +12,7 @@ pub mod button;
 pub mod card;
 pub mod composer;
 pub mod empty_state;
+pub mod filter_field;
 pub mod gallery;
 pub mod key_label;
 pub mod list_row;
