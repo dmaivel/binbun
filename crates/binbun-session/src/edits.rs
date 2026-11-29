@@ -127,7 +127,7 @@ fn origins(function: &Ast, var: VarId, declarations: &Declarations) -> Option<Ve
             Origin::Instruction(address) => Some(format!("instruction {address:#x}")),
             Origin::Register(id) => Some(format!("register {}", register(id))),
             Origin::Held(_) => None,
-            Origin::Slot(offset) => Some(format!("slot {offset}")),
+            Origin::Slot { offset, .. } => Some(format!("slot {offset}")),
             Origin::Block(block) => Some(format!("block {}", block.0)),
             Origin::Absorbed(block) => Some(format!("absorbed {}", block.0)),
             Origin::Proved => Some("proved".to_owned()),

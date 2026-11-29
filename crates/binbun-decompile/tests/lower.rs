@@ -544,7 +544,8 @@ fn callee_saved_saves_and_restores_disappear() {
     assert!(
         l2.variables
             .iter()
-            .all(|var| !var.origins.contains(&Origin::Slot(-8)))
+            .flat_map(|var| &var.origins)
+            .all(|origin| !matches!(*origin, Origin::Slot { offset: -8, .. }))
     );
 }
 

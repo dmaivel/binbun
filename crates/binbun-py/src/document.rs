@@ -28,7 +28,7 @@ use pyo3::types::PyDict;
 use crate::database::{Address, Db, Revision, revision, view_object};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
-use crate::ir::{Known, Names, export, l2_node_text, ranges};
+use crate::ir::{Known, Names, export, l2_node_text, locations, ranges};
 use crate::remote::cited;
 use crate::wait::wait_for;
 use crate::writes::write;
@@ -406,6 +406,23 @@ impl CDocument {
     fn l2_ranges(&self, py: Python<'_>, stmt: u32, exprs: Vec<u32>) -> Vec<Known> {
         let document = Arc::clone(&self.document);
         py.detach(move || ranges(&document, stmt, &exprs))
+    }
+
+    /// Where its L2's variables are at each instruction, with its stack
+    /// pointer table and stack accesses, for `binbun.ir`'s
+    /// `L2.locations` (`ir::locations`'s payload): the function lifted
+    /// again with a recording, in its view. `None` if it does not lift.
+    #[pyo3(name = "_locations")]
+    fn locations<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let session = self.db.session(py)?;
+        let database = engine(py, &session)?;
+        let document = Arc::clone(&self.document);
+        let found = py.detach(|| {
+            database.locations(document.function, document.view, &[], &document.decompiled)
+        });
+        found
+            .map(|found| locations(py, database.image(), database.declarations(), &found))
+            .transpose()
     }
 }
 

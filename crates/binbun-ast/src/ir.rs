@@ -140,9 +140,19 @@ pub enum Origin {
     /// variable; presentation only, for naming it by its register): unlike
     /// [`Register`](Self::Register), not one the variable is at entry.
     Held(RegisterId),
-    /// The stack slot at the entry stack pointer plus this offset (of a
-    /// variable).
-    Slot(i64),
+    /// The stack slot at the entry stack pointer plus `offset` (of a
+    /// variable). `slot` is the slot's identity among the function's
+    /// stack slots where the variable is a local of one slot (lowering's
+    /// index, as `binbun_decompile::mapping::Mapping::accesses` names
+    /// each access's slot): two reuses of one slot's bytes are two locals
+    /// at the same offset with slots of their own. `None` for a stack
+    /// parameter or a frame variable, which are their bytes.
+    Slot {
+        /// The first byte, from the entry stack pointer.
+        offset: i64,
+        /// The slot's identity, for a local of one slot.
+        slot: Option<u32>,
+    },
     /// An L1 block, by which control flow is checked against L1
     /// (`binbun_decompile::validate::structure`). On a statement: one the
     /// block's code became, before its decision, or the statement making

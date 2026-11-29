@@ -20,6 +20,7 @@ use binbun::Database;
 use binbun::cfg::FunctionId;
 use binbun::data::ImageData;
 use binbun::decompile::{Assumed, Decompiled, View, reading_comment};
+use binbun::locations::stack_operands;
 use binbun_ast::ir::{Function as Ast, Name, NameOrigin, Node, VarId, VarKind};
 use binbun_ast::types::{Enumeration, TypeId};
 use binbun_print::c::{self, Counts, Image as Printing, Opaque, ThreadPointer, Unlifted, comment};
@@ -119,6 +120,35 @@ impl Document {
     /// literal, or of the `-` right before one ([`number`]).
     pub fn number(&self, s: usize) -> Option<(usize, Written)> {
         number(&self.text, &self.spans, s)
+    }
+
+    /// The variable each instruction's stack operand is, as this C names
+    /// it, by the instruction's address ([`stack_operands`]: each from its
+    /// own access, never a save slot's nor another reuse's): `len`, or
+    /// `req+8` for bytes inside one. None for a variable the C does not
+    /// print.
+    pub fn operand_names(&self) -> BTreeMap<u64, String> {
+        let mut printed: BTreeMap<VarId, &str> = BTreeMap::new();
+        for span in &self.spans {
+            if let Some(Node::Var(var)) = span.node
+                && span.kind.is_variable()
+                && let Some(text) = self.text.get(span.range.clone())
+            {
+                printed.entry(var).or_insert(text);
+            }
+        }
+        stack_operands(&self.decompiled)
+            .into_iter()
+            .filter_map(|(address, operand)| {
+                let name = printed.get(&operand.variable)?;
+                let name = if operand.offset == 0 {
+                    (*name).to_owned()
+                } else {
+                    format!("{name}+{}", operand.offset)
+                };
+                Some((address, name))
+            })
+            .collect()
     }
 }
 

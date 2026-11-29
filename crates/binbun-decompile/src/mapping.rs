@@ -14,7 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use binbun_semantics::ir::RegisterId;
-use binbun_ssa::ir::Value;
+use binbun_ssa::ir::{InstId, Value};
 use binbun_ssa::locations::Save;
 
 /// `width` bits of a register from bit `offset`.
@@ -53,6 +53,27 @@ pub struct CallSite {
     /// Where the callee's return value is after the call, low bits first
     /// (widths summing to the L2 call's result width; empty if none).
     pub results: Vec<Piece>,
+}
+
+/// A load or store of the function's own stack at a known offset from the
+/// entry stack pointer, as lowering groups them into slots: each slot an
+/// identity, which a local of that slot carries in its
+/// `Origin::Slot { slot }` (two reuses of one slot's bytes are two
+/// slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackAccess {
+    /// The L1 load or store.
+    pub inst: InstId,
+    /// The machine instruction it is of.
+    pub address: u64,
+    /// The slot it accesses.
+    pub slot: u32,
+    /// Its first byte, from the entry stack pointer.
+    pub offset: i64,
+    /// How many bytes.
+    pub bytes: u16,
+    /// Whether it is a store (else a load).
+    pub store: bool,
 }
 
 /// How an L2 function stands for its L1 function.
@@ -94,4 +115,7 @@ pub struct Mapping {
     /// offset from the entry stack pointer, with the stores (for an
     /// unwinder: where the caller's values are).
     pub saves: Vec<Save>,
+    /// The loads and stores of the function's own stack at known offsets
+    /// (but a call's push of its return address), by L1 instruction.
+    pub accesses: Vec<StackAccess>,
 }

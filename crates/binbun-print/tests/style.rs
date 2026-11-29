@@ -59,7 +59,15 @@ fn register_names_say_where_the_machine_code_kept_each_variable() {
     let parameter = b.param(int);
     let held = local_from(&mut b, int, vec![Origin::Held(RegisterId(0))], None);
     let again = local_from(&mut b, int, vec![Origin::Held(RegisterId(0))], None);
-    let slot = local_from(&mut b, int, vec![Origin::Slot(-0x58)], None);
+    let slot = local_from(
+        &mut b,
+        int,
+        vec![Origin::Slot {
+            offset: -0x58,
+            slot: Some(0),
+        }],
+        None,
+    );
     let other = local_from(&mut b, int, Vec::new(), None);
     let named = local_from(
         &mut b,

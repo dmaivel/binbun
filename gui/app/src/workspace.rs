@@ -2107,6 +2107,7 @@ impl Workspace {
                 Numbers::C => ListingNumbers::C,
             },
             symbolic: self.settings.symbolic,
+            variables: self.settings.variables,
             xrefs: usize::try_from(self.settings.xrefs).unwrap_or(0),
         }
     }
@@ -2416,6 +2417,7 @@ impl Workspace {
             opcode_bytes: self.settings.opcode_bytes > 0,
             c_numbers: self.settings.numbers == Numbers::C,
             symbolic: self.settings.symbolic,
+            variables: self.settings.variables,
             ligatures: self.settings.ligatures,
             islands: self.settings.islands,
             graph: self.shows_graph(id),
@@ -2751,6 +2753,7 @@ impl Workspace {
             }
             Command::ToggleNumbers => self.cycle_setting("listing.numbers", window, cx),
             Command::ToggleSymbolic => self.toggle_setting("listing.symbolic", window, cx),
+            Command::ToggleVariables => self.toggle_setting("listing.variables", window, cx),
             Command::CycleXrefs => {
                 let next = match self.settings.xrefs {
                     0 => 2.0,

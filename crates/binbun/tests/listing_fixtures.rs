@@ -14,6 +14,7 @@ use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::listing::{LineKind, Listing, Numbers, Options, Role};
 use binbun::listing::{Span, SpanKind};
+use binbun::locations::stack_operands;
 use binbun_loader::Image;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -260,6 +261,7 @@ fn settings_change_numbers_bytes_and_operands() {
         opcode_bytes: 8,
         numbers: Numbers::C,
         symbolic: false,
+        variables: true,
         xrefs: 0,
     };
     with("program-x86_64.elf", &options, |db, listing| {
@@ -482,4 +484,76 @@ fn spans_partition_the_items_and_a_window_sees_the_same_ones() {
             }
         }
     }
+}
+
+/// The instruction lines of function `name` of the `-O0` debuggee (with
+/// its debug information) under `options`, each stack operand named by
+/// the variable its access is (the decompilation's name, else `v` and its
+/// number), from the function's entry.
+fn named_operands(name: &str, options: &Options, count: u64) -> Vec<String> {
+    let data = fixture("debuggee-O0-x86_64.elf");
+    let image = Image::parse(&data).unwrap();
+    let model = binbun_debuginfo::info::read(&data, &data).unwrap();
+    let db = Database::with_debug(&image, Seeds::ALL, Some(model)).unwrap();
+    let id = db.find_function(name).unwrap();
+    let decompiled = db
+        .decompile(id, &binbun::decompile::Options::default())
+        .result
+        .unwrap();
+    let names: BTreeMap<u64, String> = stack_operands(&decompiled)
+        .into_iter()
+        .map(|(address, operand)| {
+            let variable = decompiled.l2.var(operand.variable).unwrap();
+            let name = variable
+                .name
+                .as_ref()
+                .map_or_else(|| format!("v{}", operand.variable.0), |n| n.text.clone());
+            (address, name)
+        })
+        .collect();
+    let listing = Listing::build(&db, options);
+    let entry = db.function(id).unwrap().entry;
+    let mut n = listing.line_of(entry);
+    let mut out = Vec::new();
+    while out.len() < usize::try_from(count).unwrap() && n < listing.len() {
+        if listing.line(n).unwrap().kind == LineKind::Instruction {
+            out.push(listing.render_with(&db, n, &names).text());
+        }
+        n += 1;
+    }
+    out
+}
+
+#[test]
+fn a_stack_operand_names_the_variable_its_own_access_is_unless_turned_off() {
+    let on = named_operands("count_request", &Options::default(), 8);
+    assert_eq!(
+        on,
+        [
+            ".text:148D                 push    rbp",
+            ".text:148E                 mov     rbp, rsp",
+            ".text:1491                 sub     rsp, 20h",
+            // The parameters' spills: no variable of the C is there (it
+            // reads the parameters), so the frame's names stay.
+            ".text:1495                 mov     [rbp+var_18], rdi",
+            ".text:1499                 mov     [rbp+var_1C], esi",
+            // The locals' own stores: the displacement, and the variable.
+            ".text:149C                 mov     qword ptr [rbp-8 {total}], 0",
+            ".text:14A4                 mov     dword ptr [rbp-0Ch {i}], 0",
+            ".text:14AB                 jmp     short loc_14D4",
+        ]
+    );
+    let off = Options {
+        variables: false,
+        ..Options::default()
+    };
+    let off = named_operands("count_request", &off, 8);
+    // The frame's names, whose sizes say the accesses'.
+    assert_eq!(
+        off[5..7],
+        [
+            ".text:149C                 mov     [rbp+var_8], 0",
+            ".text:14A4                 mov     [rbp+var_C], 0",
+        ]
+    );
 }

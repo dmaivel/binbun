@@ -17,14 +17,14 @@ use binbun_isa::Flow;
 use binbun_loader::Image;
 use binbun_print::c::Unlifted;
 use binbun_semantics::core::Memory as _;
-use binbun_semantics::ir::{Stmt, Trap};
+use binbun_semantics::ir::{Stmt, Trap, View};
 use binbun_semantics::{Declarations, RegisterId, Semantics};
 use binbun_ssa::{
     CallEffect, Code, Environment, FuncletReturn, Function, Instruction, Unwind, build,
     build_recorded,
 };
 use binbun_x86::{MAX_LENGTH, Mode, decode};
-use binbun_x86_lift::registers::names;
+use binbun_x86_lift::registers::{X86, names};
 use binbun_x86_lift::{LiftError, lift, lift_opaque, opaque_outputs};
 
 use crate::funclets::Funclets;
@@ -231,6 +231,37 @@ pub fn unlifted(image: &Image<'_>, address: u64) -> Result<Unlifted, SsaError> {
         }
     };
     Ok(Unlifted { text, outputs })
+}
+
+/// What `width` bits of register `register` of `image`'s architecture
+/// from bit `offset` are called: the name of the view they are (`esi`:
+/// bits 0..32 of `rsi`; `w0` of `x0`), else the register's name and the
+/// bits (`rsi[8:24]`). `None` for an architecture without L1 or a register
+/// it does not declare.
+pub fn piece_name(
+    image: &Image<'_>,
+    register: RegisterId,
+    offset: u16,
+    width: u16,
+) -> Option<String> {
+    let view = View {
+        register,
+        offset,
+        width,
+    };
+    let (named, declarations) = match Isa::of(image).ok()? {
+        Isa::X86_64 => (names(view), &X86),
+        Isa::A64 => (a64::names(view), &a64::AARCH64),
+    };
+    if let Some((_, name)) = named.into_iter().find(|&(w, _)| w == width) {
+        return Some(name);
+    }
+    let info = declarations.info(register)?;
+    Some(if offset == 0 && width == info.width {
+        info.name.to_owned()
+    } else {
+        format!("{}[{offset}:{}]", info.name, offset.saturating_add(width))
+    })
 }
 
 /// [`decode_and_lift`] for AArch64.

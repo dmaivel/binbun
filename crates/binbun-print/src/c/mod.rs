@@ -1415,7 +1415,7 @@ impl<'a> Printer<'a> {
             return Some(String::from(name));
         }
         variable.origins.iter().find_map(|origin| {
-            let &Origin::Slot(offset) = origin else {
+            let &Origin::Slot { offset, .. } = origin else {
                 return None;
             };
             Some(stack_name(offset))

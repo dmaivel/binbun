@@ -324,7 +324,7 @@ fn absorbed_of(function: &Function, id: StmtId) -> Vec<BlockId> {
             | Origin::Instruction(_)
             | Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Proved => None,
         })
         .collect()
@@ -717,7 +717,7 @@ fn block_origins(function: &Function, id: StmtId) -> Vec<BlockId> {
             | Origin::Instruction(_)
             | Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Absorbed(_)
             | Origin::Proved => None,
         })

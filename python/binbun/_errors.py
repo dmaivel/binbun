@@ -160,6 +160,12 @@ class MemoryAccessError(DebuggerError):
     """Memory that does not read or write there."""
 
 
+class NotLiveError(DebuggerError):
+    """A variable read where no place is known to hold its value (a
+    frame's ``frame["len"]`` there): the message says why. Nothing is
+    guessed."""
+
+
 class StaleHandleError(StaleError):
     """A value read at one stop of the program, used after it resumed."""
 

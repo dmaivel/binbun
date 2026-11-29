@@ -191,6 +191,11 @@ pub struct CDocument {
     pub processor_dependent: usize,
     /// Those values' instructions, registers and sites, in order, once.
     pub undefined_values: Vec<UndefinedValue>,
+    /// The variable each instruction's stack operand is, as this C names
+    /// it, by the instruction's address (the session's document's
+    /// [`Document::operand_names`]; none made from parts): what the
+    /// listing writes in the operand.
+    pub operands: BTreeMap<u64, String>,
     /// Which instructions each line and token came from: the session's
     /// document's, or made from the parts given.
     provenance: Arc<Provenance>,
@@ -398,6 +403,7 @@ impl CDocument {
         undefined.dedup();
         this.undefined_values = undefined;
         this.members = document.members.clone();
+        this.operands = document.operand_names();
         this.comments = document
             .comments
             .iter()
@@ -496,6 +502,7 @@ impl CDocument {
             decompiled: None,
             processor_dependent: 0,
             undefined_values: Vec::new(),
+            operands: BTreeMap::new(),
             members: BTreeMap::new(),
             comments: BTreeMap::new(),
             function,

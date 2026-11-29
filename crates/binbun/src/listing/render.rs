@@ -99,7 +99,15 @@ pub(crate) fn xref_layout(refs: &[Reference], shown: usize) -> Vec<XrefLine<'_>>
 }
 
 impl Listing {
-    pub(super) fn render_row(&self, db: &Database<'_>, row: Row, r: &mut Rendered) {
+    /// Line `row` into `r`; `variable` the name of the variable its
+    /// instruction's stack operand is, if it is to be shown.
+    pub(super) fn render_row(
+        &self,
+        db: &Database<'_>,
+        row: Row,
+        r: &mut Rendered,
+        variable: Option<&str>,
+    ) {
         let address = self.piece_address(db, row);
         let section = self.section_of(address).map_or("?", |s| s.name.as_str());
         r.push_target(
@@ -131,7 +139,7 @@ impl Listing {
             r.pad_to(start + field, false);
         }
         let base = r.width();
-        self.render_kind(db, row, r, base);
+        self.render_kind(db, row, r, base, variable);
     }
 
     /// The address of the bytes a data line shows: its piece's (a
@@ -166,7 +174,14 @@ impl Listing {
         row.address + offset
     }
 
-    fn render_kind(&self, db: &Database<'_>, row: Row, r: &mut Rendered, base: usize) {
+    fn render_kind(
+        &self,
+        db: &Database<'_>,
+        row: Row,
+        r: &mut Rendered,
+        base: usize,
+        variable: Option<&str>,
+    ) {
         let auto = |r: &mut Rendered, text: String| r.push(Role::AutoComment, text);
         match row.kind {
             LineKind::Blank | LineKind::Comment => {}
@@ -251,7 +266,9 @@ impl Listing {
                     auto(r, format!("; {}", preview(text, PREVIEW)));
                 }
             }
-            LineKind::Instruction => self.render_instruction(db, r, row.address, row.aux, base),
+            LineKind::Instruction => {
+                self.render_instruction(db, r, row.address, row.aux, base, variable);
+            }
             LineKind::Data => self.render_data(db, r, row.address, row.aux, base),
             LineKind::Separator => auto(r, format!("; {}", "-".repeat(BORDER))),
         }

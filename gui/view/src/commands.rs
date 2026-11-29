@@ -244,6 +244,8 @@ pub enum Command {
     ToggleNumbers,
     /// Switches the listing's operands between names and raw values.
     ToggleSymbolic,
+    /// Shows or hides the variables stack operands are in the listing.
+    ToggleVariables,
     /// Cycles the cross-references shown per item (0, 2, 5).
     CycleXrefs,
     /// Turns the code font's ligatures on or off.
@@ -563,6 +565,7 @@ impl Submenu {
                 C::ToggleOpcodeBytes,
                 C::ToggleNumbers,
                 C::ToggleSymbolic,
+                C::ToggleVariables,
                 C::CycleXrefs,
             ],
             Self::GraphOptions => &[C::FitGraph, C::ToggleOverview],
@@ -1262,6 +1265,14 @@ pub const COMMANDS: &[Info] = &[
         C::ToggleSymbolic,
         "view.symbolic",
         "Names in Operands",
+        Some(M::View),
+        &[],
+        Window,
+    ),
+    info(
+        C::ToggleVariables,
+        "view.variables",
+        "Variables in Stack Operands",
         Some(M::View),
         &[],
         Window,
@@ -2287,6 +2298,8 @@ pub struct Facts {
     pub c_numbers: bool,
     /// The listing writes names in operands.
     pub symbolic: bool,
+    /// The listing writes the variables stack operands are.
+    pub variables: bool,
     /// Ligatures are on.
     pub ligatures: bool,
     /// Panes are islands.
@@ -2630,6 +2643,7 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::ToggleOpcodeBytes => toggle(facts.opcode_bytes),
         C::ToggleNumbers => toggle(facts.c_numbers),
         C::ToggleSymbolic => toggle(facts.symbolic),
+        C::ToggleVariables => toggle(facts.variables),
         C::ToggleLigatures => toggle(facts.ligatures),
         C::ToggleIslands => toggle(facts.islands),
         C::ToggleSync => pane_toggle(facts.synced),

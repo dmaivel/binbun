@@ -232,7 +232,7 @@ fn blocks_of(origins: &[Origin]) -> impl Iterator<Item = BlockId> + '_ {
         | Origin::Instruction(_)
         | Origin::Register(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Absorbed(_)
         | Origin::Proved => None,
     })

@@ -680,7 +680,7 @@ fn origin_addresses(l1: &Function, origins: &[Origin], out: &mut Vec<u64>) {
             Origin::Instruction(address) => out.push(address),
             Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Block(_)
             | Origin::Absorbed(_)
             | Origin::Proved => {}

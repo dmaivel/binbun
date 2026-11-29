@@ -487,7 +487,7 @@ impl<'a> Printer<'a> {
                     self.out.push_str("held ");
                     self.out.push_str(self.register(register));
                 }
-                Origin::Slot(offset) => self.slot(offset)?,
+                Origin::Slot { offset, .. } => self.slot(offset)?,
                 Origin::Block(block) => write!(self.out, "^b{}", block.0)?,
                 Origin::Absorbed(block) => write!(self.out, "~b{}", block.0)?,
                 Origin::Proved => self.out.push_str("proved"),

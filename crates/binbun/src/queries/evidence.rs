@@ -308,7 +308,7 @@ impl Context<'_> {
             VarKind::Frame(offset) => self.user.frame(entry, offset).is_some(),
             VarKind::Local => variable.origins.iter().any(|origin| match *origin {
                 Origin::Value(value) => self.user.value(entry, [value.0]).is_some(),
-                Origin::Slot(offset) => self.user.frame(entry, offset).is_some(),
+                Origin::Slot { offset, .. } => self.user.frame(entry, offset).is_some(),
                 Origin::Instruction(_)
                 | Origin::Register(_)
                 | Origin::Held(_)

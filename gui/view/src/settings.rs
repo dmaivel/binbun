@@ -492,6 +492,10 @@ pub struct Settings {
     /// Whether operands show names; false shows raw addresses
     /// (`listing.symbolic`, default true).
     pub symbolic: bool,
+    /// Whether a stack operand shows the variable its access is, as its
+    /// function's C names it (`[rsp+18h {len}]`); false shows the frame's
+    /// names (`listing.variables`, default true).
+    pub variables: bool,
     /// How many cross-references the listing shows per line
     /// (`listing.xrefs`, default 2, 0 to 16).
     pub xrefs: u32,
@@ -602,6 +606,7 @@ impl Default for Settings {
             opcode_bytes: 0,
             numbers: Numbers::Masm,
             symbolic: true,
+            variables: true,
             xrefs: 2,
             arrow_lanes: 10,
             listing_view: ListingView::Last,
@@ -874,6 +879,13 @@ pub const SETTINGS: &[Info] = &[
         kind: Kind::Toggle,
     },
     Info {
+        key: "listing.variables",
+        group: "Listing",
+        name: "Variables in stack operands",
+        tooltip: "Names a stack operand by the C variable its own access is, as in [rsp+18h {len}]; off shows the frame's names.",
+        kind: Kind::Toggle,
+    },
+    Info {
         key: "listing.xrefs",
         group: "Listing",
         name: "Cross-references",
@@ -1106,6 +1118,7 @@ impl Settings {
             "listing.opcode_bytes" => whole(self.opcode_bytes),
             "listing.numbers" => name(self.numbers.name()),
             "listing.symbolic" => Setting::Bool(self.symbolic),
+            "listing.variables" => Setting::Bool(self.variables),
             "listing.xrefs" => whole(self.xrefs),
             "listing.default_view" => name(self.listing_view.name()),
             "listing.arrow_lanes" => whole(self.arrow_lanes),
@@ -1204,6 +1217,7 @@ impl Settings {
             "listing.opcode_bytes" => Slot::Whole(&mut self.opcode_bytes),
             "listing.numbers" => Slot::Numbers(&mut self.numbers),
             "listing.symbolic" => Slot::Bool(&mut self.symbolic),
+            "listing.variables" => Slot::Bool(&mut self.variables),
             "listing.xrefs" => Slot::Whole(&mut self.xrefs),
             "listing.default_view" => Slot::ListingView(&mut self.listing_view),
             "listing.arrow_lanes" => Slot::Whole(&mut self.arrow_lanes),

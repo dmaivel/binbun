@@ -73,7 +73,9 @@ node, l2.at(ea) an instruction's. l2.accesses() (MemoryAccess: .kind .base \
 .index .scale .offset .index_values .points_to); l2.calls(target="memcpy") \
 (each .call: CallInfo .name .target .arguments); l2.references(v) \
 (Reference: .access .context .node); l2.frames; l2.range_at(stmt, expr), \
-l2.ranges_at(stmt) (Bounds: .signed .unsigned). What a run did: \
+l2.ranges_at(stmt) (Bounds: .signed .unsigned). Where variables live: \
+l2.locations (Locations: .rows .at(ea) .stack_pointer .accesses; Location: \
+.variable .start .end .place .parts), f.variables_at(ea). What a run did: \
 f.run(state).recording (Recording: .stop .calls .writes .trace(stmt) .l2; \
 Write: .address .value .statement).
 References: db.xrefs.to_ea(ea) .from_ea(ea) .calls_to_ea(ea) -> Xref \
@@ -139,6 +141,7 @@ every wait a timeout; prefer batches to single steps.
           back = t.step_out(timeout=10)
       case Stop.Signal(signal="SIGSEGV") as crash:  # crash.fault_address
           frames = t.frames()                   # Frame: .function .address .return_address .registers
+          req = frames[0]["req"]                # a Value (frame.variables()): int(req.len), req.codes[2], req.deref(), str(req), .place
       case Stop.Exit(code=code):
           print(code, t.output.stdout)
   trace = t.trace_calls(depth=1, timeout=10)   # CallTrace: .calls (CallNode: .name .arguments .returned) .rows() .ended

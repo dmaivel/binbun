@@ -29,6 +29,7 @@ twice (an id may be) is a record per use, each with its own ``parent``.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -1004,6 +1005,137 @@ class Reference:
 _COMPARISONS = frozenset(("eq", "ne", "ult", "ule", "slt", "sle"))
 
 
+class RegisterPlace(NamedTuple):
+    """Bits of a register: ``name`` the piece's (``"esi"``), ``register``
+    the whole register's (``"rsi"``), ``bit`` the first, ``width`` how
+    many."""
+
+    name: str
+    register: str
+    bit: int
+    width: int
+
+
+class StackPlace(NamedTuple):
+    """``size`` bytes at the stack pointer on the function's entry plus
+    ``offset`` (x86-64: the call's return address is at 0, the first
+    stack argument at 8)."""
+
+    offset: int
+    size: int
+
+
+class Location(NamedTuple):
+    """Unstable. Where ``variable`` is on arrival at the machine
+    instructions from ``start`` to ``end`` (before each runs): ``place``
+    as text (``"rdi"``, ``"esi"``, ``"[entry_sp-0x18]"``), ``parts`` what
+    it is."""
+
+    variable: Variable
+    start: int
+    end: int
+    place: str
+    parts: RegisterPlace | StackPlace
+
+
+class StackPointer(NamedTuple):
+    """The stack pointer on arrival at the instruction from ``address`` to
+    ``end``: ``base`` ``"entry"`` (the entry's plus ``offset``), else a
+    register's name (the stack pointer is not known, but that register
+    holds the entry's plus ``offset``: a frame sized at run time), else
+    ``None`` (not known; ``offset`` ``None``)."""
+
+    address: int
+    end: int
+    base: str | None
+    offset: int | None
+
+
+class SaveSlot(NamedTuple):
+    """Where the function saves a register its callers keep: ``size``
+    bytes at the entry stack pointer plus ``offset``."""
+
+    register: str
+    offset: int
+    size: int
+
+
+class StackAccess(NamedTuple):
+    """A load or store (``kind``) of the function's own stack at a known
+    offset: the instruction at ``address``, ``size`` bytes at the entry
+    stack pointer plus ``offset``, in ``slot`` (each reuse of a slot's
+    bytes its own: a local of the slot is its variable there)."""
+
+    address: int
+    slot: int
+    offset: int
+    size: int
+    kind: str
+
+
+class Locations:
+    """Unstable. Where a function's variables are at each machine
+    instruction (``l2.locations``), as the engine knows it: ``rows``
+    (:class:`Location`, by start), ``stack_pointer`` (:class:`StackPointer`
+    per instruction, by address), ``saves`` (:class:`SaveSlot`) and
+    ``accesses`` (:class:`StackAccess`). No row of a variable at an
+    instruction means it is not live there: nothing is guessed.
+
+    The rows: a frame variable at its offset wherever the stack pointer is
+    known; a local of a stack slot where every store to its bytes that may
+    have come last is its own (from its first store on, until another
+    value's); a parameter where the calling convention passes it, at the
+    entry (one on the stack further, until a store to its bytes). A
+    variable held in a register after the entry has no row yet. A save
+    slot is never a variable's place."""
+
+    rows: tuple[Location, ...]
+    stack_pointer: tuple[StackPointer, ...]
+    saves: tuple[SaveSlot, ...]
+    accesses: tuple[StackAccess, ...]
+
+    def __init__(self, l2: L2, payload: dict[str, Any]) -> None:
+        def parts(record: tuple[Any, ...]) -> RegisterPlace | StackPlace:
+            if record[0] == "register":
+                return RegisterPlace(*record[1:])
+            return StackPlace(*record[1:])
+
+        self.rows = tuple(
+            Location(l2._variables[var], start, end, place, parts(where))
+            for var, start, end, place, where in payload["rows"]
+            if var in l2._variables
+        )
+        self.stack_pointer = tuple(
+            StackPointer(address, end, None, None)
+            if base is None
+            else StackPointer(address, end, "entry" if base[0] == "entry" else base[1], base[-1])
+            for address, end, base in payload["stack_pointer"]
+        )
+        self.saves = tuple(SaveSlot(*save) for save in payload["saves"])
+        self.accesses = tuple(StackAccess(*access) for access in payload["accesses"])
+
+    def __repr__(self) -> str:
+        return f"<binbun.ir.Locations {len(self.rows)} rows, {len(self.stack_pointer)} instructions>"
+
+    def instruction(self, address: int) -> StackPointer | None:
+        """The instruction holding ``address``, with its stack pointer
+        (``None`` if the function has none there)."""
+        found = bisect.bisect_right(self.stack_pointer, address, key=lambda row: row.address)
+        if found == 0:
+            return None
+        row = self.stack_pointer[found - 1]
+        return row if address < row.end else None
+
+    def at(self, address: int) -> tuple[Location, ...]:
+        """The variables live on arrival at the instruction holding
+        ``address``, each with where it is (a variable may be in more
+        than one place)."""
+        row = self.instruction(int(address))
+        if row is None:
+            return ()
+        return tuple(r for r in self.rows if r.start <= row.address < r.end)
+
+
 def _scaled(side: Expr) -> tuple[Expr, int] | None:
     """`i` and `s` of `side` if it is `i * s` or `i << c` (`s` = 2^c), a
     constant `s`."""
@@ -1220,6 +1352,8 @@ class L2:
         self._references: dict[int, list[Reference]] | None = None
         self._globals: list[tuple[int, int, Variable]] | None = None
         self._reads: dict[int, int] | None = None
+        self._locations: Locations | None = None
+        self._located = False
 
     def __repr__(self) -> str:
         return f"<binbun.ir.L2 {self.document.function.entry:#x}, {len(self._stmts)} statements>"
@@ -1324,6 +1458,18 @@ class L2:
         variables), by offset."""
         frame = [v for v in self._variables.values() if v.kind == "frame"]
         return tuple(sorted(frame, key=lambda v: v.offset or 0))
+
+    @property
+    def locations(self) -> Locations | None:
+        """Where its variables are at each machine instruction, with its
+        stack pointer and stack accesses (:class:`Locations`), made the
+        first time (the function lifted again): ``None`` where it does
+        not lift."""
+        if not self._located:
+            payload = self.document._locations()
+            self._locations = None if payload is None else Locations(self, payload)
+            self._located = True
+        return self._locations
 
     def accesses(self) -> tuple[MemoryAccess, ...]:
         """Every memory access, in the order of :meth:`walk`: loads (of
@@ -1965,6 +2111,8 @@ __all__ = [
     "Label",
     "Lanes",
     "Load",
+    "Location",
+    "Locations",
     "Logical",
     "Memory",
     "MemoryAccess",
@@ -1976,11 +2124,16 @@ __all__ = [
     "PointsTo",
     "Recording",
     "Reference",
+    "RegisterPlace",
     "Return",
     "RunCall",
     "RunStop",
     "RunValue",
+    "SaveSlot",
     "Select",
+    "StackAccess",
+    "StackPlace",
+    "StackPointer",
     "StageText",
     "Stages",
     "StaleNodeError",

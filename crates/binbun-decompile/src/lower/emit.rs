@@ -164,6 +164,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                     })
                     .collect(),
                 saves: lw.save_slots(),
+                accesses: lw.stack_accesses(),
                 ..Mapping::default()
             },
             copies: 0,
@@ -228,10 +229,41 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             Origin::Value(_)
             | Origin::Instruction(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Block(_)
             | Origin::Absorbed(_)
             | Origin::Proved => ty,
+        }
+    }
+
+    /// The locals of the frame's slots that live as locals and are read,
+    /// each with its slot's identity (two reuses of one slot's bytes: two
+    /// slots).
+    fn slot_locals(&mut self) {
+        let lw = self.lw;
+        let typed = lw.typed.as_ref();
+        for (index, slot) in lw.frame.slots.iter().enumerate() {
+            let read = lw.needed.slots.get(index).copied().unwrap_or(false);
+            if slot.home != Home::Local || !read {
+                continue;
+            }
+            let width = u16::try_from(slot.bytes().saturating_mul(8)).unwrap_or(u16::MAX);
+            let solved = typed
+                .and_then(|t| t.slots.get(index).copied().flatten())
+                .filter(|&ty| self.ast.types.value_width(ty) == Some(width));
+            let (ty, evidence) = self.typed(lw.user.at(slot.offset), solved, width);
+            let origin = Origin::Slot {
+                offset: slot.offset,
+                slot: u32::try_from(index).ok(),
+            };
+            let var = self.var(VarKind::Local, ty, evidence, vec![origin]);
+            self.slots.insert(index, var);
+            let typing = if evidence == Evidence::Declared {
+                Typing::Kept
+            } else {
+                Typing::Value
+            };
+            self.debug_variable(var, slot.offset, slot.bytes(), typing);
         }
     }
 
@@ -298,30 +330,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             };
             self.classes.push(Some(var));
         }
-        for (index, slot) in lw.frame.slots.iter().enumerate() {
-            let read = lw.needed.slots.get(index).copied().unwrap_or(false);
-            if slot.home != Home::Local || !read {
-                continue;
-            }
-            let width = u16::try_from(slot.bytes().saturating_mul(8)).unwrap_or(u16::MAX);
-            let solved = typed
-                .and_then(|t| t.slots.get(index).copied().flatten())
-                .filter(|&ty| self.ast.types.value_width(ty) == Some(width));
-            let (ty, evidence) = self.typed(lw.user.at(slot.offset), solved, width);
-            let var = self.var(
-                VarKind::Local,
-                ty,
-                evidence,
-                vec![Origin::Slot(slot.offset)],
-            );
-            self.slots.insert(index, var);
-            let typing = if evidence == Evidence::Declared {
-                Typing::Kept
-            } else {
-                Typing::Value
-            };
-            self.debug_variable(var, slot.offset, slot.bytes(), typing);
-        }
+        self.slot_locals();
         let list = lw.va.as_ref().and_then(|va| va.list);
         for (index, &region) in lw.frame.regions.iter().enumerate() {
             let frame_struct = lw.frame.is_struct(index, list);
@@ -496,7 +505,10 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             VarKind::Frame(region.offset),
             ty,
             evidence,
-            vec![Origin::Slot(region.offset)],
+            vec![Origin::Slot {
+                offset: region.offset,
+                slot: None,
+            }],
         );
         if list {
             self.va_list = Some(var);

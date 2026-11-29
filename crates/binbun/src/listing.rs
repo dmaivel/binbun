@@ -53,8 +53,8 @@ use crate::Database;
 use crate::cfg::FunctionId;
 
 /// The listing's settings; [`Default`] is the usual disassembler layout:
-/// `88h` numbers, names in operands, no opcode bytes, two
-/// cross-references.
+/// `88h` numbers, names in operands, variables in stack operands, no
+/// opcode bytes, two cross-references.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Opcode bytes shown between the prefix and the text (0: none).
@@ -64,6 +64,11 @@ pub struct Options {
     /// Names in operands; otherwise the decoder's operands, with the name
     /// in a comment.
     pub symbolic: bool,
+    /// The variables stack operands are, where [`Listing::render_with`]
+    /// is given them (each from its own instruction's access): `[rsp+18h
+    /// {len}]`, the displacement as a number; otherwise none, and an
+    /// `rbp`-based frame's operands its frame variables (`[rbp+var_54]`).
+    pub variables: bool,
     /// Cross-references shown per item before `...`.
     pub xrefs: usize,
 }
@@ -74,6 +79,7 @@ impl Default for Options {
             opcode_bytes: 0,
             numbers: Numbers::Masm,
             symbolic: true,
+            variables: true,
             xrefs: 2,
         }
     }
@@ -309,6 +315,17 @@ impl Rendered {
             role: Role::LocalName,
             target: None,
             automatic: true,
+        });
+    }
+
+    /// The name of the variable a stack operand is, as its function's C
+    /// has it ([`Listing::render_with`]).
+    fn push_variable(&mut self, text: String) {
+        self.tokens.push(Token {
+            text,
+            role: Role::LocalName,
+            target: None,
+            automatic: false,
         });
     }
 
@@ -930,9 +947,26 @@ impl Listing {
 
     /// Line `n` as tokens.
     pub fn render(&self, db: &Database<'_>, n: u64) -> Rendered {
+        self.render_with(db, n, &BTreeMap::new())
+    }
+
+    /// Line `n` as tokens, an instruction's stack operand with the name
+    /// of the variable it is, by the instruction's address, from
+    /// `variables` where the options show them ([`Options::variables`]):
+    /// its function's decompilation names them
+    /// ([`stack_operands`](crate::locations::stack_operands)).
+    pub fn render_with(
+        &self,
+        db: &Database<'_>,
+        n: u64,
+        variables: &BTreeMap<u64, String>,
+    ) -> Rendered {
         let mut r = Rendered::default();
         if let Some(&row) = self.row(n) {
-            self.render_row(db, row, &mut r);
+            let variable = (self.options.variables && row.kind == LineKind::Instruction)
+                .then(|| variables.get(&row.address))
+                .flatten();
+            self.render_row(db, row, &mut r, variable.map(String::as_str));
         }
         r
     }

@@ -216,7 +216,7 @@ fn listed(f: &Function, image: &dyn Image, id: StmtId) -> Unlifted {
             Origin::Value(_)
             | Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Block(_)
             | Origin::Absorbed(_)
             | Origin::Proved => None,

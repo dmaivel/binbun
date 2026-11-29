@@ -8,7 +8,9 @@
 //! line, each further line of it on a line of its own
 //! below, at the same column ([`Listing::set_comments`]). A stack
 //! variable (`var_54`) takes the name the user gave its frame slot, or the
-//! C variable that is that slot.
+//! C variable that is that slot. A stack operand is named by the variable
+//! its own access is, where its function's C is known
+//! ([`Overlay::operands`]) and the listing's options show them.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +45,12 @@ pub struct Overlay {
     /// Frame slots' names, by function entry and offset from the stack
     /// pointer on entry.
     pub slots: BTreeMap<(u64, i64), String>,
+    /// The names of the variables stack operands are, by instruction
+    /// address, as their functions' C names them
+    /// ([`Document::operand_names`](crate::Document::operand_names)):
+    /// shown where the listing's options show them
+    /// ([`Options::variables`]).
+    pub operands: BTreeMap<u64, String>,
 }
 
 /// Where a comment starts on its line (the usual comment column, 40).
@@ -251,7 +259,7 @@ impl Listing {
     /// over it (not its comments); a name the user gives is not
     /// [`Token::automatic`].
     fn render_bare(&self, db: &Database<'_>, n: u64, overlay: &Overlay) -> Rendered {
-        let mut rendered = self.lines.render(db, n);
+        let mut rendered = self.lines.render_with(db, n, &overlay.operands);
         if overlay.names.is_empty() && overlay.numbers.is_empty() && overlay.slots.is_empty() {
             return rendered;
         }

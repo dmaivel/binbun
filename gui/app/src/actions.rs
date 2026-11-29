@@ -124,6 +124,7 @@ command_actions!(
     ToggleOpcodeBytes,
     ToggleNumbers,
     ToggleSymbolic,
+    ToggleVariables,
     CycleXrefs,
     ToggleLigatures,
     ToggleIslands,

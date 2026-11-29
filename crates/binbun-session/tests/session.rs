@@ -1089,7 +1089,7 @@ fn line_instructions(document: &Document, at: usize) -> Vec<u64> {
             }
             Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Block(_)
             | Origin::Absorbed(_)
             | Origin::Proved => None,
@@ -1922,7 +1922,9 @@ fn a_frame_slot_is_its_one_variable_else_named_as_a_slot_and_saved() {
                 let other_var = VarId(u32::try_from(other).unwrap());
                 other != var.0 as usize
                     && printed(other_var)
-                    && v.origins.contains(&Origin::Slot(slot))
+                    && v.origins
+                        .iter()
+                        .any(|o| matches!(*o, Origin::Slot { offset, .. } if offset == slot))
             });
             if alone && !shared {
                 assert_eq!(session.slot_variable(id, slot).unwrap(), Some(var));

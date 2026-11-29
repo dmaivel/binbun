@@ -22,7 +22,7 @@ from binbun._enums import (
 )
 from binbun._errors import DecompileError
 from binbun import AddressLike, FunctionLike
-from binbun.ir import L2, Recording
+from binbun.ir import L2, Location, Recording
 from binbun._remote import RemoteFunction
 from binbun._results import (
     CComment,
@@ -438,6 +438,9 @@ class Function:
         self, *, view: _ViewLike | None = ..., timeout: float | None = ...
     ) -> CDocument: ...
     def l2(self, *, view: _ViewLike | None = ..., timeout: float | None = ...) -> L2: ...
+    def variables_at(
+        self, ea: AddressLike, *, view: _ViewLike | None = ..., timeout: float | None = ...
+    ) -> tuple[Location, ...]: ...
     def verify(
         self,
         *,
@@ -752,6 +755,7 @@ class CDocument:
     def _l2_ranges(
         self, stmt: int, exprs: list[int]
     ) -> list[tuple[int, tuple[int, int], tuple[int, int]] | None]: ...
+    def _locations(self) -> dict[str, Any] | None: ...
 
 @final
 class CLine:

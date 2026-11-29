@@ -704,10 +704,13 @@ struct Context<'a> {
     /// Whether it sign- or zero-extends its source (`movsx`, `movzx`,
     /// `movsxd`).
     extends: bool,
+    /// The variable its stack operand is, to be shown in it.
+    variable: Option<&'a str>,
 }
 
 impl Listing {
-    /// Instruction line of `len` bytes at `pc`.
+    /// Instruction line of `len` bytes at `pc`; `variable` the name of the
+    /// variable its stack operand is, shown in it (`[rsp+18h {len}]`).
     pub(crate) fn render_instruction(
         &self,
         db: &Database<'_>,
@@ -715,14 +718,15 @@ impl Listing {
         pc: u64,
         len: u32,
         base: usize,
+        variable: Option<&str>,
     ) {
         let data = bytes(db.image(), pc, u64::from(len));
         let comment = match self.decoder {
             Some(Decoder::X86(mode)) => match decode(data, mode) {
-                Ok(i) => self.render_x86(db, r, pc, &i, data, base),
+                Ok(i) => self.render_x86(db, r, pc, &i, (data, base), variable),
                 Err(_) => None,
             },
-            Some(Decoder::Aarch64) => self.render_arm(db, r, pc, data, base),
+            Some(Decoder::Aarch64) => self.render_arm(db, r, pc, (data, base), variable),
             None => None,
         };
         // A call that never returns ends its block with nothing after it:
@@ -769,15 +773,16 @@ impl Listing {
         owner.bp_frame.then_some(owner)
     }
 
-    /// An x86 instruction; the comment it takes, if any.
+    /// An x86 instruction (its bytes, the column it starts at); the
+    /// comment it takes, if any.
     fn render_x86(
         &self,
         db: &Database<'_>,
         r: &mut Rendered,
         pc: u64,
         instruction: &Instruction,
-        data: &[u8],
-        base: usize,
+        (data, base): (&[u8], usize),
+        variable: Option<&str>,
     ) -> Option<String> {
         r.pad_to(base + MNEMONIC, false);
         if let Some(mnemonic) = endbr(data) {
@@ -805,6 +810,7 @@ impl Listing {
             mnemonic: shown.rsplit(' ').next().unwrap_or(""),
             registers: ops.iter().filter_map(|o| gpr_size(o)).collect(),
             extends: matches!(shown.as_str(), "movsx" | "movzx" | "movsxd"),
+            variable,
         };
         let mut comment = None;
         for (i, op) in ops.iter().enumerate() {
@@ -859,8 +865,10 @@ impl Listing {
     }
 
     /// A memory operand: names for rip-relative and absolute addresses,
-    /// frame variables for `rbp`-relative slots, numbers as the options
-    /// write them.
+    /// the variable a stack operand is after its displacement (`[rsp+18h
+    /// {len}]`, where the options show them and one is known), else frame
+    /// variables for `rbp`-relative slots, numbers as the options write
+    /// them.
     fn x86_memory(&self, r: &mut Rendered, m: &MemoryText<'_>, cx: &Context<'_>) -> Option<String> {
         let size = m.size.map_or(0, size_bytes);
         let agen = cx.mnemonic == "lea";
@@ -898,10 +906,18 @@ impl Listing {
             self.push_expr(r, ea);
             return self.preview_of(ea);
         }
-        let slot = (self.options.symbolic && m.base == Some("rbp") && m.index.is_none())
-            .then(|| self.frame_owner(cx.pc))
-            .flatten()
-            .and_then(|f| f.frame.iter().find(|s| s.offset == m.displacement));
+        // The access's own variable, exact: it is written instead of the
+        // frame's name for the offset (another reuse's, perhaps).
+        let variable = cx
+            .variable
+            .filter(|_| self.options.variables && !rip && !absolute);
+        let slot = (self.options.symbolic
+            && variable.is_none()
+            && m.base == Some("rbp")
+            && m.index.is_none())
+        .then(|| self.frame_owner(cx.pc))
+        .flatten()
+        .and_then(|f| f.frame.iter().find(|s| s.offset == m.displacement));
         if let Some(slot) = slot {
             // The variable's size gives the access's.
             push_size(r, agen || size == 0 || slot.size == size);
@@ -954,6 +970,9 @@ impl Listing {
             } else {
                 r.push(Role::Number, number(m.displacement.cast_unsigned(), style));
             }
+        }
+        if let Some(name) = variable {
+            push_variable(r, name);
         }
         r.push(Role::Punctuation, "]");
         if !m.suffix.is_empty() {
@@ -1017,8 +1036,8 @@ impl Listing {
         db: &Database<'_>,
         r: &mut Rendered,
         pc: u64,
-        data: &[u8],
-        base: usize,
+        (data, base): (&[u8], usize),
+        variable: Option<&str>,
     ) -> Option<String> {
         r.pad_to(base + MNEMONIC, false);
         let i = decode_bytes(data).ok()?;
@@ -1026,6 +1045,8 @@ impl Listing {
         i.format(pc, &mut tokens).ok()?;
         let role = mnemonic_role(i.flow(pc), arm_fill(i), || reached(db, pc));
         let paired = self.pages.get(&pc).copied();
+        // The variable its stack operand is, shown before the operand's `]`.
+        let mut variable = variable.filter(|_| self.options.variables);
         let mut comment = None;
         let mut first = true;
         let mut mnemonic = String::new();
@@ -1041,6 +1062,12 @@ impl Listing {
                 }
                 TokenKind::Whitespace => r.push(Role::Space, text.clone()),
                 TokenKind::Register => r.push(Role::Register, text.clone()),
+                TokenKind::Punctuation if text == "]" => {
+                    if let Some(name) = variable.take() {
+                        push_variable(r, name);
+                    }
+                    r.push(Role::Punctuation, text.clone());
+                }
                 TokenKind::Punctuation => r.push(Role::Punctuation, text.clone()),
                 TokenKind::Text => r.push(Role::Keyword, text.clone()),
                 TokenKind::Address => {
@@ -1088,6 +1115,15 @@ fn reached(db: &Database<'_>, pc: u64) -> bool {
 /// A memory operand's segment and its colon (`cs:`, `fs:`).
 fn push_segment(r: &mut Rendered, segment: &str) {
     r.push(Role::OperandKeyword, format!("{segment}:"));
+}
+
+/// The variable a stack operand is, inside its brackets after its
+/// displacement: ` {len}`.
+fn push_variable(r: &mut Rendered, name: &str) {
+    r.push(Role::Space, " ");
+    r.push(Role::Punctuation, "{");
+    r.push_variable(name.to_owned());
+    r.push(Role::Punctuation, "}");
 }
 
 /// Registers, keywords and punctuation of an operand that is neither

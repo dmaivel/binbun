@@ -401,6 +401,9 @@ A function, by its entry: found again on each use (a function gone after a re-an
 `l2(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> L2`
 : Unstable: its L2 in `view`, as `decompile(view=view).l2` (a `binbun.ir.L2`).
 
+`variables_at(ea: AddressLike, *, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> tuple[Location, ...]`
+: Unstable: its variables live on arrival at the instruction holding `ea` in `view`, each with where it is: `l2(view=view).locations.at(ea)` (a tuple of `binbun.ir.Location`).
+
 `verify(*, view: View | Literal['exact', 'reading'] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Verification`
 : Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`. On a processor's `profile` (a shipped profile's name or a file) if given.
 
@@ -2318,6 +2321,12 @@ The stub (or this platform) lacks what was asked.
 
 Memory that does not read or write there.
 
+### NotLiveError {#binbun.NotLiveError}
+
+`class NotLiveError(DebuggerError)`
+
+A variable read where no place is known to hold its value (a frame's `frame["len"]` there): the message says why. Nothing is guessed.
+
 ### StaleHandleError {#binbun.StaleHandleError}
 
 `class StaleHandleError(StaleError)`
@@ -4204,6 +4213,9 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 `frames: tuple[Variable, ...]`
 : The objects of its stack frame it uses (its `"frame"` variables), by offset.
 
+`locations: Locations | None`
+: Where its variables are at each machine instruction, with its stack pointer and stack accesses (`Locations`), made the first time (the function lifted again): `None` where it does not lift.
+
 `accesses() -> tuple[MemoryAccess, ...]`
 : Every memory access, in the order of `walk`: loads (of addresses, of variables in memory), and the stores of statements (assignments, call, intrinsic and escape results to memory) and atomic escapes.
 
@@ -4678,6 +4690,54 @@ The bytes at `address`, as `type`.
 `type: Type`
 :
 
+### Location {#binbun.ir.Location}
+
+`class Location(NamedTuple)`
+
+Unstable. Where `variable` is on arrival at the machine instructions from `start` to `end` (before each runs): `place` as text (`"rdi"`, `"esi"`, `"[entry_sp-0x18]"`), `parts` what it is.
+
+`variable: Variable`
+:
+
+`start: int`
+:
+
+`end: int`
+:
+
+`place: str`
+:
+
+`parts: RegisterPlace | StackPlace`
+:
+
+### Locations {#binbun.ir.Locations}
+
+Unstable. Where a function's variables are at each machine instruction (`l2.locations`), as the engine knows it: `rows` (`Location`, by start), `stack_pointer` (`StackPointer` per instruction, by address), `saves` (`SaveSlot`) and `accesses` (`StackAccess`). No row of a variable at an instruction means it is not live there: nothing is guessed.
+
+The rows: a frame variable at its offset wherever the stack pointer is known; a local of a stack slot where every store to its bytes that may have come last is its own (from its first store on, until another value's); a parameter where the calling convention passes it, at the entry (one on the stack further, until a store to its bytes). A variable held in a register after the entry has no row yet. A save slot is never a variable's place.
+
+`Locations(l2: L2, payload: dict[str, Any])`
+:
+
+`rows: tuple[Location, ...]`
+:
+
+`stack_pointer: tuple[StackPointer, ...]`
+:
+
+`saves: tuple[SaveSlot, ...]`
+:
+
+`accesses: tuple[StackAccess, ...]`
+:
+
+`instruction(address: int) -> StackPointer | None`
+: The instruction holding `address`, with its stack pointer (`None` if the function has none there).
+
+`at(address: int) -> tuple[Location, ...]`
+: The variables live on arrival at the instruction holding `address`, each with where it is (a variable may be in more than one place).
+
 ### Logical {#binbun.ir.Logical}
 
 `class Logical(Expr)`
@@ -4912,6 +4972,24 @@ Unstable. A use of a variable: `access` `"read"`, `"write"` or `"address"` (its 
 `c_lines: tuple[int, ...]`
 : Its statement's lines of the C.
 
+### RegisterPlace {#binbun.ir.RegisterPlace}
+
+`class RegisterPlace(NamedTuple)`
+
+Bits of a register: `name` the piece's (`"esi"`), `register` the whole register's (`"rsi"`), `bit` the first, `width` how many.
+
+`name: str`
+:
+
+`register: str`
+:
+
+`bit: int`
+:
+
+`width: int`
+:
+
 ### Return {#binbun.ir.Return}
 
 `class Return(Stmt)`
@@ -4992,6 +5070,21 @@ Unstable. A value in a run: `width` bits; `bits` its value, unsigned, if every b
 `text: str`
 :
 
+### SaveSlot {#binbun.ir.SaveSlot}
+
+`class SaveSlot(NamedTuple)`
+
+Where the function saves a register its callers keep: `size` bytes at the entry stack pointer plus `offset`.
+
+`register: str`
+:
+
+`offset: int`
+:
+
+`size: int`
+:
+
 ### Select {#binbun.ir.Select}
 
 `class Select(Expr)`
@@ -5005,6 +5098,57 @@ Unstable. A value in a run: `width` bits; `bits` its value, unsigned, if every b
 :
 
 `otherwise: Expr`
+:
+
+### StackAccess {#binbun.ir.StackAccess}
+
+`class StackAccess(NamedTuple)`
+
+A load or store (`kind`) of the function's own stack at a known offset: the instruction at `address`, `size` bytes at the entry stack pointer plus `offset`, in `slot` (each reuse of a slot's bytes its own: a local of the slot is its variable there).
+
+`address: int`
+:
+
+`slot: int`
+:
+
+`offset: int`
+:
+
+`size: int`
+:
+
+`kind: str`
+:
+
+### StackPlace {#binbun.ir.StackPlace}
+
+`class StackPlace(NamedTuple)`
+
+`size` bytes at the stack pointer on the function's entry plus `offset` (x86-64: the call's return address is at 0, the first stack argument at 8).
+
+`offset: int`
+:
+
+`size: int`
+:
+
+### StackPointer {#binbun.ir.StackPointer}
+
+`class StackPointer(NamedTuple)`
+
+The stack pointer on arrival at the instruction from `address` to `end`: `base` `"entry"` (the entry's plus `offset`), else a register's name (the stack pointer is not known, but that register holds the entry's plus `offset`: a frame sized at run time), else `None` (not known; `offset` `None`).
+
+`address: int`
+:
+
+`end: int`
+:
+
+`base: str | None`
+:
+
+`offset: int | None`
 :
 
 ### StaleNodeError {#binbun.ir.StaleNodeError}
@@ -5526,6 +5670,12 @@ A frame of a thread's stack, the innermost first (`index` 0, at the thread's reg
 `to_dict() -> dict[str, Any]`
 : The record as plain data (the function as its entry, the registers a dict).
 
+`variables() -> list[Value]`
+: Every variable of the frame's function (its parameters, then its locals and frame objects), each a `Value` read where the analysis says it is: at the frame's pc on arrival (the first frame), at the call (those above). One no place is known to hold there is a value that is not `live`, whose reads raise `binbun.NotLiveError` saying why. Needs `db=` and a frame in one of the database's functions; raises `binbun.StaleHandleError` once the program resumed.
+
+`__getitem__(name: str) -> Value`
+: The variable `name` of the frame's function, as `variables` reads it; `KeyError` if the function has none so named.
+
 ### Hit {#binbun.debugger.Hit}
 
 A hit `Target.run_to` stopped at: its `index` (from 0), the `stop`, and what `collect` returned there (`None` without it).
@@ -5832,6 +5982,66 @@ A thread of the program: its number (`id`, Linux's thread id), its process's, it
 
 `core: int | None`
 :
+
+### Value {#binbun.debugger.Value}
+
+A typed value of the program at a stop (drgn's, on binbun's types): a frame's variable (`frame["len"]`) or a part of one. `type` its type (a `binbun.ir.Type`), `name` how it was reached (`req->codes[2]`), `place` where it was read (a register's name, else `address`, live), `live` whether a place holds it.
+
+`int(v)`, `float(v)` and `v.bytes` read it; `v.len` or `v["len"]` a member of a struct (through a pointer too), `v[i]` an element of an array or through a pointer, `v.deref()` what a pointer points to (each read from live memory: one that does not read raises `binbun.MemoryAccessError` naming its address). `str(v)` is C-like (`{buf = 0x7ffd... -> "GET / HTTP/1.0", len = 14}`, cut at a size), `v.to_dict()` plain data. A value that is not live raises `binbun.NotLiveError` on a read; any read once the program resumed raises `binbun.StaleHandleError`.
+
+`Value(target: Target, generation: int | None, name: str, type: Type, *, address: int | None = None, data: builtins.bytes | None = None, place: str | None = None, why: str | None = None)`
+:
+
+`type: Type`
+:
+
+`name: str`
+:
+
+`place: str | None`
+:
+
+`address: int | None`
+:
+
+`live: bool`
+: Whether a place is known to hold it.
+
+`size: int`
+: Its size in bytes (`TypeError` if its type has none).
+
+`bytes: builtins.bytes`
+: Its bytes, as read now.
+
+`__int__() -> int`
+:
+
+`__index__() -> int`
+:
+
+`__float__() -> float`
+:
+
+`__bool__() -> bool`
+:
+
+`__getattr__(name: str) -> Value`
+:
+
+`__getitem__(key: str | int) -> Value`
+:
+
+`deref() -> Value`
+: What a pointer points to (`v[0]`).
+
+`renamed(name: str) -> Value`
+: The same value, reached as `name`.
+
+`__str__() -> str`
+:
+
+`to_dict() -> dict[str, Any]`
+: Plain data: its name, type, place and address, whether it is live, and its value (a struct's members by name, an array's elements, a number; `None` where it does not read, with `error` saying why).
 
 ### Write {#binbun.debugger.Write}
 

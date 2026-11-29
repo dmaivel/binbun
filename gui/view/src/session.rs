@@ -597,6 +597,9 @@ impl Session {
             self.bar.debugged();
         }
         let mut fetched = None;
+        // Whether the documents kept or the overlay changed: the operands'
+        // names laid again.
+        let mut lay = false;
         for event in &events {
             match event {
                 Event::Document {
@@ -606,6 +609,7 @@ impl Session {
                 } => {
                     let k = key(*function, *view);
                     self.pending.remove(&k);
+                    lay = true;
                     match result {
                         Ok(document) => {
                             self.documents.insert(k, Arc::clone(document));
@@ -631,11 +635,13 @@ impl Session {
                         }
                     }
                     self.overlay = self.inner.overlay();
+                    lay = true;
                 }
                 // The project's edits are loaded once the image is parsed
                 // (a stage told late may be a later one).
                 Event::Stage(_) => {
                     self.overlay = self.inner.overlay();
+                    lay = true;
                     self.shelve();
                 }
                 Event::Bookmarks => self.shelve(),
@@ -657,7 +663,32 @@ impl Session {
         if let Some(path) = fetched {
             self.reopen(path);
         }
+        if lay {
+            self.lay_operands();
+        }
         events
+    }
+
+    /// The overlay's names of the variables stack operands are
+    /// ([`Overlay::operands`]), from the documents kept that are not
+    /// stale: a function's exact view's over its reading view's.
+    fn lay_operands(&mut self) {
+        let mut operands = BTreeMap::new();
+        for reading in [true, false] {
+            for (k, document) in &self.documents {
+                if k.1 == reading && !self.stale.contains(k) {
+                    operands.extend(
+                        document
+                            .operands
+                            .iter()
+                            .map(|(&address, name)| (address, name.clone())),
+                    );
+                }
+            }
+        }
+        if self.overlay.operands != operands {
+            Arc::make_mut(&mut self.overlay).operands = operands;
+        }
     }
 
     /// Keeps each function's documents by its id now (`functions`: by
@@ -681,6 +712,7 @@ impl Session {
         self.failed.clear();
         self.pending.clear();
         self.overlay = self.inner.overlay();
+        self.lay_operands();
         self.shelve();
     }
 
@@ -1397,6 +1429,7 @@ impl Session {
     /// comes), and the binary analysed again if the corrections changed.
     fn edited(&mut self) {
         self.overlay = self.inner.overlay();
+        self.lay_operands();
         self.shelve();
         self.reanalyse();
     }

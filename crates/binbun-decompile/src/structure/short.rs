@@ -112,7 +112,7 @@ fn block_among(origins: &[Origin]) -> Option<BlockId> {
         | Origin::Instruction(_)
         | Origin::Register(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Absorbed(_)
         | Origin::Proved => None,
     })

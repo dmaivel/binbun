@@ -795,7 +795,7 @@ impl<'a> Run<'a> {
             | Origin::Instruction(_)
             | Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Block(_)
             | Origin::Absorbed(_)
             | Origin::Proved => None,

@@ -96,9 +96,11 @@ interrupted), the target stopped there.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import dataclasses
 import os
+import struct
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -111,13 +113,17 @@ from binbun._errors import (
     BinbunError,
     DebuggerError,
     MemoryAccessError,
+    NotLiveError,
+    StaleHandleError,
     TargetExitedError,
     TargetRunningError,
     UnsupportedError,
 )
+from binbun.ir import RegisterPlace, StackPlace, Type
 
 if TYPE_CHECKING:
     from binbun._native import CDocument, Database, Function, _Target
+    from binbun.ir import L2, Locations, Variable
 
 __all__ = [
     "ARGUMENTS",
@@ -142,6 +148,7 @@ __all__ = [
     "Stop",
     "Target",
     "Thread",
+    "Value",
     "Write",
     "connect",
     "launch",
@@ -435,11 +442,13 @@ class Frame:
     function: Function | None
     how: Literal["registers", "cfi", "analysis", "frame_pointer"]
     registers: Mapping[str, int | None] = dataclasses.field(hash=False)
+    _target: Target | None = dataclasses.field(default=None, compare=False, hash=False, repr=False)
+    _generation: int | None = dataclasses.field(default=None, compare=False, hash=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """The record as plain data (the function as its entry, the
         registers a dict)."""
-        data = {item.name: getattr(self, item.name) for item in dataclasses.fields(self)}
+        data = {item.name: getattr(self, item.name) for item in dataclasses.fields(self) if not item.name.startswith("_")}
         data["function"] = None if self.function is None else self.function.entry
         data["registers"] = dict(self.registers)
         return data
@@ -447,6 +456,383 @@ class Frame:
     def __repr__(self) -> str:
         name = "" if self.function is None else f" in {self.function.name}"
         return f"<Frame {self.index} at {_hex(self.address)} (live {self.live_address:#x}){name} by {self.how}>"
+
+    def variables(self) -> list[Value]:
+        """Every variable of the frame's function (its parameters, then
+        its locals and frame objects), each a :class:`Value` read where
+        the analysis says it is: at the frame's pc on arrival (the first
+        frame), at the call (those above). One no place is known to hold
+        there is a value that is not ``live``, whose reads raise
+        :class:`~binbun.NotLiveError` saying why. Needs ``db=`` and a frame
+        in one of the database's functions; raises
+        :class:`~binbun.StaleHandleError` once the program resumed."""
+        l2, located, pc = self._scope()
+        variables = [v for v in l2.variables if v.kind in ("parameter", "local", "frame") and v.name]
+        variables.sort(key=lambda v: (v.kind != "parameter", v.position or 0, v.id))
+        return [self._value(v, located, pc) for v in variables]
+
+    def __getitem__(self, name: str) -> Value:
+        """The variable ``name`` of the frame's function, as
+        :meth:`variables` reads it; ``KeyError`` if the function has none
+        so named."""
+        l2, located, pc = self._scope()
+        for variable in l2.variables:
+            if variable.name == name and variable.kind in ("parameter", "local", "frame"):
+                return self._value(variable, located, pc)
+        raise KeyError(name)
+
+    def _scope(self) -> tuple[L2, Locations | None, int]:
+        """The function's L2 in the exact view, where its variables are,
+        and the static address they are read at: the pc (the first
+        frame), the call before the return address (those above)."""
+        target = self._target
+        if target is None or target.db is None:
+            raise DebuggerError("a frame's variables need the database: launch or connect with db=")
+        target._fresh(self._generation)
+        if self.function is None or self.address is None:
+            raise DebuggerError(f"frame {self.index} is in none of the database's functions")
+        l2 = target._l2(self.function)
+        pc = self.address if self.index == 0 else self.address - 1
+        return l2, l2.locations, pc
+
+    def _value(self, variable: Variable, located: Locations | None, pc: int) -> Value:
+        """``variable`` read where ``located`` says it is at ``pc``."""
+        target = self._target
+        assert target is not None
+        name = variable.name or variable.ref
+        made = Value._made(target, self._generation, name, variable.type)
+        if located is None:
+            return made(why=f"{name}: the function does not lift again, so where its variables are is not known")
+        rows = [row for row in located.at(pc) if row.variable is variable]
+        # Memory first: it holds the whole object.
+        rows.sort(key=lambda row: not isinstance(row.parts, StackPlace))
+        for row in rows:
+            parts = row.parts
+            if isinstance(parts, StackPlace):
+                # x86-64: the canonical frame address is the stack pointer
+                # before the call, the entry's plus the return address.
+                return made(address=(self.cfa - 8 + parts.offset) % (1 << 64), place=row.place)
+            data = self._register(parts)
+            if data is not None:
+                return made(data=data, place=row.place)
+        if rows:
+            return made(why=f"{name} is in {rows[0].place} at {pc:#x}, which is not recovered in frame {self.index}")
+        return made(why=f"{name} is not live at {pc:#x}: no place is known to hold its value there")
+
+    def _register(self, parts: RegisterPlace) -> builtins.bytes | None:
+        """The bytes of register piece ``parts`` in this frame: the
+        thread's register (the first frame), else as unwinding recovered
+        it (gdbserver's vector registers by their 128-bit names: ``xmm0``
+        for bits of ``zmm0``). ``None`` where unavailable."""
+        if self.index == 0 and self._target is not None:
+            names = self._target.registers.names()
+            register = parts.register
+            if register not in names and register.startswith("zmm") and parts.bit + parts.width <= 128:
+                register = "x" + register[1:]
+            if register not in names:
+                return None
+            whole = self._target._native.register(register)
+            if whole is None:
+                return None
+            value = int.from_bytes(whole, "little")
+        else:
+            recovered = self.registers.get(parts.register)
+            if recovered is None:
+                return None
+            value = recovered
+        piece = (value >> parts.bit) & ((1 << parts.width) - 1)
+        return piece.to_bytes((parts.width + 7) // 8, "little")
+
+
+_STRING = 64
+"""The most characters of a string a value's text shows."""
+
+_ELEMENTS = 16
+"""The most elements of an array a value's text shows."""
+
+_TEXT = 512
+"""The most characters of a value's text."""
+
+
+class Value:
+    """A typed value of the program at a stop (drgn's, on binbun's types):
+    a frame's variable (``frame["len"]``) or a part of one. ``type`` its
+    type (a :class:`binbun.ir.Type`), ``name`` how it was reached
+    (``req->codes[2]``), ``place`` where it was read (a register's name,
+    else ``address``, live), ``live`` whether a place holds it.
+
+    ``int(v)``, ``float(v)`` and ``v.bytes`` read it; ``v.len`` or
+    ``v["len"]`` a member of a struct (through a pointer too), ``v[i]`` an
+    element of an array or through a pointer, ``v.deref()`` what a pointer
+    points to (each read from live memory: one that does not read raises
+    :class:`~binbun.MemoryAccessError` naming its address). ``str(v)``
+    is C-like (``{buf = 0x7ffd... -> "GET / HTTP/1.0", len = 14}``, cut
+    at a size), ``v.to_dict()`` plain data. A value that is not live raises
+    :class:`~binbun.NotLiveError` on a read; any read once the program
+    resumed raises :class:`~binbun.StaleHandleError`."""
+
+    type: Type
+    name: str
+    place: str | None
+    address: int | None
+
+    def __init__(
+        self,
+        target: Target,
+        generation: int | None,
+        name: str,
+        type: Type,  # noqa: A002 - the API's name
+        *,
+        address: int | None = None,
+        data: builtins.bytes | None = None,
+        place: str | None = None,
+        why: str | None = None,
+    ) -> None:
+        self._target = target
+        self._generation = generation
+        self.name = name
+        self.type = type
+        self.address = address
+        self._data = data
+        self.place = place if place is not None else (None if address is None else f"{address:#x}")
+        self._why = why
+
+    @classmethod
+    def _made(cls, target: Target, generation: int | None, name: str, type: Type) -> Callable[..., Value]:  # noqa: A002
+        return lambda **where: cls(target, generation, name, type, **where)
+
+    def __repr__(self) -> str:
+        if self._why is not None:
+            return f"<Value {self.name}: {self.type.name or self.type.kind} (not live)>"
+        return f"<Value {self.name}: {self.type.name or self.type.kind} at {self.place}>"
+
+    @property
+    def live(self) -> bool:
+        """Whether a place is known to hold it."""
+        return self._why is None
+
+    def _check(self) -> None:
+        self._target._fresh(self._generation)
+        if self._why is not None:
+            raise NotLiveError(self._why)
+
+    @property
+    def size(self) -> int:
+        """Its size in bytes (``TypeError`` if its type has none)."""
+        size = self.type.size
+        if size is None:
+            raise TypeError(f"{self.name}: {self.type.name or self.type.kind} has no size")
+        return size
+
+    @property
+    def bytes(self) -> builtins.bytes:
+        """Its bytes, as read now."""
+        self._check()
+        if self._data is not None:
+            return self._data[: self.type.size or len(self._data)]
+        assert self.address is not None
+        return self._target.memory.read(self.address, self.size)
+
+    def __int__(self) -> int:
+        kind = self.type.kind
+        if kind in ("float", "struct", "union", "array", "vector"):
+            raise TypeError(f"{self.name}: a {kind} is no integer")
+        return int.from_bytes(self.bytes, "little", signed=bool(self.type.signed))
+
+    def __index__(self) -> int:
+        return int(self)
+
+    def __float__(self) -> float:
+        if self.type.kind != "float":
+            return float(int(self))
+        data = self.bytes
+        match self.type.format:
+            case "half":
+                return float(struct.unpack("<e", data)[0])
+            case "single":
+                return float(struct.unpack("<f", data)[0])
+            case "double":
+                return float(struct.unpack("<d", data)[0])
+            case _:
+                return _extended(data)
+
+    def __bool__(self) -> bool:
+        return any(self.bytes)
+
+    def __getattr__(self, name: str) -> Value:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            return self._member(name)
+        except KeyError:
+            raise AttributeError(f"{self.name} has no member {name}") from None
+
+    def __getitem__(self, key: str | int) -> Value:
+        if isinstance(key, str):
+            return self._member(key)
+        return self._element(key)
+
+    def deref(self) -> Value:
+        """What a pointer points to (``v[0]``)."""
+        if self.type.kind != "pointer":
+            raise TypeError(f"{self.name} is no pointer")
+        return self._element(0, deref=True)
+
+    def _part(self, name: str, type: Type, offset: int) -> Value:  # noqa: A002
+        """Its part `name` of `type` at byte `offset`."""
+        if self._data is not None:
+            size = type.size or 0
+            return Value(
+                self._target,
+                self._generation,
+                name,
+                type,
+                data=self._data[offset : offset + size],
+                place=self.place,
+            )
+        assert self.address is not None
+        return Value(self._target, self._generation, name, type, address=(self.address + offset) % (1 << 64))
+
+    def _member(self, name: str) -> Value:
+        self._check()
+        if self.type.kind == "pointer" and self.type.pointee is not None and self.type.pointee.kind in ("struct", "union"):
+            return self.deref()._member(name).renamed(f"{self.name}->{name}")
+        if self.type.kind not in ("struct", "union"):
+            raise KeyError(f"{self.name} is no struct: it has no member {name}")
+        for field in self.type.fields:
+            if field.name == name:
+                return self._part(f"{self.name}.{name}", field.type, field.offset)
+        raise KeyError(f"{self.name} has no member {name}")
+
+    def _element(self, index: int, *, deref: bool = False) -> Value:
+        self._check()
+        kind = self.type.kind
+        if kind == "array":
+            element = self.type.element
+            assert element is not None
+            length = self.type.length
+            if length is not None and not 0 <= index < length:
+                raise IndexError(f"{self.name}[{index}]: it has {length} elements")
+            return self._part(f"{self.name}[{index}]", element, index * _size(element, self.name))
+        if kind == "pointer":
+            pointee = self.type.pointee
+            if pointee is None:
+                raise TypeError(f"{self.name} points to nothing known (void *): no element size")
+            at = (int(self) + index * _size(pointee, self.name)) % (1 << 64)
+            name = f"*{self.name}" if deref else f"{self.name}[{index}]"
+            return Value(self._target, self._generation, name, pointee, address=at)
+        raise TypeError(f"{self.name} is no array or pointer")
+
+    def renamed(self, name: str) -> Value:
+        """The same value, reached as ``name``."""
+        copy = Value(self._target, self._generation, name, self.type, address=self.address, data=self._data, place=self.place, why=self._why)
+        return copy
+
+    def __str__(self) -> str:
+        text = self._text(depth=0)
+        return text if len(text) <= _TEXT else text[: _TEXT - 3] + "..."
+
+    def _text(self, depth: int) -> str:
+        if self._why is not None:
+            self._target._fresh(self._generation)
+            return "<not live>"
+        kind = self.type.kind
+        try:
+            if kind in ("struct", "union"):
+                if depth >= 2:
+                    return "{...}"
+                parts = [f"{f.name or f'+{f.offset}'} = {self._part(f.name or '', f.type, f.offset)._text(depth + 1)}" for f in self.type.fields]
+                return "{" + ", ".join(parts) + "}"
+            if kind == "array":
+                element = self.type.element
+                if element is not None and element.kind == "char":
+                    return _quoted(self.bytes)
+                length = self.type.length or 0
+                shown = [self._element(i)._text(depth + 1) for i in range(min(length, _ELEMENTS))]
+                return "{" + ", ".join(shown + (["..."] if length > _ELEMENTS else [])) + "}"
+            if kind == "pointer":
+                address = int(self)
+                pointee = self.type.pointee
+                if pointee is not None and pointee.kind == "char" and address:
+                    data = self._target.memory.read(address, _STRING + 1, partial=True)
+                    return f"{address:#x} -> {_quoted(data) if data else '<unreadable>'}"
+                return f"{address:#x}"
+            if kind == "float":
+                return repr(float(self))
+            if kind == "bool":
+                return "true" if int(self) else "false"
+            if kind == "enum":
+                value = int(self)
+                return next((name for name, known in self.type.constants if known == value), str(value))
+            if kind in ("bits", "code", "vector"):
+                return f"{int.from_bytes(self.bytes, 'little'):#x}"
+            return str(int(self))
+        except MemoryAccessError:
+            return f"<unreadable at {_hex(self.address)}>"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Plain data: its name, type, place and address, whether it is
+        live, and its value (a struct's members by name, an array's
+        elements, a number; ``None`` where it does not read, with
+        ``error`` saying why)."""
+        data: dict[str, Any] = {
+            "name": self.name,
+            "type": self.type.name or self.type.kind,
+            "place": self.place,
+            "address": self.address,
+            "live": self.live,
+        }
+        try:
+            data["value"] = self._plain(depth=0)
+        except (NotLiveError, MemoryAccessError, TypeError) as error:
+            data["value"] = None
+            data["error"] = str(error)
+        return data
+
+    def _plain(self, depth: int) -> Any:
+        kind = self.type.kind
+        if kind in ("struct", "union"):
+            if depth >= 4:
+                return None
+            return {f.name or f"+{f.offset}": self._part(f.name or "", f.type, f.offset)._plain(depth + 1) for f in self.type.fields}
+        if kind == "array":
+            length = min(self.type.length or 0, 256)
+            return [self._element(i)._plain(depth + 1) for i in range(length)]
+        if kind == "float":
+            return float(self)
+        if kind == "vector":
+            return self.bytes.hex()
+        return int(self)
+
+
+def _size(of: Type, name: str) -> int:
+    """`of`'s size, for stepping through `name`'s elements."""
+    size = of.size
+    if size is None:
+        raise TypeError(f"{name}: its elements ({of.name or of.kind}) have no size")
+    return size
+
+
+def _quoted(data: builtins.bytes) -> str:
+    """`data` up to its NUL as a C string, cut at `_STRING` characters."""
+    text = data.split(b"\0", 1)[0]
+    cut = len(text) > _STRING
+    text = text[:_STRING]
+    escaped = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else {10: "\\n", 9: "\\t", 34: '\\"', 92: "\\\\"}.get(b, f"\\x{b:02x}") for b in text)
+    return f'"{escaped}{"..." if cut else ""}"'
+
+
+def _extended(data: builtins.bytes) -> float:
+    """An x87 80-bit extended float's value (as near as a float goes)."""
+    mantissa = int.from_bytes(data[:8], "little")
+    top = int.from_bytes(data[8:10], "little")
+    sign = -1.0 if top & 0x8000 else 1.0
+    exponent = top & 0x7FFF
+    if exponent == 0x7FFF:
+        return sign * float("inf") if mantissa << 1 == 0 else float("nan")
+    if exponent == 0:
+        return sign * mantissa * 2.0 ** (1 - 16383 - 63)
+    return sign * mantissa * 2.0 ** (exponent - 16383 - 63)
 
 
 @dataclass(frozen=True)
@@ -961,6 +1347,7 @@ class Target:
         self._waiting = 0
         self._condition = False
         self._output: Output | None = None
+        self._l2s: dict[tuple[int, int, int], L2] = {}
         self.breakpoints = Breakpoints(self)
         self.registers = Registers(self)
         self.memory = Memory(self)
@@ -1054,6 +1441,7 @@ class Target:
             raise ValueError(f"limit must be >= 1, not {limit}")
         frames = []
         unwound = self._native.frames(limit, thread, self.db)
+        generation = self._native.generation()
         for index, (pc, cfa, back, module, how, registers) in enumerate(unwound):
             address = self.to_static(pc)
             # A caller's pc is its return address: the call is before it.
@@ -1069,6 +1457,8 @@ class Target:
                     function=function,
                     how=how,  # type: ignore[arg-type]
                     registers=dict(registers),
+                    _target=self,
+                    _generation=generation,
                 )
             )
         return frames
@@ -1078,6 +1468,24 @@ class Target:
             return None
         found = self.db.functions.get_containing(address)
         return found[0] if found else None
+
+    def _fresh(self, generation: int | None) -> None:
+        """Raises :class:`~binbun.StaleHandleError` if the program resumed
+        since the stop `generation` counts (or runs now)."""
+        if self._native.running() or self._native.generation() != generation:
+            raise StaleHandleError("read at an earlier stop: the program resumed since (frames and values are of the stop they were read at)")
+
+    def _l2(self, function: Function) -> L2:
+        """`function`'s L2 in the exact view, kept per revision of the
+        database (a rename prints it again)."""
+        document = function.decompile(view="exact")
+        revision = document.revision
+        key = (function.entry, revision.analysis, revision.edits)
+        l2 = self._l2s.get(key)
+        if l2 is None:
+            l2 = document.l2
+            self._l2s[key] = l2
+        return l2
 
     # --- Run control ---------------------------------------------------
 

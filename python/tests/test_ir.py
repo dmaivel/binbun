@@ -255,3 +255,28 @@ def test_a_run_logs_its_stores_with_the_statement_that_made_them(
     out = [w for w in recording.writes if 0x20000 <= w.address < 0x20040]
     assert [(w.address, w.size) for w in out] == [(0x20000 + 16 * k, 16) for k in range(4)]
     assert out[0].value.text.endswith("636261")
+
+
+def test_locations_say_where_each_variable_is_at_each_instruction() -> None:
+    path = ROOT / "tests" / "fixtures" / "debuggee-O0-x86_64.elf"
+    with binbun.open(path, project=False) as db:
+        f = db.functions.get_by_name("count_request")
+        assert f is not None
+        l2 = f.l2(view="exact")
+        located = l2.locations
+        assert located is not None
+        # At the entry: the parameters in their registers, nothing else.
+        at_entry = {row.variable.name: row for row in located.at(f.entry)}
+        assert set(at_entry) == {"req", "scale"}
+        assert at_entry["req"].place == "rdi"
+        assert at_entry["req"].parts == ir.RegisterPlace("rdi", "rdi", 0, 64)
+        assert at_entry["scale"].place == "esi"
+        # `total` from after its first store (+0xf) on, in its slot.
+        assert not [r for r in located.at(f.entry + 0xF) if r.variable.name == "total"]
+        [total] = [r for r in f.variables_at(f.entry + 0x17) if r.variable.name == "total"]
+        assert total.parts == ir.StackPlace(-0x10, 8)
+        assert total.place == "[entry_sp-0x10]"
+        # The stack pointer per instruction, and the accesses with slots.
+        assert located.instruction(f.entry) == ir.StackPointer(f.entry, f.entry + 1, "entry", 0)
+        stores = [a for a in located.accesses if a.offset == -0x10 and a.kind == "store"]
+        assert stores and stores[0].address == f.entry + 0xF and stores[0].size == 8

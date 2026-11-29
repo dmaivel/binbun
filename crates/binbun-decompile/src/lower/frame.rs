@@ -18,7 +18,7 @@ use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Terminator, Unknown, Value
 use binbun_ssa::locations::Save;
 
 use super::facts::{Kind, Lowering, Site};
-use crate::mapping::Source;
+use crate::mapping::{Source, StackAccess};
 use crate::validate::Link;
 
 /// The most values [`Lowering::saved`] looks at.
@@ -1301,6 +1301,49 @@ impl Lowering<'_, '_> {
             }
         }
         saves
+    }
+
+    /// The frame's loads and stores at known offsets with their slots
+    /// ([`StackAccess`], for
+    /// [`Mapping::accesses`](crate::mapping::Mapping::accesses)), by L1
+    /// instruction.
+    pub(super) fn stack_accesses(&self) -> Vec<StackAccess> {
+        self.frame
+            .accesses
+            .iter()
+            .filter_map(|(&inst, &slot)| {
+                let i = self.l1.inst(inst)?;
+                let (address, bytes, store) = match i.op {
+                    Op::Load { address, bytes, .. } => (address, bytes, false),
+                    Op::Store { address, value, .. } => {
+                        (address, self.width(value).div_ceil(8), true)
+                    }
+                    Op::Const(_)
+                    | Op::Undefined(..)
+                    | Op::Unary(..)
+                    | Op::Binary(..)
+                    | Op::Flag(..)
+                    | Op::Extract { .. }
+                    | Op::Concat { .. }
+                    | Op::Extend { .. }
+                    | Op::Select { .. }
+                    | Op::Lanes { .. }
+                    | Op::Float { .. }
+                    | Op::Intrinsic { .. }
+                    | Op::Call { .. }
+                    | Op::SystemCall { .. }
+                    | Op::Landing { .. } => return None,
+                };
+                Some(StackAccess {
+                    inst,
+                    address: i.address,
+                    slot: u32::try_from(slot).ok()?,
+                    offset: self.address(address)?,
+                    bytes,
+                    store,
+                })
+            })
+            .collect()
     }
 
     /// Each callee-saved register's save slots: those every store to which

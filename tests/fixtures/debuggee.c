@@ -6,7 +6,11 @@
  * at run time (a VLA: its stack pointer known only through rbp) between a
  * caller keeping a value in rbx across the call and a leaf; with `pops`, a
  * call whose callee pops its stack argument (`ret 8`); with `fail`, a call
- * that does not return. */
+ * that does not return. With `values`, the request's first line parsed
+ * into a struct in its caller's frame and read through a pointer, its
+ * codes weighed one call each (the debugger's typed values); with
+ * `reuse`, one stack slot holding two values one after the other. Built
+ * at -O2, and at -O0 with debug information (every local in a slot). */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +110,63 @@ __attribute__((noipa, noreturn)) void fail(const char *why) {
     exit(2);
 }
 
+/* The values chain: describe_request keeps a request in its frame and
+ * passes its address; count_request reads it through the pointer and
+ * weighs each code with a call (its caller read at the call). */
+struct request {
+    const char *buf;
+    size_t len;
+    int codes[4];
+};
+
+__attribute__((noipa)) int weigh(int code, int scale) {
+    return code * scale;
+}
+
+__attribute__((noipa)) long count_request(const struct request *req, int scale) {
+    long total = 0;
+    for (int i = 0; i < 4; i++)
+        total += weigh(req->codes[i], scale);
+    return total + req->codes[req->len & 3];
+}
+
+__attribute__((noipa)) long describe_request(const char *buf, size_t n) {
+    struct request req;
+    req.buf = buf;
+    req.len = parse_header(buf, n);
+    for (int i = 0; i < 4; i++)
+        req.codes[i] = (int)req.len + i;
+    return count_request(&req, 2);
+}
+
+/* One stack slot (rsp+8) holding 3x across a call, then weigh(3x, 5) +
+ * 3x across another; rbx saved above it. */
+long reuses_slot(long x);
+__asm__(
+    ".text\n"
+    ".globl reuses_slot\n"
+    ".type reuses_slot, @function\n"
+    "reuses_slot:\n"
+    "    pushq %rbx\n"
+    "    subq $16, %rsp\n"
+    "    leaq (%rdi,%rdi,2), %rax\n"
+    "    movq %rax, 8(%rsp)\n"
+    "    movl %eax, %edi\n"
+    "    movl $5, %esi\n"
+    "    call weigh\n"
+    "    cltq\n"
+    "    addq 8(%rsp), %rax\n"
+    "    movq %rax, 8(%rsp)\n"
+    "    movl %eax, %edi\n"
+    "    movl $7, %esi\n"
+    "    call weigh\n"
+    "    cltq\n"
+    "    addq 8(%rsp), %rax\n"
+    "    addq $16, %rsp\n"
+    "    popq %rbx\n"
+    "    ret\n"
+    ".size reuses_slot, .-reuses_slot\n");
+
 int main(int argc, char **argv) {
     size_t n = 0;
     ssize_t got;
@@ -128,6 +189,10 @@ int main(int argc, char **argv) {
         printf("pops %ld\n", pushes_argument((long)n));
     if (argc > 1 && strcmp(argv[1], "fail") == 0)
         fail("failed\n");
+    if (argc > 1 && strcmp(argv[1], "values") == 0)
+        printf("values %ld\n", describe_request(buffer, n));
+    if (argc > 1 && strcmp(argv[1], "reuse") == 0)
+        printf("reuse %ld\n", reuses_slot((long)n));
     printf("header %zu of %zu\n", header, n);
     return 3;
 }

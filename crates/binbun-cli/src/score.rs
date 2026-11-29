@@ -995,7 +995,7 @@ fn parameter_register(ast: &Ast, id: VarId, setup: &Setup) -> Option<String> {
         Origin::Value(_)
         | Origin::Instruction(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Block(_)
         | Origin::Absorbed(_)
         | Origin::Proved => None,
@@ -1059,7 +1059,7 @@ fn score_parameters(
                 .origins
                 .iter()
                 .find_map(|origin| match origin {
-                    Origin::Slot(offset) => Some(*offset),
+                    Origin::Slot { offset, .. } => Some(*offset),
                     Origin::Value(_)
                     | Origin::Instruction(_)
                     | Origin::Register(_)
@@ -1197,7 +1197,7 @@ fn score_stack(
         let slot = match variable.kind {
             VarKind::Frame(offset) => Some(offset),
             VarKind::Local => variable.origins.iter().find_map(|origin| {
-                if let Origin::Slot(offset) = origin {
+                if let Origin::Slot { offset, .. } = origin {
                     Some(*offset)
                 } else {
                     None

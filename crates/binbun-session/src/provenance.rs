@@ -245,7 +245,7 @@ fn instruction(origin: &Origin, l1: &L1) -> Option<u64> {
         },
         Origin::Register(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Block(_)
         | Origin::Absorbed(_)
         | Origin::Proved => None,

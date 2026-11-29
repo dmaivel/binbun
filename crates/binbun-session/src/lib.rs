@@ -2301,16 +2301,22 @@ fn slot_variable(l2: &Ast, printed: &BTreeSet<VarId>, offset: i64) -> Option<Var
         let Some(variable) = l2.var(var) else {
             return false;
         };
-        let mut slots = variable.origins.iter().filter_map(|origin| match *origin {
-            Origin::Slot(at) => Some(at),
-            Origin::Value(_)
-            | Origin::Instruction(_)
-            | Origin::Register(_)
-            | Origin::Held(_)
-            | Origin::Block(_)
-            | Origin::Absorbed(_)
-            | Origin::Proved => None,
-        });
+        // By offset: two reuses of one slot's bytes are that slot.
+        let offsets: BTreeSet<i64> = variable
+            .origins
+            .iter()
+            .filter_map(|origin| match *origin {
+                Origin::Slot { offset: at, .. } => Some(at),
+                Origin::Value(_)
+                | Origin::Instruction(_)
+                | Origin::Register(_)
+                | Origin::Held(_)
+                | Origin::Block(_)
+                | Origin::Absorbed(_)
+                | Origin::Proved => None,
+            })
+            .collect();
+        let mut slots = offsets.into_iter();
         match (slots.next(), slots.next()) {
             (Some(at), None) => at == offset,
             (Some(_), Some(_)) => false,
@@ -2346,7 +2352,10 @@ mod tests {
     #[test]
     fn a_slot_is_the_one_printed_variable_made_from_it_alone() {
         let mut l2 = Ast::new(0, Types::new(64));
-        let slot = |at| Origin::Slot(at);
+        let slot = |at| Origin::Slot {
+            offset: at,
+            slot: None,
+        };
         // -92: printed, and a copy the C does not print (as bash's main
         // has): the printed one is the slot.
         let argc = l2.add_var(variable(VarKind::Local, &[slot(-92)]));

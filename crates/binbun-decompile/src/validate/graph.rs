@@ -473,7 +473,7 @@ fn entry_and_latch(origins: &[Origin]) -> Option<(BlockId, BlockId)> {
         | Origin::Instruction(_)
         | Origin::Register(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Absorbed(_)
         | Origin::Proved => None,
     });
@@ -491,7 +491,7 @@ fn block_among(origins: &[Origin]) -> Result<Option<BlockId>, String> {
         | Origin::Instruction(_)
         | Origin::Register(_)
         | Origin::Held(_)
-        | Origin::Slot(_)
+        | Origin::Slot { .. }
         | Origin::Absorbed(_)
         | Origin::Proved => None,
     });
@@ -512,7 +512,7 @@ fn blocks_among(origins: &[Origin]) -> Vec<BlockId> {
             | Origin::Instruction(_)
             | Origin::Register(_)
             | Origin::Held(_)
-            | Origin::Slot(_)
+            | Origin::Slot { .. }
             | Origin::Absorbed(_)
             | Origin::Proved => None,
         })
@@ -985,7 +985,7 @@ impl<'a> Builder<'a> {
                 | Origin::Instruction(_)
                 | Origin::Register(_)
                 | Origin::Held(_)
-                | Origin::Slot(_)
+                | Origin::Slot { .. }
                 | Origin::Proved => {}
             }
         }

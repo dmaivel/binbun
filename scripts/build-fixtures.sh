@@ -23,7 +23,12 @@
 #                        calls for frames; a frame sized at run time between
 #                        callers keeping rbx with `dynamic`, a callee that
 #                        pops its argument with `pops`, a call that does not
-#                        return with `fail`)
+#                        return with `fail`, a request read through a pointer
+#                        and weighed a call per code with `values`, one
+#                        stack slot reused for two values with `reuse`)
+#   debuggee-O0-x86_64.elf  GCC, -O0 -g, PIE: the same, every local in a
+#                        stack slot, named and typed by its debug information
+#                        (the debugger's typed values, the variables' rows)
 #
 # and from exceptions.cpp:
 #
@@ -418,6 +423,7 @@ cc -O2 -g0 -o program-x86_64.elf program.c
 cc -O2 -g0 -o stacked-x86_64.elf stacked.c
 gcc -O2 -g0 -o callbacks-x86_64.elf callbacks.c
 gcc -O2 -g0 -o debuggee-x86_64.elf debuggee.c
+gcc -O0 -g -o debuggee-O0-x86_64.elf debuggee.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o program-x86_64.exe program.c
 i686-w64-mingw32-gcc -O2 -g0 -o program-i686.exe program.c
 c++ -O2 -g0 -o exceptions-x86_64.elf exceptions.cpp

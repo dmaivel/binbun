@@ -600,8 +600,7 @@ fn assuming_no_step_back_keeps_the_slots_below_an_address_passed_out_of_memory()
     assert!(
         l2.variables
             .iter()
-            .any(|variable| variable.kind == VarKind::Local
-                && variable.origins.contains(&Origin::Slot(-0x30))),
+            .any(|variable| variable.kind == VarKind::Local && of_slot(&variable.origins, -0x30)),
         "no local of the slot below"
     );
 }
@@ -721,9 +720,7 @@ fn a_slot_reused_for_a_value_of_another_shape_is_a_local_per_value() {
     let widths: Vec<u16> = l2
         .variables
         .iter()
-        .filter(|variable| {
-            variable.kind == VarKind::Local && variable.origins.contains(&Origin::Slot(-0x20))
-        })
+        .filter(|variable| variable.kind == VarKind::Local && of_slot(&variable.origins, -0x20))
         .filter_map(|variable| l2.types.value_width(variable.ty))
         .collect();
     assert!(widths.contains(&32) && widths.contains(&64), "{widths:?}");
@@ -744,14 +741,36 @@ fn a_slot_reused_for_another_value_of_its_shape_is_a_local_per_value() {
     let second = l1.load(memory, slot);
     let value = l1.pure(Op::Binary(Binary::Add, first, second));
     let l2 = lowered(&l1.finish(memory, value));
-    let locals = l2
+    let slots: Vec<Option<u32>> = l2
         .variables
         .iter()
-        .filter(|variable| {
-            variable.kind == VarKind::Local && variable.origins.contains(&Origin::Slot(-0x20))
+        .filter(|variable| variable.kind == VarKind::Local)
+        .flat_map(|variable| &variable.origins)
+        .filter_map(|origin| {
+            if let Origin::Slot {
+                offset: -0x20,
+                slot,
+            } = *origin
+            {
+                Some(slot)
+            } else {
+                None
+            }
         })
-        .count();
-    assert_eq!(locals, 2, "{:?}", l2.variables);
+        .collect();
+    // Each its own slot: the reuses are told apart.
+    assert_eq!(slots.len(), 2, "{:?}", l2.variables);
+    assert!(
+        slots.iter().all(Option::is_some) && slots.first() != slots.get(1),
+        "{slots:?}"
+    );
+}
+
+/// Whether `origins` name the stack slot at `offset`.
+fn of_slot(origins: &[Origin], at: i64) -> bool {
+    origins
+        .iter()
+        .any(|origin| matches!(*origin, Origin::Slot { offset, .. } if offset == at))
 }
 
 #[test]

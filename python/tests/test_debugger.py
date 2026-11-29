@@ -36,6 +36,7 @@ from binbun.debugger import Stop
 
 ROOT = Path(__file__).resolve().parents[2]
 DEBUGGEE = ROOT / "tests" / "fixtures" / "debuggee-x86_64.elf"
+DEBUGGEE_O0 = ROOT / "tests" / "fixtures" / "debuggee-O0-x86_64.elf"
 INPUT = b"GET / HTTP/1.0\nHost: binbun\n\n"
 LONG = 20.0
 
@@ -554,3 +555,61 @@ def test_connect_refuses_another_hosts_address() -> None:
     assert time.monotonic() - started < 1
     with pytest.raises(binbun.ConnectError, match="neither host:port nor"):
         debugger.connect("1234")
+
+
+@pytest.fixture(scope="module")
+def db_o0() -> Iterator[binbun.Database]:
+    """The -O0 build, its debug information read: every local in a stack
+    slot, named and typed."""
+    with binbun.open(DEBUGGEE_O0, project=False) as db:
+        yield db
+
+
+def test_a_frames_variables_are_typed_values_read_where_they_live(db_o0: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE_O0), "values"], input=INPUT, db=db_o0) as t:
+        bp = t.breakpoints.add(function(db_o0, "count_request"))
+        stop = t.run(timeout=LONG)
+        assert isinstance(stop, Stop.Breakpoint) and stop.hit(bp)
+        frame = t.frames()[0]
+        # At the entry: the parameters in their registers, the request read
+        # through the pointer (a member, an element of its array).
+        req = frame["req"]
+        assert req.place == "rdi" and req.type.kind == "pointer"
+        assert int(req.len) == 14
+        assert int(req["codes"][2]) == 16
+        assert int(req.deref().codes[3]) == 17
+        assert '-> "GET / HTTP/1.0\\nHost: binbun' in str(req.buf)
+        assert int(frame["scale"]) == 2
+        assert "len = 14" in str(req.deref())
+        # `total` before its first store: not live, and said so.
+        total = frame["total"]
+        assert not total.live
+        with pytest.raises(binbun.NotLiveError, match="total is not live"):
+            int(total)
+        with pytest.raises(KeyError):
+            frame["nothing"]
+        assert [v.name for v in frame.variables()][:2] == ["req", "scale"]
+        # Unmapped memory through a pointer: the address named.
+        with pytest.raises(binbun.MemoryAccessError, match="at 0x10 "):
+            int(req.buf[0x10 - int(req.buf)])
+        t.breakpoints.remove(bp)
+        # The third weighing: the caller read at its call, its locals from
+        # their slots.
+        weigh = t.breakpoints.add(function(db_o0, "weigh"))
+        for _ in range(3):
+            stop = t.run(timeout=LONG)
+            assert isinstance(stop, Stop.Breakpoint) and stop.hit(weigh)
+        caller = t.frames()[1]
+        assert caller.function is not None and caller.function.name == "count_request"
+        assert int(caller["i"]) == 2
+        held = caller["total"]
+        assert int(held) == 2 * (14 + 15)
+        assert held.address == caller.cfa - 8 - 0x10
+        # Resumed: what was read at the stop before is stale.
+        t.run(timeout=LONG)
+        with pytest.raises(binbun.StaleHandleError):
+            int(held)
+        with pytest.raises(binbun.StaleHandleError):
+            caller["i"]
+
+

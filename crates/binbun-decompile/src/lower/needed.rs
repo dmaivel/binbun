@@ -1082,7 +1082,7 @@ impl Lowering<'_, '_> {
                             }
                             None => {}
                         }
-                        Origin::Slot(offset)
+                        Origin::Slot { offset, slot: None }
                     }
                 };
                 parameters.push(Parameter {
@@ -1169,7 +1169,10 @@ impl Lowering<'_, '_> {
                     },
                     ty,
                     evidence: Evidence::Default,
-                    origin: Origin::Slot(next),
+                    origin: Origin::Slot {
+                        offset: next,
+                        slot: None,
+                    },
                 });
                 next += word;
                 padded += 1;
@@ -1185,7 +1188,7 @@ impl Lowering<'_, '_> {
                 source: Source::Stack { offset, bytes },
                 ty,
                 evidence: Evidence::Default,
-                origin: Origin::Slot(offset),
+                origin: Origin::Slot { offset, slot: None },
             });
             let end = offset.saturating_add_unsigned(size);
             next = next.max(end.saturating_add(word - 1).div_euclid(word) * word);

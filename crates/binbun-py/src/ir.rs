@@ -32,10 +32,21 @@
 //! `statements` (id → `(count, occurrences)`), `iterations`, `calls`;
 //! the run's own also `writes` (`(count, writes)`). A value is `(width,
 //! bits, text)`, `bits` `None` where any bit is unknown.
+//!
+//! Where the variables are ([`locations`], `L2.locations`) is a dict:
+//! `rows` (`(variable, start, end, place, parts)`, `parts` `("register",
+//! name, register, bit, width)` (the piece's name, its register's) or
+//! `("stack", offset, size)` from the entry stack pointer),
+//! `stack_pointer` (`(address, end, base)`, `base` `None`,
+//! `("entry", offset)` or `("register", name, offset)`), `saves`
+//! (`(register, offset, size)`) and `accesses` (`(address, slot, offset,
+//! size, "load" or "store")`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use binbun::lift::piece_name;
+use binbun::locations::{Base, Locations, Source};
 use binbun::run::{self as running, CalleeKind, How, Need, Recording, Stop, show};
 use binbun_ast::ir::{
     Arm, Call, CallSite, Callee, CatchType, Escape, ExceptionValue, Expr, ExprId, Function as Ast,
@@ -45,6 +56,7 @@ use binbun_ast::ir::{
 use binbun_ast::types::{Evidence, Type};
 use binbun_ast::verify::expr_width;
 use binbun_decompile::range::Values;
+use binbun_loader::Image;
 use binbun_print::document::TokenKind;
 use binbun_semantics::Declarations;
 use binbun_semantics::bits::Bits;
@@ -537,6 +549,99 @@ fn used(operands: &[ExprId; 3], arity: usize) -> Vec<u32> {
     operands.iter().take(arity).map(|e| e.0).collect()
 }
 
+/// Function `locations` (of `image`, whose architecture's registers
+/// `declarations` are) as `binbun.ir`'s payload ([the module](self)).
+pub(crate) fn locations<'py>(
+    py: Python<'py>,
+    image: &Image<'_>,
+    declarations: Option<&Declarations>,
+    locations: &Locations,
+) -> PyResult<Bound<'py, PyDict>> {
+    let name = |register: RegisterId, offset: u16, width: u16| {
+        piece_name(image, register, offset, width).unwrap_or_else(|| format!("#{}", register.0))
+    };
+    let whole = |register: RegisterId| {
+        declarations
+            .and_then(|d| d.info(register))
+            .map_or_else(|| format!("#{}", register.0), |info| info.name.to_owned())
+    };
+    let out = PyDict::new(py);
+    let rows = locations
+        .rows()
+        .iter()
+        .map(|row| {
+            let (text, parts) = match row.place {
+                Source::Register(piece) => {
+                    let named = name(piece.register, piece.offset, piece.width);
+                    let parts = (
+                        "register",
+                        named.clone(),
+                        whole(piece.register),
+                        piece.offset,
+                        piece.width,
+                    )
+                        .into_bound_py_any(py)?;
+                    (named, parts)
+                }
+                Source::Stack { offset, bytes } => (
+                    stack_text(offset),
+                    ("stack", offset, bytes).into_bound_py_any(py)?,
+                ),
+            };
+            (row.variable.0, row.start, row.end, text, parts).into_bound_py_any(py)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    out.set_item("rows", rows)?;
+    let table = locations.stack_pointer();
+    let stack_pointer = table
+        .rows()
+        .iter()
+        .map(|row| {
+            let base = match row.stack_pointer {
+                None => py.None().into_bound(py),
+                Some(Base::Entry(offset)) => ("entry", offset).into_bound_py_any(py)?,
+                Some(Base::Register { register, offset }) => {
+                    ("register", whole(register), offset).into_bound_py_any(py)?
+                }
+            };
+            (row.address, row.next, base).into_bound_py_any(py)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    out.set_item("stack_pointer", stack_pointer)?;
+    let saves: Vec<(String, i64, u16)> = table
+        .saves()
+        .iter()
+        .map(|save| (whole(save.register), save.offset, save.bytes))
+        .collect();
+    out.set_item("saves", saves)?;
+    let accesses: Vec<(u64, u32, i64, u16, &str)> = locations
+        .accesses()
+        .iter()
+        .map(|access| {
+            let kind = if access.store { "store" } else { "load" };
+            (
+                access.address,
+                access.slot,
+                access.offset,
+                access.bytes,
+                kind,
+            )
+        })
+        .collect();
+    out.set_item("accesses", accesses)?;
+    Ok(out)
+}
+
+/// A place on the stack as text: `[entry_sp-0x18]`, from the stack
+/// pointer on entry.
+fn stack_text(offset: i64) -> String {
+    if offset < 0 {
+        format!("[entry_sp-{:#x}]", offset.unsigned_abs())
+    } else {
+        format!("[entry_sp+{offset:#x}]")
+    }
+}
+
 /// Register `id`'s name (`#n` where the architecture does not say).
 fn register(id: RegisterId, declarations: Option<&Declarations>) -> String {
     declarations
@@ -553,7 +658,7 @@ fn origin_text(origin: &Origin, declarations: Option<&Declarations>) -> String {
         Origin::Instruction(address) => format!("instruction {address:#x}"),
         Origin::Register(id) => format!("register {}", register(id, declarations)),
         Origin::Held(id) => format!("held {}", register(id, declarations)),
-        Origin::Slot(offset) => format!("slot {offset}"),
+        Origin::Slot { offset, .. } => format!("slot {offset}"),
         Origin::Block(block) => format!("block {}", block.0),
         Origin::Absorbed(block) => format!("absorbed {}", block.0),
         Origin::Proved => "proved".to_owned(),

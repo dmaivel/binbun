@@ -215,7 +215,7 @@ pub fn values_of(l1: &Function, kind: VarKind, origins: &[Origin]) -> Vec<Value>
             | (
                 Origin::Instruction(_)
                 | Origin::Held(_)
-                | Origin::Slot(_)
+                | Origin::Slot { .. }
                 | Origin::Block(_)
                 | Origin::Absorbed(_)
                 | Origin::Proved,

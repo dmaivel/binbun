@@ -580,6 +580,25 @@ impl Function {
         Ok(document.getattr("l2")?.unbind())
     }
 
+    /// Unstable: its variables live on arrival at the instruction holding
+    /// `ea` in `view`, each with where it is: `l2(view=view).locations.at(ea)`
+    /// (a tuple of `binbun.ir.Location`).
+    #[pyo3(signature = (ea, *, view = None, timeout = None))]
+    fn variables_at(
+        &self,
+        py: Python<'_>,
+        ea: Address,
+        view: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let l2 = self.l2(py, view, timeout)?;
+        Ok(l2
+            .bind(py)
+            .getattr("locations")?
+            .call_method1("at", (ea.0,))?
+            .unbind())
+    }
+
     /// Whether its C does what its machine code does (`binbun verify`,
     /// the interactive check's fuel): a `Verification`. On a processor's
     /// `profile` (a shipped profile's name or a file) if given.
