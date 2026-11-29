@@ -165,6 +165,7 @@ pub mod journal;
 mod lineage;
 pub mod listing;
 mod members;
+pub mod mention;
 pub mod number;
 mod processor;
 pub mod project;
@@ -672,6 +673,7 @@ impl Session {
         if let Some(loaded) = loaded {
             let _ = shared.loaded.set(loaded);
         }
+        shared.locations.store(options.locations, Ordering::Relaxed);
         let view = options.view;
         let (requests, received) = mpsc::channel();
         let worker = {

@@ -25,7 +25,8 @@
 //!                             joins
 //! transfer KEY                give the project to a member; this peer becomes an editor
 //! chat TEXT...                say TEXT in the session's chat (others' messages print
-//!                             as they come)
+//!                             as they come); `@name` mentions someone in the session
+//!                             (spaces in a name as `_`), as the app's chat does
 //! people                      who is in the session: name, binbun, cursor
 //! thread ADDRESS TEXT...      open a thread on an instruction, TEXT its first post
 //! post THREAD TEXT...         post in a thread (THREAD: its id, as `threads` lists it,
@@ -75,6 +76,7 @@ use binbun_collab::membership::Role;
 use binbun_collab::ticket::{Card, fingerprint};
 use binbun_session::journal::talk::{Anchor, Thread};
 use binbun_session::journal::{ChainId, ChangeId, Key, LocalEdit, OpId, Origin, PublicKey, Value};
+use binbun_session::mention;
 use binbun_session::{Error, Say, Session, Stage, Suggesting, Waited};
 
 use super::{Clock, fetched_line, megabytes, progress_printer, short, shown};
@@ -358,8 +360,15 @@ impl Driver {
                 Ok(self.stamped(&format!("{} owns the project now", short(member))))
             }
             ["chat", text @ ..] => {
-                self.peer()?
-                    .chat(&text.join(" "), &[], &[])
+                let peer = self.peer()?;
+                let text = text.join(" ");
+                let people: Vec<(PublicKey, String)> = peer
+                    .participants()
+                    .into_iter()
+                    .map(|person| (person.card.key, (*person.card.name).to_owned()))
+                    .collect();
+                let mentions = chat_mentions(&text, &people);
+                peer.chat(&text, &[], &mentions)
                     .map_err(|e| e.to_string())?;
                 Ok(String::new())
             }
@@ -901,12 +910,40 @@ pub(crate) fn value(value: &Value) -> String {
     }
 }
 
+/// Whom chat `text` mentions among `people` (each a key and a name): an
+/// `@` and their handle, by the rule every client shares
+/// ([`binbun_session::mention`]), a person by their name as the app's chat
+/// offers them.
+fn chat_mentions(text: &str, people: &[(PublicKey, String)]) -> Vec<PublicKey> {
+    let handles: Vec<(PublicKey, String)> = people
+        .iter()
+        .map(|(key, name)| (*key, mention::handle(name, None)))
+        .collect();
+    mention::mentioned(text, handles.iter().map(|(key, h)| (*key, h.as_str())))
+}
+
 #[cfg(test)]
 mod tests {
     use binbun_session::journal::talk::{Anchor, Author, Post, Thread};
     use binbun_session::journal::{ChainId, ChangeId, Hlc, OpId, Origin, PublicKey};
 
-    use super::thread_text;
+    use super::{chat_mentions, thread_text};
+
+    #[test]
+    fn a_chat_line_mentions_those_in_the_session_it_names_with_an_at() {
+        let (ann, ketchup) = (PublicKey([1; 32]), PublicKey([2; 32]));
+        let people = [(ann, "Ann Lee".to_owned()), (ketchup, "ketchup".to_owned())];
+        // A name with a space by its handle; each once; a stranger and an
+        // address with an `@` in it stay text.
+        assert_eq!(
+            chat_mentions("@ketchup is it reachable? @Ann_Lee, @ketchup", &people),
+            [ann, ketchup]
+        );
+        assert_eq!(
+            chat_mentions("@Carol mail ann@ketchup", &people),
+            Vec::<PublicKey>::new()
+        );
+    }
 
     /// Op `index` of change 1 of a chain.
     fn op(index: u16) -> OpId {
