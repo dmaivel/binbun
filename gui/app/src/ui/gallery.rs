@@ -664,28 +664,74 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
-        let send = ui
-            .icon_button("g-send", IconName::SendHorizontal)
-            .enabled(false)
-            .keeps_focus()
-            .build();
-        let composer = div()
-            .rounded(ui.z(RADIUS))
-            .overflow_hidden()
-            .child(ui.composer(&gallery.composer, None, [send]));
         div()
             .flex()
             .flex_col()
             .gap(ui.z(GROUP_GAP))
             .child(self.gallery_section("Card", card))
             .child(self.gallery_section("Popover", popover))
-            .child(self.gallery_section("Composer", composer))
+            .child(self.gallery_section("Composer", self.gallery_composer(gallery)))
             .child(
                 div()
                     .px(ui.z(INSET))
                     .text_size(ui.z(SMALL))
                     .text_color(hsla(self.theme.text_placeholder))
                     .child("BINBUN_UI_GALLERY: the components on binbun's scales."),
+            )
+    }
+
+    /// A reference chip, the `@` completion's menu, a composer.
+    fn gallery_composer(&self, gallery: &Gallery) -> Div {
+        let ui = self.ui();
+        let [ann, codex, ..] = faces();
+        let send = ui
+            .icon_button("g-send", IconName::SendHorizontal)
+            .enabled(false)
+            .keeps_focus()
+            .build();
+        let mention = ui
+            .icon_button("g-mention", IconName::AtSign)
+            .keeps_focus()
+            .build();
+        let completion = ui.completion_menu([
+            ui.completion_row(
+                "g-complete-codex",
+                ui.avatar(&codex, face::POST),
+                "Codex",
+                "agent \u{b7} online",
+                true,
+            ),
+            ui.completion_row(
+                "g-complete-ann",
+                ui.avatar(&ann, face::POST),
+                "Ann Lee",
+                "editor",
+                false,
+            ),
+        ]);
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(ui.z(space::S6))
+            .child(ui.reference(
+                "g-reference",
+                IconName::Link,
+                "References to checked_add",
+                false,
+            ))
+            .child(completion.w_full())
+            .child(
+                div()
+                    .w_full()
+                    .rounded(ui.z(RADIUS))
+                    .overflow_hidden()
+                    .child(
+                        ui.composer(&gallery.composer)
+                            .tool(mention)
+                            .send(send, "\u{23ce} send")
+                            .build(),
+                    ),
             )
     }
 }

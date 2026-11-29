@@ -805,7 +805,7 @@ impl Workspace {
         match panel {
             Panel::Threads => {
                 let reply = self.reply_box(window, cx);
-                self.render_threads(&reply, cx)
+                self.render_threads(&reply, window, cx)
             }
             Panel::Review => {
                 let focus = self.findings_focus(cx);

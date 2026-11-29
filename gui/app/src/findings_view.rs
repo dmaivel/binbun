@@ -662,7 +662,10 @@ impl Workspace {
             None => self.finding_list(focus.is_focused(window), cx),
         };
         let listing = open.is_none();
-        let input = open.map(|_| self.finding_composer(reply, cx));
+        let input = open.map(|_| {
+            let focused = reply.read(cx).focus_handle(cx).is_focused(window);
+            self.finding_composer(reply, focused, cx)
+        });
         div()
             .id("review")
             // A press in the panel gives it the keys (gpui focuses what
@@ -1490,7 +1493,12 @@ impl Workspace {
     }
 
     /// The reply box under the finding open, the `@` completion over it.
-    fn finding_composer(&self, reply: &Entity<TextareaState>, cx: &mut Context<Self>) -> Div {
+    fn finding_composer(
+        &self,
+        reply: &Entity<TextareaState>,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let typed = !reply.read(cx).value().trim().is_empty();
         let ui = self.ui();
         let send = ui
@@ -1510,11 +1518,23 @@ impl Workspace {
             .findings
             .completion
             .as_ref()
-            .map(|c| self.render_completion(c));
-        ui.composer(reply, completion, [send])
+            .map(|c| self.render_completion(c, Self::pick_comment, cx));
+        ui.composer(reply)
+            .focused(focused)
+            .completion(completion)
+            .send(send, "\u{23ce} send")
+            .build()
             .when(self.right_dock.lowest(Panel::Review), |d| {
                 d.rounded_b(self.island_corner())
             })
+    }
+
+    /// Row `i` of the reply box's completion pressed.
+    fn pick_comment(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.review.findings.reply.clone() {
+            Completion::pick(&mut self.review.findings.completion, i, &input, window, cx);
+            cx.notify();
+        }
     }
 
     /// The gutter's mark of a line one of whose threads is `finding`'s: a

@@ -12,6 +12,14 @@
 //! - **Posts** ([`group_posts`]): consecutive posts of one author (5
 //!   minutes apart at most) under one header, as the chat groups messages;
 //!   a deleted one says by whom ([`PostText`]).
+//! - **A thread's list row and its timeline** ([`thread_summary`],
+//!   [`timeline`]): what a thread is about (its first post), who is in it,
+//!   how many posts, who wrote last; its posts grouped as above with what
+//!   happened in it between them (a post deleted, a suggestion made there:
+//!   waiting, or decided by whom and when; resolved or reopened), each
+//!   said in a line ([`gone_text`], [`decision_text`], [`resolved_text`]).
+//!   Mentions in a post are marked, this person's written as `@You`, as
+//!   its headers name them ([`mark_mentions`]).
 //! - **Mentions** ([`mention_at`], [`completions`], [`complete`],
 //!   [`mentions_in`], [`mention_ranges`]): `@` and a name's start offer
 //!   the participants, the one taken written in; the post (or a chat
@@ -46,6 +54,9 @@ use crate::collab::{Role, value_text};
 
 /// How long apart two posts of one author may be and share a header.
 const GROUPED_MS: u64 = 5 * 60 * 1000;
+
+/// What names this person in headers and in a mention of them.
+pub const YOU: &str = "You";
 
 /// The most participants the `@` completion offers.
 const OFFERED: usize = 8;
@@ -264,6 +275,8 @@ pub struct PostLine {
     pub mine: bool,
     /// How many items of evidence it carries.
     pub evidence: usize,
+    /// Who it mentions.
+    pub mentions: Vec<Mention>,
 }
 
 /// Posts one after another by one author.
@@ -286,33 +299,363 @@ pub fn group_posts(posts: &[Post], me: PublicKey) -> Vec<PostGroup> {
     let mut groups: Vec<PostGroup> = Vec::new();
     let mut last = 0;
     for post in posts {
-        let agent = post.author.agent();
-        let time = post.time.millis();
-        let line = PostLine {
-            id: post.id,
-            text: PostText::of(post),
-            edited: post.edited.is_some() && post.deleted.is_none(),
-            mine: post.author.key == me && agent.is_none(),
-            evidence: post.evidence.as_ref().map_or(0, |e| e.items.len()),
-        };
-        let joins = groups.last().is_some_and(|group| {
-            group.author == post.author.key
-                && group.agent == agent
-                && time.saturating_sub(last) <= GROUPED_MS
-        });
-        last = time;
-        if joins && let Some(group) = groups.last_mut() {
-            group.posts.push(line);
-        } else {
-            groups.push(PostGroup {
-                author: post.author.key,
-                agent,
-                time,
-                posts: vec![line],
-            });
+        let joins = groups.last().is_some_and(|group| group.takes(post, last));
+        last = post.time.millis();
+        let line = PostLine::of(post, me);
+        match groups.last_mut() {
+            Some(group) if joins => group.posts.push(line),
+            _ => groups.push(PostGroup::of(post, line)),
         }
     }
     groups
+}
+
+impl PostLine {
+    /// `post` as its line shows it, `me` this identity.
+    fn of(post: &Post, me: PublicKey) -> Self {
+        Self {
+            id: post.id,
+            text: PostText::of(post),
+            edited: post.edited.is_some() && post.deleted.is_none(),
+            mine: post.author.key == me && post.author.agent().is_none(),
+            evidence: post.evidence.as_ref().map_or(0, |e| e.items.len()),
+            mentions: post.mentions.clone(),
+        }
+    }
+}
+
+impl PostGroup {
+    /// A group begun by `post`, as `line`.
+    fn of(post: &Post, line: PostLine) -> Self {
+        Self {
+            author: post.author.key,
+            agent: post.author.agent(),
+            time: post.time.millis(),
+            posts: vec![line],
+        }
+    }
+
+    /// Whether `post` goes under this header: its author's (the same
+    /// script or agent), at most 5 minutes after the one before (`last`).
+    fn takes(&self, post: &Post, last: u64) -> bool {
+        self.author == post.author.key
+            && self.agent == post.author.agent()
+            && post.time.millis().saturating_sub(last) <= GROUPED_MS
+    }
+}
+
+/// Who wrote or did something: an identity, and which of its scripts or
+/// agents (none: the person).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Who {
+    /// The identity.
+    pub key: PublicKey,
+    /// Its script or agent, if one.
+    pub agent: Option<String>,
+}
+
+impl Who {
+    /// `author`'s.
+    pub fn of(author: &Author) -> Self {
+        Self {
+            key: author.key,
+            agent: author.agent(),
+        }
+    }
+}
+
+/// What a thread's row in the list says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSummary {
+    /// What it is about: its first post still shown, on one line; its
+    /// quote if none is.
+    pub topic: String,
+    /// Who posted in it, each identity once, in the order they first did.
+    pub participants: Vec<PublicKey>,
+    /// Its posts still shown.
+    pub posts: usize,
+    /// Who wrote the last of them, and when (Unix milliseconds).
+    pub last: Option<(Who, u64)>,
+}
+
+/// `thread` as its row in the list says it.
+pub fn thread_summary(thread: &Thread) -> ThreadSummary {
+    let shown: Vec<&Post> = thread
+        .posts
+        .iter()
+        .filter(|p| p.deleted.is_none())
+        .collect();
+    let mut participants: Vec<PublicKey> = Vec::new();
+    for post in &shown {
+        if !participants.contains(&post.author.key) {
+            participants.push(post.author.key);
+        }
+    }
+    let topic = shown
+        .first()
+        .map_or(thread.quote.as_str(), |p| p.body.as_str())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    ThreadSummary {
+        topic,
+        participants,
+        posts: shown.len(),
+        last: shown.last().map(|p| (Who::of(&p.author), p.time.millis())),
+    }
+}
+
+/// Something in a thread's timeline, in the order it came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Posts one after another by one author, under one header.
+    Posts(PostGroup),
+    /// A post deleted by its author, or removed by an owner: where it
+    /// was.
+    Gone {
+        /// The post.
+        post: OpId,
+        /// Who wrote it.
+        author: PublicKey,
+        /// Who deleted it.
+        by: Who,
+        /// Whether an owner removed it (not its author).
+        removed: bool,
+        /// When it was deleted (Unix milliseconds).
+        time: u64,
+    },
+    /// A suggestion made in the thread and waiting: its card, where it
+    /// was made.
+    Pending(OpId),
+    /// A suggestion made in the thread and decided (accepted, dismissed,
+    /// superseded), where it was made.
+    Decided {
+        /// The suggestion.
+        id: OpId,
+        /// Who decided it, and when (Unix milliseconds), if known.
+        by: Option<(Who, u64)>,
+    },
+    /// The thread resolved, or opened again, last.
+    Resolved {
+        /// Resolved (else reopened).
+        resolved: bool,
+        /// By whom.
+        by: Who,
+        /// When (Unix milliseconds).
+        time: u64,
+    },
+}
+
+/// `thread`'s timeline, `suggestions` those made in it (others are left
+/// out), `me` this identity: its posts grouped as [`group_posts`] groups
+/// them, a deleted post a [`Moment::Gone`] where it was (parting the
+/// posts around it), each suggestion where it was made, the thread's
+/// last resolving or reopening when it was.
+pub fn timeline(thread: &Thread, suggestions: &[Suggestion], me: PublicKey) -> Vec<Moment> {
+    // Each part by when it came, posts before what came at their time.
+    enum Part<'a> {
+        Post(&'a Post),
+        Suggestion(&'a Suggestion),
+        Resolved,
+    }
+    let mut parts: Vec<(u64, Part<'_>)> = thread
+        .posts
+        .iter()
+        .map(|p| (p.time.millis(), Part::Post(p)))
+        .chain(
+            suggestions
+                .iter()
+                .filter(|s| s.thread == Some(thread.id))
+                .map(|s| (s.time.millis(), Part::Suggestion(s))),
+        )
+        .chain(thread.resolved_at.map(|at| (at.millis(), Part::Resolved)))
+        .collect();
+    parts.sort_by_key(|(time, _)| *time);
+    let mut out: Vec<Moment> = Vec::new();
+    let mut last = 0;
+    for (_, part) in parts {
+        match part {
+            Part::Post(post) => {
+                if let Some(deleted) = &post.deleted {
+                    out.push(Moment::Gone {
+                        post: post.id,
+                        author: post.author.key,
+                        by: Who {
+                            key: deleted.by,
+                            agent: Author {
+                                key: deleted.by,
+                                origin: deleted.origin.clone(),
+                            }
+                            .agent(),
+                        },
+                        removed: deleted.by_owner,
+                        time: deleted.time.millis(),
+                    });
+                    continue;
+                }
+                let line = PostLine::of(post, me);
+                match out.last_mut() {
+                    Some(Moment::Posts(group)) if group.takes(post, last) => {
+                        group.posts.push(line);
+                    }
+                    _ => out.push(Moment::Posts(PostGroup::of(post, line))),
+                }
+                last = post.time.millis();
+            }
+            Part::Suggestion(s) if s.state == SuggestionState::Pending => {
+                out.push(Moment::Pending(s.id));
+            }
+            Part::Suggestion(s) => out.push(Moment::Decided {
+                id: s.id,
+                by: s
+                    .decided_by
+                    .as_ref()
+                    .zip(s.decided_at)
+                    .map(|(by, at)| (Who::of(by), at.millis())),
+            }),
+            Part::Resolved => {
+                if let (Some(by), Some(at)) = (&thread.resolved_by, thread.resolved_at) {
+                    out.push(Moment::Resolved {
+                        resolved: thread.resolved,
+                        by: Who::of(by),
+                        time: at.millis(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whose `name` is, as a sentence says it: `your` for [`YOU`],
+/// `Ann's` for Ann.
+fn possessive(name: &str) -> String {
+    if name == YOU {
+        "your".to_owned()
+    } else {
+        format!("{name}'s")
+    }
+}
+
+/// A deleted post's line: `by` (a name) deleted it, or removed
+/// `author`'s (an owner's moderation).
+pub fn gone_text(by: &str, author: &str, removed: bool) -> String {
+    if removed {
+        format!("{by} removed {} post", possessive(author))
+    } else {
+        format!("{by} deleted a post")
+    }
+}
+
+/// A decided suggestion's line, `by` (a name) having decided it, and the
+/// reason given, if any: `You dismissed “Rename fatal to die”`, `Ann
+/// accepted 1 of 2 edits of “…”`; none while it waits.
+pub fn decision_text(suggestion: &Suggestion, by: &str) -> Option<(String, Option<String>)> {
+    let label = &suggestion.label;
+    let all = suggestion.edits.len();
+    match &suggestion.state {
+        SuggestionState::Pending => None,
+        SuggestionState::Accepted(taken) if taken.len() < all => Some((
+            format!(
+                "{by} accepted {} of {all} edits of \u{201c}{label}\u{201d}",
+                taken.len()
+            ),
+            None,
+        )),
+        SuggestionState::Accepted(_) => {
+            Some((format!("{by} accepted \u{201c}{label}\u{201d}"), None))
+        }
+        SuggestionState::Dismissed(why) => Some((
+            format!("{by} dismissed \u{201c}{label}\u{201d}"),
+            (!why.trim().is_empty()).then(|| why.trim().to_owned()),
+        )),
+        SuggestionState::Superseded(_) => {
+            Some((format!("{by} revised \u{201c}{label}\u{201d}"), None))
+        }
+    }
+}
+
+/// A thread's resolving's line, `by` (a name) having resolved it or
+/// opened it again.
+pub fn resolved_text(by: &str, resolved: bool) -> String {
+    if resolved {
+        format!("{by} resolved the thread")
+    } else {
+        format!("{by} reopened the thread")
+    }
+}
+
+/// Someone a post mentions, as its text may write them: their handles
+/// (`Codex`, `Codex/agent`), and whether they are this person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionOf {
+    /// What may follow the `@`.
+    pub handles: Vec<String>,
+    /// Whether it is this person (written `@You`).
+    pub me: bool,
+}
+
+/// A post's text with its mentions found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marked {
+    /// The text, a mention of this person written `@You`.
+    pub text: String,
+    /// Its mentions' bytes, each with whether it is this person's.
+    pub mentions: Vec<(Range<usize>, bool)>,
+}
+
+/// `body` as a post shows it: each mention of `people` found (the
+/// longest handle where two start at one `@`), this person's written
+/// `@You` as the headers name them.
+pub fn mark_mentions(body: &str, people: &[MentionOf]) -> Marked {
+    let mut found: Vec<(Range<usize>, bool)> = people
+        .iter()
+        .flat_map(|who| {
+            who.handles
+                .iter()
+                .flat_map(|handle| mention_ranges(body, handle))
+                .map(|range| (range, who.me))
+        })
+        .collect();
+    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    found.dedup_by_key(|(range, _)| range.start);
+    let mut text = String::with_capacity(body.len());
+    let mut mentions = Vec::with_capacity(found.len());
+    let mut at = 0;
+    for (range, me) in found {
+        let (Some(before), Some(written)) = (body.get(at..range.start), body.get(range.clone()))
+        else {
+            continue;
+        };
+        text.push_str(before);
+        let start = text.len();
+        if me {
+            text.push('@');
+            text.push_str(YOU);
+        } else {
+            text.push_str(written);
+        }
+        mentions.push((start..text.len(), me));
+        at = range.end;
+    }
+    text.push_str(body.get(at..).unwrap_or_default());
+    Marked { text, mentions }
+}
+
+/// What the `@` completion says of someone after their name: an agent,
+/// else their role in the session (if a member), and `online` while they
+/// are linked: `agent · online`, `editor`.
+pub fn participant_meta(agent: bool, role: Option<Role>, online: bool) -> String {
+    let what = if agent {
+        Some(Role::Agent.name())
+    } else {
+        role.map(Role::name)
+    };
+    let online = online.then_some("online");
+    what.into_iter()
+        .chain(online)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
 }
 
 /// Someone a post can mention: a person, or one of their scripts or
@@ -578,6 +921,18 @@ impl ThreadsUnread {
     /// Whether `thread` has a mention not seen.
     pub fn has(&self, thread: OpId) -> bool {
         self.mentions.iter().any(|&(id, _)| id == thread)
+    }
+
+    /// What `thread` has not seen, as its row's dot says it: a mention
+    /// (red), else a new thread or reply (the accent).
+    pub fn of(&self, thread: OpId) -> Option<Dot> {
+        if self.has(thread) {
+            Some(Dot::Mention)
+        } else if self.news.contains(&thread) {
+            Some(Dot::Unread)
+        } else {
+            None
+        }
     }
 
     /// The threads button's dot: red for a mention not seen, else the
@@ -1032,6 +1387,7 @@ mod tests {
             time: Hlc::new(0, 0),
             resolved,
             resolved_by: None,
+            resolved_at: None,
             posts: Vec::new(),
             suggestions: Vec::new(),
         }
@@ -1089,6 +1445,7 @@ mod tests {
             by: key(1),
             origin: Origin::User,
             by_owner: true,
+            time: Hlc::new(5 * 60_000, 0),
         });
         removed.body.clear();
         let mut deleted = post(5, 2, Origin::User, 4, "");
@@ -1096,6 +1453,7 @@ mod tests {
             by: key(2),
             origin: Origin::User,
             by_owner: false,
+            time: Hlc::new(6 * 60_000, 0),
         });
         let mut edited = post(2, 1, Origin::User, 1, "second");
         edited.edited = Some(Hlc::new(90_000, 0));
@@ -1267,6 +1625,7 @@ mod tests {
         assert!(!unread.mentioned(&mention(b, 12, Some("agent")), None));
         assert!(!unread.mentioned(&mention(b, 13, None), Some(b)));
         assert!(unread.has(a) && !unread.has(b));
+        assert_eq!(unread.of(a), Some(Dot::Mention));
         // The mention first, red, though b is newer news.
         assert_eq!(
             (unread.dot(), unread.newest()),
@@ -1275,6 +1634,7 @@ mod tests {
         // Thread a shown: its reply and mentions seen; b left (accent).
         unread.take(&all, &[], me, Some(a));
         assert!(!unread.has(a));
+        assert_eq!((unread.of(a), unread.of(b)), (None, Some(Dot::Unread)));
         assert_eq!(
             (unread.dot(), unread.newest()),
             (Some(Dot::Unread), Some(b))
@@ -1342,7 +1702,190 @@ mod tests {
             supersedes: None,
             state: SuggestionState::Pending,
             decided_by: None,
+            decided_at: None,
         }
+    }
+
+    /// A thread's row: its first post still shown (on one line), who
+    /// posted (each once), how many posts are shown, who wrote last.
+    #[test]
+    fn a_threads_summary_is_its_first_post_its_people_and_its_last_word() {
+        let mut gone = post(1, 3, Origin::User, 0, "");
+        gone.deleted = Some(Deleted {
+            by: key(3),
+            origin: Origin::User,
+            by_owner: false,
+            time: Hlc::new(60_000, 0),
+        });
+        let t = Thread {
+            posts: vec![
+                gone,
+                post(
+                    2,
+                    1,
+                    Origin::User,
+                    1,
+                    "Why does this\n  go through checked_add?",
+                ),
+                post(3, 2, Origin::Agent, 2, "Only loop_sum calls it"),
+                post(4, 1, Origin::User, 3, "Thanks"),
+                post(5, 2, Origin::User, 9, "ok"),
+            ],
+            ..thread(Anchor::Instruction(0x10), false)
+        };
+        let summary = thread_summary(&t);
+        assert_eq!(summary.topic, "Why does this go through checked_add?");
+        // Key 2's agent and person are one face; the deleting author none.
+        assert_eq!(summary.participants, vec![key(1), key(2)]);
+        assert_eq!(summary.posts, 4);
+        assert_eq!(
+            summary.last,
+            Some((
+                Who {
+                    key: key(2),
+                    agent: None
+                },
+                9 * 60_000
+            ))
+        );
+        // No post shown: what it is about is its quote.
+        let empty = thread_summary(&thread(Anchor::Instruction(0x10), false));
+        assert_eq!((empty.topic.as_str(), empty.posts), ("if (fd < 0)", 0));
+        assert_eq!(empty.last, None);
+    }
+
+    /// A thread's timeline: posts grouped, a deletion where the post was
+    /// (its time the deletion's), the suggestions made in it where they
+    /// were made (waiting: a card; decided: by whom and when), the
+    /// resolving when it came; each said in a line.
+    #[test]
+    fn a_threads_timeline_puts_deletions_suggestions_and_resolving_where_they_came() {
+        let mut gone = post(3, 1, Origin::User, 2, "");
+        gone.deleted = Some(Deleted {
+            by: key(1),
+            origin: Origin::User,
+            by_owner: false,
+            time: Hlc::new(30 * 60_000, 0),
+        });
+        let mut t = Thread {
+            posts: vec![
+                post(1, 1, Origin::User, 0, "why?"),
+                post(2, 1, Origin::User, 1, "and how?"),
+                gone,
+                post(4, 1, Origin::User, 3, "again"),
+                post(5, 2, Origin::Agent, 6, "see the callers"),
+                post(6, 1, Origin::User, 20, "thanks"),
+            ],
+            ..thread(Anchor::Instruction(0x10), false)
+        };
+        t.resolved = true;
+        t.resolved_by = Some(author(2, Origin::User));
+        t.resolved_at = Some(Hlc::new(40 * 60_000, 0));
+        let made = |seq: u64, minute: u64, state: SuggestionState| Suggestion {
+            id: op(seq, 0),
+            time: Hlc::new(minute * 60_000, 0),
+            thread: Some(t.id),
+            decided_by: (state != SuggestionState::Pending).then(|| author(1, Origin::User)),
+            decided_at: (state != SuggestionState::Pending).then(|| Hlc::new(25 * 60_000, 0)),
+            state,
+            ..suggestion()
+        };
+        let waiting = made(20, 7, SuggestionState::Pending);
+        let dismissed = made(
+            21,
+            10,
+            SuggestionState::Dismissed("the name is used".into()),
+        );
+        let elsewhere = Suggestion {
+            thread: None,
+            ..made(22, 8, SuggestionState::Pending)
+        };
+        let moments = timeline(&t, &[dismissed.clone(), waiting.clone(), elsewhere], key(1));
+        let shape: Vec<String> = moments
+            .iter()
+            .map(|m| match m {
+                Moment::Posts(g) => format!("posts {} x{}", g.author.0[0], g.posts.len()),
+                Moment::Gone { time, removed, .. } => format!("gone {time} {removed}"),
+                Moment::Pending(id) => format!("pending {}", id.change.seq),
+                Moment::Decided { id, by } => format!(
+                    "decided {} {:?}",
+                    id.change.seq,
+                    by.as_ref().map(|(w, at)| (w.key.0[0], *at))
+                ),
+                Moment::Resolved { resolved, by, time } => {
+                    format!("resolved {resolved} {} {time}", by.key.0[0])
+                }
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                "posts 1 x2".to_owned(),
+                format!("gone {} false", 30 * 60_000),
+                // Parted from the posts before it by the deletion.
+                "posts 1 x1".to_owned(),
+                "posts 2 x1".to_owned(),
+                "pending 20".to_owned(),
+                format!("decided 21 Some((1, {}))", 25 * 60_000),
+                "posts 1 x1".to_owned(),
+                format!("resolved true 2 {}", 40 * 60_000),
+            ]
+        );
+        assert!(matches!(&moments[0], Moment::Posts(g) if g.posts.iter().all(|p| p.mine)));
+        // What each line says.
+        assert_eq!(gone_text(YOU, YOU, false), "You deleted a post");
+        assert_eq!(gone_text("Ann", YOU, true), "Ann removed your post");
+        assert_eq!(gone_text(YOU, "Bob", true), "You removed Bob's post");
+        assert_eq!(
+            decision_text(&dismissed, YOU),
+            Some((
+                "You dismissed \u{201c}Name the stream helpers\u{201d}".to_owned(),
+                Some("the name is used".to_owned())
+            ))
+        );
+        let some = made(23, 11, SuggestionState::Accepted(vec![0, 2]));
+        assert_eq!(
+            decision_text(&some, "Ann").map(|(line, _)| line),
+            Some("Ann accepted 2 of 3 edits of \u{201c}Name the stream helpers\u{201d}".to_owned())
+        );
+        assert_eq!(decision_text(&waiting, YOU), None);
+        assert_eq!(resolved_text("Bob", true), "Bob resolved the thread");
+        assert_eq!(resolved_text(YOU, false), "You reopened the thread");
+    }
+
+    /// Mentions are marked as written, the longest handle where two
+    /// start at one `@`; this person's written `@You`.
+    #[test]
+    fn a_posts_mentions_are_marked_and_this_persons_reads_you() {
+        let people = [
+            MentionOf {
+                handles: vec!["ketchup".to_owned()],
+                me: true,
+            },
+            MentionOf {
+                handles: vec!["Codex/agent".to_owned(), "Codex".to_owned()],
+                me: false,
+            },
+        ];
+        let marked = mark_mentions("@ketchup agreed with @Codex, and @Codex/agent too", &people);
+        assert_eq!(marked.text, "@You agreed with @Codex, and @Codex/agent too");
+        let spans: Vec<(&str, bool)> = marked
+            .mentions
+            .iter()
+            .map(|(range, me)| (&marked.text[range.clone()], *me))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![("@You", true), ("@Codex", false), ("@Codex/agent", false)]
+        );
+        // Not a mention inside a word or a longer handle.
+        let plain = mark_mentions("mail@ketchup and @ketchupish", &people);
+        assert_eq!(plain.text, "mail@ketchup and @ketchupish");
+        assert_eq!(plain.mentions, Vec::<(Range<usize>, bool)>::new());
+        // The completion's meta: an agent, a member's role, online.
+        assert_eq!(participant_meta(true, None, true), "agent \u{b7} online");
+        assert_eq!(participant_meta(false, Some(Role::Editor), false), "editor");
+        assert_eq!(participant_meta(false, None, false), "");
     }
 
     #[test]

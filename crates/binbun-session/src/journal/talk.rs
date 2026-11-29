@@ -508,6 +508,8 @@ pub struct Thread {
     pub resolved: bool,
     /// Who resolved it, or opened it again, last.
     pub resolved_by: Option<Author>,
+    /// When that was.
+    pub resolved_at: Option<Hlc>,
     /// Its posts, in order (deleted ones too, as deleted).
     pub posts: Vec<Post>,
     /// The suggestions answering it, in order.
@@ -549,6 +551,8 @@ pub struct Deleted {
     /// Whether an owner removed it (not its author): "removed by the
     /// owner".
     pub by_owner: bool,
+    /// When.
+    pub time: Hlc,
 }
 
 /// A suggestion as it is now.
@@ -576,6 +580,8 @@ pub struct Suggestion {
     pub state: SuggestionState,
     /// Who decided that (accepted, dismissed, superseded it) last.
     pub decided_by: Option<Author>,
+    /// When that was.
+    pub decided_at: Option<Hlc>,
 }
 
 /// An edit proposed, against what its key holds now.
@@ -1035,15 +1041,16 @@ impl Journal {
         let (op, Value::Thread(ThreadOp::Open(opening)), time) = making_of(register)? else {
             return None;
         };
-        let (resolved, resolved_by) = match register.winner(false) {
+        let (resolved, resolved_by, resolved_at) = match register.winner(false) {
             Some((
                 last,
                 Entry {
                     value: Value::Thread(ThreadOp::Resolve(resolved)),
+                    stamp,
                     ..
                 },
-            )) => (*resolved, self.author_of_op(*last)),
-            _ => (false, None),
+            )) => (*resolved, self.author_of_op(*last), Some(stamp.hlc)),
+            _ => (false, None, None),
         };
         Some(Thread {
             id,
@@ -1053,6 +1060,7 @@ impl Journal {
             time,
             resolved,
             resolved_by,
+            resolved_at,
             posts,
             suggestions: suggestions.collect(),
         })
@@ -1099,6 +1107,7 @@ impl Journal {
                     by,
                     origin: deleter.origin,
                     by_owner: by != author.key,
+                    time: entry.stamp.hlc,
                 });
             }
         }
@@ -1146,15 +1155,16 @@ impl Journal {
                 Value::Suggestion(SuggestionOp::State(SuggestionState::Superseded(_)))
             ) || by(id) == Some(author.key)
         };
-        let (state, decided_by) = match counted_winner(register, counts) {
+        let (state, decided_by, decided_at) = match counted_winner(register, counts) {
             Some((
                 last,
                 Entry {
                     value: Value::Suggestion(SuggestionOp::State(state)),
+                    stamp,
                     ..
                 },
-            )) => (state.clone(), self.author_of_op(*last)),
-            _ => (SuggestionState::Pending, None),
+            )) => (state.clone(), self.author_of_op(*last), Some(stamp.hlc)),
+            _ => (SuggestionState::Pending, None, None),
         };
         let supersedes = suggest.supersedes.filter(|old| {
             self.making(&Key::Suggestion(*old))
@@ -1190,6 +1200,7 @@ impl Journal {
             supersedes,
             state,
             decided_by,
+            decided_at,
         })
     }
 

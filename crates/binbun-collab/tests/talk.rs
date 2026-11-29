@@ -494,16 +494,14 @@ async fn a_deletion_wins_over_a_concurrent_edit_and_an_edit_by_another_changes_n
     // Bob edits while Ann (the owner) removes it: deleted on every peer.
     bob.session.edit_post(post, "mine, edited").unwrap();
     ann.session.delete_post(post).unwrap();
-    let removed = Some(Deleted {
-        by: ann.key(),
-        origin: Origin::User,
-        by_owner: true,
-    });
+    let removed = |deleted: Option<Deleted>| {
+        deleted.is_some_and(|d| d.by == ann.key() && d.origin == Origin::User && d.by_owner)
+    };
     until("deleted everywhere", || {
         converged(&all)
             && all
                 .iter()
-                .all(|session| session.post_of(post).unwrap().deleted == removed)
+                .all(|session| removed(session.post_of(post).unwrap().deleted))
     })
     .await;
     for session in all {
@@ -567,12 +565,9 @@ async fn the_owner_removes_a_post_and_a_chat_message_gone_on_every_peer_and_a_la
         message.is_some_and(|m| m.removed && m.text.is_empty())
             && shown.is_some_and(|p| {
                 p.body.is_empty()
-                    && p.deleted
-                        == Some(Deleted {
-                            by: ann.key(),
-                            origin: Origin::User,
-                            by_owner: true,
-                        })
+                    && p.deleted.is_some_and(|d| {
+                        d.by == ann.key() && d.origin == Origin::User && d.by_owner
+                    })
             })
     };
     until("removed on every peer", || {

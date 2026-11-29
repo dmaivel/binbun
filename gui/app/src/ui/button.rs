@@ -60,6 +60,7 @@ pub struct Button {
     lit: bool,
     enabled: bool,
     keeps_focus: bool,
+    tall: bool,
 }
 
 impl Ui {
@@ -75,6 +76,7 @@ impl Ui {
             lit: false,
             enabled: true,
             keeps_focus: false,
+            tall: false,
         }
     }
 
@@ -128,6 +130,12 @@ impl Ui {
             .border_color(hsla(self.theme.border_control))
             .overflow_hidden()
             .children(segments)
+    }
+
+    /// A segmented control the icon button's height, to sit beside icon
+    /// buttons in a bar at one inset from its edges.
+    pub fn segmented_tall(self, segments: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+        self.segmented(segments).h(self.z(ICON_BUTTON))
     }
 
     /// `text` as a link: the accent's text, underlined under the pointer.
@@ -249,6 +257,13 @@ impl Button {
         self
     }
 
+    /// A ghost button with a label the icon button's height, to sit beside
+    /// icon buttons and dialog buttons at one inset from a bar's edges.
+    pub const fn tall(mut self) -> Self {
+        self.tall = true;
+        self
+    }
+
     /// The button, for its caller's click and tooltip.
     pub fn build(self) -> Stateful<Div> {
         let Self {
@@ -261,6 +276,7 @@ impl Button {
             lit,
             enabled,
             keeps_focus,
+            tall,
         } = self;
         let theme = ui.theme;
         let text = match (enabled, kind) {
@@ -285,6 +301,7 @@ impl Button {
             .text_color(hsla(text))
             .map(|d| match kind {
                 Kind::Ghost if square => d.size(ui.z(ICON_BUTTON)),
+                Kind::Ghost if tall => d.h(ui.z(ICON_BUTTON)).px(ui.z(space::S6)),
                 Kind::Ghost => d.h(ui.z(CONTROL)).px(ui.z(space::S6)),
                 Kind::Primary | Kind::Secondary | Kind::Danger => {
                     d.h(ui.z(ICON_BUTTON)).px(ui.z(space::S8)).border_1()

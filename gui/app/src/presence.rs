@@ -62,7 +62,7 @@ use gpui_kit::component::input::{Input, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FontWeight,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
     HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, canvas, div, px,
 };
@@ -76,6 +76,7 @@ use crate::listing_view::SCROLLBAR;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::theme::{hsla, solid, with_alpha};
+use crate::threads_view::{Completion, type_mention};
 use crate::ui::avatar;
 use crate::ui::scale::face;
 use crate::workspace::{ICON, ICON_BUTTON, TITLE_PAD, Workspace};
@@ -1657,7 +1658,7 @@ impl Workspace {
             .then(|| self.collab.chat_input.clone())
             .flatten()
             .map(|input| {
-                self.render_composer(&input, cx)
+                self.render_composer(&input, window, cx)
                     .when(self.right_dock.lowest(Panel::Session(Tab::Chat)), |d| {
                         d.rounded_b(self.island_corner())
                     })
@@ -1939,15 +1940,32 @@ impl Workspace {
         self.open_own_menu(position, items, window, cx);
     }
 
-    /// The chat's message box ([`crate::ui::Ui::composer`]) with Insert Location and
-    /// Send.
-    fn render_composer(&self, input: &Entity<TextareaState>, cx: &mut Context<Self>) -> Div {
+    /// The chat's message box ([`crate::ui::Ui::composer`]) with `@`,
+    /// Insert Location and Send.
+    fn render_composer(
+        &self,
+        input: &Entity<TextareaState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let completion = self
             .collab
             .completion
             .as_ref()
-            .map(|c| self.render_completion(c));
+            .map(|c| self.render_completion(c, Self::pick_chat, cx));
         let typed = !input.read(cx).value().trim().is_empty();
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let mention = self
+            .ui()
+            .icon_button("chat-mention", IconName::AtSign)
+            .keeps_focus()
+            .build()
+            .tooltip(self.ui().tooltip("Mention Someone", Some("@".to_owned())))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                if let Some(input) = this.collab.chat_input.clone() {
+                    type_mention(&input, window, cx);
+                }
+            }));
         let locate = commands::state(Command::InsertLocation, &self.facts()).enabled;
         let insert = self
             .ui()
@@ -1975,8 +1993,22 @@ impl Workspace {
                 }))
             });
         self.ui()
-            .composer(input, completion, [insert, send])
+            .composer(input)
+            .focused(focused)
+            .completion(completion)
+            .tool(mention)
+            .tool(insert)
+            .send(send, "\u{23ce} send")
+            .build()
             .key_context("Chat")
+    }
+
+    /// Row `i` of the chat box's completion pressed.
+    fn pick_chat(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.collab.chat_input.clone() {
+            Completion::pick(&mut self.collab.completion, i, &input, window, cx);
+            cx.notify();
+        }
     }
 }
 

@@ -936,6 +936,7 @@ mod tests {
             time: Hlc::new(1, 0),
             resolved: false,
             resolved_by: None,
+            resolved_at: None,
             posts: vec![Post {
                 id: op(1),
                 thread: op(0),

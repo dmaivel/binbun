@@ -118,10 +118,13 @@ fn a_deletion_wins_over_a_concurrent_edit_in_every_order_on_every_peer() {
     // Ann edits again having seen the deletion: still deleted.
     let later = on_post(&mut ann, &mut ann_edits, post, PostOp::Edit("again".into()));
     deliver(&mut cat, &mut cat_edits, &later);
+    // When Cat deleted it, as Cat's own journal has it.
+    let time = cat.find_post(post).unwrap().deleted.unwrap().time;
     let removed = Some(Deleted {
         by: cat.author(),
         origin: Origin::User,
         by_owner: true,
+        time,
     });
     let mut seen = vec![ann.find_post(post).unwrap(), cat.find_post(post).unwrap()];
     // A third peer, in every order of the three after the first that
@@ -178,13 +181,10 @@ fn an_edit_by_anyone_but_the_author_counts_for_nothing_and_a_deletion_only_from_
     take(&mut cat, &mut cat_edits, &delete);
     assert_eq!(cat.find_post(post).unwrap().deleted, None);
     assert!(cat.set_owners(BTreeSet::from([dan.author()])));
+    let deleted = cat.find_post(post).unwrap().deleted.unwrap();
     assert_eq!(
-        cat.find_post(post).unwrap().deleted,
-        Some(Deleted {
-            by: dan.author(),
-            origin: tidy,
-            by_owner: true,
-        })
+        (deleted.by, deleted.origin, deleted.by_owner),
+        (dan.author(), tidy, true)
     );
 }
 
