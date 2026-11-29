@@ -1,0 +1,644 @@
+//! `binbun.debugger`'s engine: a program launched under gdbserver
+//! (`binbun-debugger`'s [`Target`]) as `_native._Target`, and the exec
+//! helper `python -m binbun._exec` runs (`_native._exec`). Plain data
+//! crosses; `binbun/debugger.py` makes the records, the handles, the
+//! breakpoint conditions and the steps built of breakpoints.
+//!
+//! - **Waits** ([`NativeTarget::wait`]) run in slices of at most
+//!   [`SLICE`] with the GIL released, the interpreter's signal handlers
+//!   between them: Ctrl-C raises `KeyboardInterrupt` with the program
+//!   still running. Every other request releases the GIL too, and holds
+//!   the target's lock only while it runs; [`NativeTarget::interrupt`]
+//!   takes no lock, so another thread interrupts a wait.
+//! - **Launching** ([`_launch`]) runs on a thread of its own, waited for
+//!   in slices: Ctrl-C leaves it to end, and what it launched is killed
+//!   when it does.
+//! - **A stop** is `(kind, thread, pc, generation, a, b)`: `kind` one of
+//!   `entry`, `breakpoint` (`a` its id), `watch` (`a` its id, `b` the
+//!   address accessed), `signal` (`a` its name, `b` the fault's `(code,
+//!   address)` or `None`), `step`, `interrupt`, `exited` (`a` the code),
+//!   `terminated` (`a` the signal's name); `thread` the thread's number.
+//! - **Frames** come from the unwinder ([`Target::frames`]) without the
+//!   analysis's stack-pointer offsets: the engine keeps none by pc.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use binbun_debugger::Error;
+use binbun_debugger::breakpoints::{BreakpointId, BreakpointKind};
+use binbun_debugger::frames::How;
+use binbun_debugger::helper::{self, Helper};
+use binbun_debugger::launch::{Launch, Output};
+use binbun_debugger::stop::{Stop, StopKind};
+use binbun_debugger::target::{Interrupter, Options, Target};
+use binbun_disasm::{Arch, decode};
+use binbun_isa::Flow;
+use binbun_x86::Mode;
+use gdb_remote::signal::Signal;
+use gdb_remote::thread::{Id, ThreadId};
+use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+use crate::errors::Raise;
+use crate::wait::{SLICE, deadline};
+
+/// A stop as it crosses: kind, thread, pc, generation, and two details.
+type StopData = (
+    &'static str,
+    Option<u64>,
+    Option<u64>,
+    u64,
+    Py<PyAny>,
+    Py<PyAny>,
+);
+
+/// A frame as it crosses: pc, CFA, return address, module, how found.
+type FrameData = (u64, u64, Option<u64>, Option<String>, &'static str);
+
+/// A thread as it crosses: process, thread, name, core.
+type ThreadData = (Option<u64>, Option<u64>, Option<String>, Option<u64>);
+
+/// A module as it crosses: path, base, dynamic section.
+type ModuleData = (String, u64, Option<u64>);
+
+/// The modules as they cross: the main image, the libraries, whether they
+/// were listed.
+type ModulesData = (Option<ModuleData>, Vec<ModuleData>, &'static str);
+
+/// What a program wrote: stdout, stderr, and the bytes dropped of each.
+type OutputData = (Py<PyBytes>, Py<PyBytes>, u64, u64);
+
+/// The longest an x86-64 instruction is.
+const LONGEST_INSTRUCTION: usize = 15;
+
+/// Runs the exec helper with `args` (after `-m binbun._exec`): it execs
+/// gdbserver or the program, or returns why it could not.
+#[pyfunction]
+#[allow(clippy::needless_pass_by_value, reason = "pyo3 extracts a list owned")]
+pub(crate) fn _exec(args: Vec<OsString>) -> String {
+    helper::run(&args).to_string()
+}
+
+/// Launches `argv` under gdbserver, the exec helper run as `helper`, the
+/// program stopped at its first instruction. `env` sets (or removes, with
+/// `None`) variables of this process's environment; `static_entry` is the
+/// main image's entry in its file, for its slide; `timeout` (seconds) is
+/// how long the launch and each request may take.
+///
+/// # Errors
+///
+/// binbun's `LaunchError` when gdbserver or the program does not start;
+/// `KeyboardInterrupt` (what was launched is killed); the stub's errors.
+#[pyfunction]
+#[pyo3(signature = (argv, *, helper, env, cwd, aslr, gdbserver, static_entry, timeout, output_limit))]
+#[allow(clippy::too_many_arguments, reason = "the launch's keywords, as given")]
+pub(crate) fn _launch(
+    py: Python<'_>,
+    argv: Vec<OsString>,
+    helper: Vec<OsString>,
+    env: Vec<(OsString, Option<OsString>)>,
+    cwd: Option<PathBuf>,
+    aslr: bool,
+    gdbserver: Option<PathBuf>,
+    static_entry: Option<u64>,
+    timeout: f64,
+    output_limit: usize,
+) -> PyResult<NativeTarget> {
+    let timeout = Duration::try_from_secs_f64(timeout)
+        .map_err(|_| PyValueError::new_err(format!("timeout must be > 0, not {timeout}")))?;
+    let mut helper = helper.into_iter();
+    let Some(program) = helper.next() else {
+        return Err(PyValueError::new_err("the helper needs its program"));
+    };
+    let launch = Launch {
+        argv,
+        cwd,
+        env,
+        aslr,
+        gdbserver,
+        helper: Helper::new(program, helper),
+        output_limit,
+    };
+    let options = Options {
+        static_entry,
+        timeout,
+    };
+    let (send, outcome) = mpsc::channel();
+    thread::Builder::new()
+        .name("binbun-debugger-launch".to_owned())
+        .spawn(move || {
+            // Nobody waits any more after Ctrl-C: the target is dropped,
+            // and gdbserver and the program with it.
+            let _ = send.send(Target::launch(&launch, options));
+        })
+        .map_err(|error| Raise::Launch.err(py, format!("could not start a thread: {error}")))?;
+    // Waited for with the GIL released, from this thread alone.
+    let outcome = Mutex::new(outcome);
+    let target = loop {
+        let got = py.detach(|| {
+            outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(SLICE)
+        });
+        match got {
+            Ok(launched) => break launched.map_err(|error| launch_error(py, &error))?,
+            Err(mpsc::RecvTimeoutError::Timeout) => py.check_signals()?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Raise::Launch.err(py, "the launch ended without a target"));
+            }
+        }
+    };
+    let interrupter = target.interrupter().map_err(|error| raise(py, &error))?;
+    Ok(NativeTarget {
+        interrupter: Mutex::new(Some(interrupter)),
+        target: Mutex::new(Some(target)),
+    })
+}
+
+/// `error` from a launch: anything that is not the stub's is the launch's.
+fn launch_error(py: Python<'_>, error: &Error) -> PyErr {
+    match error {
+        Error::Launch(_) | Error::Io(_) | Error::Timeout => {
+            Raise::Launch.err(py, error.to_string())
+        }
+        Error::Protocol(_)
+        | Error::Lost
+        | Error::Running
+        | Error::Exited
+        | Error::Misuse(_)
+        | Error::Refused(_)
+        | Error::Unsupported(_)
+        | Error::Breakpoint(_) => raise(py, error),
+    }
+}
+
+/// `error` as the exception binbun raises for it.
+fn raise(py: Python<'_>, error: &Error) -> PyErr {
+    let class = match error {
+        Error::Launch(_) => Raise::Launch,
+        Error::Lost => Raise::StubLost,
+        Error::Running => Raise::TargetRunning,
+        Error::Exited => Raise::TargetExited,
+        Error::Unsupported(_) => Raise::Unsupported,
+        Error::Io(_)
+        | Error::Protocol(_)
+        | Error::Timeout
+        | Error::Misuse(_)
+        | Error::Refused(_)
+        | Error::Breakpoint(_) => Raise::Debugger,
+    };
+    class.err(py, error.to_string())
+}
+
+/// A program under gdbserver: `binbun.debugger.Target`'s engine. Every
+/// request takes the lock for itself, the GIL released; once finished,
+/// every request is `TargetExitedError`.
+#[pyclass(frozen, module = "binbun._native", name = "_Target")]
+#[derive(Debug)]
+pub(crate) struct NativeTarget {
+    // Declared first, so dropped first: it holds a handle of the pty's
+    // master, and gdbserver goes only once every one is closed.
+    interrupter: Mutex<Option<Interrupter>>,
+    target: Mutex<Option<Target>>,
+}
+
+impl NativeTarget {
+    fn lock(&self) -> MutexGuard<'_, Option<Target>> {
+        self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `f` on the target, the GIL released.
+    fn with<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Target) -> Result<T, Error> + Send,
+    ) -> PyResult<T> {
+        py.detach(|| match self.lock().as_mut() {
+            Some(target) => f(target),
+            None => Err(Error::Exited),
+        })
+        .map_err(|error| raise(py, &error))
+    }
+
+    /// The thread numbered `number` (the one that stopped if `None`), its
+    /// process as the stop says.
+    fn thread(target: &Target, number: Option<u64>) -> Result<ThreadId, Error> {
+        let stopped = target.stop().and_then(|stop| stop.thread);
+        match number {
+            None => stopped.ok_or(Error::Misuse(
+                "the stub did not say which thread stopped: name one",
+            )),
+            Some(number) => {
+                let thread = std::num::NonZeroU64::new(number)
+                    .map(Id::Is)
+                    .ok_or(Error::Misuse("a thread's number is positive"))?;
+                Ok(ThreadId {
+                    process: stopped.and_then(|stopped| stopped.process),
+                    thread,
+                })
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl NativeTarget {
+    /// The current stop (the last, once the program ended); `None` while
+    /// it runs.
+    fn stop(&self, py: Python<'_>) -> PyResult<Option<StopData>> {
+        let stop = self
+            .lock()
+            .as_ref()
+            .and_then(|target| target.stop().cloned());
+        stop.map(|stop| stop_data(py, &stop)).transpose()
+    }
+
+    /// Whether the program runs.
+    fn running(&self) -> bool {
+        self.lock().as_ref().is_some_and(Target::is_running)
+    }
+
+    /// Whether the program has ended, or the target was finished.
+    fn ended(&self) -> bool {
+        self.lock().as_ref().is_none_or(|target| {
+            target.stop().is_some_and(|stop| stop.kind.is_end()) && !target.is_running()
+        })
+    }
+
+    /// How many times the program has been resumed.
+    fn generation(&self) -> Option<u64> {
+        self.lock().as_ref().map(Target::generation)
+    }
+
+    /// The program's process id, if the stub said it.
+    fn pid(&self) -> Option<u64> {
+        self.lock().as_ref().and_then(Target::pid)
+    }
+
+    /// gdbserver's process id.
+    fn gdbserver_pid(&self) -> Option<u32> {
+        self.lock().as_ref().and_then(Target::gdbserver_pid)
+    }
+
+    /// Resumes the program.
+    fn cont(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, Target::cont)
+    }
+
+    /// Steps thread `thread` (the one that stopped if `None`) one
+    /// instruction.
+    #[pyo3(signature = (thread=None))]
+    fn step(&self, py: Python<'_>, thread: Option<u64>) -> PyResult<()> {
+        self.with(py, |target| {
+            let thread = Self::thread(target, thread)?;
+            target.step(thread)
+        })
+    }
+
+    /// The program's stop, waited for up to `timeout` seconds (`None`:
+    /// as long as it takes): `None` if it still runs then. Ctrl-C raises
+    /// `KeyboardInterrupt`, the program still running.
+    #[pyo3(signature = (timeout=None))]
+    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<StopData>> {
+        let deadline = deadline(timeout)?;
+        loop {
+            let slice = deadline.map_or(SLICE, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(SLICE)
+            });
+            if let Some(stop) = self.with(py, |target| target.wait(slice))? {
+                return stop_data(py, &stop).map(Some);
+            }
+            py.check_signals()?;
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Interrupts the running program (from any thread): its stop, which
+    /// a wait returns, is an interrupt.
+    fn interrupt(&self, py: Python<'_>) -> PyResult<()> {
+        let interrupter = self
+            .interrupter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(interrupter) = interrupter.as_ref() else {
+            return Err(raise(py, &Error::Exited));
+        };
+        interrupter
+            .interrupt()
+            .map_err(|error| Raise::Debugger.err(py, format!("could not interrupt: {error}")))
+    }
+
+    /// The registers' names, in the target description's order.
+    fn register_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with(py, |target| {
+            Ok(target
+                .register_infos()
+                .iter()
+                .map(|info| info.name.clone())
+                .collect())
+        })
+    }
+
+    /// Register `name`'s bytes (little-endian) at the current stop;
+    /// `None` if the stub has it unavailable.
+    fn register(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyBytes>>> {
+        let value = self.with(py, |target| target.register(name))?;
+        Ok(value.map(|value| PyBytes::new(py, &value.bytes).unbind()))
+    }
+
+    /// Writes register `name`'s bytes (its size, little-endian).
+    fn set_register(&self, py: Python<'_>, name: &str, value: &[u8]) -> PyResult<()> {
+        self.with(py, |target| target.set_register(name, value))
+    }
+
+    /// Up to `size` bytes from the live `address`: those before the first
+    /// that does not read.
+    fn read(&self, py: Python<'_>, address: u64, size: usize) -> PyResult<Py<PyBytes>> {
+        let bytes = self.with(py, |target| {
+            let mut buffer = vec![0; size];
+            let read = target.read_memory(address, &mut buffer)?;
+            buffer.truncate(read);
+            Ok(buffer)
+        })?;
+        Ok(PyBytes::new(py, &bytes).unbind())
+    }
+
+    /// Writes `data` at the live `address`.
+    fn write(&self, py: Python<'_>, address: u64, data: &[u8]) -> PyResult<()> {
+        py.detach(|| match self.lock().as_mut() {
+            Some(target) => target.write_memory(address, data),
+            None => Err(Error::Exited),
+        })
+        .map_err(|error| {
+            if let Error::Refused(why) = &error {
+                Raise::MemoryAccess.err(
+                    py,
+                    format!(
+                        "{} bytes at {address:#x} cannot be written: {why}",
+                        data.len()
+                    ),
+                )
+            } else {
+                raise(py, &error)
+            }
+        })
+    }
+
+    /// A breakpoint at the live `address` (a debug register's if
+    /// `hardware`): its id.
+    fn add_breakpoint(&self, py: Python<'_>, address: u64, hardware: bool) -> PyResult<u32> {
+        let kind = if hardware {
+            BreakpointKind::Hardware
+        } else {
+            BreakpointKind::Software
+        };
+        self.with(py, |target| target.add_breakpoint(address, kind))
+            .map(|id| id.0)
+    }
+
+    /// Removes breakpoint `id`.
+    fn remove_breakpoint(&self, py: Python<'_>, id: u32) -> PyResult<()> {
+        self.with(py, |target| target.remove_breakpoint(BreakpointId(id)))
+    }
+
+    /// Up to `limit` frames of thread `thread` (the one that stopped if
+    /// `None`), the innermost first.
+    #[pyo3(signature = (limit, thread=None))]
+    fn frames(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        thread: Option<u64>,
+    ) -> PyResult<Vec<FrameData>> {
+        self.with(py, |target| {
+            let thread = match thread {
+                Some(_) => Some(Self::thread(target, thread)?),
+                None => None,
+            };
+            let frames = target.frames(thread, limit, None)?;
+            Ok(frames
+                .into_iter()
+                .map(|frame| {
+                    let how = match frame.how {
+                        How::Registers => "registers",
+                        How::Cfi => "cfi",
+                        How::Analysis => "analysis",
+                        How::FramePointer => "frame_pointer",
+                    };
+                    (frame.pc, frame.cfa, frame.return_address, frame.module, how)
+                })
+                .collect())
+        })
+    }
+
+    /// If the instruction at the stop's pc is a call, the live address of
+    /// the one after it (where the call returns to).
+    fn call_return(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        self.with(py, |target| {
+            let Some(pc) = target.stop().and_then(|stop| stop.pc) else {
+                return Ok(None);
+            };
+            let mut bytes = [0; LONGEST_INSTRUCTION];
+            let read = target.read_memory(pc, &mut bytes)?;
+            let Ok(instruction) = decode(
+                Arch::X86(Mode::Bits64),
+                bytes.get(..read).unwrap_or_default(),
+                pc,
+            ) else {
+                return Ok(None);
+            };
+            Ok(match instruction.flow() {
+                Flow::Call(_) => Some(pc.wrapping_add(instruction.len() as u64)),
+                Flow::Next
+                | Flow::Jump(_)
+                | Flow::Branch(_)
+                | Flow::Return
+                | Flow::Trap { .. }
+                | Flow::SystemCall
+                | Flow::ExceptionReturn
+                | Flow::Halt => None,
+            })
+        })
+    }
+
+    /// The program's threads: `(process, thread, name, core)`.
+    fn threads(&self, py: Python<'_>) -> PyResult<Vec<ThreadData>> {
+        self.with(py, |target| {
+            Ok(target
+                .threads()?
+                .into_iter()
+                .map(|thread| {
+                    (
+                        thread.id.process.and_then(number),
+                        number(thread.id.thread),
+                        thread.name,
+                        thread.core,
+                    )
+                })
+                .collect())
+        })
+    }
+
+    /// The modules: the main image's `(path, base, dynamic)` if its slide
+    /// is known, the libraries', and whether they could be listed
+    /// (`listed`, `not_yet`, `unknown`).
+    fn modules(&self, py: Python<'_>) -> PyResult<ModulesData> {
+        use binbun_debugger::modules::Linked;
+        self.with(py, |target| {
+            let modules = target.modules()?;
+            let data = |module: binbun_debugger::modules::Module| {
+                (module.name, module.base, module.dynamic)
+            };
+            let linked = match modules.linked {
+                Linked::Listed => "listed",
+                Linked::NotYet => "not_yet",
+                Linked::Unknown => "unknown",
+            };
+            Ok((
+                modules.main.map(data),
+                modules.libraries.into_iter().map(data).collect(),
+                linked,
+            ))
+        })
+    }
+
+    /// Makes signal `name` pass to the program without a stop, or stop it.
+    fn set_pass(&self, py: Python<'_>, name: &str, passes: bool) -> PyResult<()> {
+        let signal = signal_named(name)?;
+        self.with(py, |target| target.set_pass(signal, passes))
+    }
+
+    /// The signals that pass without a stop, by name.
+    fn passed(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with(py, |target| {
+            Ok(target.signal_policy().passed().map(signal_name).collect())
+        })
+    }
+
+    /// The signal the program stopped on, delivered when it resumes.
+    fn pending_signal(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.with(py, |target| Ok(target.pending_signal().map(signal_name)))
+    }
+
+    /// Drops the pending signal.
+    fn discard_signal(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, |target| {
+            target.discard_signal();
+            Ok(())
+        })
+    }
+
+    /// What the program has written so far.
+    fn output(&self, py: Python<'_>) -> PyResult<OutputData> {
+        let output = self.with(py, |target| Ok(target.output()))?;
+        Ok(output_data(py, &output))
+    }
+
+    /// Queues `data` for the program's stdin.
+    fn stdin_write(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        self.with(py, |target| target.stdin().write(data).map_err(Error::Io))
+    }
+
+    /// Closes the program's stdin once what was queued is written.
+    fn stdin_close(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, |target| {
+            target.stdin().close();
+            Ok(())
+        })
+    }
+
+    /// The main image's slide, if known.
+    fn slide(&self) -> Option<u64> {
+        self.lock().as_ref().and_then(Target::slide)
+    }
+
+    /// Kills the program (interrupting it first if it runs).
+    fn kill(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, Target::kill)
+    }
+
+    /// Ends it all: the connection closed, gdbserver and the program
+    /// ended and reaped. The program's output; `None` if already
+    /// finished.
+    fn finish(&self, py: Python<'_>) -> Option<OutputData> {
+        // The interrupter's handle of the pty's master closed first.
+        drop(
+            self.interrupter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let output = py.detach(|| self.lock().take().map(Target::finish))?;
+        Some(output_data(py, &output))
+    }
+}
+
+/// An id's number, if it names one thread or process.
+fn number(id: Id) -> Option<u64> {
+    match id {
+        Id::Is(number) => Some(number.get()),
+        Id::All | Id::Any => None,
+    }
+}
+
+/// `signal`'s name (`SIGSEGV`), or `signal N` for one GDB names none.
+fn signal_name(signal: Signal) -> String {
+    signal
+        .name()
+        .map_or_else(|| format!("signal {}", signal.0), str::to_owned)
+}
+
+/// The signal named `name`.
+fn signal_named(name: &str) -> PyResult<Signal> {
+    Signal::named(name).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "no signal named {name:?} (names are as SIGSEGV, SIGUSR1)"
+        ))
+    })
+}
+
+fn stop_data(py: Python<'_>, stop: &Stop) -> PyResult<StopData> {
+    let none = || py.None();
+    let (kind, a, b) = match &stop.kind {
+        StopKind::Entry => ("entry", none(), none()),
+        StopKind::Breakpoint { id } => ("breakpoint", id.0.into_py_any(py)?, none()),
+        StopKind::Watch { id, address } => {
+            ("watch", id.0.into_py_any(py)?, address.into_py_any(py)?)
+        }
+        StopKind::Signal { signal, fault } => (
+            "signal",
+            signal_name(*signal).into_py_any(py)?,
+            fault
+                .map(|fault| (fault.code, fault.address))
+                .into_py_any(py)?,
+        ),
+        StopKind::Step => ("step", none(), none()),
+        StopKind::Interrupt => ("interrupt", none(), none()),
+        StopKind::Exited { code } => ("exited", code.into_py_any(py)?, none()),
+        StopKind::Terminated { signal } => {
+            ("terminated", signal_name(*signal).into_py_any(py)?, none())
+        }
+    };
+    let thread = stop.thread.and_then(|thread| number(thread.thread));
+    Ok((kind, thread, stop.pc, stop.generation, a, b))
+}
+
+fn output_data(py: Python<'_>, output: &Output) -> OutputData {
+    (
+        PyBytes::new(py, &output.stdout).unbind(),
+        PyBytes::new(py, &output.stderr).unbind(),
+        output.stdout_dropped,
+        output.stderr_dropped,
+    )
+}

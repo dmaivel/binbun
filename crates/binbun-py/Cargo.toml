@@ -44,5 +44,10 @@ pyo3 = { workspace = true, features = ["abi3-py311"] }
 serde.workspace = true
 serde_json.workspace = true
 
+# `binbun.debugger`: programs run under gdbserver, on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+binbun-debugger.workspace = true
+gdb-remote.workspace = true
+
 [lints]
 workspace = true

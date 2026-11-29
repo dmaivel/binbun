@@ -122,6 +122,42 @@ class PermissionError(BinbunError, builtins.PermissionError):  # noqa: A001 - th
     """The server's directory or socket is another user's."""
 
 
+class DebuggerError(BinbunError):
+    """The debugger's errors (``binbun.debugger``): the root of them."""
+
+
+class LaunchError(DebuggerError):
+    """The program could not be started under gdbserver: gdbserver missing
+    or failing, the program not found, the stub not answering in time.
+    Whatever was started is killed."""
+
+
+class TargetRunningError(DebuggerError):
+    """The program runs: only ``interrupt()`` and the waits may be asked
+    until it stops."""
+
+
+class TargetExitedError(DebuggerError):
+    """The program has ended (or the target was finished): there is
+    nothing left to read or resume."""
+
+
+class StubLostError(DebuggerError):
+    """gdbserver went away without saying the program ended."""
+
+
+class UnsupportedError(DebuggerError):
+    """The stub (or this platform) lacks what was asked."""
+
+
+class MemoryAccessError(DebuggerError):
+    """Memory that does not read or write there."""
+
+
+class StaleHandleError(StaleError):
+    """A value read at one stop of the program, used after it resumed."""
+
+
 class DecodeError(BinbunError, ValueError):
     """Bytes that are no instruction (``binbun.x86``, ``binbun.aarch64``):
     ``status`` says why, ``address`` where."""

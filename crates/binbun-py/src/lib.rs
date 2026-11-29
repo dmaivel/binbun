@@ -28,9 +28,14 @@
 //!   `binbun.aarch64`, speaking the C API's vocabulary ([`disasm`]); and
 //!   one decoder for both ([`generic`]: `binbun.Decoder`,
 //!   `binbun.Instruction`, `binbun.disassemble`), over `binbun-disasm`.
+//! - **The debugger** (Linux, [`debugger`]): `binbun.debugger`'s engine,
+//!   a program under gdbserver (`binbun-debugger`), and the exec helper
+//!   `python -m binbun._exec` runs.
 
 mod aarch64;
 mod database;
+#[cfg(target_os = "linux")]
+mod debugger;
 mod disasm;
 mod document;
 mod errors;
@@ -130,6 +135,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<generic::Decoder>()?;
     m.add_class::<generic::Instruction>()?;
     m.add_function(wrap_pyfunction!(generic::disassemble, m)?)?;
+    #[cfg(target_os = "linux")]
+    {
+        m.add_function(wrap_pyfunction!(debugger::_exec, m)?)?;
+        m.add_function(wrap_pyfunction!(debugger::_launch, m)?)?;
+        m.add_class::<debugger::NativeTarget>()?;
+    }
     m.add_submodule(&x86::module(m.py())?)?;
     m.add_submodule(&aarch64::module(m.py())?)?;
     Ok(())

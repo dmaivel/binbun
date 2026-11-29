@@ -890,7 +890,7 @@ class PythonReference:
         )
         self.emit()
         self.package()
-        for name in ("binbun.x86", "binbun.aarch64", "binbun.ir"):
+        for name in ("binbun.x86", "binbun.aarch64", "binbun.ir", "binbun.debugger"):
             self.submodule(name)
         text = "\n".join(self.out)
         return re.sub(r"\n{3,}", "\n\n", text).rstrip("\n") + "\n"

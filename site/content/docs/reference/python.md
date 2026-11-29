@@ -2270,6 +2270,54 @@ The connection to the server failed or was lost.
 
 The server's directory or socket is another user's.
 
+### DebuggerError {#binbun.DebuggerError}
+
+`class DebuggerError(BinbunError)`
+
+The debugger's errors (`binbun.debugger`): the root of them.
+
+### LaunchError {#binbun.LaunchError}
+
+`class LaunchError(DebuggerError)`
+
+The program could not be started under gdbserver: gdbserver missing or failing, the program not found, the stub not answering in time. Whatever was started is killed.
+
+### TargetRunningError {#binbun.TargetRunningError}
+
+`class TargetRunningError(DebuggerError)`
+
+The program runs: only `interrupt()` and the waits may be asked until it stops.
+
+### TargetExitedError {#binbun.TargetExitedError}
+
+`class TargetExitedError(DebuggerError)`
+
+The program has ended (or the target was finished): there is nothing left to read or resume.
+
+### StubLostError {#binbun.StubLostError}
+
+`class StubLostError(DebuggerError)`
+
+gdbserver went away without saying the program ended.
+
+### UnsupportedError {#binbun.UnsupportedError}
+
+`class UnsupportedError(DebuggerError)`
+
+The stub (or this platform) lacks what was asked.
+
+### MemoryAccessError {#binbun.MemoryAccessError}
+
+`class MemoryAccessError(DebuggerError)`
+
+Memory that does not read or write there.
+
+### StaleHandleError {#binbun.StaleHandleError}
+
+`class StaleHandleError(StaleError)`
+
+A value read at one stop of the program, used after it resumed.
+
 ### DecodeError {#binbun.DecodeError}
 
 `class DecodeError(BinbunError, ValueError)`
@@ -5189,3 +5237,458 @@ Unstable. A store the C's run made: `value` at `address`, by statement `statemen
 
 `statement: Node | None`
 : The statement that made it, where it is the function run's and its L2 is known.
+
+## binbun.debugger {#binbun.debugger}
+
+binbun's debugger: a program run under gdbserver, in this process.
+
+```python
+>>> import binbun
+>>> from binbun import debugger
+>>> from binbun.debugger import Stop
+>>> with binbun.open("server", project=False) as db:
+...     f = db.functions.get_by_name("parse_header")
+...     with debugger.launch([db.path], input=b"GET / HTTP/1.0\n", db=db) as t:
+...         bp = t.breakpoints.add(f)
+...         match t.run(timeout=10):
+...             case None:
+...                 t.interrupt()                  # still running: a Stop
+...             case Stop.Breakpoint() as stop if stop.hit(bp):
+...                 data = t.memory.read(t.registers["rdi"], t.registers["rsi"])
+...                 back = t.step_out(timeout=5)   # Stop.Step, back in the caller
+...             case Stop.Signal(signal="SIGSEGV") as crash:
+...                 print(crash.address, crash.fault_address)
+...             case Stop.Exit(code=code):
+...                 print(code, t.output.stdout)
+```
+
+`launch` starts the program under gdbserver (installed apart: Debian and Ubuntu's `gdbserver`, Fedora's `gdb-gdbserver`, Arch's `gdb`), stopped at its first instruction, and returns its `Target`. Linux on x86-64; gdbserver runs it without address space randomization unless `aslr=True`.
+
+**Addresses.** Breakpoints take static addresses, as the database has them (an `int`, a `Function`, a `CLine`: its first instruction, any object at one address), bound through the main image's slide; that needs `db=`, the database of the same binary (else `live=True` and a live address). Memory and registers are live. A record carries `address` (static, `None` outside the main image or without `db=`) and `live_address`; `t.to_static` and `t.to_live` convert.
+
+**Lifetimes.** Records (`Stop`, `Frame`, `Thread`, `Module`, `Output`) are frozen values, never stale. Register and memory reads and `t.frames()` are of the stop they are made at: a read after the program resumed reads anew. `Breakpoint` handles last until removed or the program ends.
+
+**Waits.** `run` and `wait` return the `Stop`, or `None` when the timeout passes, the program still running (`timeout=0`: resume and return at once); Ctrl-C raises `KeyboardInterrupt`, the program still running. `step`, `step_over` and `step_out` interrupt the program when their timeout passes and return that stop (a `Stop.Interrupt`); on Ctrl-C they interrupt it, then raise. Once the program ended (`Stop.Exit`), resuming raises `binbun.TargetExitedError`; anything but `interrupt()` and the waits while it runs raises `binbun.TargetRunningError`. The GIL is released while waiting, and another thread may `interrupt()`.
+
+**Conditions.** `t.breakpoints.add(where, when=f)` stops at a hit only when `f(stop)` is true; false resumes past it. `f` runs on the thread waiting (in `run`, `wait`, a step), the program stopped: it may read registers and memory, and must not resume, step or change breakpoints (that raises `binbun.DebuggerError` in it). If it raises, the hit is returned with the exception as `stop.condition_error`.
+
+**Output.** The program's stdin is a pipe (`input=`, written and closed after; `input=None` keeps it open for `t.stdin`), its stdout and stderr pipes read from the start, their last MiB kept (`t.output`). A C program's stdout to a pipe is fully buffered: one killed by a signal loses what it had not flushed.
+
+**Frames** (`t.frames()`) are unwound by the modules' call frame information, else the frame-pointer chain; the analysis's stack-pointer offsets are not used yet.
+
+### Module functions {#binbun.debugger-functions}
+
+`launch(argv: Sequence[str | bytes | os.PathLike[str]], *, input: bytes | bytearray | memoryview | None = b'', env: Mapping[str, str | None] | None = None, cwd: str | os.PathLike[str] | None = None, db: Database | None = None, aslr: bool = False, timeout: float = 30.0, gdbserver: str | os.PathLike[str] | None = None) -> Target`
+: Starts `argv` (the program, then its arguments, passed as given: no shell) under gdbserver, stopped at its first instruction.
+
+    `input` is written to its stdin, which is then closed (`None`: left open, for `t.stdin`). `env` sets variables of this process's environment for it (`None` as a value removes one); `cwd` is its working directory. `db`, the database of the same binary, binds static addresses (its entry point gives the slide) and names frames' functions. `aslr=True` keeps address space randomization on. `timeout` (seconds) is how long the launch, and each request to gdbserver after it, may take. `gdbserver` is its path if not the one on `PATH`.
+
+    Raises `binbun.LaunchError` if gdbserver or the program does not start (all killed), `binbun.UnsupportedError` off Linux; Ctrl-C kills what was started and raises `KeyboardInterrupt`.
+
+### Breakpoint {#binbun.debugger.Breakpoint}
+
+A breakpoint of ours: its `id`, `address` (static, `None` if set by a live address outside the main image), `live_address`, `kind` (`software`: an `int3` written in the code; `hardware`: a debug register, four at most) and `when` (its condition). Valid until removed or the program ends.
+
+`Breakpoint(target: Target, id: int, address: int | None, live_address: int, kind: Literal['software', 'hardware'], when: Callable[[Stop], object] | None)`
+:
+
+`id: int`
+:
+
+`address: int | None`
+:
+
+`live_address: int`
+:
+
+`kind: Literal['software', 'hardware']`
+:
+
+`when: Callable[[Stop], object] | None`
+:
+
+`remove() -> None`
+: Removes it (`t.breakpoints.remove(bp)`).
+
+### BreakpointStop {#binbun.debugger.BreakpointStop}
+
+`class BreakpointStop(Stop)`
+
+`Stop.Breakpoint`: a breakpoint of ours was hit. `breakpoint` is its handle; `watch_address` the address a watchpoint saw accessed; `condition_error` what its `when=` raised, if it did (the hit is returned then).
+
+`kind: ClassVar[str]`
+:
+
+`breakpoint: Breakpoint | None`
+:
+
+`watch_address: int | None`
+:
+
+`condition_error: BaseException | None`
+:
+
+`hit(breakpoint: Breakpoint) -> bool`
+: Whether this is a hit of `breakpoint`.
+
+### Breakpoints {#binbun.debugger.Breakpoints}
+
+The target's breakpoints (`t.breakpoints`), in the order added.
+
+`Breakpoints(target: Target)`
+:
+
+`add(where: object, *, kind: Literal['software', 'hardware'] = 'software', when: Callable[[Stop], object] | None = None, live: bool = False) -> Breakpoint`
+: A breakpoint at `where`: a static address (an `int`, a `Function`: its entry; a `CLine`: its first instruction; any binbun object at one address), bound through the slide (which needs `db=`); with `live=True`, a live address. `kind` is `software` or `hardware`; `when`, a condition the hit must meet (see the module's documentation).
+
+`remove(breakpoint: Breakpoint) -> None`
+: Removes `breakpoint`.
+
+`clear() -> None`
+: Removes every breakpoint.
+
+`get(id: int) -> Breakpoint | None`
+: The breakpoint numbered `id`, if it is one of ours.
+
+`__iter__() -> Iterator[Breakpoint]`
+:
+
+`__len__() -> int`
+:
+
+### EntryStop {#binbun.debugger.EntryStop}
+
+`class EntryStop(Stop)`
+
+`Stop.Entry`: at the program's first instruction, as launched.
+
+`kind: ClassVar[str]`
+:
+
+### ExitStop {#binbun.debugger.ExitStop}
+
+`class ExitStop(Stop)`
+
+`Stop.Exit`: the program ended, exiting with `code` or killed by `signal` (by name), the other `None`.
+
+`kind: ClassVar[str]`
+:
+
+`code: int | None`
+:
+
+`signal: str | None`
+:
+
+### Frame {#binbun.debugger.Frame}
+
+A frame of a thread's stack, the innermost first (`index` 0, at the thread's registers). `live_address` is its pc (in the frames after the first, the return address, where the call returns to), `address` the static one (`None` outside the main image or without `db=`); `cfa` the canonical frame address (the stack pointer before the call that made it); `return_address` where it returns to, if known; `module` the path of the module it is in (the main image's as launched; `None` in none whose file was read, as the vDSO); `function` the database's function holding it, if any; `how` how it was found: `registers` (the first), else how its callee was unwound: `cfi` (call frame information), `analysis` or `frame_pointer`. The last frame's `return_address` is `None` where no rule unwinds it.
+
+`index: int`
+:
+
+`live_address: int`
+:
+
+`address: int | None`
+:
+
+`cfa: int`
+:
+
+`return_address: int | None`
+:
+
+`module: str | None`
+:
+
+`function: Function | None`
+:
+
+`how: Literal['registers', 'cfi', 'analysis', 'frame_pointer']`
+:
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data (the function as its entry).
+
+### InterruptStop {#binbun.debugger.InterruptStop}
+
+`class InterruptStop(Stop)`
+
+`Stop.Interrupt`: our interrupt stopped the program.
+
+`kind: ClassVar[str]`
+:
+
+### Memory {#binbun.debugger.Memory}
+
+The program's memory (`t.memory`), by live address, at the current stop.
+
+`Memory(target: Target)`
+:
+
+`read(address: int, size: int, *, partial: bool = False) -> bytes`
+: `size` bytes at `address`. Raises `binbun.MemoryAccessError` if some do not read; with `partial=True`, returns those before the first that does not.
+
+`write(address: int, data: bytes | bytearray | memoryview) -> None`
+: Writes `data` at `address`; raises `binbun.MemoryAccessError` where gdbserver cannot.
+
+### Module {#binbun.debugger.Module}
+
+A module loaded in the program: its path, `base` (what is added to its file's addresses: the slide for the main image), its dynamic section's live address, and whether it is the main image.
+
+`path: str`
+:
+
+`base: int`
+:
+
+`dynamic: int | None`
+:
+
+`main: bool`
+:
+
+### Output {#binbun.debugger.Output}
+
+What the program wrote: the last bytes of its stdout and stderr (`OUTPUT_LIMIT` each) and how many came before them.
+
+`stdout: bytes`
+:
+
+`stderr: bytes`
+:
+
+`stdout_dropped: int`
+:
+
+`stderr_dropped: int`
+:
+
+### Registers {#binbun.debugger.Registers}
+
+The registers of the thread that stopped (`t.registers`), by the names gdbserver gives (`rax`, `rip`, `eflags`, `xmm0`): read at the current stop, as ints.
+
+`Registers(target: Target)`
+:
+
+`names() -> list[str]`
+: Every register's name, in gdbserver's order.
+
+`__getitem__(name: str) -> int`
+:
+
+`__setitem__(name: str, value: int) -> None`
+:
+
+`__contains__(name: object) -> bool`
+:
+
+`all() -> dict[str, int]`
+: Every register gdbserver has at this stop, by name.
+
+### SignalStop {#binbun.debugger.SignalStop}
+
+`class SignalStop(Stop)`
+
+`Stop.Signal`: a signal the policy stops on (`t.signals`), `signal` by name (`"SIGSEGV"`). For a fault, `fault_address` is the address it faulted at and `fault_code` its `si_code` (`SEGV_MAPERR` is 1), when gdbserver gives them. Resuming delivers the signal unless `t.signals.discard()`.
+
+`kind: ClassVar[str]`
+:
+
+`signal: str`
+:
+
+`fault_address: int | None`
+:
+
+`fault_code: int | None`
+:
+
+### Signals {#binbun.debugger.Signals}
+
+The signal policy (`t.signals`): which signals stop the program (`"stop"`, a `Stop.Signal`) and which pass to it at once (`"pass"`), by name. GDB's by default: the program's own timers, children and I/O (`SIGALRM`, `SIGCHLD`...) pass, the rest stop. `SIGTRAP` and `SIGINT` are the debugger's and never pass.
+
+`Signals(target: Target)`
+:
+
+`__getitem__(name: str) -> Literal['pass', 'stop']`
+:
+
+`__setitem__(name: str, action: Literal['pass', 'stop']) -> None`
+:
+
+`passed() -> list[str]`
+: The signals that pass, by name.
+
+`pending: str | None`
+: The signal the program stopped on, which resuming delivers.
+
+`discard() -> None`
+: Drops the pending signal: the program resumes without it.
+
+### Stdin {#binbun.debugger.Stdin}
+
+The program's stdin (`t.stdin`), when launched with `input=None`.
+
+`Stdin(target: Target)`
+:
+
+`write(data: bytes | bytearray | memoryview) -> None`
+: Queues `data` for it: written as the program reads.
+
+`close() -> None`
+: Closes it once what was queued is written: the program reads the end of its input.
+
+### StepStop {#binbun.debugger.StepStop}
+
+`class StepStop(Stop)`
+
+`Stop.Step`: a step (`step`, `step_over`, `step_out`) ended.
+
+`kind: ClassVar[str]`
+:
+
+### Stop {#binbun.debugger.Stop}
+
+Why the program stopped, where and when: one of the kinds below, matched as `case Stop.Breakpoint():`. `address` is the static pc (`None` outside the main image or without `db=`), `live_address` the live one (`None` once the program ended); `thread` the number of the thread that stopped; `generation` how many times the program had been resumed.
+
+`Entry: ClassVar[type[EntryStop]]`
+: At its first instruction, as launched.
+
+`Breakpoint: ClassVar[type[BreakpointStop]]`
+: At a breakpoint of ours.
+
+`Signal: ClassVar[type[SignalStop]]`
+: A signal stopped it (a fault: `fault_address`).
+
+`Step: ClassVar[type[StepStop]]`
+: A step ended.
+
+`Interrupt: ClassVar[type[InterruptStop]]`
+: Our interrupt stopped it.
+
+`Exit: ClassVar[type[ExitStop]]`
+: It ended: `code`, or the `signal` that killed it.
+
+`kind: ClassVar[str]`
+: The kind, snake case: `entry`, `breakpoint`, `signal`, `step`, `interrupt`, `exit`.
+
+`address: int | None`
+:
+
+`live_address: int | None`
+:
+
+`thread: int | None`
+:
+
+`generation: int`
+:
+
+`hit(breakpoint: Breakpoint) -> bool`
+: Whether this is a hit of `breakpoint`.
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data: its kind and fields (a breakpoint as its id, an exception as its text).
+
+### Target {#binbun.debugger.Target}
+
+A program under gdbserver (`launch`). A context manager: the program and gdbserver are killed at the end of the `with`.
+
+`Target(native: _Target, *, db: Database | None, timeout: float)`
+:
+
+`db: Database | None`
+: The database static addresses are bound through, if given.
+
+`breakpoints: Breakpoints`
+: Its breakpoints.
+
+`registers: Registers`
+: The stopped thread's registers.
+
+`memory: Memory`
+: Its memory, by live address.
+
+`signals: Signals`
+: The signal policy.
+
+`stdin: Stdin`
+: Its stdin (with `input=None`).
+
+`__enter__() -> Target`
+:
+
+`__exit__(*_exc: object) -> None`
+:
+
+`stop: Stop | None`
+: The current stop (the last, once the program ended); `None` while it runs. Reading it does not consume it.
+
+`running: bool`
+: Whether the program runs.
+
+`pid: int | None`
+: The program's process id.
+
+`slide: int | None`
+: The main image's slide (live less static), if known.
+
+`to_live(address: int) -> int | None`
+: The live address of the main image's static `address` (`None` without the slide).
+
+`to_static(address: int) -> int | None`
+: The static address of the live `address`: `None` outside the main image (as the database spans it) or without `db=`.
+
+`threads: list[Thread]`
+: The program's threads, at the current stop.
+
+`modules: list[Module]`
+: The program's modules at the current stop: the main image first (if its slide is known), then the libraries the dynamic linker has loaded (none before it ran).
+
+`output: Output`
+: What the program has written so far.
+
+`frames(limit: int = 64, *, thread: int | None = None) -> list[Frame]`
+: Up to `limit` frames of `thread` (the one that stopped by default), the innermost first. Unwinding stops where no rule works; nothing guessed is shown as a frame.
+
+`run(timeout: float | None = None) -> Stop | None`
+: Resumes the program and waits for its stop: `None` if `timeout` (seconds) passes first, the program still running.
+
+`wait(timeout: float | None = None) -> Stop | None`
+: Waits for the running program's stop: `None` if `timeout` passes first, the program still running.
+
+`step(timeout: float | None = None) -> Stop`
+: Steps the thread that stopped one instruction (into a call).
+
+`step_over(timeout: float | None = None) -> Stop`
+: Steps one instruction, a call whole: on to where it returns.
+
+`step_out(timeout: float | None = None) -> Stop`
+: Runs until the current function returns to its caller (by the return address its frame gives): a `Stop.Step` there, or what stopped the program first.
+
+`interrupt() -> Stop | None`
+: Stops the running program, and returns its stop (`None` when another thread is waiting for it: that wait returns it). Stopped already, the current stop.
+
+`kill() -> None`
+: Kills the program (interrupting it first if it runs).
+
+`finish() -> Output`
+: Ends it all: the program killed if still there, gdbserver ended, both reaped. What the program wrote. Again: the same output.
+
+### Thread {#binbun.debugger.Thread}
+
+A thread of the program: its number (`id`, Linux's thread id), its process's, its name and the core it last ran on, as gdbserver says them.
+
+`id: int | None`
+:
+
+`process: int | None`
+:
+
+`name: str | None`
+:
+
+`core: int | None`
+:

@@ -60,6 +60,48 @@ pub(crate) enum Raise {
     Connection,
     /// The server's directory or socket is another user's.
     Permission,
+    /// The debugger: the root of its errors.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    Debugger,
+    /// The program or gdbserver could not be started.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    Launch,
+    /// The program runs: only an interrupt may be sent.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    TargetRunning,
+    /// The program has ended.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    TargetExited,
+    /// The stub went away without saying the program ended.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    StubLost,
+    /// The stub lacks what was asked.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    Unsupported,
+    /// Memory that does not read or write.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    MemoryAccess,
 }
 
 impl Raise {
@@ -89,6 +131,13 @@ impl Raise {
             Self::Version => "VersionError",
             Self::Connection => "ConnectionError",
             Self::Permission => "PermissionError",
+            Self::Debugger => "DebuggerError",
+            Self::Launch => "LaunchError",
+            Self::TargetRunning => "TargetRunningError",
+            Self::TargetExited => "TargetExitedError",
+            Self::StubLost => "StubLostError",
+            Self::Unsupported => "UnsupportedError",
+            Self::MemoryAccess => "MemoryAccessError",
         }
     }
 
