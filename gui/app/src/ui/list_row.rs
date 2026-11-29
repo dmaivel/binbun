@@ -1,8 +1,15 @@
 //! A list's row: one line (22) or two (41). Its leading icon, status or
 //! avatar, its title (ellipsized), on two lines a meta line under the
-//! title (small, muted: who, when, how many, `•` between them), and its
-//! actions at its right, shown while the row is pointed at, open, or
-//! selected in the list that has the keys; open, its body under it.
+//! title (small, muted: who, when, how many, `•` between them), and at
+//! its right what ends it (a count, a tag, a dot) and its actions, shown
+//! while the row is pointed at, open, or selected in the list that has
+//! the keys; open, its body under it.
+//!
+//! What ends a row and its actions are centred in the row's height (on
+//! two lines, beside both: a 20 control in a 41 row is 10 from the fill's
+//! top and bottom) and 6 from the fill's right; the title and meta lines
+//! ellipsize before them. A one-line row (22) has no room for a control
+//! with that air around it: it ends in a count or a dot, not actions.
 //!
 //! States: hovered (the hovered fill), open (the hovered fill kept),
 //! selected (the selected fill), and selected in the focused list (the
@@ -78,10 +85,25 @@ impl Ui {
             .child("\u{2022}")
     }
 
+    /// A two-line row's second line, `line`'s parts: small, muted, under
+    /// the title past its leading icon.
+    fn meta_line(self, line: Div) -> Div {
+        line.flex()
+            .items_center()
+            .gap_x(self.z(space::S4))
+            .gap_y(self.z(STACK_GAP))
+            .min_w_0()
+            .pl(self.z(UNDER_TITLE))
+            .text_size(self.z(SMALL))
+            .line_height(self.z(SMALL_LINE))
+            .text_color(hsla(self.theme.text_muted))
+    }
+
     /// A row's `actions` shown over its title's end while the row (its
     /// `group`) is pointed at, painted on the row's own fill over the
     /// list's `surface` (a pointer only shows or hides them: it cannot lay
-    /// the row out anew).
+    /// the row out anew): the row's height, centred, at its inset from
+    /// its right.
     fn hover_actions(
         self,
         actions: Div,
@@ -97,16 +119,18 @@ impl Ui {
         };
         div()
             .absolute()
-            .right_0()
-            .top(self.z(-1.0))
+            .top_0()
+            .bottom_0()
+            .right(self.z(ROW_INSIDE - 1.0))
+            .flex()
             .invisible()
             .group_hover(group, Styled::visible)
-            .rounded(self.z(RADIUS))
             .bg(hsla(surface))
             .child(
                 actions
+                    .flex()
+                    .items_center()
                     .pl(self.z(ROW_INSIDE))
-                    .rounded(self.z(RADIUS))
                     .bg(hsla(fill)),
             )
             .into_any_element()
@@ -148,8 +172,8 @@ impl ListRow {
         self
     }
 
-    /// What ends its first line at the right, always shown: a count, a
-    /// tag, a role, an unread dot.
+    /// What ends it at the right, always shown, centred in its height: a
+    /// count, a tag, a role, an unread dot.
     pub fn end(mut self, end: impl IntoElement) -> Self {
         self.end = Some(end.into_any_element());
         self
@@ -214,16 +238,18 @@ impl ListRow {
         let group = actions
             .as_ref()
             .map(|_| SharedString::from(format!("list-row-{id:?}")));
-        let actions = actions.zip(group.clone()).map(|(actions, group)| {
-            if open || ring {
-                actions.flex_none().into_any_element()
-            } else {
-                ui.hover_actions(actions, group, surface, selected)
-            }
-        });
+        // Open or selected in the list with the keys, the actions take
+        // their room; else they show over the lines' ends while pointed at.
+        let (shown, hovered) = match actions.zip(group.clone()) {
+            Some((actions, _)) if open || ring => (Some(actions.flex_none()), None),
+            Some((actions, group)) => (
+                None,
+                Some(ui.hover_actions(actions, group, surface, selected)),
+            ),
+            None => (None, None),
+        };
         let two = meta.is_some();
         let head = div()
-            .relative()
             .flex()
             .items_center()
             .gap(ui.z(ICON_GAP))
@@ -237,19 +263,23 @@ impl ListRow {
                     .text_ellipsis()
                     .when(muted, |d| d.text_color(hsla(theme.text_muted)))
                     .children(title),
-            )
-            .children(end.map(|end| div().flex().flex_none().child(end)))
-            .children(actions);
-        let meta = meta.map(|line| {
-            line.flex()
+            );
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(ui.z(STACK_GAP))
+            .child(head)
+            .children(meta.map(|line| ui.meta_line(line)));
+        let trailing = (end.is_some() || shown.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_none()
                 .items_center()
-                .gap_x(ui.z(space::S4))
-                .gap_y(ui.z(STACK_GAP))
-                .min_w_0()
-                .pl(ui.z(UNDER_TITLE))
-                .text_size(ui.z(SMALL))
-                .line_height(ui.z(SMALL_LINE))
-                .text_color(hsla(theme.text_muted))
+                .gap(ui.z(ICON_GAP))
+                .children(end)
+                .children(shown)
         });
         // The ring's border is inside the row's height and inset.
         let inset = ROW_INSIDE - 1.0;
@@ -257,15 +287,16 @@ impl ListRow {
         let lines = summary(
             div()
                 .id(id)
+                .relative()
                 .flex()
-                .flex_col()
-                .justify_center()
-                .gap(ui.z(STACK_GAP))
+                .items_center()
+                .gap(ui.z(ICON_GAP))
                 .min_h(ui.z(height))
                 .px(ui.z(inset))
                 .when(two, |d| d.py(ui.z(STACK_GAP)))
-                .child(head)
-                .children(meta),
+                .child(text)
+                .children(trailing)
+                .children(hovered),
         );
         div()
             .flex()
