@@ -695,6 +695,45 @@ mod linux {
         all_gone(&[pid, servers[0]]);
     }
 
+    pub(super) fn restart_takes_a_new_terminal() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_first, slave) = pty();
+        let mut config = RunConfig::new("terminal", &binary);
+        config.args = vec!["values".to_owned()];
+        debugger.request(Request::Launch {
+            config,
+            terminal: Some(slave),
+        });
+        let before = started(&told);
+        told.state(|state| *state == State::Running);
+        // Restarted on a new terminal while it blocks in read on the first:
+        // that run ends, and the new one reads the new terminal.
+        let (second, slave) = pty();
+        debugger.request(Request::Restart {
+            terminal: Some(slave),
+        });
+        let after = started(&told);
+        assert_ne!(after, before);
+        all_gone(&[before]);
+        told.state(|state| *state == State::Running);
+        type_input(&second);
+        assert_eq!(
+            told.state(|state| matches!(state, State::Exited { .. })),
+            State::Exited { code: 3 }
+        );
+        // Restarted without one: on the last launch's, the new terminal.
+        debugger.request(Request::Restart { terminal: None });
+        started(&told);
+        told.state(|state| *state == State::Running);
+        type_input(&second);
+        assert_eq!(
+            told.state(|state| matches!(state, State::Exited { .. })),
+            State::Exited { code: 3 }
+        );
+    }
+
     pub(super) fn debugger_toml_round_trips() {
         let binary = fixture("debuggee-O0-x86_64.elf");
         let session = open(&binary);
@@ -854,6 +893,11 @@ fn main() -> ExitCode {
         (
             "dropping_leaves_no_process",
             linux::dropping_leaves_no_process,
+            true,
+        ),
+        (
+            "restart_takes_a_new_terminal",
+            linux::restart_takes_a_new_terminal,
             true,
         ),
         (

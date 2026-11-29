@@ -144,8 +144,13 @@ pub enum Request {
     /// Lets a program connected to run on without the debugger
     /// ([`State::Detached`]); refused for one launched here.
     Detach,
-    /// Runs the configuration run last again, ending this run first.
-    Restart,
+    /// Runs the configuration run last again, ending this run first: on
+    /// `terminal`, a new pty's slave the caller owns (a terminal is one
+    /// run's), else on the last launch's own (its terminal, or pipes).
+    Restart {
+        /// The new terminal's slave, if any.
+        terminal: Option<PathBuf>,
+    },
     /// A breakpoint at the static address in the project's binary.
     AddBreakpoint(u64),
     /// A breakpoint on line `line` (from 0) of `function`'s document in

@@ -247,7 +247,7 @@ impl Actor {
             Request::Pause => self.pause(),
             Request::Terminate => self.terminate(),
             Request::Detach => self.detach(),
-            Request::Restart => self.restart(),
+            Request::Restart { terminal } => self.restart(terminal),
             Request::AddBreakpoint(address) => self.add(vec![address], None),
             Request::AddLineBreakpoint {
                 function,
@@ -480,7 +480,8 @@ impl Actor {
         Ok(Reply::Done)
     }
 
-    fn restart(&mut self) -> Result<Reply, String> {
+    /// The last launch again, on `terminal` if given, else on its own.
+    fn restart(&mut self, terminal: Option<PathBuf>) -> Result<Reply, String> {
         if self
             .run
             .as_ref()
@@ -488,8 +489,8 @@ impl Actor {
         {
             return Err("a program connected to cannot be restarted".to_owned());
         }
-        let (config, terminal) = self.last.clone().ok_or("no program was run")?;
-        self.launch(&config, terminal)
+        let (config, last) = self.last.clone().ok_or("no program was run")?;
+        self.launch(&config, terminal.or(last))
     }
 
     /// `error`, the stub lost told as [`State::Lost`].
