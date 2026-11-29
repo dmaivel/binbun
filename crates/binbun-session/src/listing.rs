@@ -11,16 +11,28 @@
 //! C variable that is that slot. A stack operand is named by the variable
 //! its own access is, where its function's C is known
 //! ([`Overlay::operands`]) and the listing's options show them.
+//! A function's frame layout goes under its `proc near` where the front
+//! end lays it ([`Listing::set_frames`]): a fold row (`Frame · rbp-based
+//! · 5 slots · 28h bytes`), then each slot by offset while it is open
+//! (offset, size, the variable's name and type, a save slot as `saved
+//! rbx`), from its C's [`Variables`] ([`Overlay::frames`]). Its offsets
+//! are from where the listing writes the frame from (`rbp` in an
+//! `rbp`-based frame, as its operands and its frame slots' lines; else
+//! the stack pointer on entry, which the fold row says), and it takes the
+//! place of the frame slots' lines (`var_1C = dword ptr -1Ch`) it covers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use binbun::Database;
 use binbun::cfg::FunctionId;
+use binbun::listing::LaidFrame;
 pub use binbun::listing::{Arrow, Item, Line, LineKind, Numbers, Options, Rendered, Role, Token};
 use binbun_ast::types::Enumeration;
 
 use crate::edits::{Edit, Edits, NumberForm};
 use crate::number::{Radix, Written, by_name, canonical, parse};
+use crate::variables::{Frame, Slot, SlotHolder, Variables};
 
 /// The listing of one image under one set of [`Options`].
 #[derive(Clone, Debug)]
@@ -51,6 +63,14 @@ pub struct Overlay {
     /// shown where the listing's options show them
     /// ([`Options::variables`]).
     pub operands: BTreeMap<u64, String>,
+    /// Where each function's variables are at its instructions, by its
+    /// entry ([`Variables`]: what a register holds, the variable each
+    /// operand holds), from its C kept that no edit changed since, as the
+    /// front end lays them.
+    pub variables: BTreeMap<u64, Arc<Variables>>,
+    /// Each function's frame laid out, by its entry: what its
+    /// [`LineKind::Layout`] lines show ([`Listing::set_frames`]).
+    pub frames: BTreeMap<u64, Frame>,
 }
 
 /// Where a comment starts on its line (the usual comment column, 40).
@@ -60,6 +80,28 @@ const COMMENT_COLUMN: usize = 40;
 /// comment column, or one space after the text.
 fn comment_column(width: usize) -> usize {
     width + COMMENT_COLUMN.saturating_sub(width).max(1)
+}
+
+/// `value` as the listing writes numbers in `radix`: 0 to 9 in decimal,
+/// others in hexadecimal (`28h`, `-0x28`).
+fn layout_number(value: i128, radix: Radix) -> String {
+    let magnitude = value.unsigned_abs();
+    if magnitude < 10 {
+        return value.to_string();
+    }
+    let sign = if value < 0 { "-" } else { "" };
+    match radix {
+        Radix::C => format!("{sign}0x{magnitude:x}"),
+        Radix::Masm => {
+            let digits = format!("{magnitude:X}");
+            let zero = if digits.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                "0"
+            } else {
+                ""
+            };
+            format!("{sign}{zero}{digits}h")
+        }
+    }
 }
 
 impl Overlay {
@@ -189,6 +231,81 @@ impl Listing {
         self.lines.set_comments(&counts)
     }
 
+    /// Lays the frame layout of each function of `frames` with a frame (a
+    /// slot, or bytes below its entry stack pointer): its fold row, and a
+    /// line per slot if its entry is `open` (the lines below are numbered
+    /// anew); whether any line changed.
+    pub fn set_frames(&mut self, frames: &BTreeMap<u64, Frame>, open: &BTreeSet<u64>) -> bool {
+        let laid = self.laid_frames(frames, open);
+        self.lines.set_frames(&laid)
+    }
+
+    /// Whether [`Self::set_frames`] of `frames` and `open` would change no
+    /// line (what a front end asks before it copies a listing it shares).
+    pub fn frames_laid(&self, frames: &BTreeMap<u64, Frame>, open: &BTreeSet<u64>) -> bool {
+        self.lines.frames_laid(&self.laid_frames(frames, open))
+    }
+
+    /// How each function of `frames` with a frame (a slot, or bytes below
+    /// its entry stack pointer) is laid: its fold row, and a line per slot
+    /// if `open` holds its entry; the bytes its slots cover, from where
+    /// the listing writes its frame from ([`Self::frame_offset`]).
+    fn laid_frames(
+        &self,
+        frames: &BTreeMap<u64, Frame>,
+        open: &BTreeSet<u64>,
+    ) -> BTreeMap<u64, LaidFrame> {
+        frames
+            .iter()
+            .filter(|(_, frame)| frame.bytes > 0 || !frame.slots.is_empty())
+            .map(|(&entry, frame)| {
+                let shown = if open.contains(&entry) {
+                    frame.slots.len()
+                } else {
+                    0
+                };
+                let covers = frame
+                    .slots
+                    .iter()
+                    .map(|slot| (self.frame_offset(entry, slot.offset), slot.bytes))
+                    .collect();
+                let laid = LaidFrame {
+                    lines: 1 + shown,
+                    covers,
+                };
+                (entry, laid)
+            })
+            .collect()
+    }
+
+    /// `offset` (from the stack pointer on entry to the function at
+    /// `entry`) as the listing writes the function's frame: from `rbp` in
+    /// an `rbp`-based frame ([`binbun::listing::Listing::frame_base`]: its
+    /// slots' declarations and its operands), else as it is.
+    fn frame_offset(&self, entry: u64, offset: i64) -> i64 {
+        self.lines
+            .frame_base(entry)
+            .map_or(offset, |base| offset - base)
+    }
+
+    /// Which line of its function's frame layout line `n` is: 0 its fold
+    /// row, `k` its `k`th slot ([`Self::set_frames`]); `None` for a line
+    /// of another kind.
+    pub fn layout_row(&self, n: u64) -> Option<u32> {
+        self.lines.layout_row(n)
+    }
+
+    /// The line of the frame layout's fold row of the function at `entry`,
+    /// if it has one laid ([`Self::set_frames`]): among its header's
+    /// lines, above its first instruction.
+    pub fn fold_line(&self, entry: u64) -> Option<u64> {
+        let content = self.lines.line_of(entry);
+        (0..content)
+            .rev()
+            .take_while(|&n| self.lines.line(n).is_some_and(|l| l.address == entry))
+            .find(|&n| self.layout_row(n) == Some(0))
+    }
+
     /// Where line `n`'s comment is: the address of its item and the line
     /// its comment starts on (its item's first content line), with the
     /// column the comment starts at there (after the line's text, at the
@@ -214,6 +331,13 @@ impl Listing {
     /// Line `n` as tokens, with `overlay` laid over it.
     pub fn render(&self, db: &Database<'_>, n: u64, overlay: &Overlay) -> Rendered {
         let mut rendered = self.render_bare(db, n, overlay);
+        if let Some(row) = self.lines.layout_row(n)
+            && let Some(line) = self.lines.line(n)
+            && let Some(frame) = overlay.frames.get(&line.address)
+        {
+            self.render_layout(&mut rendered, (line.address, frame), row);
+            return rendered;
+        }
         if let Some(line) = self.lines.line(n)
             && let Some(comment) = overlay.comments.get(&line.address)
         {
@@ -253,6 +377,90 @@ impl Listing {
             }
         }
         rendered
+    }
+
+    /// Line `row` of a frame layout (0: its fold row, `k`: its `k`th
+    /// slot) of `frame` after `rendered` (its prefix and indent): `Frame ·
+    /// 5 slots · 28h bytes`, or the slot's offset, size, name and type in
+    /// columns as wide as the frame's widest, each slot's line as wide as
+    /// the widest's.
+    fn render_layout(&self, rendered: &mut Rendered, (entry, frame): (u64, &Frame), row: u32) {
+        let radix = match self.options().numbers {
+            Numbers::Masm => Radix::Masm,
+            Numbers::C => Radix::C,
+        };
+        let mut push = |text: String, role: Role| {
+            if !text.is_empty() {
+                rendered.tokens.push(Token {
+                    text,
+                    role,
+                    target: None,
+                    automatic: false,
+                });
+            }
+        };
+        let Some(k) = row.checked_sub(1) else {
+            let slots = match frame.slots.len() {
+                1 => "1 slot".to_owned(),
+                count => format!("{count} slots"),
+            };
+            let bytes = layout_number(i128::from(frame.bytes), radix);
+            // Where its offsets are from, which the listing's operands
+            // say too: `rbp` in an `rbp`-based frame.
+            let base = if self.lines.frame_base(entry).is_some() {
+                "rbp-based".to_owned()
+            } else {
+                format!("{} on entry", self.lines.stack_register())
+            };
+            push(
+                format!("Frame · {base} · {slots} · {bytes} bytes"),
+                Role::AutoComment,
+            );
+            return;
+        };
+        let Some(slot) = usize::try_from(k).ok().and_then(|k| frame.slots.get(k)) else {
+            return;
+        };
+        let chars = |text: &str| text.chars().count();
+        let wide = |f: &dyn Fn(&Slot) -> usize| frame.slots.iter().map(f).max().unwrap_or(0);
+        let offset_of =
+            |s: &Slot| layout_number(i128::from(self.frame_offset(entry, s.offset)), radix);
+        let bytes_of = |s: &Slot| layout_number(i128::from(s.bytes), radix);
+        let offset_w = wide(&|s| chars(&offset_of(s)));
+        let bytes_w = wide(&|s| chars(&bytes_of(s)));
+        let name_w = wide(&|s| match &s.holder {
+            SlotHolder::Variable(named) => chars(&named.name),
+            SlotHolder::Saved(_) => 0,
+        });
+        let holder_w = |s: &Slot| match &s.holder {
+            SlotHolder::Variable(named) if named.ty.is_empty() => chars(&named.name),
+            SlotHolder::Variable(named) => name_w + 2 + chars(&named.ty),
+            SlotHolder::Saved(register) => "saved ".len() + chars(register),
+        };
+        let line_w = |s: &Slot| offset_w + 2 + bytes_w + 2 + holder_w(s);
+        let widest = wide(&line_w);
+        let pad = |width: usize, text: &str| " ".repeat(width.saturating_sub(chars(text)));
+        let offset = offset_of(slot);
+        let bytes = bytes_of(slot);
+        let gap = format!("{}  {}", pad(offset_w, &offset), pad(bytes_w, &bytes));
+        push(offset, Role::Number);
+        push(gap, Role::Space);
+        push(bytes, Role::Number);
+        push("  ".to_owned(), Role::Space);
+        match &slot.holder {
+            SlotHolder::Variable(named) => {
+                push(named.name.clone(), Role::LocalName);
+                if !named.ty.is_empty() {
+                    push(format!("{}  ", pad(name_w, &named.name)), Role::Space);
+                    push(named.ty.clone(), Role::AutoComment);
+                }
+            }
+            SlotHolder::Saved(register) => {
+                push("saved ".to_owned(), Role::AutoComment);
+                push(register.clone(), Role::Register);
+            }
+        }
+        push(" ".repeat(widest.saturating_sub(line_w(slot))), Role::Space);
     }
 
     /// Line `n` as tokens, with `overlay`'s names and numbers' forms laid

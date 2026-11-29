@@ -367,9 +367,13 @@ fn block_lines(listing: &Listing, addresses: Range<u64>) -> Vec<u64> {
             | LineKind::Xref
             | LineKind::Data
             | LineKind::Separator
-            | LineKind::End => false,
+            | LineKind::End
+            | LineKind::Layout => false,
         };
-        after_header = matches!(line.kind, LineKind::Proc | LineKind::Frame);
+        after_header = matches!(
+            line.kind,
+            LineKind::Proc | LineKind::Frame | LineKind::Layout
+        );
         if keep {
             lines.push(n);
         }

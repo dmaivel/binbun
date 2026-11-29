@@ -101,6 +101,7 @@ pub(crate) fn build(db: &Database<'_>, options: Options) -> Listing {
         pointer_size: if image.machine == Machine::X86 { 4 } else { 8 },
         stats: Stats::default(),
         comments: BTreeMap::new(),
+        frames: BTreeMap::new(),
     };
     let mut b = Builder {
         db,

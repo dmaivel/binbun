@@ -264,6 +264,33 @@ pub fn piece_name(
     })
 }
 
+/// What the parts of register `register` of `image`'s architecture from
+/// its first bit are called, with their widths, narrowest first (`al`,
+/// `ax`, `eax`, `rax`; `w0`, `x0`): the names an operand gives the bits a
+/// variable is held in ([`piece_name`]). Empty for an architecture
+/// without L1 or a register it does not declare.
+pub fn register_names(image: &Image<'_>, register: RegisterId) -> Vec<(u16, String)> {
+    let Ok(isa) = Isa::of(image) else {
+        return Vec::new();
+    };
+    let declarations = match isa {
+        Isa::X86_64 => &X86,
+        Isa::A64 => &a64::AARCH64,
+    };
+    let Some(info) = declarations.info(register) else {
+        return Vec::new();
+    };
+    let view = View {
+        register,
+        offset: 0,
+        width: info.width,
+    };
+    match isa {
+        Isa::X86_64 => names(view),
+        Isa::A64 => a64::names(view),
+    }
+}
+
 /// [`decode_and_lift`] for AArch64.
 fn lift_a64(image: &Image<'_>, address: u64) -> Result<Lifted, SsaError> {
     let mut buffer = [0u8; 4];

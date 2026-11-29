@@ -39,6 +39,14 @@
 //! every function of several fixtures, in both views, no row's place and
 //! no access named is a save slot's, and the rows are sorted and not
 //! empty.
+//!
+//! A destination by its instruction's own writes ([`Locations::written`]):
+//! a parameter copied to a register is there after the copy (not on
+//! arrival), a sum after its `add`, a register a load overwrites holds
+//! nothing after it, a compare writes no register. The frame laid out
+//! ([`Locations::frame`]): `-O0` `count_request`'s spills and locals by
+//! offset with its saved `rbp`; `dynamic_frame`'s save slots named by
+//! their registers beside its frame variable.
 
 use std::fs;
 
@@ -47,7 +55,9 @@ use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
 use binbun::decompile::{Decompiled, Options, View};
 use binbun::lift::{lift_function_leaving, lift_function_recorded};
-use binbun::locations::{Location, Locations, Piece, Source, SpTable, stack_operands};
+use binbun::locations::{
+    FrameSlot, Holder, Location, Locations, Piece, Source, SpTable, stack_operands,
+};
 use binbun_ast::ir::{Origin, VarId, VarKind};
 use binbun_decompile::mapping::StackAccess;
 use binbun_loader::Image;
@@ -798,4 +808,135 @@ fn no_place_is_a_save_slot_and_the_rows_are_in_order() {
         }
         assert!(rows > 0, "{name}");
     }
+}
+
+/// What the instruction at `address` leaves in register `name` by its own
+/// writes (`None`: it does not write it).
+fn after(locations: &Locations, address: u64, name: &str) -> Option<Vec<(VarId, Piece)>> {
+    let register = X86.find(name).unwrap();
+    locations
+        .written(address)
+        .iter()
+        .find(|w| w.register == register)
+        .map(|w| w.variables.clone())
+}
+
+/// `width` bits of register `name`, as a piece.
+fn piece(name: &str, width: u16) -> Piece {
+    Piece {
+        register: X86.find(name).unwrap(),
+        offset: 0,
+        width,
+    }
+}
+
+#[test]
+fn a_destination_is_told_by_its_instructions_own_writes() {
+    let data = fixture(DEBUGGEE);
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let (locations, decompiled) = locations(&database, "count_request");
+    let start = symbol(&image, "count_request");
+    let req = decompiled.l2.parameters[0];
+    // `mov rbp, rdi` (+0x11): rbp holds `req` after it, not on arrival
+    // (the caller's rbp), where only rdi does.
+    assert_eq!(
+        after(&locations, start + 0x11, "rbp"),
+        Some(vec![(req, piece("rbp", 64))])
+    );
+    assert_eq!(places(&locations, req, start + 0x11), [register("rdi", 64)]);
+    // `add r14, rax` (+0x29): the sum's new value in r14.
+    let total = added_at(&decompiled, &locations, start + 0x29);
+    assert_eq!(
+        after(&locations, start + 0x29, "r14"),
+        Some(vec![(total, piece("r14", 64))])
+    );
+    // `mov edi, [rbx]` (+0x19) loads an element: rdi holds no variable
+    // after it.
+    assert_eq!(after(&locations, start + 0x19, "rdi"), Some(vec![]));
+    // `cmp rbx, r12` (+0x2c) writes the flags alone; `push rbx` (+0x14)
+    // the stack pointer, which holds no variable.
+    assert_eq!(locations.written(start + 0x2c), []);
+    assert_eq!(after(&locations, start + 0x14, "rsp"), Some(vec![]));
+    assert_eq!(after(&locations, start + 0x14, "rbx"), None);
+}
+
+/// `slot`'s offset, size and what holds it, by name (a variable's by its
+/// debug information's, a save slot's `saved` and its register).
+fn slot_named(decompiled: &Decompiled, slot: &FrameSlot) -> (i64, u64, String) {
+    let holder = match slot.holder {
+        Holder::Variable(var) => decompiled
+            .l2
+            .var(var)
+            .and_then(|v| v.name.as_ref())
+            .map_or_else(|| format!("v{}", var.0), |name| name.text.clone()),
+        Holder::Saved(register) => format!("saved {}", X86.info(register).unwrap().name),
+    };
+    (slot.offset, slot.bytes, holder)
+}
+
+#[test]
+fn a_frame_is_laid_out_by_offset_with_its_save_slots_named() {
+    let data = fixture(DEBUGGEE_O0);
+    let image = Image::parse(&data).unwrap();
+    let model = binbun_debuginfo::info::read(&data, &data).unwrap();
+    let database = Database::with_debug(&image, Seeds::ALL, Some(model)).unwrap();
+    let (counted, decompiled) = locations(&database, "count_request");
+    // `push rbp; mov rbp, rsp; sub rsp, 0x20`: 0x28 bytes below the
+    // entry; the spills of `scale` and `req`, the locals `i` and `total`,
+    // and rbp's save slot, by offset.
+    let frame = counted.frame(&decompiled);
+    assert_eq!(frame.bytes, 0x28);
+    let slots: Vec<(i64, u64, String)> = frame
+        .slots
+        .iter()
+        .map(|slot| slot_named(&decompiled, slot))
+        .collect();
+    let expected = [
+        (-0x24, 4, "scale"),
+        (-0x20, 8, "req"),
+        (-0x14, 4, "i"),
+        (-0x10, 8, "total"),
+        (-8, 8, "saved rbp"),
+    ]
+    .map(|(offset, bytes, name)| (offset, bytes, name.to_owned()));
+    assert_eq!(slots, expected);
+
+    // `dynamic_frame`: rbp, r12 and rbx pushed (its frame sized at run
+    // time below them), and the frame variable under them.
+    let data = fixture(DEBUGGEE);
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let (dynamic, decompiled) = locations(&database, "dynamic_frame");
+    let frame = dynamic.frame(&decompiled);
+    assert_eq!(frame.bytes, 0x28);
+    let saves: Vec<(i64, u64, String)> = frame
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot.holder, Holder::Saved(_)))
+        .map(|slot| slot_named(&decompiled, slot))
+        .collect();
+    let expected = [
+        (-0x18, 8, "saved rbx"),
+        (-0x10, 8, "saved r12"),
+        (-8, 8, "saved rbp"),
+    ]
+    .map(|(offset, bytes, name)| (offset, bytes, name.to_owned()));
+    assert_eq!(saves, expected);
+    let [variable] = frame
+        .slots
+        .iter()
+        .filter_map(|slot| match slot.holder {
+            Holder::Variable(var) => Some((slot.offset, var)),
+            Holder::Saved(_) => None,
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("{:?}", frame.slots);
+    };
+    assert_eq!(variable.0, -0x28);
+    assert!(matches!(
+        decompiled.l2.var(variable.1).unwrap().kind,
+        VarKind::Frame(-0x28)
+    ));
 }

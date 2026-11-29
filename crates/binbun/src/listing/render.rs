@@ -185,6 +185,7 @@ impl Listing {
         let auto = |r: &mut Rendered, text: String| r.push(Role::AutoComment, text);
         match row.kind {
             LineKind::Blank | LineKind::Comment => {}
+            LineKind::Layout => r.pad_to(base + MNEMONIC, false),
             LineKind::SegmentBorder => auto(r, format!("; {}", "=".repeat(BORDER))),
             LineKind::SegmentType => {
                 let kind = self.section_of(row.address).map_or("Pure data", |s| {

@@ -175,6 +175,7 @@ pub mod signatures;
 mod symbols;
 pub mod talk;
 mod types;
+pub mod variables;
 mod worker;
 mod write;
 
@@ -427,6 +428,10 @@ impl StdError for Error {}
 
 /// How a session opens a binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent options, not a state machine"
+)]
 pub struct Options {
     /// The project's directory; `None`: the binary's own in
     /// [`Options::projects`], found by its contents ([`project::locate`])
@@ -490,6 +495,12 @@ pub struct Options {
     /// Whether, and with which packs, library functions are named by
     /// their signatures ([`Stage::Signatures`]).
     pub signatures: signatures::Options,
+    /// Whether each document carries where its variables are at its
+    /// instructions ([`Document::variables`]: what a listing's hover, frame
+    /// layout and operands show), the function lifted again with a
+    /// recording once per decompilation (`binbun::locations`). Off by
+    /// default: a script printing every function pays nothing for it.
+    pub locations: bool,
 }
 
 impl Default for Options {
@@ -511,6 +522,7 @@ impl Default for Options {
             identity: None,
             arch: None,
             signatures: signatures::Options::default(),
+            locations: false,
         }
     }
 }

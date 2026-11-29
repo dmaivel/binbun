@@ -34,6 +34,7 @@ const fn line_kind(kind: LineKind) -> &'static str {
         LineKind::Separator => "separator",
         LineKind::End => "end",
         LineKind::Comment => "comment",
+        LineKind::Layout => "layout",
     }
 }
 

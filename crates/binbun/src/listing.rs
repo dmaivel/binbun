@@ -25,7 +25,9 @@
 //!   item's line (as many as [`Options::xrefs`], then `...`); the
 //!   separator after an instruction control does not fall through; the
 //!   further lines of a user's comment under the item's first content
-//!   line, as the front end lays them ([`Listing::set_comments`]).
+//!   line, as the front end lays them ([`Listing::set_comments`]); a
+//!   function's frame layout under its `proc near`, as many lines as the
+//!   front end lays ([`Listing::set_frames`]).
 //! - **Tokens.** Each line is tokens with a [`Role`] (what colours them)
 //!   and, for references, the address they go to; a mnemonic's role is its
 //!   instruction's class by how it transfers control (jump, call, return,
@@ -148,6 +150,12 @@ pub enum LineKind {
     /// content line ([`Listing::set_comments`]): rendered as its prefix,
     /// the front end writes the comment's line after it.
     Comment,
+    /// A line of a function's frame layout, under its `proc near` and its
+    /// cross-references ([`Listing::set_frames`]): its fold row, then a
+    /// line per slot shown ([`Listing::layout_row`]), a blank line around
+    /// them; rendered as its prefix and the instructions' indent, the
+    /// front end writes the rest.
+    Layout,
 }
 
 /// One line of the listing.
@@ -587,7 +595,27 @@ pub struct Listing {
     stats: Stats,
     /// The [`LineKind::Comment`] lines laid, by address: how many.
     comments: BTreeMap<u64, u32>,
+    /// The frame layouts laid, by function entry.
+    frames: BTreeMap<u64, LaidFrame>,
 }
+
+/// A function's frame layout as the front end lays it
+/// ([`Listing::set_frames`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaidFrame {
+    /// How many [`LineKind::Layout`] lines it takes: its fold row, then
+    /// its slots shown.
+    pub lines: usize,
+    /// The bytes its slots cover, as offsets and sizes from where the
+    /// listing writes the frame from ([`Listing::frame_base`]: `rbp` of an
+    /// `rbp`-based frame): a frame slot's line (`var_1C = dword ptr
+    /// -1Ch`) within one of them goes, the layout tells it.
+    pub covers: Vec<(i64, u64)>,
+}
+
+/// The `aux` of a [`LineKind::Layout`] line that is a blank line around a
+/// frame layout ([`Listing::set_frames`]).
+const SPACER: u32 = u32::MAX;
 
 impl Listing {
     /// The listing of `db`'s image under `options` (builds the database's
@@ -673,6 +701,133 @@ impl Listing {
         true
     }
 
+    /// Lays the frame layouts of functions: under the `proc near` line
+    /// (and its cross-reference lines) of the function at each entry of
+    /// `frames`, as many [`LineKind::Layout`] lines as it says (its fold
+    /// row, then its slots shown), in place of the frame slot lines
+    /// (`var_1C = dword ptr -1Ch`) whose bytes it covers (the others stay);
+    /// those laid before for other functions go, their frame slot lines
+    /// back. An entry with no function header gets none. Whether any line
+    /// changed (lines after a change are numbered anew).
+    pub fn set_frames(&mut self, frames: &BTreeMap<u64, LaidFrame>) -> bool {
+        let wanted = self.frame_lines(frames);
+        if wanted == self.frames {
+            return false;
+        }
+        let more: usize = wanted.values().map(|laid| laid.lines + 2).sum();
+        let old = std::mem::take(&mut self.rows);
+        let mut rows: Vec<Row> = Vec::with_capacity(old.len() + more);
+        let mut rest = old
+            .into_iter()
+            .filter(|row| row.kind != LineKind::Layout)
+            .peekable();
+        while let Some(row) = rest.next() {
+            rows.push(row);
+            if row.kind != LineKind::Proc {
+                continue;
+            }
+            let entry = row.address;
+            while let Some(xref) =
+                rest.next_if(|next| next.kind == LineKind::Xref && next.address == entry)
+            {
+                rows.push(xref);
+            }
+            // Its frame block, laid again: the slots a layout covers go.
+            while rest
+                .next_if(|next| {
+                    next.address == entry && matches!(next.kind, LineKind::Blank | LineKind::Frame)
+                })
+                .is_some()
+            {}
+            let laid = wanted.get(&entry);
+            let slots = self
+                .functions
+                .get(&entry)
+                .map_or(&[][..], |f| f.frame.as_slice());
+            let kept: Vec<u32> = (0..slots.len())
+                .filter(|&k| {
+                    let covered = slots.get(k).zip(laid).is_some_and(|(slot, laid)| {
+                        let end = slot.offset.saturating_add(i64::from(slot.size));
+                        laid.covers.iter().any(|&(offset, bytes)| {
+                            offset <= slot.offset && end <= offset.saturating_add_unsigned(bytes)
+                        })
+                    });
+                    !covered
+                })
+                .filter_map(|k| u32::try_from(k).ok())
+                .collect();
+            let line = |kind: LineKind, aux: u32| Row { aux, kind, ..row };
+            if let Some(laid) = laid {
+                // A blank line above it (and below, where the frame block
+                // left gives none): its fold row is a control, with air
+                // around it.
+                rows.push(line(LineKind::Layout, SPACER));
+                let count = u32::try_from(laid.lines).unwrap_or(u32::MAX);
+                rows.extend((0..count).map(|k| line(LineKind::Layout, k)));
+                if kept.is_empty() {
+                    rows.push(line(LineKind::Layout, SPACER));
+                }
+            }
+            if !kept.is_empty() {
+                rows.push(line(LineKind::Blank, 0));
+                rows.extend(kept.iter().map(|&k| line(LineKind::Frame, k)));
+                rows.push(line(LineKind::Blank, 0));
+            }
+        }
+        self.rows = rows;
+        self.frames = wanted;
+        self.end_lines
+            .0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        true
+    }
+
+    /// Whether [`Self::set_frames`] of `frames` would change no line.
+    pub fn frames_laid(&self, frames: &BTreeMap<u64, LaidFrame>) -> bool {
+        self.frame_lines(frames) == self.frames
+    }
+
+    /// The frame layouts of `frames` laid: those of functions there are,
+    /// with a line or more.
+    fn frame_lines(&self, frames: &BTreeMap<u64, LaidFrame>) -> BTreeMap<u64, LaidFrame> {
+        frames
+            .iter()
+            .filter(|(entry, laid)| laid.lines > 0 && self.functions.contains_key(entry))
+            .map(|(&entry, laid)| (entry, laid.clone()))
+            .collect()
+    }
+
+    /// Where the listing writes the frame of the function at `entry` from:
+    /// `rbp`'s offset from the stack pointer on entry, for an `rbp`-based
+    /// frame whose prologue makes it plain (its frame slots and operands
+    /// are `rbp`'s: `var_1C = dword ptr -1Ch`, `[rbp-1Ch]`); `None` for
+    /// another.
+    pub fn frame_base(&self, entry: u64) -> Option<i64> {
+        let function = self.functions.get(&entry)?;
+        function.base.filter(|_| function.bp_frame)
+    }
+
+    /// The stack pointer's name in the image's instructions (`rsp`,
+    /// `esp`, `sp`).
+    pub fn stack_register(&self) -> &'static str {
+        match self.decoder {
+            Some(Decoder::X86(binbun_x86::Mode::Bits64)) | None => "rsp",
+            Some(Decoder::X86(_)) => "esp",
+            Some(Decoder::Aarch64) => "sp",
+        }
+    }
+
+    /// Which line of its function's frame layout line `n` is: 0 its fold
+    /// row, `k` its `k`th slot shown ([`Self::set_frames`]); `None` for a
+    /// line of another kind, and the blank lines around the layout.
+    pub fn layout_row(&self, n: u64) -> Option<u32> {
+        self.row(n)
+            .filter(|row| row.kind == LineKind::Layout && row.aux != SPACER)
+            .map(|row| row.aux)
+    }
+
     /// The first content line (instruction or data) of the item starting
     /// at `address`.
     fn content_row(&self, address: u64) -> Option<usize> {
@@ -745,7 +900,8 @@ impl Listing {
             | LineKind::Data
             | LineKind::Separator
             | LineKind::End
-            | LineKind::Comment => self.item(head).map(|item| item.start + item.size),
+            | LineKind::Comment
+            | LineKind::Layout => self.item(head).map(|item| item.start + item.size),
         }
     }
 

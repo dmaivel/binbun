@@ -20,6 +20,7 @@ use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
 use binbun::corrections::{Bounds, Item};
 use binbun::decompile::{Decompiled, Options as DecompileOptions, View};
+use binbun::locations::Locations;
 use binbun::summary::callees_first;
 use binbun_debuginfo::info::DebugModel;
 use binbun_debuginfo::info::locate;
@@ -68,6 +69,9 @@ pub(crate) struct Shared {
     style: Mutex<Style>,
     /// Whether the worker warms every function's interfaces once idle.
     pub(crate) warm: bool,
+    /// Whether documents carry where their variables are
+    /// ([`crate::Options::locations`]).
+    pub(crate) locations: AtomicBool,
     /// Where the debug information is.
     debug: DebugSource,
     /// Debug information from symbol servers.
@@ -199,6 +203,10 @@ pub(crate) struct State {
     pub(crate) decompiled: BTreeMap<Key, Result<Arc<Decompiled>, String>>,
     /// Each function printed with the edits, per view.
     pub(crate) documents: BTreeMap<Key, Arc<Document>>,
+    /// Each function's locations per view, with the decompilation they
+    /// are of (made again for another), where documents carry them
+    /// ([`Shared::locations`]).
+    pub(crate) located: BTreeMap<Key, (Arc<Decompiled>, Option<Arc<Locations>>)>,
     /// The documents an edit changed since they were printed.
     pub(crate) stale: BTreeSet<Key>,
     /// The edits as the listing shows them, once asked for since they
@@ -250,6 +258,7 @@ impl Shared {
             project,
             style: Mutex::new(style),
             warm,
+            locations: AtomicBool::new(false),
             debug: debug.source,
             symbols: debug.symbols,
             identity: debug.identity,
@@ -281,6 +290,7 @@ impl Shared {
                 retyped: 0,
                 decompiled: BTreeMap::new(),
                 documents: BTreeMap::new(),
+                located: BTreeMap::new(),
                 stale: BTreeSet::new(),
                 overlay: None,
             }),
@@ -1021,6 +1031,7 @@ pub(crate) fn document(
             drop(state);
             decompiled
         }?;
+        let located = located(shared, database, function, view, &decompiled);
         let printed = Arc::new(document::print(
             database,
             function,
@@ -1028,6 +1039,7 @@ pub(crate) fn document(
             &decompiled,
             &edits,
             &style,
+            located.as_deref(),
         )?);
         let mut state = shared.state();
         if state.generation != generation {
@@ -1064,6 +1076,7 @@ pub(crate) fn print_with(
         .get(&(function, slot(view)))
         .cloned()
         .ok_or_else(|| "the function is being analysed again".to_owned())??;
+    let located = located(shared, database, function, view, &decompiled);
     document::print(
         database,
         function,
@@ -1071,5 +1084,35 @@ pub(crate) fn print_with(
         &decompiled,
         edits,
         &shared.style(),
+        located.as_deref(),
     )
+}
+
+/// The locations of `decompiled` (function `function` in `view`) where
+/// documents carry them ([`Shared::locations`]): made once per
+/// decompilation, `None` where the function does not lift again.
+fn located(
+    shared: &Shared,
+    database: &Database<'_>,
+    function: FunctionId,
+    view: View,
+    decompiled: &Arc<Decompiled>,
+) -> Option<Arc<Locations>> {
+    if !shared.locations.load(Ordering::Relaxed) {
+        return None;
+    }
+    let key = (function, slot(view));
+    if let Some((of, located)) = shared.state().located.get(&key)
+        && Arc::ptr_eq(of, decompiled)
+    {
+        return located.clone();
+    }
+    let located = database
+        .locations(function, view, &[], decompiled)
+        .map(Arc::new);
+    shared
+        .state()
+        .located
+        .insert(key, (Arc::clone(decompiled), located.clone()));
+    located
 }

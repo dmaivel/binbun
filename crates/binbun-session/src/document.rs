@@ -20,7 +20,7 @@ use binbun::Database;
 use binbun::cfg::FunctionId;
 use binbun::data::ImageData;
 use binbun::decompile::{Assumed, Decompiled, View, reading_comment};
-use binbun::locations::stack_operands;
+use binbun::locations::{Locations, stack_operands};
 use binbun_ast::ir::{Function as Ast, Name, NameOrigin, Node, VarId, VarKind};
 use binbun_ast::types::{Enumeration, TypeId};
 use binbun_print::c::{self, Counts, Image as Printing, Opaque, ThreadPointer, Unlifted, comment};
@@ -35,6 +35,7 @@ use crate::edits::{Edit, Edits, NumberForm, Unresolved};
 use crate::number::{Radix, Written, by_name, parse};
 use crate::provenance::{Line, Provenance};
 use crate::types;
+use crate::variables::{self, Naming, Variables};
 
 /// One function's C, with what it was printed from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +85,10 @@ pub struct Document {
     pub comments: BTreeMap<usize, (u64, String)>,
     /// Which instructions each line and token of `text` came from.
     pub provenance: Arc<Provenance>,
+    /// Where its variables are at its instructions, in this C's names
+    /// ([`Variables`]): where the session's options ask for them
+    /// ([`crate::Options::locations`]) and the function lifts again.
+    pub variables: Option<Arc<Variables>>,
 }
 
 impl Document {
@@ -179,12 +184,17 @@ fn number(text: &str, spans: &[Span], s: usize) -> Option<(usize, Written)> {
 
 /// Function `function` of `database`, `decompiled`, printed under `style`
 /// with the user's `edits`: its name, its variables', and those of the
-/// functions and globals it refers to.
+/// functions and globals it refers to; with where its variables are, in
+/// those names, where `located` (of `decompiled`) is given.
 ///
 /// # Errors
 ///
 /// The image's code is not lifted, or the printer refuses the function
 /// (the message `binbun decompile` gives).
+#[expect(
+    clippy::too_many_lines,
+    reason = "the names, the text's passes, and where the variables are"
+)]
 pub(crate) fn print(
     database: &Database<'_>,
     function: FunctionId,
@@ -192,6 +202,7 @@ pub(crate) fn print(
     decompiled: &Arc<Decompiled>,
     edits: &Edits,
     style: &Style,
+    located: Option<&Locations>,
 ) -> Result<Document, String> {
     let declarations = database
         .declarations()
@@ -273,6 +284,17 @@ pub(crate) fn print(
     let (text, mut spans, comments) = with_comments(text, spans, edits, (l2, l1), definition);
     let members = members(&text, &mut spans);
     let provenance = Arc::new(provenance(&text, &spans, (l2, l1), definition));
+    let variables = located.map(|locations| {
+        let printed = variable_names(&text, &spans);
+        let naming = Naming {
+            image: database.image(),
+            data: database.data(),
+            declarations,
+            style,
+            printed: &printed,
+        };
+        Arc::new(variables::variables(entry, decompiled, locations, &naming))
+    });
     Ok(Document {
         function,
         view,
@@ -287,6 +309,7 @@ pub(crate) fn print(
         members,
         comments,
         provenance,
+        variables,
     })
 }
 

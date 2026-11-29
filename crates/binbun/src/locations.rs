@@ -58,6 +58,16 @@
 //! slot's local, a spill's variable, a frame variable or a stack
 //! parameter.
 //!
+//! A destination is told from its instruction, not the rows (which are
+//! the state on arrival): [`Locations::written`] says what each
+//! instruction's own writes leave in the registers it writes, by the same
+//! rule just after it (the instruction's own definitions taken, on its
+//! own path: `lea ecx, [rax+1]` leaves the counter's new value in `ecx`).
+//! [`Locations::frame`] lays the frame out by offset from the entry stack
+//! pointer: its frame variables, its slots' locals (each by its slot's
+//! identity: two reuses of one slot are two), its spills, its stack
+//! parameters and its save slots.
+//!
 //! [`Mapping::accesses`]: binbun_decompile::mapping::Mapping::accesses
 //! [`Mapping::canon`]: binbun_decompile::mapping::Mapping::canon
 //! [`Mapping::members`]: binbun_decompile::mapping::Mapping::members
@@ -163,10 +173,11 @@ impl Database<'_> {
         kept: &Decompiled,
     ) -> Option<Locations> {
         let (prepared, sp) = self.recorded(id, view, disabled, kept)?;
-        let rows = rows(&prepared.l1, &sp, kept);
+        let (rows, written) = rows(&prepared.l1, &sp, kept);
         Some(Locations {
             sp,
             rows,
+            written,
             accesses: kept.mapping.accesses.clone(),
         })
     }
@@ -240,6 +251,9 @@ pub struct Locations {
     sp: SpTable,
     /// The rows, by start, then variable.
     rows: Vec<Location>,
+    /// What each instruction's own writes leave in the registers it
+    /// writes, by address, then register.
+    written: Vec<Written>,
     /// The stack accesses, by L1 instruction.
     accesses: Vec<StackAccess>,
 }
@@ -274,6 +288,152 @@ impl Locations {
             .filter(|location| row.address < location.end)
             .collect()
     }
+
+    /// What the machine instruction containing `address` leaves in each
+    /// register its own writes write, by register (decision 3: a
+    /// destination is told from its instruction): the variables whose
+    /// current value is there just after it, on its own path, none for a
+    /// register it leaves no variable in. Empty for an instruction that
+    /// writes no register (but the flags), and where no instruction of the
+    /// function contains `address`.
+    pub fn written(&self, address: u64) -> &[Written] {
+        let Some(row) = self.sp.row(address) else {
+            return &[];
+        };
+        let start = self.written.partition_point(|w| w.address < row.address);
+        let end = self.written.partition_point(|w| w.address <= row.address);
+        self.written.get(start..end).unwrap_or_default()
+    }
+
+    /// The frame of `kept` (the decompilation these locations are of)
+    /// laid out by offset from the entry stack pointer ([`Frame`]).
+    pub fn frame(&self, kept: &Decompiled) -> Frame {
+        let vars = Vars::of(kept);
+        let l2 = &kept.l2;
+        let mut slots: Vec<FrameSlot> = Vec::new();
+        let mut push = |offset: i64, bytes: u64, holder: Holder| {
+            let slot = FrameSlot {
+                offset,
+                bytes,
+                holder,
+            };
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+        };
+        for &(offset, bytes, var) in vars.frames.iter().chain(&vars.stacked) {
+            push(offset, bytes, Holder::Variable(var));
+        }
+        // Each slot's bytes, by identity: its accesses'.
+        let mut spans: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+        for access in &kept.mapping.accesses {
+            let end = access.offset + i64::from(access.bytes);
+            spans
+                .entry(access.slot)
+                .and_modify(|span| *span = (span.0.min(access.offset), span.1.max(end)))
+                .or_insert((access.offset, end));
+        }
+        let reach = |slot: u32, offset: i64| {
+            spans
+                .get(&slot)
+                .and_then(|&(_, end)| u64::try_from(end - offset).ok())
+                .unwrap_or(0)
+        };
+        for (&slot, locals) in &vars.slots {
+            for &(var, offset) in locals {
+                let width = l2
+                    .var(var)
+                    .and_then(|v| l2.types.width(v.ty))
+                    .map(|bits| bits.div_ceil(8))
+                    .filter(|&bytes| bytes > 0);
+                let bytes = width.unwrap_or_else(|| reach(slot, offset));
+                if !vars.saved(offset, offset.saturating_add_unsigned(bytes)) {
+                    push(offset, bytes, Holder::Variable(var));
+                }
+            }
+        }
+        for (&slot, &(var, offset)) in &vars.spills {
+            push(offset, reach(slot, offset), Holder::Variable(var));
+        }
+        for save in &kept.mapping.saves {
+            push(
+                save.offset,
+                u64::from(save.bytes),
+                Holder::Saved(save.register),
+            );
+        }
+        slots.sort_by_key(|slot| {
+            let holder = match slot.holder {
+                Holder::Variable(var) => (0, var.0),
+                Holder::Saved(register) => (1, u32::from(register.0)),
+            };
+            (slot.offset, slot.bytes, holder)
+        });
+        let lowest = self
+            .sp
+            .rows()
+            .iter()
+            .filter_map(|row| match row.stack_pointer {
+                Some(Base::Entry(offset)) => Some(offset),
+                Some(Base::Register { .. }) | None => None,
+            })
+            .chain(slots.iter().map(|slot| slot.offset))
+            .min()
+            .unwrap_or(0);
+        Frame {
+            bytes: lowest.min(0).unsigned_abs(),
+            slots,
+        }
+    }
+}
+
+/// What a machine instruction's own writes leave in a register it writes
+/// ([`Locations::written`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The instruction's address.
+    pub address: u64,
+    /// The register (all of it written).
+    pub register: RegisterId,
+    /// The variables whose current value it holds just after the
+    /// instruction, each with the bits holding it (from bit 0, the
+    /// variable's width): none if it holds none.
+    pub variables: Vec<(VarId, Piece)>,
+}
+
+/// A function's frame laid out by offset from the entry stack pointer
+/// ([`Locations::frame`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    /// How many bytes it takes below the entry stack pointer: the lowest
+    /// the stack pointer is known to go from it, or a slot's offset if
+    /// lower.
+    pub bytes: u64,
+    /// Its slots, by offset, then size: frame variables, slots' locals
+    /// (each by its slot's identity: two reuses of one slot are two),
+    /// spills, stack parameters (above the entry stack pointer) and save
+    /// slots.
+    pub slots: Vec<FrameSlot>,
+}
+
+/// A slot of a function's frame ([`Frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSlot {
+    /// Its first byte, from the entry stack pointer.
+    pub offset: i64,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// What it holds.
+    pub holder: Holder,
+}
+
+/// What a frame slot holds ([`FrameSlot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// A variable of the decompilation's final L2.
+    Variable(VarId),
+    /// The caller's value of a register the function keeps (a save slot).
+    Saved(RegisterId),
 }
 
 /// A stack access as the variable it is: `offset` bytes into `variable`
@@ -653,9 +813,16 @@ fn tracked(kept: &Decompiled, vars: &Vars) -> Vec<Tracked> {
 
 /// The rows of `kept`'s variables in `l1` (its L1 lifted again with a
 /// recording, `sp` its table), [the module](self) says how.
-fn rows(l1: &Function, sp: &SpTable, kept: &Decompiled) -> Vec<Location> {
+/// With them, what each instruction's own writes leave in the registers
+/// it writes ([`Locations::written`]): what every arrival of it agrees
+/// on.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the arrivals, its places and writes"
+)]
+fn rows(l1: &Function, sp: &SpTable, kept: &Decompiled) -> (Vec<Location>, Vec<Written>) {
     let Some(recording) = l1.recording.as_deref() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let vars = Vars::of(kept);
     let tracked = tracked(kept, &vars);
@@ -677,6 +844,7 @@ fn rows(l1: &Function, sp: &SpTable, kept: &Decompiled) -> Vec<Location> {
     // The rows open, by variable and place: the place, start and end.
     let mut open: BTreeMap<(VarId, PlaceKey), (Source, u64, u64)> = BTreeMap::new();
     let mut rows = Vec::new();
+    let mut written: Vec<Written> = Vec::new();
     let close =
         |rows: &mut Vec<Location>, variable: VarId, (place, start, end): (Source, u64, u64)| {
             rows.push(Location {
@@ -712,15 +880,36 @@ fn rows(l1: &Function, sp: &SpTable, kept: &Decompiled) -> Vec<Location> {
         }
         // Held at every arrival of the instruction (a place on the stack
         // where the stack pointer is known).
-        for &(variable, place) in held.get(first_index).map_or(&[][..], Vec::as_slice) {
+        let places = |index: usize| held.get(index).map_or(&[][..], |h| h.places.as_slice());
+        for &(variable, place) in places(first_index) {
             let stack = matches!(place, Source::Stack { .. });
-            let everywhere = group.iter().all(|&(index, _)| {
-                held.get(index)
-                    .is_some_and(|list| list.contains(&(variable, place)))
-            });
+            let everywhere = group
+                .iter()
+                .all(|&(index, _)| places(index).contains(&(variable, place)));
             if everywhere && (known || !stack) {
                 live.insert((variable, place_key(place)), place);
             }
+        }
+        // The registers its first arrival writes, each with what every
+        // arrival leaves there.
+        let writes = |index: usize| held.get(index).map_or(&[][..], |h| h.written.as_slice());
+        for (register, variables) in writes(first_index) {
+            let variables = variables
+                .iter()
+                .filter(|&held| {
+                    group.iter().all(|&(index, _)| {
+                        writes(index)
+                            .iter()
+                            .any(|(r, list)| r == register && list.contains(held))
+                    })
+                })
+                .copied()
+                .collect();
+            written.push(Written {
+                address,
+                register: *register,
+                variables,
+            });
         }
         let ended: Vec<(VarId, PlaceKey)> = open
             .iter()
@@ -742,7 +931,9 @@ fn rows(l1: &Function, sp: &SpTable, kept: &Decompiled) -> Vec<Location> {
         close(&mut rows, key.0, row);
     }
     rows.sort_by_key(|row| (row.start, row.variable, place_key(row.place)));
-    rows
+    written.sort_by_key(|w| (w.address, w.register.0));
+    written.dedup_by_key(|w| (w.address, w.register.0));
+    (rows, written)
 }
 
 /// A place as a key: a register's (0, register, first bit and width) or
@@ -1210,11 +1401,55 @@ fn currents(l1: &Function, events: &[Vec<Event>], count: usize) -> Vec<Vec<Curre
     entry
 }
 
+/// What one arrival at a machine instruction finds and leaves ([`held`]).
+#[derive(Default)]
+struct Arrived {
+    /// On arrival: (variable, place).
+    places: Vec<(VarId, Source)>,
+    /// The registers the instruction's own writes write all of, each
+    /// with the variables it holds just after them.
+    written: Vec<(RegisterId, Vec<(VarId, Piece)>)>,
+}
+
+/// The variables (with the width each is held at) whose current value in
+/// `state` a place of `bits` bits holding `value` holds, `relevant`
+/// caching [`Members::relevant`].
+fn holders(
+    members: &Members<'_>,
+    relevant: &mut HashMap<Value, Vec<(u16, Value)>>,
+    state: &[Current],
+    value: Value,
+    bits: u16,
+) -> Vec<(VarId, u16)> {
+    let keys = relevant
+        .entry(value)
+        .or_insert_with(|| members.relevant(value));
+    let mut found = Vec::new();
+    for &(width, key) in keys.iter().filter(|&&(width, _)| width <= bits) {
+        for &index in members
+            .keys
+            .get(&(key, width))
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if state.get(index) == Some(&Current::Is(Some(key)))
+                && let Some(&(variable, _)) = members.vars.get(index)
+            {
+                found.push((variable, width));
+            }
+        }
+    }
+    found
+}
+
 /// What the registers and the stack slots hold of `vars`' variables on
 /// arrival at each machine instruction of `l1` (its L1 lifted again with
-/// a recording), [the module](self) says how: per arrival in the order
-/// built, (variable, place).
-fn held(l1: &Function, kept: &Decompiled, vars: &Vars<'_>) -> Vec<Vec<(VarId, Source)>> {
+/// a recording), [the module](self) says how, and what the registers its
+/// own writes write hold just after it: per arrival in the order built.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one visit per arrival: its state, places and writes"
+)]
+fn held(l1: &Function, kept: &Decompiled, vars: &Vars<'_>) -> Vec<Arrived> {
     let Some(recording) = l1.recording.as_deref() else {
         return Vec::new();
     };
@@ -1227,6 +1462,16 @@ fn held(l1: &Function, kept: &Decompiled, vars: &Vars<'_>) -> Vec<Vec<(VarId, So
         .iter()
         .map(|list| list.is_sorted_by_key(|event| event.inst))
         .collect();
+    // Each arrival's own writes and instructions end where the next one
+    // built starts.
+    let ends: Vec<(usize, u32)> = recording
+        .arrivals
+        .iter()
+        .skip(1)
+        .map(|next| (next.writes as usize, next.counter))
+        .chain([(recording.writes.len(), u32::MAX)])
+        .collect();
+    let inst_blocks = block_of(l1);
     let mut relevant: HashMap<Value, Vec<(u16, Value)>> = HashMap::new();
     let mut state: Vec<Current> = Vec::new();
     // The block `state` is of, and how many of its events it took.
@@ -1262,25 +1507,7 @@ fn held(l1: &Function, kept: &Decompiled, vars: &Vars<'_>) -> Vec<Vec<(VarId, So
             taken += 1;
         }
         at = Some((arrival.block, taken));
-        let mut here = Vec::new();
-        let mut find = |value: Value, bits: u16, place: &dyn Fn(u16) -> Source| {
-            let keys = relevant
-                .entry(value)
-                .or_insert_with(|| members.relevant(value));
-            for &(width, key) in keys.iter().filter(|&&(width, _)| width <= bits) {
-                for &index in members
-                    .keys
-                    .get(&(key, width))
-                    .map_or(&[][..], Vec::as_slice)
-                {
-                    if state.get(index) == Some(&Current::Is(Some(key)))
-                        && let Some(&(variable, _)) = members.vars.get(index)
-                    {
-                        here.push((variable, place(width)));
-                    }
-                }
-            }
-        };
+        let mut here = Arrived::default();
         for (register, value) in values.iter().enumerate() {
             let (Some(value), Some(&bits), Ok(register)) = (
                 *value,
@@ -1289,20 +1516,90 @@ fn held(l1: &Function, kept: &Decompiled, vars: &Vars<'_>) -> Vec<Vec<(VarId, So
             ) else {
                 continue;
             };
-            find(value, bits, &|width| {
-                Source::Register(Piece {
+            for (variable, width) in holders(members, &mut relevant, &state, value, bits) {
+                let place = Source::Register(Piece {
                     register: RegisterId(register),
                     offset: 0,
                     width,
-                })
-            });
+                });
+                here.places.push((variable, place));
+            }
         }
         for (offset, slot) in slots.iter().enumerate() {
             if let Some(&Current::Is(Some(value))) = state.get(count + offset) {
-                find(value, slot.bytes.saturating_mul(8), &|_| Source::Stack {
-                    offset: slot.offset,
-                    bytes: slot.bytes,
-                });
+                let bits = slot.bytes.saturating_mul(8);
+                for (variable, _) in holders(members, &mut relevant, &state, value, bits) {
+                    let place = Source::Stack {
+                        offset: slot.offset,
+                        bytes: slot.bytes,
+                    };
+                    here.places.push((variable, place));
+                }
+            }
+        }
+        // Its own writes: the last of all of each register (not a flag),
+        // against the state just after its own definitions (its code may
+        // span blocks: an access's checks).
+        let (end, next) = ends.get(held.len()).copied().unwrap_or((0, 0));
+        let own = arrival.counter..next;
+        let mut final_writes: BTreeMap<RegisterId, Value> = BTreeMap::new();
+        let mut blocks: Vec<BlockId> = vec![arrival.block];
+        for write in recording
+            .writes
+            .get(arrival.writes as usize..end)
+            .unwrap_or_default()
+        {
+            let wide = recording
+                .widths
+                .get(usize::from(write.register.0))
+                .is_some_and(|&bits| bits > 1);
+            if wide && recording.whole(write) {
+                final_writes.insert(write.register, write.value);
+            }
+            if !blocks.contains(&write.block) {
+                blocks.push(write.block);
+            }
+        }
+        if !final_writes.is_empty() {
+            let made = usize::try_from(next).map_or(l1.insts.len(), |n| n.min(l1.insts.len()));
+            for block in (arrival.counter as usize..made)
+                .filter_map(|inst| inst_blocks.get(inst).copied().flatten())
+            {
+                if !blocks.contains(&block) {
+                    blocks.push(block);
+                }
+            }
+            let mut after = state.clone();
+            for &block in &blocks {
+                let first = block == arrival.block;
+                for event in events.get(block.0 as usize).map_or(&[][..], Vec::as_slice) {
+                    let applies = match event.inst {
+                        Some(inst) => own.contains(&inst.0),
+                        None => !first,
+                    };
+                    if applies && let Some(slot) = after.get_mut(event.target) {
+                        *slot = Current::Is(event.value);
+                    }
+                }
+            }
+            for (register, value) in final_writes {
+                let bits = recording
+                    .widths
+                    .get(usize::from(register.0))
+                    .copied()
+                    .unwrap_or(0);
+                let variables = holders(members, &mut relevant, &after, value, bits)
+                    .into_iter()
+                    .map(|(variable, width)| {
+                        let piece = Piece {
+                            register,
+                            offset: 0,
+                            width,
+                        };
+                        (variable, piece)
+                    })
+                    .collect();
+                here.written.push((register, variables));
             }
         }
         held.push(here);
