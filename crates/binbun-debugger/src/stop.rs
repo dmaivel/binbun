@@ -138,6 +138,14 @@ pub(crate) fn is_end(body: &[u8]) -> bool {
     )
 }
 
+/// Whether the stop reply `body` is a `SIGINT` stop.
+pub(crate) fn is_interrupt(body: &[u8]) -> bool {
+    matches!(
+        StopReply::parse(body),
+        Ok(StopReply::Signal(Signalled { signal, .. })) if Signal(signal) == Signal::INT
+    )
+}
+
 /// Why a signal stopped the program at `pc`: a `SIGTRAP` attributed to a
 /// watchpoint by the address the stub gives, to a breakpoint by the
 /// stub's `swbreak`/`hwbreak` and the pc, to the step that was asked;

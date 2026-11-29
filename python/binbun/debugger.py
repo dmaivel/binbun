@@ -24,6 +24,13 @@ Debian and Ubuntu's ``gdbserver``, Fedora's ``gdb-gdbserver``, Arch's
 :class:`Target`. Linux on x86-64; gdbserver runs it without address
 space randomization unless ``aslr=True``.
 
+**Connecting.** A program that is not your own build runs in a virtual
+machine, never here: :func:`connect` reaches a stub someone started
+there (QEMU's, or gdbserver in the VM through a forwarded port) by
+``host:port`` on this machine or a Unix socket, and detaches from it at
+the end. Another host's address is refused unless ``allow_remote=True``:
+the Remote Serial Protocol has no authentication.
+
 **Addresses.** Breakpoints take static addresses, as the database has
 them (an ``int``, a ``Function``, a ``CLine``: its first instruction,
 any object at one address), bound through the main image's slide; that
@@ -67,6 +74,18 @@ loses what it had not flushed.
 **Frames** (``t.frames()``) are unwound by the modules' call frame
 information, else the frame-pointer chain; the analysis's stack-pointer
 offsets are not used yet.
+
+**Batches** run many steps or hits in one call, with a timeout each, and
+return frozen records: ``t.trace_calls(depth=, limit=)`` steps until the
+current function returns and gives its calls as a tree
+(:class:`CallTrace`: each call's arguments, return value and
+instructions); ``t.run_to(where, collect=f, hits=)`` stops at ``where``
+again and again, a :class:`Hit` each with ``f(t)``;
+``t.who_writes(address, size)`` watches up to 8 aligned bytes with a
+debug register, a :class:`Write` each with the values and the writing
+instruction and C line where they can be told. Each ends at its limit,
+the program's end, a stop of another kind, or its timeout (the program
+interrupted), the target stopped there.
 """
 
 from __future__ import annotations
@@ -83,22 +102,28 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from binbun import _native
 from binbun._native import CLine, _address
 from binbun._errors import (
+    BinbunError,
     DebuggerError,
     MemoryAccessError,
     TargetExitedError,
+    TargetRunningError,
     UnsupportedError,
 )
 
 if TYPE_CHECKING:
-    from binbun._native import Database, Function, _Target
+    from binbun._native import CDocument, Database, Function, _Target
 
 __all__ = [
+    "ARGUMENTS",
     "Breakpoint",
     "BreakpointStop",
     "Breakpoints",
+    "CallNode",
+    "CallTrace",
     "EntryStop",
     "ExitStop",
     "Frame",
+    "Hit",
     "InterruptStop",
     "Memory",
     "Module",
@@ -111,6 +136,8 @@ __all__ = [
     "Stop",
     "Target",
     "Thread",
+    "Write",
+    "connect",
     "launch",
 ]
 
@@ -178,6 +205,60 @@ def launch(
     return target
 
 
+def connect(
+    address: str | os.PathLike[str],
+    *,
+    db: Database | None = None,
+    allow_remote: bool = False,
+    timeout: float = 30.0,
+) -> Target:
+    """Connects to a stub someone else started, and returns its
+    :class:`Target`: the program stopped where the stub has it (its first
+    stop is a ``Stop.Entry``). The way to debug a program that is not your
+    own build: it runs in a virtual machine, under QEMU's stub or a
+    gdbserver there, never here.
+
+    ``address`` is ``host:port`` (``[::1]:1234`` for IPv6) or a Unix
+    socket's path. Only this machine's are reached (``localhost``,
+    ``127.0.0.1``, ``::1``, a socket): the Remote Serial Protocol has no
+    authentication, so whoever reaches the port controls the program and
+    maybe its machine. Another host's raises
+    :class:`~binbun.ConnectError` unless ``allow_remote=True`` (on a
+    network that is yours); an SSH tunnel (``ssh -L 1234:localhost:1234
+    host``, then ``connect("localhost:1234")``) makes it this machine's.
+
+    ``db``, the database of the program's binary, binds static addresses
+    (its entry gives the slide), names frames' functions, and its file is
+    the main image's for unwinding. The libraries' files are the paths
+    the stub names, read here if they exist: on a virtual machine they
+    may not, and frames in them then follow the frame pointer.
+    ``timeout`` (seconds) is how long the connection, and each request
+    after it, may take.
+
+    There is no stdin and no output here (they are the stub's). At the end
+    (``finish()``, the end of the ``with``), the program is detached from
+    and runs on; ``kill()`` kills it instead.
+
+    Raises :class:`~binbun.ConnectError` if the address is refused or the
+    stub is not reached or does not answer,
+    :class:`~binbun.UnsupportedError` off Linux; Ctrl-C detaches from what
+    was connected to and raises ``KeyboardInterrupt``.
+    """
+    if not timeout > 0:
+        raise ValueError(f"timeout must be > 0, not {timeout}")
+    connector = getattr(_native, "_connect", None)
+    if connector is None or sys.platform != "linux":
+        raise UnsupportedError("binbun.debugger connects to stubs on Linux only")
+    native: _Target = connector(
+        os.fspath(address),
+        allow_remote=allow_remote,
+        program=None if db is None else db.path,
+        static_entry=None if db is None else db.start_ip,
+        timeout=float(timeout),
+    )
+    return Target(native, db=db, timeout=float(timeout))
+
+
 def _hex(value: int | None) -> str:
     return "None" if value is None else f"{value:#x}"
 
@@ -240,7 +321,8 @@ class Stop:
 
 @dataclass(frozen=True, kw_only=True, repr=False)
 class EntryStop(Stop):
-    """``Stop.Entry``: at the program's first instruction, as launched."""
+    """``Stop.Entry``: at the program's first instruction, as launched;
+    connected to (:func:`connect`), where the stub had it stopped."""
 
     kind: ClassVar[str] = "entry"
 
@@ -393,19 +475,233 @@ class Output:
     stderr_dropped: int
 
 
+ARGUMENTS: tuple[str, ...] = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+"""The registers of the first six integer arguments (the SysV ABI's)."""
+
+
+def _name(function: Function | None) -> str | None:
+    return None if function is None else function.name
+
+
+def _plain(record: object, function_fields: tuple[str, ...] = ("function",)) -> dict[str, Any]:
+    """A record's fields as plain data: a function as its entry, a stop as
+    its own dict, a C line as its first instruction and text."""
+    data: dict[str, Any] = {}
+    for item in dataclasses.fields(record):  # type: ignore[arg-type]
+        value = getattr(record, item.name)
+        if item.name in function_fields:
+            value = None if value is None else value.entry
+        elif isinstance(value, Stop):
+            value = value.to_dict()
+        elif isinstance(value, CLine):
+            value = {"function": value.function.entry, "number": value.number, "text": value.text}
+        data[item.name] = value
+    return data
+
+
+@dataclass(frozen=True)
+class CallNode:
+    """A call :meth:`Target.trace_calls` saw. ``index`` is its place in
+    the trace (the root is 0, the calls from 1, in the order made);
+    ``parent`` its caller's index (``None`` for the root); ``depth`` how
+    deep (the root 0, its calls 1). ``address`` and ``live_address`` are
+    the callee's entry (static: ``None`` outside the main image or
+    without ``db=``), ``function`` the database's function there, if
+    any; ``site`` and ``live_site`` the call instruction's (``None`` for
+    the root). ``arguments`` are the first six integer arguments by the
+    SysV ABI (:data:`ARGUMENTS`) at its entry (the root's: where the
+    trace started), ``returned`` ``rax`` when it returned (``None`` if it
+    did not within the trace). ``instructions`` is how many instructions
+    were stepped while it ran (its traced callees' included); ``None``
+    when it was stepped over (``traced`` false: deeper than ``depth``, run
+    at full speed)."""
+
+    index: int
+    parent: int | None
+    depth: int
+    address: int | None
+    live_address: int
+    function: Function | None
+    site: int | None
+    live_site: int | None
+    arguments: tuple[int, ...]
+    returned: int | None
+    instructions: int | None
+    traced: bool
+
+    @property
+    def name(self) -> str | None:
+        """Its function's name, if the database has one there."""
+        return _name(self.function)
+
+    def row(self) -> tuple[Any, ...]:
+        """Its row: :attr:`CallTrace.COLUMNS`' values, plain data."""
+        return (
+            self.index,
+            self.parent,
+            self.depth,
+            self.address,
+            self.live_address,
+            self.name,
+            self.site,
+            self.live_site,
+            self.arguments,
+            self.returned,
+            self.instructions,
+            self.traced,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """The record as plain data (the function as its entry)."""
+        return _plain(self)
+
+    def __str__(self) -> str:
+        callee = self.name or _hex(self.address if self.address is not None else self.live_address)
+        arguments = ", ".join(f"{value:#x}" for value in self.arguments)
+        returned = "did not return" if self.returned is None else f"-> {self.returned:#x}"
+        ran = "stepped over" if not self.traced else f"{self.instructions} instructions"
+        return f"{'  ' * self.depth}{callee}({arguments}) {returned} [{ran}]"
+
+    def __repr__(self) -> str:
+        return f"<CallNode {self.index} {str(self).strip()}>"
+
+
+@dataclass(frozen=True)
+class CallTrace:
+    """What :meth:`Target.trace_calls` saw: the ``root`` (the function the
+    trace started in), the ``calls`` it made, in order, as a tree
+    (``parent``), ``ended`` (why it ended: ``returned``, the root
+    returned; ``limit``, the most calls; ``timeout``, the timeout passed
+    or the program was interrupted; ``exited``, the program ended;
+    ``signal``, a signal that stops it), the ``stop`` it ended at (the
+    target's), and how many ``instructions`` were stepped. ``str()`` is
+    the tree, indented; ``rows()`` the table."""
+
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "index",
+        "parent",
+        "depth",
+        "address",
+        "live_address",
+        "function",
+        "site",
+        "live_site",
+        "arguments",
+        "returned",
+        "instructions",
+        "traced",
+    )
+    """The columns of :meth:`rows` (``function``: its name)."""
+
+    root: CallNode
+    calls: tuple[CallNode, ...]
+    ended: Literal["returned", "limit", "timeout", "exited", "signal"]
+    stop: Stop
+    instructions: int
+
+    def rows(self) -> list[tuple[Any, ...]]:
+        """The calls as plain tuples, in order (:attr:`COLUMNS`)."""
+        return [call.row() for call in self.calls]
+
+    def to_dict(self) -> dict[str, Any]:
+        """The record as plain data."""
+        return {
+            "root": self.root.to_dict(),
+            "calls": [call.to_dict() for call in self.calls],
+            "ended": self.ended,
+            "stop": self.stop.to_dict(),
+            "instructions": self.instructions,
+        }
+
+    def __len__(self) -> int:
+        return len(self.calls)
+
+    def __str__(self) -> str:
+        lines = [str(self.root), *(str(call) for call in self.calls)]
+        lines.append(f"ended: {self.ended}, {self.instructions} instructions stepped, at {self.stop!r}")
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        return f"<CallTrace {len(self.calls)} calls, {self.instructions} instructions, {self.ended}>"
+
+
+@dataclass(frozen=True)
+class Hit:
+    """A hit :meth:`Target.run_to` stopped at: its ``index`` (from 0), the
+    ``stop``, and what ``collect`` returned there (``None`` without it)."""
+
+    index: int
+    stop: Stop
+    value: Any
+
+    def to_dict(self) -> dict[str, Any]:
+        """The record as plain data (the value as it is)."""
+        return _plain(self)
+
+
+@dataclass(frozen=True)
+class Write:
+    """A write :meth:`Target.who_writes` saw: its ``index`` (from 0), the
+    ``thread`` that wrote, the bytes watched (``address`` static, ``None``
+    outside the main image; ``live_address``; ``size``), their value
+    (little-endian) ``before`` and ``after`` it, and the ``stop`` (its pc
+    is after the writing instruction: x86 traps once it ran). The
+    ``writer`` is that instruction (static ``writer``, ``live_writer``,
+    its ``instruction`` text, the ``function`` holding it, the C ``line``
+    made from it if the decompiler gives one): the one ending at the pc,
+    found by decoding from the start of the database's block of code
+    holding it (``attribution="decoded"``). Outside the database (a
+    library, or no ``db=``) or where the decoding does not end at the
+    pc, they are ``None`` and ``attribution="unavailable"``: the stop's
+    pc is never given as the writer."""
+
+    index: int
+    thread: int | None
+    address: int | None
+    live_address: int
+    size: int
+    before: int
+    after: int
+    stop: Stop
+    writer: int | None
+    live_writer: int | None
+    instruction: str | None
+    function: Function | None
+    line: CLine | None
+    attribution: Literal["decoded", "unavailable"]
+
+    def to_dict(self) -> dict[str, Any]:
+        """The record as plain data (the function as its entry, the line
+        as its function, number and text)."""
+        return _plain(self)
+
+    def __repr__(self) -> str:
+        if self.writer is None:
+            who = "writer unavailable"
+        else:
+            where = "" if self.function is None else f" in {self.function.name}"
+            line = "" if self.line is None else f", line {self.line.number} `{self.line.text.strip()}`"
+            who = f"by {self.writer:#x} `{self.instruction}`{where}{line}"
+        return (
+            f"<Write {self.index} {self.before:#x} -> {self.after:#x} at {_hex(self.address)} "
+            f"(live {self.live_address:#x}) {who}, thread {self.thread}>"
+        )
+
+
 class Breakpoint:
     """A breakpoint of ours: its ``id``, ``address`` (static, ``None`` if
     set by a live address outside the main image), ``live_address``,
     ``kind`` (``software``: an ``int3`` written in the code; ``hardware``:
-    a debug register, four at most) and ``when`` (its condition). Valid
-    until removed or the program ends."""
+    a debug register, four at most; ``watch``: a debug register on data,
+    :meth:`Target.who_writes`' while it runs) and ``when`` (its
+    condition). Valid until removed or the program ends."""
 
     __slots__ = ("_target", "address", "id", "kind", "live_address", "when")
 
     id: int
     address: int | None
     live_address: int
-    kind: Literal["software", "hardware"]
+    kind: Literal["software", "hardware", "watch"]
     when: Callable[[Stop], object] | None
 
     def __init__(
@@ -414,7 +710,7 @@ class Breakpoint:
         id: int,  # noqa: A002 - the API's name
         address: int | None,
         live_address: int,
-        kind: Literal["software", "hardware"],
+        kind: Literal["software", "hardware", "watch"],
         when: Callable[[Stop], object] | None,
     ) -> None:
         self._target = target
@@ -461,22 +757,13 @@ class Breakpoints:
         target._resuming("breakpoints.add()")
         if kind not in ("software", "hardware"):
             raise ValueError(f"kind is 'software' or 'hardware', not {kind!r}")
-        if live:
-            if not isinstance(where, int):
-                raise TypeError("live=True takes a live address, an int")
-            live_address = where
-            address = target.to_static(where)
-        else:
-            address = _static_of(where)
-            found = target.to_live(address)
-            if found is None:
-                raise DebuggerError(
-                    "a static address needs the main image's slide: launch with db=, or pass a live address with live=True"
-                )
-            live_address = found
+        address, live_address = target._bind(where, live)
         number = target._native.add_breakpoint(live_address, kind == "hardware")
-        breakpoint = Breakpoint(target, number, address, live_address, kind, when)
-        self._by_id[number] = breakpoint
+        return self._held(Breakpoint(target, number, address, live_address, kind, when))
+
+    def _held(self, breakpoint: Breakpoint) -> Breakpoint:
+        """``breakpoint``, set already, now one of ours."""
+        self._by_id[breakpoint.id] = breakpoint
         return breakpoint
 
     def remove(self, breakpoint: Breakpoint) -> None:
@@ -618,7 +905,8 @@ class Signals:
 
 class Stdin:
     """The program's stdin (``t.stdin``), when launched with
-    ``input=None``."""
+    ``input=None`` (connected to, it is the stub's: writing raises
+    :class:`~binbun.UnsupportedError`)."""
 
     def __init__(self, target: Target) -> None:
         self._target = target
@@ -634,8 +922,10 @@ class Stdin:
 
 
 class Target:
-    """A program under gdbserver (:func:`launch`). A context manager: the
-    program and gdbserver are killed at the end of the ``with``."""
+    """A program under gdbserver (:func:`launch`), or a stub's
+    (:func:`connect`). A context manager: at the end of the ``with`` the
+    program and gdbserver launched are killed, a program connected to is
+    detached from."""
 
     db: Database | None
     """The database static addresses are bound through, if given."""
@@ -735,7 +1025,8 @@ class Target:
 
     @property
     def output(self) -> Output:
-        """What the program has written so far."""
+        """What the program has written so far (nothing, connected to:
+        its output is the stub's)."""
         if self._output is not None:
             return self._output
         return Output(*self._native.output())
@@ -825,6 +1116,215 @@ class Target:
             raise DebuggerError("the caller is unknown: no frame unwinds past this one")
         return self._run_to(frames[1][0], frames[0][1], deadline)
 
+    # --- Batches -------------------------------------------------------
+
+    def trace_calls(
+        self,
+        *,
+        timeout: float | None = 10.0,
+        depth: int | None = None,
+        limit: int = 100_000,
+    ) -> CallTrace:
+        """Steps the thread that stopped until the current function returns
+        (to the return address its frame gives, its stack popped, as
+        ``step_out``), recording every call made on the way: a
+        :class:`CallNode` each, with its arguments and return value. Calls
+        deeper than ``depth`` (the current function's are 1) are run at full
+        speed, not stepped into, and recorded still (their own calls are
+        not seen); ``None``: every call stepped into. Ends after ``limit``
+        calls (stopped at the next call instruction, not run), at
+        ``timeout`` (seconds; the program interrupted where it got), at a
+        signal that stops the program, or at its end: the trace so far,
+        with why it ended. Breakpoints are passed. Ctrl-C interrupts the
+        program, then raises."""
+        self._resuming("trace_calls()")
+        if depth is not None and depth < 0:
+            raise ValueError(f"depth must be >= 0 or None, not {depth}")
+        if limit < 0:
+            raise ValueError(f"limit must be >= 0, not {limit}")
+        deadline = _deadline(timeout)
+        start = self._stopped()
+        native = self._native
+        frames = native.frames(2)
+        if len(frames) < 2:
+            raise DebuggerError("the caller is unknown: no frame unwinds past this one")
+        assert start.live_address is not None
+        raw: Any = native.stop()
+        # gdbserver stops a step on any signal: those the policy passes go
+        # to the program with the next step (into its handler).
+        passed = set(native.passed())
+        # Each call made: its fields, the root first; the open ones: index,
+        # return address, stack pointer once returned, steps at the start.
+        made: list[dict[str, Any]] = [self._node(0, None, 0, start.live_address, None, True)]
+        open_calls: list[tuple[int, int, int, int]] = [(0, frames[1][0], frames[0][1], 0)]
+        steps = 0
+        moved = False
+        temporary: int | None = None
+        ended: Literal["returned", "limit", "timeout", "exited", "signal"] | None = None
+        self._stop = None
+        try:
+            while ended is None:
+                pc = raw[2]
+                returns = [index for index, (_, back, _, _) in enumerate(open_calls) if back == pc]
+                if returns:
+                    sp = self._register("rsp")
+                    popped = [index for index in returns if sp >= open_calls[index][2]]
+                    if popped:
+                        rax = self._register("rax")
+                        # Those above it never returned (a longjmp, an
+                        # exception): left without a value.
+                        for at in range(len(open_calls) - 1, popped[0] - 1, -1):
+                            closed, _, _, began = open_calls.pop()
+                            made[closed]["instructions"] = steps - began
+                            if at == popped[0]:
+                                made[closed]["returned"] = rax
+                        if not open_calls:
+                            ended = "returned"
+                            break
+                if deadline is not None and time.monotonic() >= deadline:
+                    ended = "timeout"
+                    break
+                after = native.call_return()
+                if after is not None and len(made) - 1 >= limit:
+                    ended = "limit"
+                    break
+                site = pc
+                arguments = self._arguments() if after is not None else ()
+                native.step()
+                moved = True
+                raw = self._next(deadline)
+                if raw[0] == "signal" and raw[4] in passed and raw[2] == site:
+                    # Not stepped: the next step delivers it, then steps.
+                    continue
+                steps += 1
+                ended = _trace_end(raw, passed)
+                if ended is not None or after is None:
+                    continue
+                parent = open_calls[-1][0]
+                level = len(open_calls)
+                entry_sp = self._register("rsp")
+                traced = depth is None or level <= depth
+                node = self._node(len(made), parent, level, raw[2], site, traced, arguments)
+                made.append(node)
+                if traced:
+                    open_calls.append((node["index"], after, entry_sp + 8, steps))
+                    continue
+                # Run over it: to its return address, its stack popped.
+                temporary = native.add_breakpoint(after, False)
+                while True:
+                    native.cont()
+                    raw = self._next(deadline)
+                    ended = _trace_end(raw, passed)
+                    if ended is not None:
+                        break
+                    # Ours, or one of the user's at its place; a recursive
+                    # call's return, or another thread's, is passed.
+                    ours = raw[0] == "breakpoint" and raw[2] == after and raw[1] == start.thread
+                    if ours and self._register("rsp") > entry_sp:
+                        node["returned"] = self._register("rax")
+                        break
+                if not native.ended():
+                    native.remove_breakpoint(temporary)
+                temporary = None
+        finally:
+            if temporary is not None and not native.running() and not native.ended():
+                native.remove_breakpoint(temporary)
+            if not native.running():
+                if moved:
+                    self._take(raw)
+                else:
+                    self._stop = start
+        stop = self._stop
+        assert stop is not None and ended is not None
+        if isinstance(stop, BreakpointStop) and stop.breakpoint is None:
+            # The end of a call run over: a step's end, as step_over's.
+            stop = StepStop(address=stop.address, live_address=stop.live_address, thread=stop.thread, generation=stop.generation)
+            self._stop = stop
+        for still, _, _, began in open_calls:
+            made[still]["instructions"] = steps - began
+        calls = tuple(CallNode(**fields) for fields in made)
+        return CallTrace(root=calls[0], calls=calls[1:], ended=ended, stop=stop, instructions=steps)
+
+    def run_to(
+        self,
+        where: object,
+        *,
+        collect: Callable[[Target], object] | None = None,
+        hits: int = 100,
+        timeout: float | None = 10.0,
+        live: bool = False,
+    ) -> list[Hit]:
+        """Runs to ``where`` (as ``t.breakpoints.add`` takes it, through a
+        breakpoint of its own) again and again: at each hit, a :class:`Hit`
+        with the stop and what ``collect(t)`` returns (it may read
+        registers and memory, and must not resume, step or change
+        breakpoints, as ``when=``). Until ``hits`` hits, the program's end,
+        another stop (a signal, another breakpoint), or ``timeout``
+        (seconds: the program interrupted then); the breakpoint removed
+        after. The target is left at the last stop. Ctrl-C interrupts the
+        program, then raises."""
+        self._resuming("run_to()")
+        if hits < 1:
+            raise ValueError(f"hits must be >= 1, not {hits}")
+        deadline = _deadline(timeout)
+        breakpoint = self.breakpoints.add(where, live=live)
+        found: list[Hit] = []
+        try:
+            for stop in self._hits(breakpoint, hits, deadline):
+                value = None
+                if collect is not None:
+                    self._condition = True
+                    try:
+                        value = collect(self)
+                    finally:
+                        self._condition = False
+                found.append(Hit(index=len(found), stop=stop, value=value))
+        finally:
+            self._release(breakpoint)
+        return found
+
+    def who_writes(
+        self,
+        address: object,
+        size: int = 8,
+        *,
+        hits: int = 100,
+        timeout: float | None = 10.0,
+        live: bool = False,
+    ) -> list[Write]:
+        """Runs the program with a hardware write watchpoint on the
+        ``size`` bytes at ``address`` (static, as ``t.breakpoints.add``
+        takes it; ``live=True``: a live address): 1, 2, 4 or 8 bytes
+        aligned to their size, in one of x86-64's four debug registers
+        (others refused with the reason, as :class:`~binbun.DebuggerError`).
+        At each write a :class:`Write`: the thread, the value before and
+        after, the stop, and the writing instruction where it can be told.
+        Until ``hits`` writes, the program's end, another stop, or
+        ``timeout`` (seconds: the program interrupted then); the
+        watchpoint removed after. The target is left at the last stop.
+        Writes by the kernel (a ``read`` into the bytes) do not trap: they
+        are not seen. Ctrl-C interrupts the program, then raises."""
+        self._resuming("who_writes()")
+        if hits < 1:
+            raise ValueError(f"hits must be >= 1, not {hits}")
+        deadline = _deadline(timeout)
+        static, live_address = self._bind(address, live)
+        number = self._native.add_watchpoint(live_address, size)
+        watch = self.breakpoints._held(Breakpoint(self, number, static, live_address, "watch", None))
+        found: list[Write] = []
+        decompiled: dict[int, CDocument | None] = {}
+        try:
+            before = self._value(live_address, size)
+            for stop in self._hits(watch, hits, deadline):
+                after = self._value(live_address, size)
+                found.append(
+                    self._write(len(found), stop, static, live_address, size, before, after, decompiled),
+                )
+                before = after
+        finally:
+            self._release(watch)
+        return found
+
     def interrupt(self) -> Stop | None:
         """Stops the running program, and returns its stop (``None`` when
         another thread is waiting for it: that wait returns it). Stopped
@@ -850,11 +1350,13 @@ class Target:
             self._take(raw)
 
     def finish(self) -> Output:
-        """Ends it all: the program killed if still there, gdbserver ended,
-        both reaped. What the program wrote. Again: the same output."""
+        """Ends it all: the program launched killed if still there,
+        gdbserver ended, both reaped; a program connected to detached from
+        (our breakpoints removed), left to run. What the program wrote.
+        Again: the same output."""
         if self._output is not None:
             return self._output
-        if not self._native.ended():
+        if self._native.launched() and not self._native.ended():
             with contextlib.suppress(DebuggerError):
                 self._native.kill()
         data = self._native.finish()
@@ -866,7 +1368,184 @@ class Target:
 
     def _resuming(self, what: str) -> None:
         if self._condition:
-            raise DebuggerError(f"{what} in a when= condition: a condition must not resume, step or change breakpoints")
+            raise DebuggerError(
+                f"{what} in a when= condition or a collect= callable: they must not resume, step or change breakpoints"
+            )
+
+    def _stopped(self) -> Stop:
+        """The current stop; raises if the program runs or ended."""
+        if self._native.running():
+            raise TargetRunningError("the program is running: interrupt() stops it")
+        if self._native.ended() or self._stop is None or isinstance(self._stop, ExitStop):
+            raise TargetExitedError("the program has ended")
+        return self._stop
+
+    def _bind(self, where: object, live: bool) -> tuple[int | None, int]:
+        """``where``'s static and live addresses: a static address (or an
+        object at one), or with ``live``, a live address."""
+        if live:
+            if not isinstance(where, int):
+                raise TypeError("live=True takes a live address, an int")
+            return self.to_static(where), where
+        address = _static_of(where)
+        found = self.to_live(address)
+        if found is None:
+            raise DebuggerError(
+                "a static address needs the main image's slide: launch with db=, or pass a live address with live=True"
+            )
+        return address, found
+
+    def _register(self, name: str) -> int:
+        value = self._native.register(name)
+        if value is None:
+            raise DebuggerError(f"{name} is unavailable at this stop")
+        return int.from_bytes(value, "little")
+
+    def _arguments(self) -> tuple[int, ...]:
+        return tuple(self._register(name) for name in ARGUMENTS)
+
+    def _node(
+        self,
+        index: int,
+        parent: int | None,
+        depth: int,
+        live: int,
+        site: int | None,
+        traced: bool,
+        arguments: tuple[int, ...] | None = None,
+    ) -> dict[str, Any]:
+        """A call's fields as ``trace_calls`` first knows them: the callee
+        at ``live``, called from the live ``site``."""
+        address = self.to_static(live)
+        return {
+            "index": index,
+            "parent": parent,
+            "depth": depth,
+            "address": address,
+            "live_address": live,
+            "function": self._function(address),
+            "site": None if site is None else self.to_static(site),
+            "live_site": site,
+            "arguments": self._arguments() if arguments is None else arguments,
+            "returned": None,
+            "instructions": None,
+            "traced": traced,
+        }
+
+    def _next(self, deadline: float | None) -> Any:
+        """The native stop after a resume of a batch's, waited for until
+        ``deadline`` (a step at least a moment: a stop due then is taken,
+        not raced by an interrupt); past it, the program interrupted and
+        that stop. Ctrl-C: the program interrupted, then raised."""
+        left = None if deadline is None else max(0.1, deadline - time.monotonic())
+        self._waiting += 1
+        try:
+            raw = self._native.wait(left)
+        except KeyboardInterrupt:
+            self._take(self._halt())
+            raise
+        finally:
+            self._waiting -= 1
+        return self._halt() if raw is None else raw
+
+    def _hits(self, breakpoint: Breakpoint, hits: int, deadline: float | None) -> Iterator[Stop]:
+        """Runs the program, giving each stop at ``breakpoint`` (stopped
+        there), up to ``hits``, until another stop, its end, or the
+        deadline (the program interrupted then). Ctrl-C: the program
+        interrupted, then raised."""
+        for _ in range(hits):
+            left = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                stop = self.run(timeout=left)
+            except KeyboardInterrupt:
+                if self._native.running():
+                    self.interrupt()
+                raise
+            if stop is None:
+                self.interrupt()
+                return
+            if not stop.hit(breakpoint):
+                return
+            yield stop
+
+    def _release(self, breakpoint: Breakpoint) -> None:
+        """Removes a batch's ``breakpoint`` if it is still there."""
+        if self.breakpoints.get(breakpoint.id) is breakpoint and not self._native.running() and not self._native.ended():
+            self.breakpoints.remove(breakpoint)
+
+    def _value(self, live: int, size: int) -> int:
+        return int.from_bytes(self.memory.read(live, size), "little")
+
+    def _write(
+        self,
+        index: int,
+        stop: Stop,
+        static: int | None,
+        live: int,
+        size: int,
+        before: int,
+        after: int,
+        decompiled: dict[int, CDocument | None],
+    ) -> Write:
+        """The record of a write that stopped the program at ``stop``."""
+        writer = None
+        assert stop.live_address is not None
+        pc = self.to_static(stop.live_address)
+        holder = None if pc is None else self._function(pc - 1)
+        instruction = None
+        line = None
+        if pc is not None and holder is not None:
+            found = self._instruction_ending_at(holder, pc)
+            if found is not None:
+                writer, instruction = found
+                line = self._line(holder, writer, decompiled)
+        return Write(
+            index=index,
+            thread=stop.thread,
+            address=static,
+            live_address=live,
+            size=size,
+            before=before,
+            after=after,
+            stop=stop,
+            writer=writer,
+            live_writer=None if writer is None else self.to_live(writer),
+            instruction=instruction,
+            function=holder if writer is not None else None,
+            line=line,
+            attribution="unavailable" if writer is None else "decoded",
+        )
+
+    def _instruction_ending_at(self, function: Function, pc: int) -> tuple[int, str] | None:
+        """The static address and text of the instruction ending at the
+        static ``pc``, decoded from the start of ``function``'s block
+        holding the byte before it (as the program has the code now)."""
+        block = next((block for block in function.blocks if block.start < pc <= block.end), None)
+        live = None if block is None else self.to_live(block.start)
+        if block is None or live is None:
+            return None
+        code = self.memory.read(live, pc - block.start, partial=True)
+        for instruction in _native.disassemble(code, arch="x86", address=block.start):
+            if isinstance(instruction, _native.Invalid):
+                return None
+            end = instruction.address + instruction.length
+            if end == pc:
+                return instruction.address, instruction.text()
+            if end > pc:
+                return None
+        return None
+
+    def _line(self, function: Function, address: int, decompiled: dict[int, CDocument | None]) -> CLine | None:
+        """The C line made from the instruction at ``address``, if the
+        decompiler gives one."""
+        if function.entry not in decompiled:
+            try:
+                decompiled[function.entry] = function.decompile()
+            except BinbunError:
+                decompiled[function.entry] = None
+        document = decompiled[function.entry]
+        lines = [] if document is None else document.lines_of(address)
+        return lines[0] if lines else None
 
     def _resume(self) -> None:
         self._native.cont()
@@ -991,3 +1670,19 @@ def _deadline(timeout: float | None) -> float | None:
     if not timeout >= 0:
         raise ValueError(f"timeout must be >= 0, not {timeout}")
     return time.monotonic() + timeout
+
+
+def _trace_end(raw: Any, passed: set[str]) -> Literal["timeout", "exited", "signal"] | None:
+    """Why the native stop ``raw`` ends a trace; ``None`` if it goes on (a
+    step, a breakpoint or a watchpoint, a signal in ``passed``: the
+    resume after delivers it)."""
+    kind = raw[0]
+    if kind == "signal":
+        if raw[4] in passed:
+            return None
+        return "signal"
+    if kind == "interrupt":
+        return "timeout"
+    if kind in ("exited", "terminated"):
+        return "exited"
+    return None

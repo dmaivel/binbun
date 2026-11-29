@@ -5,11 +5,19 @@ is not installed or off Linux), on ``tests/fixtures/debuggee-x86_64.elf``
 in its first argument; ``step_out`` returns to ``main``; ``when=``
 filters hits; faults say their address and the user's frame; exits give
 their code and output; a timeout leaves the program running until
-``interrupt()``; nothing is left after ``with``."""
+``interrupt()``; nothing is left after ``with``. The batches:
+``trace_calls`` gives the calls with their arguments and return values,
+runs calls deeper than ``depth`` over and stops at ``limit``; ``run_to``
+collects at each hit; ``who_writes`` names the writing instruction and
+its C line, and refuses what a debug register cannot watch. ``connect``
+reaches gdbserver on a loopback port, breaks and reads there, and
+detaches at the end (the program runs on to its end); another host's
+address is refused before any connection."""
 
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -261,6 +269,7 @@ def test_a_launch_that_cannot_start_raises() -> None:
 def test_the_errors() -> None:
     for name in (
         "LaunchError",
+        "ConnectError",
         "TargetRunningError",
         "TargetExitedError",
         "StubLostError",
@@ -272,3 +281,198 @@ def test_the_errors() -> None:
     assert issubclass(binbun.StaleHandleError, binbun.StaleError)
     assert Stop.Breakpoint is debugger.BreakpointStop
     assert issubclass(Stop.Exit, Stop)
+
+
+def at_main(db: binbun.Database, t: debugger.Target) -> None:
+    stop = t.run_to(function(db, "main"), hits=1, timeout=LONG)
+    assert len(stop) == 1 and stop[0].stop.address == function(db, "main").entry
+
+
+def test_trace_calls_from_main_lists_its_calls_with_arguments_and_return_values(db: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        at_main(db, t)
+        trace = t.trace_calls(depth=1, timeout=LONG)
+        assert trace.ended == "returned" and trace.instructions > 0
+        assert trace.root.function == function(db, "main") and trace.root.depth == 0
+        assert trace.root.returned == 3 and trace.root.arguments[0] == 1  # argc
+        by_name = {call.name: call for call in trace.calls}
+        header = by_name["parse_header"]
+        assert header.depth == 1 and header.traced and header.parent == 0
+        assert header.address == function(db, "parse_header").entry
+        assert header.arguments[1] == len(INPUT) and header.returned == INPUT.index(b"\n")
+        assert t.memory.read(header.arguments[0], 4) == INPUT[:4]
+        assert header.instructions is not None and header.instructions > 0
+        assert holder(db, header.site) == "main"
+        # memchr, called from parse_header: deeper than depth, run over.
+        (inner,) = [call for call in trace.calls if call.parent == header.index]
+        assert inner.depth == 2 and not inner.traced and inner.instructions is None
+        # The chain: level_one(29) calls level_two(30), run over.
+        one = by_name["level_one"]
+        assert (one.arguments[0], one.returned) == (len(INPUT), 135)
+        two = by_name["level_two"]
+        assert (two.parent, two.depth, two.traced) == (one.index, 2, False)
+        assert (two.arguments[0], two.returned) == (len(INPUT) + 1, 133)
+        assert "level_three" not in by_name
+        assert trace.rows()[header.index - 1] == header.row()
+        assert len(header.row()) == len(debugger.CallTrace.COLUMNS)
+        assert "parse_header(" in str(trace) and "ended: returned" in str(trace)
+        # Stopped where main returns to, in libc.
+        assert isinstance(trace.stop, Stop.Step) and t.stop is trace.stop
+        assert t.registers["rax"] == 3 and trace.stop.address is None
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
+
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        t.run_to(function(db, "level_one"), hits=1, timeout=LONG)
+        trace = t.trace_calls(timeout=LONG)
+        assert trace.ended == "returned" and trace.root.returned == 135
+        assert [(call.name, call.depth, call.arguments[0], call.returned) for call in trace.calls] == [
+            ("level_two", 1, 30, 133),
+            ("level_three", 2, 44, 132),
+        ]
+        assert trace.root.instructions == trace.instructions > trace.calls[0].instructions > trace.calls[1].instructions
+        assert holder(db, trace.stop.address) == "main"
+
+
+def test_trace_calls_stops_at_its_limit_the_target_usable(db: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        at_main(db, t)
+        trace = t.trace_calls(limit=1, timeout=LONG)
+        assert trace.ended == "limit" and len(trace) == 1
+        assert trace.root.returned is None and trace.calls[0].returned is None
+        assert not t.running and t.stop is trace.stop
+        # At the next call instruction, not run.
+        assert t._native.call_return() is not None
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
+
+    with debugger.launch([str(DEBUGGEE)], input=None, db=db) as t:
+        at_main(db, t)
+        # Stepped into read, which waits for its input: interrupted.
+        trace = t.trace_calls(timeout=0.5)
+        assert trace.ended == "timeout" and trace.calls[0].returned is None
+        assert not t.running and t.stop is trace.stop
+        t.stdin.write(INPUT)
+        t.stdin.close()
+        # The interrupt left nothing behind: on to the end.
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
+
+
+def test_run_to_collects_at_each_hit(db: binbun.Database) -> None:
+    level_three = function(db, "level_three")
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        hits = t.run_to(level_three, collect=lambda t: t.registers["rdi"], timeout=LONG)
+        # Called once: one hit, then the program's end.
+        assert [(hit.index, hit.stop.address, hit.value) for hit in hits] == [(0, level_three.entry, 44)]
+        assert isinstance(t.stop, Stop.Exit) and t.stop.code == 3
+
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        # A collect that resumes is refused, the program left at the hit.
+        with pytest.raises(binbun.DebuggerError, match="collect="):
+            t.run_to(level_three, collect=lambda t: t.run(), timeout=LONG)
+        assert t.stop is not None and t.stop.address == level_three.entry
+        assert len(t.breakpoints) == 0
+    with debugger.launch([str(DEBUGGEE)], input=None, db=db) as t:
+        # Waiting for its input: interrupted at the timeout.
+        assert t.run_to(level_three, timeout=0.5) == []
+        assert isinstance(t.stop, Stop.Interrupt) and len(t.breakpoints) == 0
+
+
+def test_who_writes_names_the_writer_and_its_c_line(db: binbun.Database) -> None:
+    alarmed = db.names.get_ea("alarmed")
+    on_alarm = function(db, "on_alarm")
+    assert alarmed is not None
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        (write,) = t.who_writes(alarmed, 4, timeout=LONG)
+        assert (write.before, write.after, write.size) == (0, 1, 4)
+        assert write.address == alarmed and write.live_address == t.to_live(alarmed)
+        assert write.attribution == "decoded" and write.function == on_alarm
+        # x86 traps after the write: the writer is the instruction before.
+        assert write.writer == on_alarm.entry != write.stop.address
+        assert write.stop.address == on_alarm.entry + 10
+        assert write.instruction is not None and write.instruction.startswith("mov dword ptr")
+        assert write.line is not None and write.line.text.strip() == "alarmed = 1;"
+        assert write.thread == write.stop.thread is not None
+        assert "on_alarm" in repr(write) and write.to_dict()["function"] == on_alarm.entry
+        assert isinstance(t.stop, Stop.Exit) and t.stop.code == 3
+
+    buffer = db.names.get_ea("buffer")
+    assert buffer is not None
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        # read() fills the buffer in the kernel, which does not trap: no
+        # write by the program is seen.
+        assert t.who_writes(buffer, 1, timeout=LONG) == []
+        assert isinstance(t.stop, Stop.Exit) and t.stop.code == 3
+
+    with debugger.launch([str(DEBUGGEE)], input=INPUT) as t:
+        # Without the database the writer cannot be told; the stop's pc is
+        # not given for it.
+        (write,) = t.who_writes(0x5555_5555_4000 + alarmed, 4, live=True, timeout=LONG)
+        assert (write.attribution, write.writer, write.instruction, write.line) == ("unavailable", None, None, None)
+        assert write.address is None and write.stop.live_address == 0x5555_5555_4000 + on_alarm.entry + 10
+        assert (write.before, write.after) == (0, 1)
+
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        with pytest.raises(binbun.DebuggerError, match="1, 2, 4 or 8 bytes, not 3"):
+            t.who_writes(buffer, 3)
+        with pytest.raises(binbun.DebuggerError, match="must be aligned"):
+            t.who_writes(buffer + 2, 8)
+        assert len(t.breakpoints) == 0 and isinstance(t.stop, Stop.Entry)
+
+
+def gdbserver_on_loopback() -> tuple[subprocess.Popen[bytes], int]:
+    """gdbserver serving the fixture on a loopback port of its choosing,
+    the input written to the program (gdbserver's stdin): it and the
+    port."""
+    server = subprocess.Popen(
+        ["gdbserver", "--once", "127.0.0.1:0", str(DEBUGGEE)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert server.stdin is not None and server.stderr is not None
+    server.stdin.write(INPUT)
+    server.stdin.close()
+    for line in server.stderr:
+        if line.startswith(b"Listening on port "):
+            return server, int(line.split()[-1])
+    raise AssertionError("gdbserver ended without listening")
+
+
+def test_connect_reaches_a_stub_on_loopback_and_detaches_at_the_end(db: binbun.Database) -> None:
+    parse_header = function(db, "parse_header")
+    server, port = gdbserver_on_loopback()
+    try:
+        with debugger.connect(f"127.0.0.1:{port}", db=db, timeout=LONG) as t:
+            assert isinstance(t.stop, Stop.Entry)
+            # gdbserver turns ASLR off by default.
+            assert t.slide == 0x5555_5555_4000
+            bp = t.breakpoints.add(parse_header)
+            stop = t.run(timeout=LONG)
+            assert isinstance(stop, Stop.Breakpoint) and stop.hit(bp)
+            assert t.memory.read(t.registers["rdi"], t.registers["rsi"]) == INPUT
+            frames = t.frames()
+            assert frames[0].function == parse_header and frames[1].function == function(db, "main")
+            # Its input and output are the stub's.
+            assert t.output == debugger.Output(b"", b"", 0, 0)
+            with pytest.raises(binbun.UnsupportedError):
+                t.stdin.write(b"more")
+        # Detached, not killed: the program runs on to its end.
+        stdout, _ = server.communicate(timeout=LONG)
+        assert server.returncode == 0
+        assert b"alarm\nheader 14 of 29" in stdout
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+
+
+def test_connect_refuses_another_hosts_address() -> None:
+    # 192.0.2.1 (TEST-NET-1) never answers: a connection would wait.
+    started = time.monotonic()
+    with pytest.raises(binbun.ConnectError, match="no authentication.*ssh -L"):
+        debugger.connect("192.0.2.1:1234", timeout=LONG)
+    assert time.monotonic() - started < 1
+    with pytest.raises(binbun.ConnectError, match="neither host:port nor"):
+        debugger.connect("1234")

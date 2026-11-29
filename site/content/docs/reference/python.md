@@ -2282,6 +2282,12 @@ The debugger's errors (`binbun.debugger`): the root of them.
 
 The program could not be started under gdbserver: gdbserver missing or failing, the program not found, the stub not answering in time. Whatever was started is killed.
 
+### ConnectError {#binbun.ConnectError}
+
+`class ConnectError(DebuggerError)`
+
+A stub's address was refused (another host's without `allow_remote=True`: the Remote Serial Protocol has no authentication), or the stub was not reached or did not answer.
+
 ### TargetRunningError {#binbun.TargetRunningError}
 
 `class TargetRunningError(DebuggerError)`
@@ -5264,6 +5270,8 @@ binbun's debugger: a program run under gdbserver, in this process.
 
 `launch` starts the program under gdbserver (installed apart: Debian and Ubuntu's `gdbserver`, Fedora's `gdb-gdbserver`, Arch's `gdb`), stopped at its first instruction, and returns its `Target`. Linux on x86-64; gdbserver runs it without address space randomization unless `aslr=True`.
 
+**Connecting.** A program that is not your own build runs in a virtual machine, never here: `connect` reaches a stub someone started there (QEMU's, or gdbserver in the VM through a forwarded port) by `host:port` on this machine or a Unix socket, and detaches from it at the end. Another host's address is refused unless `allow_remote=True`: the Remote Serial Protocol has no authentication.
+
 **Addresses.** Breakpoints take static addresses, as the database has them (an `int`, a `Function`, a `CLine`: its first instruction, any object at one address), bound through the main image's slide; that needs `db=`, the database of the same binary (else `live=True` and a live address). Memory and registers are live. A record carries `address` (static, `None` outside the main image or without `db=`) and `live_address`; `t.to_static` and `t.to_live` convert.
 
 **Lifetimes.** Records (`Stop`, `Frame`, `Thread`, `Module`, `Output`) are frozen values, never stale. Register and memory reads and `t.frames()` are of the stop they are made at: a read after the program resumed reads anew. `Breakpoint` handles last until removed or the program ends.
@@ -5276,7 +5284,20 @@ binbun's debugger: a program run under gdbserver, in this process.
 
 **Frames** (`t.frames()`) are unwound by the modules' call frame information, else the frame-pointer chain; the analysis's stack-pointer offsets are not used yet.
 
+**Batches** run many steps or hits in one call, with a timeout each, and return frozen records: `t.trace_calls(depth=, limit=)` steps until the current function returns and gives its calls as a tree (`CallTrace`: each call's arguments, return value and instructions); `t.run_to(where, collect=f, hits=)` stops at `where` again and again, a `Hit` each with `f(t)`; `t.who_writes(address, size)` watches up to 8 aligned bytes with a debug register, a `Write` each with the values and the writing instruction and C line where they can be told. Each ends at its limit, the program's end, a stop of another kind, or its timeout (the program interrupted), the target stopped there.
+
 ### Module functions {#binbun.debugger-functions}
+
+`connect(address: str | os.PathLike[str], *, db: Database | None = None, allow_remote: bool = False, timeout: float = 30.0) -> Target`
+: Connects to a stub someone else started, and returns its `Target`: the program stopped where the stub has it (its first stop is a `Stop.Entry`). The way to debug a program that is not your own build: it runs in a virtual machine, under QEMU's stub or a gdbserver there, never here.
+
+    `address` is `host:port` (`[::1]:1234` for IPv6) or a Unix socket's path. Only this machine's are reached (`localhost`, `127.0.0.1`, `::1`, a socket): the Remote Serial Protocol has no authentication, so whoever reaches the port controls the program and maybe its machine. Another host's raises `binbun.ConnectError` unless `allow_remote=True` (on a network that is yours); an SSH tunnel (`ssh -L 1234:localhost:1234 host`, then `connect("localhost:1234")`) makes it this machine's.
+
+    `db`, the database of the program's binary, binds static addresses (its entry gives the slide), names frames' functions, and its file is the main image's for unwinding. The libraries' files are the paths the stub names, read here if they exist: on a virtual machine they may not, and frames in them then follow the frame pointer. `timeout` (seconds) is how long the connection, and each request after it, may take.
+
+    There is no stdin and no output here (they are the stub's). At the end (`finish()`, the end of the `with`), the program is detached from and runs on; `kill()` kills it instead.
+
+    Raises `binbun.ConnectError` if the address is refused or the stub is not reached or does not answer, `binbun.UnsupportedError` off Linux; Ctrl-C detaches from what was connected to and raises `KeyboardInterrupt`.
 
 `launch(argv: Sequence[str | bytes | os.PathLike[str]], *, input: bytes | bytearray | memoryview | None = b'', env: Mapping[str, str | None] | None = None, cwd: str | os.PathLike[str] | None = None, db: Database | None = None, aslr: bool = False, timeout: float = 30.0, gdbserver: str | os.PathLike[str] | None = None) -> Target`
 : Starts `argv` (the program, then its arguments, passed as given: no shell) under gdbserver, stopped at its first instruction.
@@ -5285,11 +5306,16 @@ binbun's debugger: a program run under gdbserver, in this process.
 
     Raises `binbun.LaunchError` if gdbserver or the program does not start (all killed), `binbun.UnsupportedError` off Linux; Ctrl-C kills what was started and raises `KeyboardInterrupt`.
 
+### Module constants and types {#binbun.debugger-constants}
+
+`ARGUMENTS: tuple[str, ...]`
+: The registers of the first six integer arguments (the SysV ABI's).
+
 ### Breakpoint {#binbun.debugger.Breakpoint}
 
-A breakpoint of ours: its `id`, `address` (static, `None` if set by a live address outside the main image), `live_address`, `kind` (`software`: an `int3` written in the code; `hardware`: a debug register, four at most) and `when` (its condition). Valid until removed or the program ends.
+A breakpoint of ours: its `id`, `address` (static, `None` if set by a live address outside the main image), `live_address`, `kind` (`software`: an `int3` written in the code; `hardware`: a debug register, four at most; `watch`: a debug register on data, `Target.who_writes`' while it runs) and `when` (its condition). Valid until removed or the program ends.
 
-`Breakpoint(target: Target, id: int, address: int | None, live_address: int, kind: Literal['software', 'hardware'], when: Callable[[Stop], object] | None)`
+`Breakpoint(target: Target, id: int, address: int | None, live_address: int, kind: Literal['software', 'hardware', 'watch'], when: Callable[[Stop], object] | None)`
 :
 
 `id: int`
@@ -5301,7 +5327,7 @@ A breakpoint of ours: its `id`, `address` (static, `None` if set by a live addre
 `live_address: int`
 :
 
-`kind: Literal['software', 'hardware']`
+`kind: Literal['software', 'hardware', 'watch']`
 :
 
 `when: Callable[[Stop], object] | None`
@@ -5356,11 +5382,97 @@ The target's breakpoints (`t.breakpoints`), in the order added.
 `__len__() -> int`
 :
 
+### CallNode {#binbun.debugger.CallNode}
+
+A call `Target.trace_calls` saw. `index` is its place in the trace (the root is 0, the calls from 1, in the order made); `parent` its caller's index (`None` for the root); `depth` how deep (the root 0, its calls 1). `address` and `live_address` are the callee's entry (static: `None` outside the main image or without `db=`), `function` the database's function there, if any; `site` and `live_site` the call instruction's (`None` for the root). `arguments` are the first six integer arguments by the SysV ABI (`ARGUMENTS`) at its entry (the root's: where the trace started), `returned` `rax` when it returned (`None` if it did not within the trace). `instructions` is how many instructions were stepped while it ran (its traced callees' included); `None` when it was stepped over (`traced` false: deeper than `depth`, run at full speed).
+
+`index: int`
+:
+
+`parent: int | None`
+:
+
+`depth: int`
+:
+
+`address: int | None`
+:
+
+`live_address: int`
+:
+
+`function: Function | None`
+:
+
+`site: int | None`
+:
+
+`live_site: int | None`
+:
+
+`arguments: tuple[int, ...]`
+:
+
+`returned: int | None`
+:
+
+`instructions: int | None`
+:
+
+`traced: bool`
+:
+
+`name: str | None`
+: Its function's name, if the database has one there.
+
+`row() -> tuple[Any, ...]`
+: Its row: `CallTrace.COLUMNS`' values, plain data.
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data (the function as its entry).
+
+`__str__() -> str`
+:
+
+### CallTrace {#binbun.debugger.CallTrace}
+
+What `Target.trace_calls` saw: the `root` (the function the trace started in), the `calls` it made, in order, as a tree (`parent`), `ended` (why it ended: `returned`, the root returned; `limit`, the most calls; `timeout`, the timeout passed or the program was interrupted; `exited`, the program ended; `signal`, a signal that stops it), the `stop` it ended at (the target's), and how many `instructions` were stepped. `str()` is the tree, indented; `rows()` the table.
+
+`COLUMNS: ClassVar[tuple[str, ...]]`
+: The columns of `rows` (`function`: its name).
+
+`root: CallNode`
+:
+
+`calls: tuple[CallNode, ...]`
+:
+
+`ended: Literal['returned', 'limit', 'timeout', 'exited', 'signal']`
+:
+
+`stop: Stop`
+:
+
+`instructions: int`
+:
+
+`rows() -> list[tuple[Any, ...]]`
+: The calls as plain tuples, in order (`COLUMNS`).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__len__() -> int`
+:
+
+`__str__() -> str`
+:
+
 ### EntryStop {#binbun.debugger.EntryStop}
 
 `class EntryStop(Stop)`
 
-`Stop.Entry`: at the program's first instruction, as launched.
+`Stop.Entry`: at the program's first instruction, as launched; connected to (`connect`), where the stub had it stopped.
 
 `kind: ClassVar[str]`
 :
@@ -5410,6 +5522,22 @@ A frame of a thread's stack, the innermost first (`index` 0, at the thread's reg
 
 `to_dict() -> dict[str, Any]`
 : The record as plain data (the function as its entry).
+
+### Hit {#binbun.debugger.Hit}
+
+A hit `Target.run_to` stopped at: its `index` (from 0), the `stop`, and what `collect` returned there (`None` without it).
+
+`index: int`
+:
+
+`stop: Stop`
+:
+
+`value: Any`
+:
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data (the value as it is).
 
 ### InterruptStop {#binbun.debugger.InterruptStop}
 
@@ -5529,7 +5657,7 @@ The signal policy (`t.signals`): which signals stop the program (`"stop"`, a `St
 
 ### Stdin {#binbun.debugger.Stdin}
 
-The program's stdin (`t.stdin`), when launched with `input=None`.
+The program's stdin (`t.stdin`), when launched with `input=None` (connected to, it is the stub's: writing raises `binbun.UnsupportedError`).
 
 `Stdin(target: Target)`
 :
@@ -5594,7 +5722,7 @@ Why the program stopped, where and when: one of the kinds below, matched as `cas
 
 ### Target {#binbun.debugger.Target}
 
-A program under gdbserver (`launch`). A context manager: the program and gdbserver are killed at the end of the `with`.
+A program under gdbserver (`launch`), or a stub's (`connect`). A context manager: at the end of the `with` the program and gdbserver launched are killed, a program connected to is detached from.
 
 `Target(native: _Target, *, db: Database | None, timeout: float)`
 :
@@ -5648,7 +5776,7 @@ A program under gdbserver (`launch`). A context manager: the program and gdbserv
 : The program's modules at the current stop: the main image first (if its slide is known), then the libraries the dynamic linker has loaded (none before it ran).
 
 `output: Output`
-: What the program has written so far.
+: What the program has written so far (nothing, connected to: its output is the stub's).
 
 `frames(limit: int = 64, *, thread: int | None = None) -> list[Frame]`
 : Up to `limit` frames of `thread` (the one that stopped by default), the innermost first. Unwinding stops where no rule works; nothing guessed is shown as a frame.
@@ -5668,6 +5796,15 @@ A program under gdbserver (`launch`). A context manager: the program and gdbserv
 `step_out(timeout: float | None = None) -> Stop`
 : Runs until the current function returns to its caller (by the return address its frame gives): a `Stop.Step` there, or what stopped the program first.
 
+`trace_calls(*, timeout: float | None = 10.0, depth: int | None = None, limit: int = 100000) -> CallTrace`
+: Steps the thread that stopped until the current function returns (to the return address its frame gives, its stack popped, as `step_out`), recording every call made on the way: a `CallNode` each, with its arguments and return value. Calls deeper than `depth` (the current function's are 1) are run at full speed, not stepped into, and recorded still (their own calls are not seen); `None`: every call stepped into. Ends after `limit` calls (stopped at the next call instruction, not run), at `timeout` (seconds; the program interrupted where it got), at a signal that stops the program, or at its end: the trace so far, with why it ended. Breakpoints are passed. Ctrl-C interrupts the program, then raises.
+
+`run_to(where: object, *, collect: Callable[[Target], object] | None = None, hits: int = 100, timeout: float | None = 10.0, live: bool = False) -> list[Hit]`
+: Runs to `where` (as `t.breakpoints.add` takes it, through a breakpoint of its own) again and again: at each hit, a `Hit` with the stop and what `collect(t)` returns (it may read registers and memory, and must not resume, step or change breakpoints, as `when=`). Until `hits` hits, the program's end, another stop (a signal, another breakpoint), or `timeout` (seconds: the program interrupted then); the breakpoint removed after. The target is left at the last stop. Ctrl-C interrupts the program, then raises.
+
+`who_writes(address: object, size: int = 8, *, hits: int = 100, timeout: float | None = 10.0, live: bool = False) -> list[Write]`
+: Runs the program with a hardware write watchpoint on the `size` bytes at `address` (static, as `t.breakpoints.add` takes it; `live=True`: a live address): 1, 2, 4 or 8 bytes aligned to their size, in one of x86-64's four debug registers (others refused with the reason, as `binbun.DebuggerError`). At each write a `Write`: the thread, the value before and after, the stop, and the writing instruction where it can be told. Until `hits` writes, the program's end, another stop, or `timeout` (seconds: the program interrupted then); the watchpoint removed after. The target is left at the last stop. Writes by the kernel (a `read` into the bytes) do not trap: they are not seen. Ctrl-C interrupts the program, then raises.
+
 `interrupt() -> Stop | None`
 : Stops the running program, and returns its stop (`None` when another thread is waiting for it: that wait returns it). Stopped already, the current stop.
 
@@ -5675,7 +5812,7 @@ A program under gdbserver (`launch`). A context manager: the program and gdbserv
 : Kills the program (interrupting it first if it runs).
 
 `finish() -> Output`
-: Ends it all: the program killed if still there, gdbserver ended, both reaped. What the program wrote. Again: the same output.
+: Ends it all: the program launched killed if still there, gdbserver ended, both reaped; a program connected to detached from (our breakpoints removed), left to run. What the program wrote. Again: the same output.
 
 ### Thread {#binbun.debugger.Thread}
 
@@ -5692,3 +5829,52 @@ A thread of the program: its number (`id`, Linux's thread id), its process's, it
 
 `core: int | None`
 :
+
+### Write {#binbun.debugger.Write}
+
+A write `Target.who_writes` saw: its `index` (from 0), the `thread` that wrote, the bytes watched (`address` static, `None` outside the main image; `live_address`; `size`), their value (little-endian) `before` and `after` it, and the `stop` (its pc is after the writing instruction: x86 traps once it ran). The `writer` is that instruction (static `writer`, `live_writer`, its `instruction` text, the `function` holding it, the C `line` made from it if the decompiler gives one): the one ending at the pc, found by decoding from the start of the database's block of code holding it (`attribution="decoded"`). Outside the database (a library, or no `db=`) or where the decoding does not end at the pc, they are `None` and `attribution="unavailable"`: the stop's pc is never given as the writer.
+
+`index: int`
+:
+
+`thread: int | None`
+:
+
+`address: int | None`
+:
+
+`live_address: int`
+:
+
+`size: int`
+:
+
+`before: int`
+:
+
+`after: int`
+:
+
+`stop: Stop`
+:
+
+`writer: int | None`
+:
+
+`live_writer: int | None`
+:
+
+`instruction: str | None`
+:
+
+`function: Function | None`
+:
+
+`line: CLine | None`
+:
+
+`attribution: Literal['decoded', 'unavailable']`
+:
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data (the function as its entry, the line as its function, number and text).

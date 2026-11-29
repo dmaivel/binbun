@@ -10,7 +10,9 @@
 //! input in its first argument; the program's `SIGALRM` passes; its fault
 //! says its address; the libraries are listed once the dynamic linker has
 //! run; a read across the end of a mapping returns what is mapped;
-//! requests while it runs are refused; and nothing is left at the end.
+//! requests while it runs are refused; an interrupt a step out of a
+//! blocking read answers leaves no `SIGINT` stop behind; and nothing is
+//! left at the end.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -145,8 +147,9 @@ fn breakpoint_run(aslr: bool) {
     let id = target
         .add_breakpoint(live, BreakpointKind::Software)
         .unwrap();
-    target.stdin().write(INPUT).unwrap();
-    target.stdin().close();
+    let stdin = target.stdin().unwrap();
+    stdin.write(INPUT).unwrap();
+    stdin.close();
     target.cont().unwrap();
     let stop = target.wait(LONG).unwrap().unwrap();
     assert_eq!(stop.kind, StopKind::Breakpoint { id });
@@ -239,7 +242,7 @@ fn a_fault_says_its_signal_and_address() {
     }
     for aslr in [false, true] {
         let mut target = started(&["crash"], aslr);
-        target.stdin().close();
+        target.stdin().unwrap().close();
         target.cont().unwrap();
         let stop = target.wait(LONG).unwrap().unwrap();
         assert_eq!(
@@ -335,5 +338,42 @@ fn requests_while_running_are_refused_until_the_interrupt_stops_it() {
             signal: Signal::KILL
         }
     );
+    finish(target);
+}
+
+#[test]
+fn an_interrupted_step_leaves_no_sigint_stop_behind() {
+    if !have_gdbserver() {
+        return;
+    }
+    let mut target = started(&[], false);
+    // Its stdin stays open: it waits in `read`.
+    target.cont().unwrap();
+    assert_eq!(target.wait(Duration::from_millis(200)).unwrap(), None);
+    target.interrupter().unwrap().interrupt().unwrap();
+    let stop = target.wait(LONG).unwrap().unwrap();
+    assert_eq!(stop.kind, StopKind::Interrupt);
+    let thread = stop.thread.unwrap();
+    // A step into the read, restarted, waits too; the interrupt's stop is
+    // the step's trap, the SIGINT pending behind it.
+    target.step(thread).unwrap();
+    assert_eq!(target.wait(Duration::from_millis(200)).unwrap(), None);
+    target.interrupter().unwrap().interrupt().unwrap();
+    let stopped = target.wait(LONG).unwrap().unwrap();
+    assert!(
+        matches!(stopped.kind, StopKind::Step | StopKind::Interrupt),
+        "{stopped:?}"
+    );
+    assert_eq!(target.pending_signal(), None);
+    // That SIGINT is not a stop: the next step reads the input.
+    let stdin = target.stdin().unwrap();
+    stdin.write(INPUT).unwrap();
+    stdin.close();
+    target.step(thread).unwrap();
+    let next = target.wait(LONG).unwrap().unwrap();
+    assert_eq!(next.kind, StopKind::Step, "{next:?}");
+    target.cont().unwrap();
+    let end = target.wait(LONG).unwrap().unwrap();
+    assert_eq!(end.kind, StopKind::Exited { code: 3 });
     finish(target);
 }

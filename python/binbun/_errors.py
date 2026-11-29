@@ -132,6 +132,12 @@ class LaunchError(DebuggerError):
     Whatever was started is killed."""
 
 
+class ConnectError(DebuggerError):
+    """A stub's address was refused (another host's without
+    ``allow_remote=True``: the Remote Serial Protocol has no
+    authentication), or the stub was not reached or did not answer."""
+
+
 class TargetRunningError(DebuggerError):
     """The program runs: only ``interrupt()`` and the waits may be asked
     until it stops."""

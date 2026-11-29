@@ -102,6 +102,10 @@ open binary). python runs code in a persistent interpreter with db (the database
 current_function and selection predefined; api describes binbun's Python API: call api() first. \
 Where the C does not answer a question (which object a store reaches, what bounds an index, what a run \
 wrote), read the function's L2 as records: doc.l2 (binbun.ir; api(\"L2\")). \
+To confirm a claim by running the program, use the debugger (binbun.debugger.launch with db= and input=; \
+api(\"debugger\")): prefer its batches (trace_calls, run_to, who_writes) to single steps, and give every \
+wait a timeout. Only the user's own build runs here: a program that is not runs only in a VM (connect to the \
+VM's debugger stub with binbun.debugger.connect(\"localhost:PORT\", db=db); never launch it here). \
 You are a participant in the user's binbun session: your cursor follows the addresses your code touches. \
 Rules: (1) each python call's writes (names, types, comments, prototypes) are made in binbun as one \
 undo step attributed to you; give each call an intent (its undo step's label). \
@@ -138,7 +142,7 @@ Keep large results in variables and print summaries. Call the api tool first to 
 
 /// The description of the `api` tool.
 const API_DESCRIPTION: &str = "binbun's Python API as it is installed. No query: a compact digest (entry \
-points, collections, handles, writing, threads, the session's members). A dotted name (Function, Function.name, \
+points, collections, handles, writing, threads, the session's members, the debugger). A dotted name (Function, Function.name, \
 db.suggestion): its signature and docstring. Words: the names whose name or docstring match.";
 
 /// The two tools.

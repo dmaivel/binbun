@@ -1,13 +1,17 @@
-//! The target: a program launched under gdbserver, stopped or running, in
-//! live addresses. It owns the launch and the connection; every resume
-//! starts a new generation, and what was read in the one before (its
-//! registers, memory and mappings) is dropped.
+//! The target: a program launched under gdbserver, or a stub's someone
+//! else started ([`Target::connect`]), stopped or running, in live
+//! addresses. It owns the launch (if it launched) and the connection;
+//! every resume starts a new generation, and what was read in the one
+//! before (its registers, memory and mappings) is dropped.
 //!
 //! Requests while the program runs are [`Error::Running`]; once it ended,
 //! [`Error::Exited`]. While it runs, [`Target::wait`] waits for its stop,
-//! and an [`Interrupter`] (from any thread) stops it.
+//! and an [`Interrupter`] (from any thread) stops it. A launched program
+//! is killed at the end; a connected one is detached from (`D`), left to
+//! run, unless [`Target::kill`] was asked.
 
 use std::fs::File;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -83,13 +87,24 @@ enum State {
     Ended(Stop),
 }
 
+/// Where the program came from, which says how it ends.
+#[derive(Debug)]
+enum Origin {
+    /// Launched here: killed and reaped at the end.
+    Launched(Launched),
+    /// A stub's someone else started: detached from at the end.
+    Connected,
+    /// Finished: nothing is left to do.
+    Finished,
+}
+
 /// A program under gdbserver.
 #[derive(Debug)]
 pub struct Target {
     // Declared first, so dropped first: gdbserver goes only once every
     // handle of the pty's master is closed.
     connection: Connection<File>,
-    launched: Launched,
+    origin: Origin,
     handshake: Handshake,
     timeout: Duration,
     actions: ResumeActions,
@@ -98,6 +113,13 @@ pub struct Target {
     stepping: bool,
     step_over: Option<StepOver>,
     interrupted: Arc<AtomicBool>,
+    /// An interrupt was answered by another stop (a step out of a blocking
+    /// system call traps before the `SIGINT` it got is reported): that
+    /// `SIGINT`, pending still, is gdbserver's, and the first stop after
+    /// the next resume if it comes.
+    stray_interrupt: bool,
+    /// The last resume's actions, to send again past a stray `SIGINT`.
+    last_resume: Vec<ThreadAction>,
     pending: Option<Signal>,
     policy: SignalPolicy,
     pub(crate) pid: Option<u64>,
@@ -176,11 +198,78 @@ impl Target {
             Err(error) => return Err(error),
         };
         launched.connected();
+        let program = launch
+            .argv
+            .first()
+            .map(|program| program.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self::start(
+            connection,
+            handshake,
+            Origin::Launched(launched),
+            program,
+            options,
+        )
+    }
+
+    /// Connects to a stub someone else started, over `stream` (a socket's,
+    /// [`crate::remote::open`]): the same handshake and setup as
+    /// [`Self::launch`], the program stopped where the stub has it (its
+    /// first stop is [`StopKind::Entry`] still). `program` is the main
+    /// image's file here, if there is one (else the path the stub says,
+    /// which may not exist here); the libraries' files are the paths the
+    /// stub names, read here if they exist (on a virtual machine they may
+    /// not: frames then unwind by the frame pointer). There is no stdin and
+    /// no output; at the end the program is detached from, not killed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Connect`] if the stub hangs up or does not answer the
+    /// handshake in time; [`Error::Unsupported`] as [`Self::launch`]; else
+    /// the connection's.
+    pub fn connect(stream: File, program: Option<String>, options: Options) -> Result<Self> {
+        let mut connection = Connection::new(stream, MAX_PACKET);
+        let handshake = match connection.handshake(&FEATURES, options.timeout) {
+            Ok(handshake) => handshake,
+            Err(Error::Lost) => {
+                return Err(Error::Connect(
+                    "the stub hung up at the handshake".to_owned(),
+                ));
+            }
+            Err(Error::Timeout) => {
+                return Err(Error::Connect(
+                    "the stub did not answer the handshake in time".to_owned(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut target = Self::start(
+            connection,
+            handshake,
+            Origin::Connected,
+            program.unwrap_or_default(),
+            options,
+        )?;
+        if target.program.is_empty() {
+            target.program = target.exec_file()?;
+        }
+        Ok(target)
+    }
+
+    /// The target after the handshake: the `vCont` actions, the signal
+    /// policy, the target description, the first stop and the slide.
+    fn start(
+        connection: Connection<File>,
+        handshake: Handshake,
+        origin: Origin,
+        program: String,
+        options: Options,
+    ) -> Result<Self> {
         let entry = handshake.stop().to_vec();
         let binary = BinaryUpload::of(&handshake.features());
         let mut target = Self {
             connection,
-            launched,
+            origin,
             handshake,
             timeout: options.timeout,
             actions: ResumeActions::default(),
@@ -189,6 +278,8 @@ impl Target {
             stepping: false,
             step_over: None,
             interrupted: Arc::new(AtomicBool::new(false)),
+            stray_interrupt: false,
+            last_resume: Vec::new(),
             pending: None,
             policy: SignalPolicy::default(),
             pid: None,
@@ -200,11 +291,7 @@ impl Target {
             write_binary: true,
             read_single: None,
             write_single: None,
-            program: launch
-                .argv
-                .first()
-                .map(|program| program.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            program,
             slide: None,
             unwind: UnwindFiles::default(),
         };
@@ -212,6 +299,35 @@ impl Target {
         target.first_stop(&entry)?;
         target.slide = target.read_slide(options.static_entry)?;
         Ok(target)
+    }
+
+    /// The main image's path as the stub says it (`qXfer:exec-file:read`);
+    /// empty if it does not.
+    fn exec_file(&mut self) -> Result<String> {
+        if !self.supports("qXfer:exec-file:read") {
+            return Ok(String::new());
+        }
+        match self.read_xfer("exec-file", "", EXEC_FILE_LIMIT) {
+            Ok(path) => Ok(String::from_utf8_lossy(&path).into_owned()),
+            // The stub has none to say.
+            Err(Error::Protocol(_)) => Ok(String::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// gdbserver's own lines, if it was launched here.
+    fn server_log(&self) -> String {
+        self.launched()
+            .map(|launched| launched.server_log().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The launch, if it was launched here and not finished.
+    fn launched(&self) -> Option<&Launched> {
+        match &self.origin {
+            Origin::Launched(launched) => Some(launched),
+            Origin::Connected | Origin::Finished => None,
+        }
     }
 
     /// `vCont?`, the signal policy, the target description.
@@ -244,7 +360,7 @@ impl Target {
             return Err(Error::Launch(format!(
                 "the program ended before its first instruction ({}): {}",
                 body.escape_ascii(),
-                self.launched.server_log().trim()
+                self.server_log()
             )));
         };
         self.pid = signalled
@@ -293,19 +409,24 @@ impl Target {
         self.pid
     }
 
-    /// gdbserver's process id.
+    /// gdbserver's process id, if it was launched here.
     pub fn gdbserver_pid(&self) -> Option<u32> {
-        self.launched.gdbserver_pid()
+        self.launched().and_then(Launched::gdbserver_pid)
     }
 
-    /// The program's input.
-    pub fn stdin(&self) -> &Stdin {
-        self.launched.stdin()
+    /// Whether it was launched here (else connected to: [`Self::connect`]).
+    pub fn is_launched(&self) -> bool {
+        self.launched().is_some()
     }
 
-    /// What the program has written so far.
+    /// The program's input, if it was launched here.
+    pub fn stdin(&self) -> Option<&Stdin> {
+        self.launched().map(Launched::stdin)
+    }
+
+    /// What the program has written so far (nothing, connected to).
     pub fn output(&self) -> Output {
-        self.launched.output()
+        self.launched().map(Launched::output).unwrap_or_default()
     }
 
     /// Resumes the program, the signal it stopped on delivered unless
@@ -414,7 +535,8 @@ impl Target {
             }));
         }
         self.interrupted.store(false, Ordering::SeqCst);
-        self.connection.resume(&Request::Resume(actions))?;
+        self.connection.resume(&Request::Resume(actions.clone()))?;
+        self.last_resume = actions;
         self.new_generation();
         self.pending = None;
         self.stepping = stepping;
@@ -440,6 +562,31 @@ impl Target {
             let Some(body) = self.connection.wait_stop(left)? else {
                 return Ok(None);
             };
+            if std::mem::take(&mut self.stray_interrupt) && stop::is_interrupt(&body) {
+                // Not the program's, and before it ran: the resume it cut
+                // short goes on, its signal (delivered already) left out.
+                let again = Request::Resume(
+                    self.last_resume
+                        .iter()
+                        .map(|action| ThreadAction {
+                            action: match action.action {
+                                Action::ContinueSignal(_) => Action::Continue,
+                                Action::StepSignal(_) => Action::Step,
+                                other @ (Action::Continue
+                                | Action::Step
+                                | Action::Stop
+                                | Action::RangeStep { .. }) => other,
+                            },
+                            thread: action.thread,
+                        })
+                        .collect(),
+                );
+                if let Err(error) = self.connection.resume(&again) {
+                    self.on_stop(&body)?;
+                    return Err(error);
+                }
+                continue;
+            }
             let Some(over) = self.step_over.take() else {
                 return self.on_stop(&body).map(Some);
             };
@@ -454,14 +601,15 @@ impl Target {
             if !(over.then_continue && stop::is_step(&body)) {
                 return self.on_stop(&body).map(Some);
             }
-            let on = Request::Resume(vec![ThreadAction {
+            let on = vec![ThreadAction {
                 action: Action::Continue,
                 thread: None,
-            }]);
-            if let Err(error) = self.connection.resume(&on) {
+            }];
+            if let Err(error) = self.connection.resume(&Request::Resume(on.clone())) {
                 self.on_stop(&body)?;
                 return Err(error);
             }
+            self.last_resume = on;
         }
     }
 
@@ -552,22 +700,53 @@ impl Target {
         Ok(())
     }
 
-    /// Ends it all: our breakpoints removed if the program is stopped,
-    /// the connection closed, then gdbserver and the program ended and
-    /// reaped ([`Launched::finish`]). The program's output.
+    /// Ends it all. Launched: our breakpoints removed if the program is
+    /// stopped, the connection closed, then gdbserver and the program
+    /// ended and reaped ([`Launched::finish`]); the program's output.
+    /// Connected to: the program detached from ([`Self::detach`]) unless
+    /// it ended or was killed, the connection closed; no output.
     pub fn finish(mut self) -> Output {
-        if matches!(self.state, State::Stopped(_)) {
-            // The program goes next, and a breakpoint left with it: a
-            // removal the stub refuses changes nothing.
-            let _ = self.remove_all_breakpoints();
+        let origin = std::mem::replace(&mut self.origin, Origin::Finished);
+        match origin {
+            Origin::Connected => self.detach(),
+            Origin::Launched(_) if matches!(self.state, State::Stopped(_)) => {
+                // The program goes next, and a breakpoint left with it: a
+                // removal the stub refuses changes nothing.
+                let _ = self.remove_all_breakpoints();
+            }
+            Origin::Launched(_) | Origin::Finished => {}
         }
-        let Self {
-            connection,
-            launched,
-            ..
-        } = self;
-        drop(connection);
-        launched.finish()
+        // The connection closed first: gdbserver goes only then.
+        drop(self);
+        match origin {
+            Origin::Launched(launched) => launched.finish(),
+            Origin::Connected | Origin::Finished => Output::default(),
+        }
+    }
+
+    /// Lets a connected program go on without us: interrupted if it runs,
+    /// our breakpoints removed, then `D`. Nothing once it ended. What fails
+    /// is left: the connection closes next either way.
+    fn detach(&mut self) {
+        if self.is_running() {
+            let stopped = self
+                .interrupter()
+                .and_then(|interrupter| interrupter.interrupt().map_err(Error::Io))
+                .and_then(|()| self.wait(self.timeout));
+            if !matches!(stopped, Ok(Some(_))) {
+                return;
+            }
+        }
+        if !matches!(self.state, State::Stopped(_)) {
+            return;
+        }
+        let _ = self.remove_all_breakpoints();
+        let process = self
+            .pid
+            .filter(|_| self.supports("multiprocess"))
+            .and_then(NonZeroU64::new)
+            .map(Id::Is);
+        let _ = self.exchange(&Request::Detach(process));
     }
 
     /// Sends `request` and returns its reply, whatever the state (the
@@ -635,15 +814,17 @@ impl Target {
     fn signal_stop(&mut self, signalled: &Signalled<'_>, entry: bool) -> Result<Stop> {
         self.registers.seed(&signalled.registers);
         let pc = self.read_pc()?;
+        let interrupted = self.interrupted.swap(false, Ordering::SeqCst);
         let context = Context {
             stepping: self.stepping,
-            interrupted: self.interrupted.swap(false, Ordering::SeqCst),
+            interrupted,
         };
         let mut kind = if entry {
             StopKind::Entry
         } else {
             stop::kind_of(signalled, pc, &self.breakpoints, context)
         };
+        self.stray_interrupt = interrupted && kind != StopKind::Interrupt;
         if let StopKind::Signal { signal, fault } = &mut kind {
             if stop::faults(*signal) {
                 *fault = self.read_fault()?;
@@ -668,6 +849,7 @@ impl Target {
         };
         self.breakpoints.clear();
         self.pending = None;
+        self.stray_interrupt = false;
         self.state = State::Ended(stop.clone());
         stop
     }
@@ -702,8 +884,20 @@ impl Target {
     }
 }
 
+impl Drop for Target {
+    /// A connected program is detached from, left to run, as
+    /// [`Target::finish`] does; a launched one goes with its launch.
+    fn drop(&mut self) {
+        if matches!(self.origin, Origin::Connected) {
+            self.detach();
+        }
+    }
+}
+
 /// The most bytes of a `siginfo_t` read.
 const SIGINFO_LIMIT: usize = 4096;
+/// The most bytes of the main image's path read.
+const EXEC_FILE_LIMIT: usize = 4096;
 /// The most bytes of the auxiliary vector read.
 const AUXV_LIMIT: usize = 64 << 10;
 

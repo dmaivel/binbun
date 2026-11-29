@@ -9,10 +9,14 @@
 //!   working directory and environment from a spec file, its stdin and
 //!   stdout this process's pipes, its stderr a FIFO of its own; output
 //!   drained from the start, everything killed and reaped at the end.
+//! - **Connecting** ([`remote`]): a stub someone else started (a virtual
+//!   machine's), by TCP on loopback or a Unix socket (another host only
+//!   when allowed: RSP has no authentication); detached from at the end,
+//!   not killed.
 //! - **The connection** ([`connection`]): requests and their replies,
 //!   acknowledgements until no-ack mode, resends, the interrupt byte,
 //!   deadlines, every length the stub sends capped.
-//! - **The target** ([`target`]): a launched program in live addresses;
+//! - **The target** ([`target`]): a launched or connected program in live addresses;
 //!   run control and its [`stop`]s, [`registers`], [`memory`],
 //!   [`breakpoints`], [`signals`], [`threads`] and [`modules`]. What is
 //!   read belongs to one stop: every resume starts a new generation, and
@@ -54,7 +58,8 @@
 //! | `qXfer:libraries-svr4:read` | yes | optional (D1): the libraries |
 //! | `qXfer:memory-map:read` | no | lacking: `/proc/<pid>/maps` through `vFile` instead |
 //! | `vFile` (host I/O) | yes | optional (D1): the mappings |
-//! | `qXfer:exec-file:read` | yes | lacking: the main image is the launch's `argv[0]` |
+//! | `qXfer:exec-file:read` | yes | optional (D3): the main image of a stub connected to without a file named; launched, it is `argv[0]` |
+//! | `D` (detach) | yes | D3: a stub connected to is detached from at the end |
 //! | `QDisableRandomization` | yes | lacking: gdbserver's `--no-disable-randomization` instead (D0) |
 //! | `QStartupWithShell`, `QEnvironment*`, `QSetWorkingDir` | yes | lacking: the exec helper's spec instead (D0) |
 //! | `QNonStop`, `QThreadEvents`, `QThreadOptions` | yes | lacking: all-stop only |
@@ -76,6 +81,7 @@ pub mod memory;
 pub mod modules;
 mod pty;
 pub mod registers;
+pub mod remote;
 pub mod signals;
 pub mod stop;
 pub mod target;
@@ -88,6 +94,9 @@ pub enum Error {
     Io(io::Error),
     /// gdbserver or the program could not be started: why.
     Launch(String),
+    /// A stub's address was refused, or the stub could not be reached:
+    /// why.
+    Connect(String),
     /// The stub said what the protocol does not allow, or more than a cap
     /// lets through: what.
     Protocol(String),
@@ -118,6 +127,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Launch(why) => write!(f, "could not start the program: {why}"),
+            Self::Connect(why) => write!(f, "could not connect to the stub: {why}"),
             Self::Protocol(what) => write!(f, "the stub broke the protocol: {what}"),
             Self::Timeout => f.write_str("the stub did not answer in time"),
             Self::Lost => f.write_str("the stub went away without saying the program ended"),
@@ -136,6 +146,7 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Launch(_)
+            | Self::Connect(_)
             | Self::Protocol(_)
             | Self::Timeout
             | Self::Lost

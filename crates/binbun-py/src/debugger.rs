@@ -1,5 +1,6 @@
-//! `binbun.debugger`'s engine: a program launched under gdbserver
-//! (`binbun-debugger`'s [`Target`]) as `_native._Target`, and the exec
+//! `binbun.debugger`'s engine: a program launched under gdbserver, or a
+//! stub's someone else started ([`_connect`]) (`binbun-debugger`'s
+//! [`Target`]) as `_native._Target`, and the exec
 //! helper `python -m binbun._exec` runs (`_native._exec`). Plain data
 //! crosses; `binbun/debugger.py` makes the records, the handles, the
 //! breakpoint conditions and the steps built of breakpoints.
@@ -10,9 +11,10 @@
 //!   still running. Every other request releases the GIL too, and holds
 //!   the target's lock only while it runs; [`NativeTarget::interrupt`]
 //!   takes no lock, so another thread interrupts a wait.
-//! - **Launching** ([`_launch`]) runs on a thread of its own, waited for
-//!   in slices: Ctrl-C leaves it to end, and what it launched is killed
-//!   when it does.
+//! - **Launching** ([`_launch`]) and **connecting** ([`_connect`]) run on
+//!   a thread of their own, waited for in slices: Ctrl-C leaves it to
+//!   end, and what it launched is killed (what it connected to, detached
+//!   from) when it does.
 //! - **A stop** is `(kind, thread, pc, generation, a, b)`: `kind` one of
 //!   `entry`, `breakpoint` (`a` its id), `watch` (`a` its id, `b` the
 //!   address accessed), `signal` (`a` its name, `b` the fault's `(code,
@@ -29,10 +31,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use binbun_debugger::Error;
-use binbun_debugger::breakpoints::{BreakpointId, BreakpointKind};
+use binbun_debugger::breakpoints::{Access, BreakpointId, BreakpointKind};
 use binbun_debugger::frames::How;
 use binbun_debugger::helper::{self, Helper};
 use binbun_debugger::launch::{Launch, Output};
+use binbun_debugger::remote::{self, Address};
 use binbun_debugger::stop::{Stop, StopKind};
 use binbun_debugger::target::{Interrupter, Options, Target};
 use binbun_disasm::{Arch, decode};
@@ -129,13 +132,61 @@ pub(crate) fn _launch(
         static_entry,
         timeout,
     };
+    started(py, move || Target::launch(&launch, options), launch_error)
+}
+
+/// Connects to the stub at `address` (`host:port`, or a Unix socket's
+/// path): a host not this machine's only with `allow_remote`. `program` is
+/// the main image's file here, if known; `static_entry` its entry in it,
+/// for its slide; `timeout` (seconds) is how long the connection and each
+/// request may take.
+///
+/// # Errors
+///
+/// binbun's `ConnectError` when the address is refused or the stub does
+/// not answer; `KeyboardInterrupt` (what was connected to is detached
+/// from); the stub's errors.
+#[pyfunction]
+#[pyo3(signature = (address, *, allow_remote, program, static_entry, timeout))]
+pub(crate) fn _connect(
+    py: Python<'_>,
+    address: &str,
+    allow_remote: bool,
+    program: Option<String>,
+    static_entry: Option<u64>,
+    timeout: f64,
+) -> PyResult<NativeTarget> {
+    let timeout = Duration::try_from_secs_f64(timeout)
+        .map_err(|_| PyValueError::new_err(format!("timeout must be > 0, not {timeout}")))?;
+    let address = Address::parse(address).map_err(|error| connect_error(py, &error))?;
+    let options = Options {
+        static_entry,
+        timeout,
+    };
+    started(
+        py,
+        move || {
+            let stream = remote::open(&address, allow_remote, timeout)?;
+            Target::connect(stream, program, options)
+        },
+        connect_error,
+    )
+}
+
+/// The target `start` makes, on a thread of its own waited for in slices
+/// with the GIL released; its errors raised as `error` says.
+fn started(
+    py: Python<'_>,
+    start: impl FnOnce() -> Result<Target, Error> + Send + 'static,
+    error: fn(Python<'_>, &Error) -> PyErr,
+) -> PyResult<NativeTarget> {
     let (send, outcome) = mpsc::channel();
     thread::Builder::new()
         .name("binbun-debugger-launch".to_owned())
         .spawn(move || {
             // Nobody waits any more after Ctrl-C: the target is dropped,
-            // and gdbserver and the program with it.
-            let _ = send.send(Target::launch(&launch, options));
+            // and gdbserver and the program with it (or detached from).
+            let _ = send.send(start());
         })
         .map_err(|error| Raise::Launch.err(py, format!("could not start a thread: {error}")))?;
     // Waited for with the GIL released, from this thread alone.
@@ -148,10 +199,10 @@ pub(crate) fn _launch(
                 .recv_timeout(SLICE)
         });
         match got {
-            Ok(launched) => break launched.map_err(|error| launch_error(py, &error))?,
+            Ok(launched) => break launched.map_err(|failed| error(py, &failed))?,
             Err(mpsc::RecvTimeoutError::Timeout) => py.check_signals()?,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Raise::Launch.err(py, "the launch ended without a target"));
+                return Err(Raise::Launch.err(py, "the start ended without a target"));
             }
         }
     };
@@ -169,7 +220,26 @@ fn launch_error(py: Python<'_>, error: &Error) -> PyErr {
             Raise::Launch.err(py, error.to_string())
         }
         Error::Protocol(_)
+        | Error::Connect(_)
         | Error::Lost
+        | Error::Running
+        | Error::Exited
+        | Error::Misuse(_)
+        | Error::Refused(_)
+        | Error::Unsupported(_)
+        | Error::Breakpoint(_) => raise(py, error),
+    }
+}
+
+/// `error` from a connection: the stub not reached or not answering is
+/// the connection's.
+fn connect_error(py: Python<'_>, error: &Error) -> PyErr {
+    match error {
+        Error::Connect(_) | Error::Io(_) | Error::Timeout | Error::Lost => {
+            Raise::Connect.err(py, error.to_string())
+        }
+        Error::Launch(_)
+        | Error::Protocol(_)
         | Error::Running
         | Error::Exited
         | Error::Misuse(_)
@@ -183,6 +253,7 @@ fn launch_error(py: Python<'_>, error: &Error) -> PyErr {
 fn raise(py: Python<'_>, error: &Error) -> PyErr {
     let class = match error {
         Error::Launch(_) => Raise::Launch,
+        Error::Connect(_) => Raise::Connect,
         Error::Lost => Raise::StubLost,
         Error::Running => Raise::TargetRunning,
         Error::Exited => Raise::TargetExited,
@@ -407,6 +478,18 @@ impl NativeTarget {
             .map(|id| id.0)
     }
 
+    /// A write watchpoint on the `length` bytes at the live `address` (a
+    /// debug register): its id. What x86-64's debug registers cannot hold
+    /// is refused with the reason, before the stub is asked.
+    fn add_watchpoint(&self, py: Python<'_>, address: u64, length: u64) -> PyResult<u32> {
+        let kind = BreakpointKind::Watch {
+            access: Access::Write,
+            length,
+        };
+        self.with(py, |target| target.add_breakpoint(address, kind))
+            .map(|id| id.0)
+    }
+
     /// Removes breakpoint `id`.
     fn remove_breakpoint(&self, py: Python<'_>, id: u32) -> PyResult<()> {
         self.with(py, |target| target.remove_breakpoint(BreakpointId(id)))
@@ -545,17 +628,24 @@ impl NativeTarget {
         Ok(output_data(py, &output))
     }
 
-    /// Queues `data` for the program's stdin.
+    /// Queues `data` for the program's stdin (launched here).
     fn stdin_write(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
-        self.with(py, |target| target.stdin().write(data).map_err(Error::Io))
+        self.with(py, |target| {
+            stdin_of(target)?.write(data).map_err(Error::Io)
+        })
     }
 
     /// Closes the program's stdin once what was queued is written.
     fn stdin_close(&self, py: Python<'_>) -> PyResult<()> {
         self.with(py, |target| {
-            target.stdin().close();
+            stdin_of(target)?.close();
             Ok(())
         })
+    }
+
+    /// Whether the program was launched here (else connected to).
+    fn launched(&self) -> bool {
+        self.lock().as_ref().is_some_and(Target::is_launched)
     }
 
     /// The main image's slide, if known.
@@ -590,6 +680,13 @@ fn number(id: Id) -> Option<u64> {
         Id::Is(number) => Some(number.get()),
         Id::All | Id::Any => None,
     }
+}
+
+/// The stdin of a program launched here.
+fn stdin_of(target: &Target) -> Result<&binbun_debugger::launch::Stdin, Error> {
+    target.stdin().ok_or(Error::Unsupported(
+        "stdin of a program connected to: it is the stub's",
+    ))
 }
 
 /// `signal`'s name (`SIGSEGV`), or `signal N` for one GDB names none.

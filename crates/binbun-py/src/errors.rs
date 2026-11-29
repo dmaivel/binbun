@@ -72,6 +72,12 @@ pub(crate) enum Raise {
         allow(dead_code, reason = "the debugger is Linux's")
     )]
     Launch,
+    /// A stub's address was refused, or the stub was not reached.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the debugger is Linux's")
+    )]
+    Connect,
     /// The program runs: only an interrupt may be sent.
     #[cfg_attr(
         not(target_os = "linux"),
@@ -133,6 +139,7 @@ impl Raise {
             Self::Permission => "PermissionError",
             Self::Debugger => "DebuggerError",
             Self::Launch => "LaunchError",
+            Self::Connect => "ConnectError",
             Self::TargetRunning => "TargetRunningError",
             Self::TargetExited => "TargetExitedError",
             Self::StubLost => "StubLostError",

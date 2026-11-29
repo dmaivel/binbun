@@ -108,8 +108,9 @@ fn started(path: &Path, arguments: &[&str], aslr: bool, static_entry: Option<u64
         timeout: LONG,
     };
     let target = Target::launch(&launch, options).unwrap();
-    target.stdin().write(INPUT).unwrap();
-    target.stdin().close();
+    let stdin = target.stdin().unwrap();
+    stdin.write(INPUT).unwrap();
+    stdin.close();
     target
 }
 
