@@ -449,6 +449,11 @@ pub struct Frame {
     pub function: Option<u64>,
     /// That function's name.
     pub name: Option<String>,
+    /// Outside the binary (no [`Self::address`]): the pc named by its
+    /// module's file symbols (`read+0x9d`), the offset from the pc; at a
+    /// caller, the symbol holding the call (`pc - 1`), so a call that ends
+    /// a function names that function. None where no symbol is known.
+    pub symbol: Option<String>,
     /// Its canonical frame address.
     pub cfa: u64,
     /// Where it returns to, if known.

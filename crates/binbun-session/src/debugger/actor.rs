@@ -689,10 +689,7 @@ impl Actor {
             Some(_) => None,
             None => run.target.file_symbol(pc).ok().flatten().map(|symbol| {
                 let module = project::file_name(Path::new(&symbol.path));
-                match symbol.offset {
-                    0 => format!("{} in {module}", symbol.name),
-                    offset => format!("{}+{offset:#x} in {module}", symbol.name),
-                }
+                format!("{} in {module}", symbol_text(&symbol.name, symbol.offset))
             }),
         };
         self.generation += 1;
@@ -1051,13 +1048,12 @@ impl Run {
             Read::Frames { limit } => {
                 let frames: Vec<frames::Frame> =
                     self.frames(session)?.iter().take(limit).cloned().collect();
-                Ok(Reply::Frames(
-                    frames
-                        .iter()
-                        .enumerate()
-                        .map(|(index, frame)| self.row(session, index, frame))
-                        .collect(),
-                ))
+                let rows: Result<Arc<[Frame]>, Failure> = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, frame)| self.row(session, index, frame))
+                    .collect();
+                rows.map(Reply::Frames)
             }
             Read::Variables { frame } => {
                 let frame = self.frame(session, frame)?;
@@ -1109,17 +1105,34 @@ impl Run {
         }
     }
 
-    /// Frame `frame` as the Frames panel lists it.
-    fn row(&self, session: &Session, index: usize, frame: &frames::Frame) -> Frame {
+    /// Frame `frame` as the Frames panel lists it; outside the binary, named
+    /// by its module's file symbols.
+    fn row(
+        &mut self,
+        session: &Session,
+        index: usize,
+        frame: &frames::Frame,
+    ) -> Result<Frame, Failure> {
         let address = self.static_of(session, frame.pc);
-        // A caller's pc is a return address: the call is before it.
-        let inside = address.map(|address| if index == 0 { address } else { address - 1 });
+        // A caller's pc is a return address: the call is before it (and a
+        // call ending a function is its own function's, not the next one's).
+        let before = u64::from(index != 0);
+        let inside = address.map(|address| address - before);
         let function = inside.and_then(|inside| debug::function_holding(session, inside));
-        Frame {
+        let symbol = if address.is_none() {
+            let looked = frame.pc.wrapping_sub(before);
+            self.target
+                .file_symbol(looked)?
+                .map(|symbol| symbol_text(&symbol.name, symbol.offset + before))
+        } else {
+            None
+        };
+        Ok(Frame {
             pc: frame.pc,
             address,
             function: function.as_ref().map(|function| function.entry),
             name: function.map(|function| function.name),
+            symbol,
             cfa: frame.cfa,
             return_address: frame.return_address,
             module: frame.module.clone(),
@@ -1129,7 +1142,7 @@ impl Run {
                 frames::How::Analysis => How::Analysis,
                 frames::How::FramePointer => How::FramePointer,
             },
-        }
+        })
     }
 
     /// Every register of the target description at `frame`: the target's
@@ -1306,6 +1319,15 @@ fn feed_input(target: &Target, file: Option<&Path>) -> Result<(), String> {
     }
     stdin.close();
     Ok(())
+}
+
+/// An address named by symbol `name` and its `offset` from it
+/// (`read+0x9d`; the name alone at the symbol).
+fn symbol_text(name: &str, offset: u64) -> String {
+    match offset {
+        0 => name.to_owned(),
+        offset => format!("{name}+{offset:#x}"),
+    }
 }
 
 /// The signal of GDB's number `number`, named `name`, as told.

@@ -317,6 +317,9 @@ mod linux {
             .collect();
         assert_eq!(names[..3], ["count_request", "describe_request", "main"]);
         assert_eq!(frames[0].function, Some(entry));
+        // In the binary, no file symbol; main's caller is libc's.
+        assert!(frames[..3].iter().all(|frame| frame.symbol.is_none()));
+        libc_caller(&frames[3]);
         let Reply::Variables(variables) =
             read(&debugger, &told, &stopped, Read::Variables { frame: 0 })
         else {
@@ -361,6 +364,30 @@ mod linux {
     /// The breakpoints now, as a new subscriber hears them.
     fn breakpoints_now(debugger: &Debugger) -> Arc<[binbun_session::debugger::Breakpoint]> {
         Told(debugger.subscribe(None)).breakpoints()
+    }
+
+    /// Checks `caller` is main's caller in libc, outside the binary: named
+    /// by the symbol holding its call (`__libc_start_call_main` where libc
+    /// keeps its local symbols, the nearest exported one where not), the
+    /// offset from its return address.
+    fn libc_caller(caller: &binbun_session::debugger::Frame) {
+        assert_eq!(caller.address, None);
+        assert!(
+            caller
+                .module
+                .as_deref()
+                .is_some_and(|module| module.ends_with("/libc.so.6")),
+            "{caller:?}"
+        );
+        let symbol = caller.symbol.as_deref().unwrap_or_default();
+        let (name, offset) = symbol
+            .split_once("+0x")
+            .unwrap_or_else(|| panic!("{caller:?}"));
+        assert!(name.starts_with("__libc_"), "{caller:?}");
+        assert!(
+            u64::from_str_radix(offset, 16).is_ok_and(|offset| offset > 0),
+            "{caller:?}"
+        );
     }
 
     pub(super) fn each_step_kind() {
@@ -450,6 +477,40 @@ mod linux {
             config,
             terminal: Some(slave),
         });
+        told.state(|state| *state == State::Running);
+        // Paused in read: the stop and its frames in libc named by its
+        // symbols, main's in the binary by the analysis.
+        std::thread::sleep(Duration::from_millis(200));
+        ask(&debugger, &told, Request::Pause);
+        let paused = told.stop();
+        assert_eq!(
+            (paused.reason.clone(), paused.address),
+            (Reason::Pause, None)
+        );
+        let place = paused.place.clone().unwrap_or_default();
+        assert!(place.ends_with(" in libc.so.6"), "{paused:?}");
+        let Reply::Frames(frames) = read(&debugger, &told, &paused, Read::Frames { limit: 16 })
+        else {
+            panic!("no frames");
+        };
+        assert_eq!(
+            frames[0]
+                .symbol
+                .as_deref()
+                .map(|symbol| format!("{symbol} in libc.so.6")),
+            Some(place)
+        );
+        let main = frames
+            .iter()
+            .position(|frame| frame.name.as_deref() == Some("main"))
+            .unwrap_or_else(|| panic!("no main in {frames:#?}"));
+        assert!(
+            frames[..main]
+                .iter()
+                .all(|frame| frame.address.is_none() && frame.symbol.is_some())
+        );
+        assert_eq!(frames[main].symbol, None);
+        debugger.request(Request::Continue);
         told.state(|state| *state == State::Running);
         // Blocked in read: set two, remove one, none of it a stop.
         let Reply::Breakpoint(first) = ask(&debugger, &told, Request::AddBreakpoint(parse_header))
