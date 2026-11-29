@@ -625,6 +625,7 @@ fn call_mapping(callee: ir::Value) -> Mapping {
         dropped: Vec::new(),
         unnamed: Vec::new(),
         declared: Vec::new(),
+        saves: Vec::new(),
     }
 }
 

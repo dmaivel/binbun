@@ -59,7 +59,7 @@ use binbun_ssa::stack::{
 
 use crate::data::ImageData;
 use crate::funclets::catch_all;
-use crate::lift::{ImageEnvironment, lift_function, lift_function_leaving};
+use crate::lift::{ImageEnvironment, lift_function, lift_function_leaving, lift_function_recorded};
 use crate::memory::ImageMemory;
 use crate::summary::Summaries;
 use crate::target::{convention, setup};
@@ -1139,6 +1139,33 @@ pub(crate) fn lift_l1(
         lift_function(image, program, id, summaries)
     }
     .map_err(|e| e.0)
+}
+
+/// Function `id` of `program` (recovered from `image`) in L1 as its
+/// decompilation in `view` has it ([`decompile_l1`], then
+/// [`reading_l1`] in the reading view; the passes `disabled`), lifted
+/// with the stack pointer and the frame pointer recorded
+/// ([`lift_function_recorded`]): the same L1, with its
+/// [`recording`](Function::recording) kept current through the passes.
+///
+/// # Errors
+///
+/// As for [`decompile_l1`] and [`reading_l1`].
+pub(crate) fn recorded_l1(
+    image: &Image<'_>,
+    program: &Program,
+    id: FunctionId,
+    summaries: &Summaries,
+    disabled: &[String],
+    view: View,
+) -> Result<Prepared, String> {
+    let l1 = lift_function_recorded(image, program, id, summaries, tail_jumps(disabled))
+        .map_err(|e| e.0)?;
+    let prepared = exact_l1(image, l1, disabled, false)?.0;
+    match view {
+        View::Exact => Ok(prepared),
+        View::Reading => Ok(reading_l1(image, &prepared, disabled)?.0),
+    }
 }
 
 /// Whether [`TailJumps`] runs (it isn't among the passes `disabled`).

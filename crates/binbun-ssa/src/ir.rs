@@ -16,6 +16,7 @@
 //! - Exits ([`Terminator::Return`], [`Terminator::Leave`]) carry every
 //!   register's final value and the memory.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -24,6 +25,8 @@ use binbun_semantics::ir::{
     Binary, Flag, FloatOp, FloatOutput, Format, IntrinsicId, LaneOp, RegisterId, SiteId, Trap,
     Unary,
 };
+
+use crate::locations::Recording;
 
 /// A value of a [`Function`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -407,6 +410,11 @@ pub struct Function {
     /// register): presentation only, for naming what the value becomes.
     /// A value a pass makes has none.
     pub held: BTreeMap<Value, RegisterId>,
+    /// What the builder recorded of the registers it was asked to
+    /// ([`build_recorded`](crate::build::build_recorded)): none unless asked
+    /// (the analysis pays nothing for it). Passes keep it current through
+    /// [`Function::replace_values`].
+    pub recording: Option<Box<Recording>>,
 }
 
 impl Function {
@@ -428,6 +436,22 @@ impl Function {
     /// Value `id`'s type.
     pub fn ty(&self, id: Value) -> Option<Type> {
         self.value(id).map(|info| info.ty)
+    }
+
+    /// Replaces each value used (by instructions, terminators and jump
+    /// arguments) by `f` of it, and each value the
+    /// [`recording`](Self::recording) names: the one way a pass replaces
+    /// a value everywhere.
+    pub fn replace_values(&mut self, f: &mut impl FnMut(Value) -> Value) {
+        for inst in &mut self.insts {
+            inst.op.map_values(f);
+        }
+        for block in &mut self.blocks {
+            block.terminator.map_values(f);
+        }
+        if let Some(recording) = &mut self.recording {
+            recording.map_values(f);
+        }
     }
 }
 

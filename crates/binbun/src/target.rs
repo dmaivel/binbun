@@ -64,6 +64,9 @@ impl Isa {
 pub(crate) struct Abi {
     pub(crate) declarations: &'static Declarations,
     pub(crate) stack_pointer: RegisterId,
+    /// The frame pointer, by the convention (x86-64: `rbp`; AArch64:
+    /// `x29`).
+    pub(crate) frame_pointer: Option<RegisterId>,
     /// The registers calls take arguments in.
     pub(crate) arguments: Vec<RegisterId>,
     /// A call's effect (it returns).
@@ -197,6 +200,7 @@ fn x86_64(format: Format) -> Abi {
     Abi {
         declarations: &X86,
         stack_pointer: RSP,
+        frame_pointer: X86.find("rbp"),
         arguments,
         call: CallEffect {
             changes: call,
@@ -247,6 +251,7 @@ fn aapcs64(format: Format) -> Abi {
     Abi {
         declarations: &AARCH64,
         stack_pointer: a64::SP,
+        frame_pointer: Some(a64::x(29)),
         arguments: (0..8).map(a64::x).collect(),
         call: CallEffect {
             changes,

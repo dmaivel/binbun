@@ -16,6 +16,8 @@
 //! - [`decompile`]: the pipeline from L1 to L2 and C, with the image's
 //!   data ([`data`], [`memory`]) and its imports' prototypes
 //!   ([`prototypes`]), and its debug information where given ([`debug`]).
+//! - [`locations`]: on demand, a function's stack pointer at each machine
+//!   instruction and its save slots, for unwinders and views.
 //! - [`classes`]: the C++ classes an image's run-time type information
 //!   shows (virtual tables, `type_info` objects), which name the structs
 //!   that are them.
@@ -68,6 +70,7 @@ pub mod funclets;
 pub mod graph;
 pub mod lift;
 pub mod listing;
+pub mod locations;
 pub mod manglings;
 pub mod memory;
 pub mod profile;

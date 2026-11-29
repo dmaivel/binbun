@@ -301,6 +301,10 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeEmptyX87 {
         }
         let mut sites = BTreeSet::new();
         let mut made = BTreeSet::new();
+        // Not every use: those of instructions that compute with the
+        // value. A call and a terminator pass the register on as it was,
+        // so the recording keeps the value it names where the register
+        // holds it (no `Function::replace_values`).
         for inst in function.insts.iter_mut().filter(|inst| computes(&inst.op)) {
             let mut used = false;
             inst.op.map_values(&mut |v| match replace.get(&v) {
@@ -996,18 +1000,13 @@ fn resolve(alias: &BTreeMap<Value, Value>, mut value: Value) -> Value {
     value
 }
 
-/// Every use of a value `alias` replaces, replaced.
+/// Every use of a value `alias` replaces, replaced (the recording's too:
+/// [`Function::replace_values`]).
 fn replace(function: &mut Function, alias: &BTreeMap<Value, Value>) {
     if alias.is_empty() {
         return;
     }
-    let mut replace = |value: Value| resolve(alias, value);
-    for inst in &mut function.insts {
-        inst.op.map_values(&mut replace);
-    }
-    for block in &mut function.blocks {
-        block.terminator.map_values(&mut replace);
-    }
+    function.replace_values(&mut |value| resolve(alias, value));
 }
 
 /// `function`'s instructions, as units of fuel.

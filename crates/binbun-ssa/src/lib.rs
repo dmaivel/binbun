@@ -15,6 +15,9 @@
 //!   does not tell apart ([`AssumeFloatResults`](float::AssumeFloatResults)).
 //! - [`graph`]: predecessors and dominators.
 //! - [`jump`]: the targets of computed jumps through tables.
+//! - [`locations`]: what the builder records, on demand, of the stack
+//!   pointer and the frame pointer, and the stack pointer on arrival at
+//!   each machine instruction.
 //! - [`stack`]: stack slots, and what loads from them read; checks that a
 //!   stack address is canonical made jumps
 //!   ([`AssumeCanonical`](stack::AssumeCanonical)).
@@ -40,6 +43,7 @@ pub mod implied;
 pub mod interpret;
 pub mod ir;
 pub mod jump;
+pub mod locations;
 pub mod pass;
 pub mod stack;
 pub mod summary;
@@ -48,5 +52,6 @@ pub mod verify;
 
 pub use build::{
     BuildError, CallEffect, Code, Environment, FuncletReturn, Instruction, Resume, Unwind, build,
+    build_recorded,
 };
 pub use ir::{Block, BlockId, Function, Inst, InstId, Op, Terminator, Type, Value};

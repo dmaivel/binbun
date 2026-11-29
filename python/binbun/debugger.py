@@ -72,8 +72,14 @@ C program's stdout to a pipe is fully buffered: one killed by a signal
 loses what it had not flushed.
 
 **Frames** (``t.frames()``) are unwound by the modules' call frame
-information, else the frame-pointer chain; the analysis's stack-pointer
-offsets are not used yet.
+information, else, in the main image with ``db=``, by the database's
+stack pointer at each instruction and save slots (``how="analysis"``:
+a frame without call frame information, its frame sized at run time
+too), else the frame-pointer chain. A caller is read at its call: its
+``registers`` are those at the call as unwinding recovers them, ``None``
+for those the call may change (``rax``, ``rcx``, ``rdx``, ``rsi``,
+``rdi``, ``r8``-``r11``) and for those callees keep that no rule or
+save slot recovers.
 
 **Batches** run many steps or hits in one call, with a timeout each, and
 return frozen records: ``t.trace_calls(depth=, limit=)`` steps until the
@@ -415,7 +421,10 @@ class Frame:
     ``how`` how it was found: ``registers`` (the first), else how its
     callee was unwound: ``cfi`` (call frame information), ``analysis``
     or ``frame_pointer``. The last frame's ``return_address`` is
-    ``None`` where no rule unwinds it."""
+    ``None`` where no rule unwinds it. ``registers`` are its registers by
+    name (``rax`` ... ``r15``, ``rip``), as unwinding recovered them:
+    the thread's in the first, those at the call after it, ``None``
+    where unavailable."""
 
     index: int
     live_address: int
@@ -425,11 +434,14 @@ class Frame:
     module: str | None
     function: Function | None
     how: Literal["registers", "cfi", "analysis", "frame_pointer"]
+    registers: Mapping[str, int | None] = dataclasses.field(hash=False)
 
     def to_dict(self) -> dict[str, Any]:
-        """The record as plain data (the function as its entry)."""
-        data = dataclasses.asdict(self)
+        """The record as plain data (the function as its entry, the
+        registers a dict)."""
+        data = {item.name: getattr(self, item.name) for item in dataclasses.fields(self)}
         data["function"] = None if self.function is None else self.function.entry
+        data["registers"] = dict(self.registers)
         return data
 
     def __repr__(self) -> str:
@@ -1034,11 +1046,15 @@ class Target:
     def frames(self, limit: int = 64, *, thread: int | None = None) -> list[Frame]:
         """Up to ``limit`` frames of ``thread`` (the one that stopped by
         default), the innermost first. Unwinding stops where no rule
-        works; nothing guessed is shown as a frame."""
+        works; nothing guessed is shown as a frame. With ``db=``, its
+        stack pointer tables unwind the main image's frames the call
+        frame information does not (their functions decompiled the first
+        time)."""
         if limit < 1:
             raise ValueError(f"limit must be >= 1, not {limit}")
         frames = []
-        for index, (pc, cfa, back, module, how) in enumerate(self._native.frames(limit, thread)):
+        unwound = self._native.frames(limit, thread, self.db)
+        for index, (pc, cfa, back, module, how, registers) in enumerate(unwound):
             address = self.to_static(pc)
             # A caller's pc is its return address: the call is before it.
             function = self._function(self.to_static(pc - 1) if index else address)
@@ -1052,6 +1068,7 @@ class Target:
                     module=module,
                     function=function,
                     how=how,  # type: ignore[arg-type]
+                    registers=dict(registers),
                 )
             )
         return frames

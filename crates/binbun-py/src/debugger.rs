@@ -20,19 +20,22 @@
 //!   address accessed), `signal` (`a` its name, `b` the fault's `(code,
 //!   address)` or `None`), `step`, `interrupt`, `exited` (`a` the code),
 //!   `terminated` (`a` the signal's name); `thread` the thread's number.
-//! - **Frames** come from the unwinder ([`Target::frames`]) without the
-//!   analysis's stack-pointer offsets: the engine keeps none by pc.
+//! - **Frames** come from the unwinder ([`Target::frames`]); with a
+//!   database (`db=`), its stack pointer tables and save slots
+//!   ([`DbOffsets`]) unwind the main image's frames the call frame
+//!   information does not. Each crosses with its recovered registers.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::Error;
 use binbun_debugger::breakpoints::{Access, BreakpointId, BreakpointKind};
-use binbun_debugger::frames::How;
+use binbun_debugger::frames::{Base, How, StackOffsets, dwarf_number};
 use binbun_debugger::helper::{self, Helper};
 use binbun_debugger::launch::{Launch, Output};
 use binbun_debugger::remote::{self, Address};
@@ -40,6 +43,8 @@ use binbun_debugger::stop::{Stop, StopKind};
 use binbun_debugger::target::{Interrupter, Options, Target};
 use binbun_disasm::{Arch, decode};
 use binbun_isa::Flow;
+use binbun_semantics::RegisterId;
+use binbun_session::Session;
 use binbun_x86::Mode;
 use gdb_remote::signal::Signal;
 use gdb_remote::thread::{Id, ThreadId};
@@ -48,6 +53,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::database::{Database, Db};
 use crate::errors::Raise;
 use crate::wait::{SLICE, deadline};
 
@@ -61,8 +67,16 @@ type StopData = (
     Py<PyAny>,
 );
 
-/// A frame as it crosses: pc, CFA, return address, module, how found.
-type FrameData = (u64, u64, Option<u64>, Option<String>, &'static str);
+/// A frame as it crosses: pc, CFA, return address, module, how found, its
+/// registers by name (`None`: unavailable).
+type FrameData = (
+    u64,
+    u64,
+    Option<u64>,
+    Option<String>,
+    &'static str,
+    Vec<(&'static str, Option<u64>)>,
+);
 
 /// A thread as it crosses: process, thread, name, core.
 type ThreadData = (Option<u64>, Option<u64>, Option<String>, Option<u64>);
@@ -496,20 +510,35 @@ impl NativeTarget {
     }
 
     /// Up to `limit` frames of thread `thread` (the one that stopped if
-    /// `None`), the innermost first.
-    #[pyo3(signature = (limit, thread=None))]
+    /// `None`), the innermost first; the main image's unwound by `db`'s
+    /// stack pointer tables where its call frame information does not.
+    #[pyo3(signature = (limit, thread=None, db=None))]
     fn frames(
         &self,
         py: Python<'_>,
         limit: usize,
         thread: Option<u64>,
+        db: Option<PyRef<'_, Database>>,
     ) -> PyResult<Vec<FrameData>> {
+        let db = db.map(|database| Arc::clone(&database.db));
+        let session = match &db {
+            Some(db) => Some(db.analysed(py)?),
+            None => None,
+        };
         self.with(py, |target| {
             let thread = match thread {
                 Some(_) => Some(Self::thread(target, thread)?),
                 None => None,
             };
-            let frames = target.frames(thread, limit, None)?;
+            let offsets = db
+                .as_deref()
+                .zip(session.as_deref())
+                .map(|(db, session)| DbOffsets { db, session });
+            let frames = target.frames(
+                thread,
+                limit,
+                offsets.as_ref().map(|offsets| offsets as &dyn StackOffsets),
+            )?;
             Ok(frames
                 .into_iter()
                 .map(|frame| {
@@ -519,7 +548,15 @@ impl NativeTarget {
                         How::Analysis => "analysis",
                         How::FramePointer => "frame_pointer",
                     };
-                    (frame.pc, frame.cfa, frame.return_address, frame.module, how)
+                    let registers = frame.registers.iter().collect();
+                    (
+                        frame.pc,
+                        frame.cfa,
+                        frame.return_address,
+                        frame.module,
+                        how,
+                        registers,
+                    )
                 })
                 .collect())
         })
@@ -671,6 +708,63 @@ impl NativeTarget {
         );
         let output = py.detach(|| self.lock().take().map(Target::finish))?;
         Some(output_data(py, &output))
+    }
+}
+
+/// A database's stack pointer tables and save slots as the unwinder asks
+/// for them, at static addresses of the main image: those of the function
+/// holding the address (of those whose blocks hold it, the one with the
+/// greatest entry at or below it), made from its kept decompilation in
+/// the exact view ([`Db::stack_table`]).
+struct DbOffsets<'a> {
+    db: &'a Db,
+    session: &'a Session,
+}
+
+impl DbOffsets<'_> {
+    /// The table of the function holding `pc`.
+    fn table(&self, pc: u64) -> Option<Arc<SpTable>> {
+        let database = self.session.database()?;
+        let block = database.program().block_containing(pc)?;
+        let holders = self.db.holders(self.session, database);
+        let candidates = holders.get(&block)?;
+        let entry = |id| database.function(id).map(|function| function.entry);
+        let id = candidates
+            .iter()
+            .copied()
+            .filter(|&id| entry(id).is_some_and(|entry| entry <= pc))
+            .max_by_key(|&id| entry(id))
+            .or_else(|| candidates.first().copied())?;
+        self.db.stack_table(self.session, id)
+    }
+
+    /// The DWARF number of the engine's register `register`.
+    fn dwarf(&self, register: RegisterId) -> Option<u16> {
+        let declarations = self.session.database()?.declarations()?;
+        dwarf_number(declarations.info(register)?.name)
+    }
+}
+
+impl StackOffsets for DbOffsets<'_> {
+    fn stack_pointer(&self, pc: u64) -> Option<Base> {
+        match self.table(pc)?.at(pc)? {
+            Located::Entry(offset) => Some(Base::Entry(offset)),
+            Located::Register { register, offset } => Some(Base::Register {
+                register: self.dwarf(register)?,
+                offset,
+            }),
+        }
+    }
+
+    fn save_slots(&self, pc: u64) -> Vec<(u16, i64)> {
+        let Some(table) = self.table(pc) else {
+            return Vec::new();
+        };
+        table
+            .saves_at(pc)
+            .iter()
+            .filter_map(|save| Some((self.dwarf(save.register)?, save.offset)))
+            .collect()
     }
 }
 

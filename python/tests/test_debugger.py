@@ -12,11 +12,16 @@ collects at each hit; ``who_writes`` names the writing instruction and
 its C line, and refuses what a debug register cannot watch. ``connect``
 reaches gdbserver on a loopback port, breaks and reads there, and
 detaches at the end (the program runs on to its end); another host's
-address is refused before any connection."""
+address is refused before any connection. ``t.frames()`` with ``db=``
+unwinds a copy of the fixture whose functions have their call frame
+information hidden by the database's stack pointer tables, read at each
+call, a caller's registers there as recovered (``frame.registers``: a
+register callees keep from its save slot, the call's ``None``)."""
 
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -73,6 +78,39 @@ def wait_gone(pids: list[int]) -> None:
     while not all(gone(pid) for pid in pids):
         assert time.monotonic() < deadline, f"left behind: {pids}"
         time.sleep(0.02)
+
+
+def hide_cfi(to: Path, start: int) -> None:
+    """A copy of the fixture at ``to`` whose function at ``start`` has no
+    call frame information: its ``.eh_frame`` entry's address range
+    zeroed (the entry after its length, CIE pointer and 4-byte
+    pc-relative start), which no unwinder finds it by."""
+    data = bytearray(DEBUGGEE.read_bytes())
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+
+    def section(index: int) -> tuple[int, int, int, int]:
+        name, _, _, address, offset, size = struct.unpack_from("<IIQQQQ", data, shoff + index * shentsize)
+        return name, address, offset, size
+
+    names = section(shstrndx)[2]
+    found = [section(i) for i in range(shnum) if data[names + section(i)[0] :].split(b"\0", 1)[0] == b".eh_frame"]
+    _, address, offset, size = found[0]
+    at = 0
+    while at < size:
+        (length,) = struct.unpack_from("<I", data, offset + at)
+        if length == 0:
+            break
+        (cie,) = struct.unpack_from("<I", data, offset + at + 4)
+        if cie != 0:
+            (relative,) = struct.unpack_from("<i", data, offset + at + 8)
+            if (address + at + 8 + relative) % (1 << 64) == start:
+                struct.pack_into("<I", data, offset + at + 12, 0)
+                to.write_bytes(bytes(data))
+                to.chmod(0o755)
+                return
+        at += 4 + length
+    raise AssertionError(f"no call frame information for {start:#x}")
 
 
 @pytest.mark.parametrize("aslr", [False, True])
@@ -210,6 +248,46 @@ def test_a_fault_in_libc_shows_the_users_frame(db: binbun.Database) -> None:
         assert frames[0].module is not None and "libc" in frames[0].module
         assert frames[1].function == function(db, "fault_in_libc")
         assert frames[2].function == function(db, "main")
+
+
+def test_frames_with_db_unwind_where_the_call_frame_information_is_hidden(db: binbun.Database, tmp_path: Path) -> None:
+    level_two = function(db, "level_two")
+    hidden = tmp_path / "debuggee-hidden.elf"
+    hide_cfi(hidden, level_two.entry)
+    with debugger.launch([str(hidden)], input=INPUT, db=db) as t:
+        t.breakpoints.add(function(db, "level_three"))
+        assert isinstance(t.run(timeout=LONG), Stop.Breakpoint)
+        frames = t.frames()
+        names = [None if frame.function is None else frame.function.name for frame in frames[:4]]
+        assert names == ["level_three", "level_two", "level_one", "main"]
+        assert [frame.how for frame in frames[:4]] == ["registers", "cfi", "analysis", "cfi"]
+        for callee, caller in zip(frames, frames[1:]):
+            assert callee.return_address == caller.live_address
+            assert caller.registers["rsp"] == callee.cfa
+        assert len(frames[0].registers) == 17
+        assert frames[0].registers["rip"] == frames[0].live_address == t.registers["rip"]
+        assert frames[0].registers["rdi"] == t.registers["rdi"]
+        # level_one at its call: what the call may change, and what
+        # level_two (which saves nothing) would keep, unavailable.
+        assert frames[2].registers["rip"] == frames[2].live_address
+        assert frames[2].registers["rax"] is None and frames[2].registers["rbx"] is None
+        assert frames[2].to_dict()["registers"]["rax"] is None
+
+    # A frame sized at run time, its CFI hidden: its caller keeps the
+    # input's length in rbx, which it saved before using rbx itself.
+    dynamic_frame = function(db, "dynamic_frame")
+    hide_cfi(hidden, dynamic_frame.entry)
+    with debugger.launch([str(hidden), "dynamic"], input=INPUT, db=db) as t:
+        t.breakpoints.add(function(db, "dynamic_leaf"))
+        assert isinstance(t.run(timeout=LONG), Stop.Breakpoint)
+        frames = t.frames()
+        names = [None if frame.function is None else frame.function.name for frame in frames[:4]]
+        assert names == ["dynamic_leaf", "dynamic_frame", "keeps_rbx", "main"]
+        assert [frame.how for frame in frames[:4]] == ["registers", "cfi", "analysis", "cfi"]
+        assert frames[2].registers["rbx"] == len(INPUT)
+        assert frames[2].registers["rax"] is None
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
 
 
 def test_a_timeout_leaves_it_running_until_interrupted(db: binbun.Database) -> None:

@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use binbun_ast::types::{Type, TypeId};
 use binbun_semantics::ir::{Binary, RegisterId};
 use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Terminator, Unknown, Value, ValueInfo};
+use binbun_ssa::locations::Save;
 
 use super::facts::{Kind, Lowering, Site};
 use crate::mapping::Source;
@@ -1263,6 +1264,48 @@ impl Lowering<'_, '_> {
     /// found, or loaded back from that slot) at every return and every
     /// way out to code that may return to the caller.
     pub(super) fn kept_registers(&self) -> BTreeSet<RegisterId> {
+        self.save_slot_sets()
+            .into_iter()
+            .filter(|(register, saved)| self.held_at_exits(*register, saved))
+            .map(|(register, _)| register)
+            .collect()
+    }
+
+    /// The function's save slots ([`Save`], for
+    /// [`Mapping::saves`](crate::mapping::Mapping::saves)): each callee-saved
+    /// register's slots that hold nothing but its saves, with their stores,
+    /// by register then offset.
+    pub(super) fn save_slots(&self) -> Vec<Save> {
+        let mut saves = Vec::new();
+        for (register, slots) in self.save_slot_sets() {
+            for slot in slots {
+                let Some(at) = self.frame.slots.get(slot) else {
+                    continue;
+                };
+                let stores = self
+                    .frame
+                    .accesses
+                    .iter()
+                    .filter(|&(&inst, &s)| {
+                        s == slot
+                            && matches!(self.l1.inst(inst).map(|i| &i.op), Some(Op::Store { .. }))
+                    })
+                    .map(|(&inst, _)| inst)
+                    .collect();
+                saves.push(Save {
+                    register,
+                    offset: at.offset,
+                    bytes: u16::try_from(at.bytes()).unwrap_or(u16::MAX),
+                    stores,
+                });
+            }
+        }
+        saves
+    }
+
+    /// Each callee-saved register's save slots: those every store to which
+    /// stores its entry value, which no other register's saves share.
+    fn save_slot_sets(&self) -> BTreeMap<RegisterId, BTreeSet<usize>> {
         // Each register's save slots, and the slots anything else writes.
         let mut slots: BTreeMap<RegisterId, BTreeSet<usize>> = BTreeMap::new();
         let mut spoiled: BTreeSet<usize> = BTreeSet::new();
@@ -1280,7 +1323,7 @@ impl Lowering<'_, '_> {
             }
         }
         let owners = |slot: usize| slots.values().filter(|s| s.contains(&slot)).count();
-        let keep: Vec<(RegisterId, BTreeSet<usize>)> = slots
+        slots
             .iter()
             .filter(|(_, saved)| {
                 saved
@@ -1288,10 +1331,6 @@ impl Lowering<'_, '_> {
                     .all(|&slot| !spoiled.contains(&slot) && owners(slot) == 1)
             })
             .map(|(&register, saved)| (register, saved.clone()))
-            .collect();
-        keep.into_iter()
-            .filter(|(register, saved)| self.held_at_exits(*register, saved))
-            .map(|(register, _)| register)
             .collect()
     }
 

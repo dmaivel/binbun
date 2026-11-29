@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use binbun_semantics::ir::RegisterId;
 use binbun_ssa::ir::Value;
+use binbun_ssa::locations::Save;
 
 /// `width` bits of a register from bit `offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,4 +88,10 @@ pub struct Mapping {
     /// bits above unspecified, so no caller defines them, and L1 is
     /// compared with L2 from states where they are undefined.
     pub declared: Vec<Piece>,
+    /// The function's save slots: where it saves the registers its
+    /// callers keep (each slot of its own frame every store to which
+    /// stores one such register's entry value, and no other's), by
+    /// offset from the entry stack pointer, with the stores (for an
+    /// unwinder: where the caller's values are).
+    pub saves: Vec<Save>,
 }

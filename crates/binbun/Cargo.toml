@@ -33,6 +33,10 @@ serde.workspace = true
 sha2.workspace = true
 toml = { workspace = true, features = ["display"] }
 
+[dev-dependencies]
+# The stack pointer table's tests read the fixtures' call frame information.
+gimli = { version = "0.34.0", default-features = false, features = ["read"] }
+
 [[example]]
 name = "decompile"
 path = "../../examples/rust/decompile.rs"

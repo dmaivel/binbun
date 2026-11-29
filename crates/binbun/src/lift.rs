@@ -21,6 +21,7 @@ use binbun_semantics::ir::{Stmt, Trap};
 use binbun_semantics::{Declarations, RegisterId, Semantics};
 use binbun_ssa::{
     CallEffect, Code, Environment, FuncletReturn, Function, Instruction, Unwind, build,
+    build_recorded,
 };
 use binbun_x86::{MAX_LENGTH, Mode, decode};
 use binbun_x86_lift::registers::names;
@@ -595,6 +596,11 @@ impl ImageEnvironment {
     pub fn stack_pointer(&self) -> RegisterId {
         self.convention.stack_pointer
     }
+
+    /// The architecture's frame pointer, by its convention.
+    pub fn frame_pointer(&self) -> Option<RegisterId> {
+        self.convention.frame_pointer
+    }
 }
 
 impl Environment for ImageEnvironment {
@@ -698,7 +704,7 @@ pub fn lift_function(
     function: FunctionId,
     summaries: &Summaries,
 ) -> Result<Function, SsaError> {
-    lift_with(image, program, function, summaries, false)
+    lift_with(image, program, function, summaries, false, false)
 }
 
 /// [`lift_function`], but every computed jump recovery did not resolve,
@@ -719,17 +725,37 @@ pub fn lift_function_leaving(
     function: FunctionId,
     summaries: &Summaries,
 ) -> Result<Function, SsaError> {
-    lift_with(image, program, function, summaries, true)
+    lift_with(image, program, function, summaries, true, false)
+}
+
+/// [`lift_function`] (where `leaving`, [`lift_function_leaving`]), the
+/// stack pointer and the frame pointer recorded
+/// ([`build_recorded`]): the same function, with its
+/// [`recording`](Function::recording).
+///
+/// # Errors
+///
+/// As for [`lift_function`].
+pub fn lift_function_recorded(
+    image: &Image<'_>,
+    program: &Program,
+    function: FunctionId,
+    summaries: &Summaries,
+    leaving: bool,
+) -> Result<Function, SsaError> {
+    lift_with(image, program, function, summaries, leaving, true)
 }
 
 /// [`lift_function`]; where `leaving`, the computed jumps recovery did
-/// not resolve, or resolved to code outside the function, leave it.
+/// not resolve, or resolved to code outside the function, leave it;
+/// where `record`, the stack pointer and the frame pointer recorded.
 fn lift_with(
     image: &Image<'_>,
     program: &Program,
     function: FunctionId,
     summaries: &Summaries,
     leaving: bool,
+    record: bool,
 ) -> Result<Function, SsaError> {
     let (entry, mut blocks) = blocks_of(program, function)?;
     let returns = program.functions.get(function).is_none_or(|f| f.returns);
@@ -750,6 +776,14 @@ fn lift_with(
             .with_unresolved_leaves(program, &blocks)
             .with_slot_leaves(&blocks);
     }
-    build(&code, environment.declarations(), &environment)
-        .map_err(|error| SsaError(format!("{:#x}: {error}", code.entry)))
+    let declarations = environment.declarations();
+    if record {
+        let registers: Vec<RegisterId> = core::iter::once(environment.stack_pointer())
+            .chain(environment.frame_pointer())
+            .collect();
+        build_recorded(&code, declarations, &environment, &registers)
+    } else {
+        build(&code, declarations, &environment)
+    }
+    .map_err(|error| SsaError(format!("{:#x}: {error}", code.entry)))
 }

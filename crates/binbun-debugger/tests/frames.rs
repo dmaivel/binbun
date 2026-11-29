@@ -9,26 +9,39 @@
 //! `parse_header` ← `main` ← libc's start ← `_start`, by the call frame
 //! information; the chain `level_one` → `level_two` → `level_three` the
 //! same, and, in a copy of the fixture whose `level_two` has no call frame
-//! information (its entry's address range zeroed), by a [`StackOffsets`]
-//! that knows `level_two`'s frame; a fault inside libc's `memset` has its
-//! frame in libc and its caller in the fixture, without the slide said at
-//! launch.
+//! information (its entry's address range zeroed), by the engine's stack
+//! pointer table ([`StackOffsets`] from `binbun`'s
+//! `Database::stack_pointer`), read at the call; `dynamic_frame`, whose
+//! frame is sized at run time, with its CFI hidden the same, by the
+//! table's frame-pointer base, its caller's registers from its save slots
+//! as the CFI has them (`rbx`, which the caller keeps its value in while
+//! `dynamic_frame` uses it), the call's (`rax`) unavailable; the callee
+//! `pops_argument`, which pops its argument (`ret 8`), and its caller,
+//! neither with CFI, by the table read at the call; a fault inside libc's
+//! `memset` has its frame in libc and its caller in the fixture, without
+//! the slide said at launch.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use binbun::Database;
+use binbun::analysis::Seeds;
+use binbun::cfg::FunctionId;
+use binbun::decompile::{Options as DecompileOptions, View};
+use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::breakpoints::BreakpointKind;
-use binbun_debugger::frames::{Frame, How, StackOffsets};
+use binbun_debugger::frames::{Base, Frame, How, StackOffsets, dwarf_number};
 use binbun_debugger::helper::Helper;
 use binbun_debugger::launch::Launch;
 use binbun_debugger::stop::{Fault, StopKind};
 use binbun_debugger::target::{Options, Target};
 use binbun_loader::Image;
+use binbun_semantics::RegisterId;
 use gdb_remote::signal::Signal;
-use gimli::{
-    BaseAddresses, CfaRule, CieOrFde, EhFrame, LittleEndian, UnwindContext, UnwindSection,
-};
+use gimli::{BaseAddresses, CieOrFde, EhFrame, LittleEndian, UnwindSection};
 use object::{Object, ObjectSection};
 
 const LONG: Duration = Duration::from_secs(20);
@@ -191,43 +204,69 @@ fn parse_header_unwinds_to_main_and_libc_start_with_aslr() {
     }
 }
 
-/// The stack pointer's offset in a function, as an analysis would know
-/// it: from the fixture's own call frame information (its CFA is `rsp`
-/// plus the offset plus 8, the return address), `[start, end)` each.
-struct Known(Vec<(u64, u64, u64)>);
+/// The engine's stack pointer tables and save slots of the fixture's
+/// functions (`binbun`'s `Database::stack_pointer`), each made when first
+/// asked, of the function holding the pc asked about.
+struct Engine<'a> {
+    database: Database<'a>,
+    tables: RefCell<BTreeMap<FunctionId, Option<SpTable>>>,
+}
 
-impl Known {
-    /// The offsets through function `start`, from the fixture's CFI.
-    fn of(path: &Path, start: u64) -> Self {
-        let data = std::fs::read(path).unwrap();
-        let file = object::File::parse(&*data).unwrap();
-        let section = file.section_by_name(".eh_frame").unwrap();
-        let eh_frame = EhFrame::new(section.data().unwrap(), LittleEndian);
-        let bases = BaseAddresses::default().set_eh_frame(section.address());
-        let fde = eh_frame
-            .fde_for_address(&bases, start, EhFrame::cie_from_offset)
-            .unwrap();
-        let mut context = UnwindContext::new();
-        let mut rows = fde.rows(&eh_frame, &bases, &mut context).unwrap();
-        let mut known = Vec::new();
-        while let Some(row) = rows.next_row().unwrap() {
-            let CfaRule::RegisterAndOffset { register, offset } = row.cfa() else {
-                panic!("a CFA by expression in {start:#x}");
-            };
-            assert_eq!(*register, gimli::X86_64::RSP);
-            let offset = u64::try_from(*offset).unwrap() - 8;
-            known.push((row.start_address(), row.end_address(), offset));
+impl<'a> Engine<'a> {
+    fn new(image: &'a Image<'a>) -> Self {
+        Self {
+            database: Database::new(image, Seeds::ALL).unwrap(),
+            tables: RefCell::new(BTreeMap::new()),
         }
-        Self(known)
+    }
+
+    /// `f` of the table of the function holding `pc`.
+    fn with<T>(&self, pc: u64, f: impl FnOnce(&SpTable) -> T) -> Option<T> {
+        let program = self.database.program();
+        let block = program.block_containing(pc)?;
+        let (id, _) = self
+            .database
+            .functions()
+            .find(|(_, function)| function.blocks.contains(&block))?;
+        let mut tables = self.tables.borrow_mut();
+        let table = tables.entry(id).or_insert_with(|| {
+            let decompiled = self
+                .database
+                .decompile(id, &DecompileOptions::default())
+                .result
+                .ok()?;
+            self.database
+                .stack_pointer(id, View::Exact, &[], &decompiled)
+        });
+        table.as_ref().map(f)
+    }
+
+    /// The DWARF number of the engine's register `register`.
+    fn dwarf(&self, register: RegisterId) -> Option<u16> {
+        dwarf_number(self.database.declarations()?.info(register)?.name)
     }
 }
 
-impl StackOffsets for Known {
-    fn sp_offset(&self, pc: u64) -> Option<u64> {
-        self.0
-            .iter()
-            .find(|&&(start, end, _)| (start..end).contains(&pc))
-            .map(|&(.., offset)| offset)
+impl StackOffsets for Engine<'_> {
+    fn stack_pointer(&self, pc: u64) -> Option<Base> {
+        match self.with(pc, |table| table.at(pc))?? {
+            Located::Entry(offset) => Some(Base::Entry(offset)),
+            Located::Register { register, offset } => Some(Base::Register {
+                register: self.dwarf(register)?,
+                offset,
+            }),
+        }
+    }
+
+    fn save_slots(&self, pc: u64) -> Vec<(u16, i64)> {
+        self.with(pc, |table| {
+            table
+                .saves_at(pc)
+                .iter()
+                .filter_map(|save| Some((self.dwarf(save.register)?, save.offset)))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -286,7 +325,9 @@ fn the_chain_unwinds_by_cfi_and_by_stack_offsets_where_its_cfi_is_hidden() {
     std::fs::create_dir_all(&scratch).unwrap();
     let hidden = scratch.join("debuggee-hidden.elf");
     hide_cfi(&hidden, level_two);
-    let known = Known::of(&path, level_two);
+    let data = std::fs::read(&path).unwrap();
+    let image = Image::parse(&data).unwrap();
+    let engine = Engine::new(&image);
     let chain = ["level_three", "level_two", "level_one", "main"];
 
     for aslr in [false, true] {
@@ -312,11 +353,11 @@ fn the_chain_unwinds_by_cfi_and_by_stack_offsets_where_its_cfi_is_hidden() {
         target.finish();
 
         // Its copy without level_two's CFI: level_one is found by the
-        // offsets, the rest by CFI as before.
+        // engine's table, the rest by CFI as before.
         let mut target = started(&hidden, &[], aslr, Some(entry));
         run_to(&mut target, symbols.range("level_three").0);
         let slide = target.slide().unwrap();
-        let unwound = target.frames(None, LIMIT, Some(&known)).unwrap();
+        let unwound = target.frames(None, LIMIT, Some(&engine)).unwrap();
         for (frame, name) in unwound.iter().zip(chain) {
             assert!(symbols.has(name, slide, frame.pc), "{name}: {unwound:#x?}");
         }
@@ -329,6 +370,17 @@ fn the_chain_unwinds_by_cfi_and_by_stack_offsets_where_its_cfi_is_hidden() {
         assert_chained(&unwound);
         // The same functions' frames as the fixture's, at the same pcs.
         assert_eq!(statics(&unwound, slide), fixture_pcs);
+        // Each caller's stack pointer is its callee's CFA.
+        for pair in unwound[..4].windows(2) {
+            assert_eq!(pair[1].registers.get("rsp"), Some(pair[0].cfa));
+        }
+        // level_one at its call: what the call changes unavailable, and
+        // the registers callees keep too (level_two saves none: none is
+        // taken unchanged from it).
+        for name in ["rax", "rdi", "r11", "rbx", "rbp", "r12"] {
+            assert_eq!(unwound[2].registers.get(name), None, "{name}");
+        }
+        assert_eq!(unwound[2].registers.get("rip"), Some(unwound[2].pc));
         // Without the offsets, level_one is not found by them.
         let without = target.frames(None, LIMIT, None).unwrap();
         assert!(symbols.has("level_two", slide, without[1].pc));
@@ -342,6 +394,114 @@ fn the_chain_unwinds_by_cfi_and_by_stack_offsets_where_its_cfi_is_hidden() {
         target.finish();
     }
     std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn a_frame_sized_at_run_time_unwinds_by_its_frame_pointer_and_gives_back_saved_registers() {
+    if !have_gdbserver() {
+        return;
+    }
+    let path = fixture();
+    let (symbols, entry) = Symbols::of(&path);
+    let dynamic_frame = symbols.range("dynamic_frame").0;
+    let scratch = std::env::temp_dir().join(format!("binbun-dynamic-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    // The two copies' paths of one length: the same stack, so the same
+    // register values (main keeps argv[1] in rbp).
+    let intact = scratch.join("debuggee-intact.elf");
+    std::fs::copy(&path, &intact).unwrap();
+    let hidden = scratch.join("debuggee-hidden.elf");
+    hide_cfi(&hidden, dynamic_frame);
+    let data = std::fs::read(&path).unwrap();
+    let image = Image::parse(&data).unwrap();
+    let engine = Engine::new(&image);
+    let chain = ["dynamic_leaf", "dynamic_frame", "keeps_rbx", "main"];
+    let leaf = symbols.range("dynamic_leaf").0;
+
+    // The fixture, all by CFI.
+    let mut target = started(&intact, &["dynamic"], false, Some(entry));
+    run_to(&mut target, leaf);
+    let by_cfi = target.frames(None, LIMIT, None).unwrap();
+    let slide = target.slide().unwrap();
+    for (frame, name) in by_cfi.iter().zip(chain) {
+        assert!(symbols.has(name, slide, frame.pc), "{name}: {by_cfi:#x?}");
+    }
+    assert!(by_cfi[1..].iter().all(|frame| frame.how == How::Cfi));
+    target.kill().unwrap();
+    target.finish();
+
+    // Its copy without dynamic_frame's CFI: keeps_rbx by the engine's
+    // table (the stack pointer known through rbp at the call), its
+    // registers as the CFI had them.
+    let mut target = started(&hidden, &["dynamic"], false, Some(entry));
+    run_to(&mut target, leaf);
+    let unwound = target.frames(None, LIMIT, Some(&engine)).unwrap();
+    let hows: Vec<How> = unwound.iter().map(|frame| frame.how).collect();
+    assert_eq!(
+        hows[..4],
+        [How::Registers, How::Cfi, How::Analysis, How::Cfi],
+        "{unwound:#x?}"
+    );
+    assert_chained(&unwound);
+    let pcs = |frames: &[Frame]| -> Vec<u64> { frames.iter().map(|frame| frame.pc).collect() };
+    assert_eq!(pcs(&unwound), pcs(&by_cfi));
+    let caller = &unwound[2];
+    // keeps_rbx keeps its argument (the input's length) in rbx across the
+    // call; dynamic_frame uses rbx, r12 and rbp, saved at its entry.
+    let length = u64::try_from(INPUT.len()).unwrap();
+    assert_eq!(caller.registers.get("rbx"), Some(length));
+    for name in ["rbx", "rbp", "r12", "rsp", "rip"] {
+        assert!(caller.registers.get(name).is_some(), "{name}");
+        assert_eq!(
+            caller.registers.get(name),
+            by_cfi[2].registers.get(name),
+            "{name}"
+        );
+    }
+    assert_eq!(caller.registers.get("rax"), None);
+    assert_eq!(by_cfi[2].registers.get("rax"), None);
+    target.kill().unwrap();
+    target.finish();
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn a_callee_that_pops_its_argument_and_its_caller_unwind_by_the_table_at_the_call() {
+    if !have_gdbserver() {
+        return;
+    }
+    let path = fixture();
+    let (symbols, entry) = Symbols::of(&path);
+    let data = std::fs::read(&path).unwrap();
+    let image = Image::parse(&data).unwrap();
+    let engine = Engine::new(&image);
+    let mut target = started(&path, &["pops"], false, Some(entry));
+    let (pops, _) = symbols.range("pops_argument");
+    run_to(&mut target, pops);
+    let slide = target.slide().unwrap();
+    // Neither has call frame information: both by the table. At
+    // pushes_argument's call the argument it pushed is still on the stack
+    // (after it, the callee has popped it): read at the return address,
+    // the return address would be taken 8 bytes too low.
+    let frames = target.frames(None, LIMIT, Some(&engine)).unwrap();
+    let chain = ["pops_argument", "pushes_argument", "main"];
+    for (frame, name) in frames.iter().zip(chain) {
+        assert!(symbols.has(name, slide, frame.pc), "{name}: {frames:#x?}");
+    }
+    let hows: Vec<How> = frames.iter().map(|frame| frame.how).collect();
+    assert_eq!(
+        hows[..4],
+        [How::Registers, How::Analysis, How::Analysis, How::Cfi],
+        "{frames:#x?}"
+    );
+    assert_chained(&frames);
+    assert!(frames.last().unwrap().return_address.is_none());
+    // The argument between the two return addresses.
+    let rsp = target.register("rsp").unwrap().unwrap().to_u64().unwrap();
+    assert_eq!(frames[0].cfa, rsp + 8);
+    assert_eq!(frames[1].cfa, rsp + 8 + 8 + 8);
+    target.kill().unwrap();
+    target.finish();
 }
 
 #[test]

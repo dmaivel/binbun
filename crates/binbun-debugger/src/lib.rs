@@ -22,8 +22,9 @@
 //!   read belongs to one stop: every resume starts a new generation, and
 //!   the caches of the one before are dropped.
 //! - **Frames** ([`frames`]): a thread's call frames at a stop, by its
-//!   modules' call frame information, else an analysis's stack-pointer
-//!   offsets, else the frame-pointer chain.
+//!   modules' call frame information, else an analysis's stack pointer
+//!   and save slots, else the frame-pointer chain, each caller read at
+//!   its call with the registers recovered there.
 //!
 //! # What the stub offers, and what is used
 //!

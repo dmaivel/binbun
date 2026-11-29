@@ -36,6 +36,7 @@ use crate::ir::{
     Block, BlockId, Definition, Function, Inst, InstId, Op, State, Target, Terminator, Type,
     Unknown, Value, ValueInfo,
 };
+use crate::locations::{Arrival, Entry, Recording, Write};
 
 /// One machine instruction of the function.
 #[derive(Clone, Debug)]
@@ -223,12 +224,36 @@ pub fn build(
     environment: &dyn Environment,
 ) -> Result<Function, BuildError> {
     let mut builder = Builder::new(code, declarations, environment)?;
-    for instructions in &code.blocks {
-        for (i, instruction) in instructions.iter().enumerate() {
-            let last = i + 1 == instructions.len();
-            builder.instruction(instruction, last)?;
-        }
-    }
+    builder.instructions(code)?;
+    builder.finish()
+}
+
+/// [`build`], recording `registers` ([`Recording`]: their writes, each
+/// machine instruction's arrival, their values at blocks' starts) in the
+/// function's [`recording`](Function::recording). The function is the one
+/// [`build`] builds: recording reads no variable.
+///
+/// # Errors
+///
+/// As for [`build`].
+pub fn build_recorded(
+    code: &Code,
+    declarations: &Declarations,
+    environment: &dyn Environment,
+    registers: &[RegisterId],
+) -> Result<Function, BuildError> {
+    let mut builder = Builder::new(code, declarations, environment)?;
+    let widths = registers
+        .iter()
+        .map(
+            |&register| match builder.var_type(Var::Register(register)) {
+                Type::Bits(width) => (register, width),
+                Type::Memory => (register, 0),
+            },
+        )
+        .collect();
+    builder.f.recording = Some(Box::new(Recording::new(widths)));
+    builder.instructions(code)?;
     builder.finish()
 }
 
@@ -561,7 +586,31 @@ impl<'a> Builder<'a> {
             self.set_def(var, block, value);
         }
         if let Var::Register(register) = var {
+            if self.f.recording.is_some()
+                && let Type::Bits(width) = self.var_type(var)
+            {
+                self.record(register, 0, width, value);
+            }
             self.hold(value, register);
+        }
+    }
+
+    /// Logs the write of `value` to `width` bits of `register` from bit
+    /// `offset` in the current block, if `register` is recorded.
+    fn record(&mut self, register: RegisterId, offset: u16, width: u16, value: Value) {
+        let counter = self.f.insts.len();
+        if let (Some(block), Some(recording)) = (self.current, self.f.recording.as_deref_mut())
+            && recording.records(register)
+        {
+            let counter = u32::try_from(counter).unwrap_or(u32::MAX);
+            recording.writes.push(Write {
+                counter,
+                block,
+                register,
+                offset,
+                width,
+                value,
+            });
         }
     }
 
@@ -676,6 +725,17 @@ impl<'a> Builder<'a> {
 
     // ---- Statements ---------------------------------------------------
 
+    /// Builds every instruction of `code`, block by block.
+    fn instructions(&mut self, code: &Code) -> Result<(), BuildError> {
+        for instructions in &code.blocks {
+            for (i, instruction) in instructions.iter().enumerate() {
+                let last = i + 1 == instructions.len();
+                self.instruction(instruction, last)?;
+            }
+        }
+        Ok(())
+    }
+
     fn instruction(&mut self, instruction: &Instruction, last: bool) -> Result<(), BuildError> {
         if let Some(&label) = self.labels.get(&instruction.address) {
             if self.current.is_some() {
@@ -691,6 +751,19 @@ impl<'a> Builder<'a> {
         }
         self.address = instruction.address;
         self.next = instruction.next;
+        if let (Some(block), Some(recording)) = (self.current, self.f.recording.as_deref_mut()) {
+            recording.arrivals.push(Arrival {
+                address: instruction.address,
+                next: instruction.next,
+                block,
+                counter: u32::try_from(self.f.insts.len()).unwrap_or(u32::MAX),
+                writes: u32::try_from(recording.writes.len()).unwrap_or(u32::MAX),
+                funclet: self
+                    .environment
+                    .funclet_return(instruction.address)
+                    .is_some(),
+            });
+        }
         let semantics = &instruction.semantics;
         self.exprs.clear();
         self.exprs.resize(semantics.exprs.len(), None);
@@ -1444,6 +1517,7 @@ impl<'a> Builder<'a> {
         }
         // The part the code wrote, held in the register as the whole is.
         self.hold(value, view.register);
+        self.record(view.register, view.offset, view.width, value);
         let old = self.read_var(var);
         let top = view.offset.saturating_add(view.width);
         let mut combined = value;
@@ -1697,8 +1771,37 @@ impl<'a> Builder<'a> {
         }
         self.fill();
         self.remove_trivial_parameters();
+        self.record_entries();
         self.compact();
         Ok(self.f)
+    }
+
+    /// Records each recorded register's value at the start of each block
+    /// the builder made it a parameter of: the parameter, or what replaces
+    /// it.
+    fn record_entries(&mut self) {
+        let Some(recording) = self.f.recording.as_deref() else {
+            return;
+        };
+        let entries: Vec<Entry> = self
+            .parameter_held
+            .iter()
+            .filter(|&&(_, register)| recording.records(register))
+            .filter_map(|&(parameter, register)| {
+                let Definition::Parameter { block, .. } = self.f.value(parameter)?.definition
+                else {
+                    return None;
+                };
+                Some(Entry {
+                    block,
+                    register,
+                    value: self.find(parameter),
+                })
+            })
+            .collect();
+        if let Some(recording) = self.f.recording.as_deref_mut() {
+            recording.entries = entries;
+        }
     }
 
     /// Replaces parameters that only ever get one value (other than
@@ -1884,6 +1987,9 @@ impl<'a> Builder<'a> {
             for result in &mut inst.results {
                 *result = number(*result);
             }
+        }
+        if let Some(recording) = self.f.recording.as_deref_mut() {
+            recording.map_values(&mut |v| renamed(v));
         }
         self.f.values = values;
         // A removed parameter's entry goes: what replaces it has its own.

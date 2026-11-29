@@ -5282,7 +5282,7 @@ binbun's debugger: a program run under gdbserver, in this process.
 
 **Output.** The program's stdin is a pipe (`input=`, written and closed after; `input=None` keeps it open for `t.stdin`), its stdout and stderr pipes read from the start, their last MiB kept (`t.output`). A C program's stdout to a pipe is fully buffered: one killed by a signal loses what it had not flushed.
 
-**Frames** (`t.frames()`) are unwound by the modules' call frame information, else the frame-pointer chain; the analysis's stack-pointer offsets are not used yet.
+**Frames** (`t.frames()`) are unwound by the modules' call frame information, else, in the main image with `db=`, by the database's stack pointer at each instruction and save slots (`how="analysis"`: a frame without call frame information, its frame sized at run time too), else the frame-pointer chain. A caller is read at its call: its `registers` are those at the call as unwinding recovers them, `None` for those the call may change (`rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`-`r11`) and for those callees keep that no rule or save slot recovers.
 
 **Batches** run many steps or hits in one call, with a timeout each, and return frozen records: `t.trace_calls(depth=, limit=)` steps until the current function returns and gives its calls as a tree (`CallTrace`: each call's arguments, return value and instructions); `t.run_to(where, collect=f, hits=)` stops at `where` again and again, a `Hit` each with `f(t)`; `t.who_writes(address, size)` watches up to 8 aligned bytes with a debug register, a `Write` each with the values and the writing instruction and C line where they can be told. Each ends at its limit, the program's end, a stop of another kind, or its timeout (the program interrupted), the target stopped there.
 
@@ -5494,7 +5494,7 @@ What `Target.trace_calls` saw: the `root` (the function the trace started in), t
 
 ### Frame {#binbun.debugger.Frame}
 
-A frame of a thread's stack, the innermost first (`index` 0, at the thread's registers). `live_address` is its pc (in the frames after the first, the return address, where the call returns to), `address` the static one (`None` outside the main image or without `db=`); `cfa` the canonical frame address (the stack pointer before the call that made it); `return_address` where it returns to, if known; `module` the path of the module it is in (the main image's as launched; `None` in none whose file was read, as the vDSO); `function` the database's function holding it, if any; `how` how it was found: `registers` (the first), else how its callee was unwound: `cfi` (call frame information), `analysis` or `frame_pointer`. The last frame's `return_address` is `None` where no rule unwinds it.
+A frame of a thread's stack, the innermost first (`index` 0, at the thread's registers). `live_address` is its pc (in the frames after the first, the return address, where the call returns to), `address` the static one (`None` outside the main image or without `db=`); `cfa` the canonical frame address (the stack pointer before the call that made it); `return_address` where it returns to, if known; `module` the path of the module it is in (the main image's as launched; `None` in none whose file was read, as the vDSO); `function` the database's function holding it, if any; `how` how it was found: `registers` (the first), else how its callee was unwound: `cfi` (call frame information), `analysis` or `frame_pointer`. The last frame's `return_address` is `None` where no rule unwinds it. `registers` are its registers by name (`rax` ... `r15`, `rip`), as unwinding recovered them: the thread's in the first, those at the call after it, `None` where unavailable.
 
 `index: int`
 :
@@ -5520,8 +5520,11 @@ A frame of a thread's stack, the innermost first (`index` 0, at the thread's reg
 `how: Literal['registers', 'cfi', 'analysis', 'frame_pointer']`
 :
 
+`registers: Mapping[str, int | None]`
+:
+
 `to_dict() -> dict[str, Any]`
-: The record as plain data (the function as its entry).
+: The record as plain data (the function as its entry, the registers a dict).
 
 ### Hit {#binbun.debugger.Hit}
 
@@ -5779,7 +5782,7 @@ A program under gdbserver (`launch`), or a stub's (`connect`). A context manager
 : What the program has written so far (nothing, connected to: its output is the stub's).
 
 `frames(limit: int = 64, *, thread: int | None = None) -> list[Frame]`
-: Up to `limit` frames of `thread` (the one that stopped by default), the innermost first. Unwinding stops where no rule works; nothing guessed is shown as a frame.
+: Up to `limit` frames of `thread` (the one that stopped by default), the innermost first. Unwinding stops where no rule works; nothing guessed is shown as a frame. With `db=`, its stack pointer tables unwind the main image's frames the call frame information does not (their functions decompiled the first time).
 
 `run(timeout: float | None = None) -> Stop | None`
 : Resumes the program and waits for its stop: `None` if `timeout` (seconds) passes first, the program still running.

@@ -138,7 +138,7 @@ every wait a timeout; prefer batches to single steps.
           data = t.memory.read(t.registers["rdi"], 64)
           back = t.step_out(timeout=10)
       case Stop.Signal(signal="SIGSEGV") as crash:  # crash.fault_address
-          frames = t.frames()                   # Frame: .function .address .return_address
+          frames = t.frames()                   # Frame: .function .address .return_address .registers
       case Stop.Exit(code=code):
           print(code, t.output.stdout)
   trace = t.trace_calls(depth=1, timeout=10)   # CallTrace: .calls (CallNode: .name .arguments .returned) .rows() .ended

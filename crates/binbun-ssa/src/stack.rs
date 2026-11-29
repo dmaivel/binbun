@@ -1127,18 +1127,12 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeAuthenticated {
         if replaced.is_empty() {
             return Ok(Changed::No);
         }
-        let mut replace = |mut value: Value| {
+        function.replace_values(&mut |mut value: Value| {
             while let Some(&next) = replaced.get(&value) {
                 value = next;
             }
             value
-        };
-        for inst in &mut function.insts {
-            inst.op.map_values(&mut replace);
-        }
-        for block in &mut function.blocks {
-            block.terminator.map_values(&mut replace);
-        }
+        });
         // The authentications' faults, now on the entry value.
         let mut taken: Vec<(usize, Target, u64)> = Vec::new();
         for (index, block) in function.blocks.iter().enumerate() {

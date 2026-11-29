@@ -163,6 +163,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                         Source::Register(_) | Source::Stack { .. } => None,
                     })
                     .collect(),
+                saves: lw.save_slots(),
                 ..Mapping::default()
             },
             copies: 0,

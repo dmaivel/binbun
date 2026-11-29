@@ -20,7 +20,10 @@
 #                        gdbserver (a breakpoint on parse_header, a handled
 #                        SIGALRM, a fault at 0x10 with `crash`, a fault in
 #                        libc's memset with `crash-libc`, a chain of three
-#                        calls for frames)
+#                        calls for frames; a frame sized at run time between
+#                        callers keeping rbx with `dynamic`, a callee that
+#                        pops its argument with `pops`, a call that does not
+#                        return with `fail`)
 #
 # and from exceptions.cpp:
 #

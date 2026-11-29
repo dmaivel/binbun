@@ -1,16 +1,31 @@
 //! Call frames of a stopped thread, on x86-64: frame 0 from its registers,
 //! each caller from its module's call frame information (`.eh_frame`, then
-//! `.debug_frame`, read with `gimli`), else from the stack pointer's offset
-//! an analysis knows at a pc of the main image ([`StackOffsets`]), else
-//! from the frame-pointer chain. Each frame says how it was found ([`How`]).
+//! `.debug_frame`, read with `gimli`), else from the stack pointer and the
+//! save slots an analysis knows at a pc of the main image
+//! ([`StackOffsets`]), else from the frame-pointer chain. Each frame says
+//! how it was found ([`How`]).
 //!
 //! Each next frame's pc is the return address of the one before; its rules
-//! are looked up at that address less one (inside the call), as unwinders
-//! do, unless the frame before is a signal trampoline's (its caller was
-//! interrupted, not calling). Unwinding stops at a frame no rule unwinds,
+//! (the call frame information's and the analysis's) are looked up at that
+//! address less one, the call instruction (a call that does not return
+//! has a return address that is no instruction of its function; one
+//! whose callee pops arguments moves the stack pointer across it), unless
+//! the frame before is a signal trampoline's (its caller was interrupted,
+//! not calling). Unwinding stops at a frame no rule unwinds,
 //! at a return address of 0 or none (the outermost frame, whose CFI makes
 //! the return address undefined), at a CFA or stack pointer that does not
 //! grow, or at the limit; nothing is guessed by scanning the stack.
+//!
+//! Each frame carries its registers as recovered ([`FrameRegisters`]):
+//! frame 0's are the thread's; a caller's are those at its call, as the
+//! rule that unwound its callee gives them (the call frame information's
+//! rules, those registers it does not mention that callees keep being
+//! unchanged; the analysis's save slots; the frame pointer's saved `rbp`)
+//! with the stack pointer and the pc. The registers a call may change
+//! (System V: `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`–`r11`, and the
+//! vector registers, which the unwinder does not follow) are unavailable
+//! in a caller, and so is a register callees keep that no rule or save
+//! slot recovers: none is taken unchanged from the callee.
 //!
 //! Modules are the main image (the launch's program, its file read from
 //! the path the launch gave) and the libraries by the paths the dynamic
@@ -39,14 +54,36 @@ use crate::target::{Target, ok};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What an analysis knows of the stack pointer in the main image.
+/// What the stack pointer is known as at an instruction
+/// ([`StackOffsets::stack_pointer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Base {
+    /// The stack pointer at the function's entry plus this offset (the
+    /// return address is at the entry stack pointer).
+    Entry(i64),
+    /// Not known itself: the register of DWARF number `register` (the
+    /// frame pointer, of a frame sized at run time) holds the entry stack
+    /// pointer plus `offset`.
+    Register {
+        /// The register's DWARF number.
+        register: u16,
+        /// Its value's offset from the entry stack pointer.
+        offset: i64,
+    },
+}
+
+/// What an analysis knows of the stack pointer and the save slots in the
+/// main image, at static addresses. A caller's frame asks at its call
+/// instruction (an address inside it: its return address less one), frame
+/// 0 at its pc.
 pub trait StackOffsets {
-    /// How far the stack pointer is below its value at the function's entry
-    /// at the static address `pc` of the main image, if the analysis knows.
-    ///
-    /// Asked for frame 0 at its pc, and for a caller at its return address
-    /// (the instruction after the call: the call's push popped again).
-    fn sp_offset(&self, pc: u64) -> Option<u64>;
+    /// The stack pointer on arrival at the instruction containing `pc`
+    /// (before it runs), if the analysis knows it.
+    fn stack_pointer(&self, pc: u64) -> Option<Base>;
+    /// The save slots holding the caller's value of a register callees
+    /// keep on arrival at the instruction containing `pc`: each register's
+    /// DWARF number, with the slot's offset from the entry stack pointer.
+    fn save_slots(&self, pc: u64) -> Vec<(u16, i64)>;
 }
 
 /// A call frame.
@@ -66,6 +103,37 @@ pub struct Frame {
     pub module: Option<String>,
     /// How it was found.
     pub how: How,
+    /// Its registers, as recovered (see [the module](self)).
+    pub registers: FrameRegisters,
+}
+
+/// A frame's registers as the unwinder recovered them, by their DWARF
+/// numbers on x86-64 ([`NAMES`]); none where unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameRegisters([Option<u64>; REGISTERS]);
+
+impl FrameRegisters {
+    /// The register of DWARF number `number` (16: the pc).
+    pub fn dwarf(&self, number: u16) -> Option<u64> {
+        self.0.get(usize::from(number)).copied().flatten()
+    }
+
+    /// The register `name` ([`NAMES`]).
+    pub fn get(&self, name: &str) -> Option<u64> {
+        self.dwarf(dwarf_number(name)?)
+    }
+
+    /// Every register the unwinder follows, by name, in DWARF order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<u64>)> + '_ {
+        NAMES.into_iter().zip(self.0.iter().copied())
+    }
+}
+
+/// The DWARF number of the register `name` among those the unwinder
+/// follows ([`NAMES`]).
+pub fn dwarf_number(name: &str) -> Option<u16> {
+    let index = NAMES.iter().position(|&known| known == name)?;
+    u16::try_from(index).ok()
 }
 
 /// How a frame was found.
@@ -75,9 +143,10 @@ pub enum How {
     Registers,
     /// The frame below it unwound by its module's call frame information.
     Cfi,
-    /// The frame below it unwound by the stack pointer's offset an analysis
-    /// knows ([`StackOffsets`]): the CFA at the stack pointer plus the
-    /// offset plus 8, the return address just below the CFA.
+    /// The frame below it unwound by the stack pointer an analysis knows
+    /// ([`StackOffsets`]): the return address at the entry stack pointer,
+    /// the CFA just above it, the registers callees keep from the save
+    /// slots.
     Analysis,
     /// The frame below it unwound by its frame pointer: the saved `rbp` at
     /// `rbp`, the return address at `rbp + 8`.
@@ -86,17 +155,23 @@ pub enum How {
 
 /// The registers an unwinder follows, by their DWARF numbers on x86-64
 /// (the return address column, 16, is the pc).
-const NAMES: [&str; REGISTERS] = [
+pub const NAMES: [&str; REGISTERS] = [
     "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15", "rip",
 ];
-const REGISTERS: usize = 17;
+/// How many registers the unwinder follows ([`NAMES`]).
+pub const REGISTERS: usize = 17;
 const RBP: usize = 6;
 const RSP: usize = 7;
 const RIP: usize = 16;
 /// What a callee keeps for its caller (System V): unchanged unless a rule
 /// says where it saved them.
 const CALLEE_SAVED: [usize; 6] = [3, RBP, 12, 13, 14, 15];
+/// What a call may change (System V): `rax`, `rdx`, `rcx`, `rsi`, `rdi`,
+/// `r8`–`r11`, unavailable in a caller at its call.
+const CLOBBERED: [usize; 9] = [0, 1, 2, 4, 5, 8, 9, 10, 11];
+/// The bytes of the return address a call pushes.
+const RETURN_ADDRESS: u64 = 8;
 /// The most steps one DWARF expression may take.
 const EXPRESSION_STEPS: u32 = 1 << 12;
 
@@ -548,8 +623,9 @@ impl<M: Memory + ?Sized> Unwinder<'_, M> {
                 return_address: None,
                 module: module.map(|(module, _)| module.name.clone()),
                 how,
+                registers: FrameRegisters(registers),
             };
-            let Some(unwound) = self.unwind(module, &registers, pc, sp) else {
+            let Some(unwound) = self.unwind(module, &registers, sp) else {
                 frames.push(frame);
                 break;
             };
@@ -571,24 +647,33 @@ impl<M: Memory + ?Sized> Unwinder<'_, M> {
         frames
     }
 
-    /// The frame at `pc` (in `module` at a static address) unwound by the
-    /// first rule that works; none if none does, or its CFA or its
-    /// caller's stack pointer does not grow.
+    /// The frame with `registers` (in `module` at a static address: its pc,
+    /// or its call instruction) unwound by the first rule that works; none
+    /// if none does, or its CFA or its caller's stack pointer does not
+    /// grow. A caller at a call has none of what the call may change.
     fn unwind(
         &self,
         module: Option<(&Placed, u64)>,
         registers: &Registers,
-        pc: u64,
         sp: u64,
     ) -> Option<Unwound> {
-        let unwound = self
+        let mut unwound = self
             .by_cfi(module, registers)
-            .or_else(|| self.by_analysis(module, registers, pc, sp))
+            .or_else(|| self.by_analysis(module, registers, sp))
             .or_else(|| by_frame_pointer(self.memory, registers, sp))?;
         let grows = unwound.cfa > sp
             && unwound
                 .caller
                 .is_none_or(|caller| caller[RSP].is_some_and(|caller_sp| caller_sp > sp));
+        if !unwound.signal
+            && let Some(caller) = &mut unwound.caller
+        {
+            for number in CLOBBERED {
+                if let Some(slot) = caller.get_mut(number) {
+                    *slot = None;
+                }
+            }
+        }
         grows.then_some(unwound)
     }
 
@@ -597,22 +682,45 @@ impl<M: Memory + ?Sized> Unwinder<'_, M> {
         module.file.cfi(at, module.base, registers, self.memory)
     }
 
+    /// The frame (of the main image, at the static address `at`) unwound
+    /// by the analysis: the entry stack pointer from what it knows of the
+    /// stack pointer there, the return address at it, the CFA just above;
+    /// the registers callees keep that its save slots hold there read
+    /// from them, the others unavailable.
     fn by_analysis(
         &self,
         module: Option<(&Placed, u64)>,
         registers: &Registers,
-        pc: u64,
         sp: u64,
     ) -> Option<Unwound> {
-        let (module, _) = module?;
+        let (module, at) = module?;
         let main = self.main?;
         if !std::ptr::eq(module, main) {
             return None;
         }
-        let offset = self.offsets?.sp_offset(pc.checked_sub(main.base)?)?;
-        let cfa = sp.checked_add(offset)?.checked_add(8)?;
-        let return_address = read(self.memory, cfa - 8, 8)?;
-        let mut caller = kept(registers);
+        let offsets = self.offsets?;
+        let (base, offset) = match offsets.stack_pointer(at)? {
+            Base::Entry(offset) => (sp, offset),
+            Base::Register { register, offset } => (
+                registers.get(usize::from(register)).copied().flatten()?,
+                offset,
+            ),
+        };
+        let entry = base.checked_add_signed(offset.checked_neg()?)?;
+        let return_address = read(self.memory, entry, 8)?;
+        let cfa = entry.checked_add(RETURN_ADDRESS)?;
+        let mut caller = [None; REGISTERS];
+        for (register, offset) in offsets.save_slots(at) {
+            let number = usize::from(register);
+            if !CALLEE_SAVED.contains(&number) {
+                continue;
+            }
+            if let Some(slot) = caller.get_mut(number) {
+                *slot = entry
+                    .checked_add_signed(offset)
+                    .and_then(|address| read(self.memory, address, 8));
+            }
+        }
         caller[RSP] = Some(cfa);
         caller[RIP] = Some(return_address);
         Some(Unwound {
@@ -626,7 +734,7 @@ impl<M: Memory + ?Sized> Unwinder<'_, M> {
 
 /// The frame unwound by its frame pointer: `rbp` at or above the stack
 /// pointer and aligned, the caller's `rbp` saved at it, the return address
-/// above.
+/// above; the caller's other registers unavailable.
 fn by_frame_pointer<M: Memory + ?Sized>(
     memory: &M,
     registers: &Registers,
@@ -639,7 +747,7 @@ fn by_frame_pointer<M: Memory + ?Sized>(
     let saved = read(memory, rbp, 8)?;
     let return_address = read(memory, rbp.checked_add(8)?, 8)?;
     let cfa = rbp.checked_add(16)?;
-    let mut caller = kept(registers);
+    let mut caller = [None; REGISTERS];
     caller[RBP] = Some(saved);
     caller[RSP] = Some(cfa);
     caller[RIP] = Some(return_address);
@@ -651,21 +759,11 @@ fn by_frame_pointer<M: Memory + ?Sized>(
     })
 }
 
-/// What the caller has of `registers` without a rule: what callees keep.
-fn kept(registers: &Registers) -> Registers {
-    let mut caller = [None; REGISTERS];
-    for (number, (slot, value)) in caller.iter_mut().zip(registers).enumerate() {
-        if CALLEE_SAVED.contains(&number) {
-            *slot = *value;
-        }
-    }
-    caller
-}
-
 impl Target {
     /// The call frames of `thread` (none: the thread that stopped) at the
     /// current stop, innermost first, at most `limit`; `offsets` the
-    /// analysis's stack-pointer offsets in the main image, if any. Empty if
+    /// analysis's stack pointer and save slots in the main image, if any.
+    /// Empty if
     /// the thread's pc or stack pointer is unavailable.
     ///
     /// # Errors
@@ -876,14 +974,53 @@ mod tests {
         }
     }
 
-    /// Knows one pc of the main image.
-    struct Known(u64, u64);
+    /// Knows the stack pointer at the instructions `[start, end)` of the
+    /// main image, and the save slots there.
+    struct Known {
+        start: u64,
+        end: u64,
+        base: Base,
+        saves: Vec<(u16, i64)>,
+    }
 
-    impl StackOffsets for Known {
-        fn sp_offset(&self, pc: u64) -> Option<u64> {
-            (pc == self.0).then_some(self.1)
+    impl Known {
+        fn at(pc: u64, base: Base) -> Self {
+            Self {
+                start: pc,
+                end: pc + 1,
+                base,
+                saves: Vec::new(),
+            }
         }
     }
+
+    impl StackOffsets for Known {
+        fn stack_pointer(&self, pc: u64) -> Option<Base> {
+            (self.start..self.end).contains(&pc).then_some(self.base)
+        }
+
+        fn save_slots(&self, pc: u64) -> Vec<(u16, i64)> {
+            if (self.start..self.end).contains(&pc) {
+                self.saves.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// Each one's instructions known as it knows them.
+    impl StackOffsets for Vec<Known> {
+        fn stack_pointer(&self, pc: u64) -> Option<Base> {
+            self.iter().find_map(|known| known.stack_pointer(pc))
+        }
+
+        fn save_slots(&self, pc: u64) -> Vec<(u16, i64)> {
+            self.iter().flat_map(|known| known.save_slots(pc)).collect()
+        }
+    }
+
+    const RBP_NUMBER: u16 = 6;
+    const RBX_NUMBER: u16 = 3;
 
     fn main_image(base: u64) -> Placed {
         Placed {
@@ -905,12 +1042,20 @@ mod tests {
     fn stack_offsets_unwind_the_main_image_before_the_frame_pointer() {
         const BASE: u64 = 0x5000_0000;
         // At 0x1100 the stack pointer is 0x18 below its entry value: the
-        // return address at sp + 0x18. The caller, at 0x1800, is known to
-        // the frame pointer only.
-        let bytes = stack(&[(0x18, BASE + 0x1800), (0x40, 0), (0x48, 0x4000)]);
+        // return address at sp + 0x18, the caller's rbp saved below it.
+        // The caller, at 0x1800, is known to the frame pointer only.
+        let bytes = stack(&[
+            (0x10, STACK + 0x40),
+            (0x18, BASE + 0x1800),
+            (0x40, 0),
+            (0x48, 0x4000),
+        ]);
         let memory = Flat::new(STACK, &bytes);
         let modules = [main_image(BASE)];
-        let offsets = Known(0x1100, 0x18);
+        let offsets = Known {
+            saves: vec![(RBP_NUMBER, -0x08)],
+            ..Known::at(0x1100, Base::Entry(-0x18))
+        };
         let from = registers(BASE + 0x1100, STACK, STACK + 0x40);
         let frames = walk(&memory, &modules, Some(&offsets), &from, 16);
         assert_eq!(
@@ -929,12 +1074,87 @@ mod tests {
         assert_eq!(frames[0].module.as_deref(), Some("/main"));
         assert_eq!(frames[1].module.as_deref(), Some("/main"));
         assert_eq!(frames[2].module, None);
+        // Frame 1's registers: the stack pointer, the pc and rbp, from its
+        // save slot; rbx, which none holds, unavailable, as everything
+        // else.
+        assert_eq!(frames[0].registers.get("rbx"), Some(0xb0b));
+        assert_eq!(frames[1].registers.get("rsp"), Some(STACK + 0x20));
+        assert_eq!(frames[1].registers.get("rip"), Some(BASE + 0x1800));
+        assert_eq!(frames[1].registers.get("rbp"), Some(STACK + 0x40));
+        assert_eq!(frames[1].registers.get("rbx"), None);
+        // Its caller, by the frame pointer: rbp, rsp and the pc alone.
+        assert_eq!(frames[2].registers.get("rbp"), Some(0));
+        assert_eq!(frames[2].registers.get("rbx"), None);
         // Without the offsets, the frame pointer: rbp is the caller's.
         let frames = walk(&memory, &modules, None, &from, 16);
         assert_eq!(
             summary(&frames)[..1],
             [(BASE + 0x1100, STACK + 0x50, Some(0x4000), How::Registers)]
         );
+    }
+
+    #[test]
+    fn a_caller_is_read_at_its_call_by_the_frame_pointer_base_and_its_save_slots() {
+        const BASE: u64 = 0x5000_0000;
+        // The callee at 0x1100 (stack pointer 0x18 below its entry's, rbp
+        // its entry's less 0x40) returns to 0x1805, after a call at
+        // 0x1800..0x1805; the caller's stack pointer is unknown there, rbp
+        // 0x10 below its entry's, rbx saved at its entry's less 0x18.
+        // The callee saved the caller's rbp at its entry's less 8, and the
+        // caller's rbx (0xb0b) at less 0x10.
+        let inner = STACK + 0x18;
+        let outer = STACK + 0x60;
+        let bytes = stack(&[
+            (0x18 - 0x08, outer - 0x10),
+            (0x18 - 0x10, 0xb0b),
+            (0x18, BASE + 0x1805),
+            (0x60 - 0x18, 0x1234),
+            (0x60, 0x4000),
+        ]);
+        let memory = Flat::new(STACK, &bytes);
+        let modules = [main_image(BASE)];
+        let offsets = vec![
+            Known {
+                saves: vec![(RBP_NUMBER, -0x08), (RBX_NUMBER, -0x10)],
+                ..Known::at(0x1100, Base::Entry(-0x18))
+            },
+            Known {
+                start: 0x1800,
+                end: 0x1805,
+                base: Base::Register {
+                    register: RBP_NUMBER,
+                    offset: -0x10,
+                },
+                saves: vec![(RBX_NUMBER, -0x18)],
+            },
+        ];
+        // The callee's own rax and rbx: neither the caller's.
+        let mut from = registers(BASE + 0x1100, STACK, inner - 0x40);
+        from[0] = Some(0xaaaa);
+        from[3] = Some(0xcccc);
+        let frames = walk(&memory, &modules, Some(&offsets), &from, 3);
+        assert_eq!(
+            summary(&frames),
+            [
+                (
+                    BASE + 0x1100,
+                    inner + 8,
+                    Some(BASE + 0x1805),
+                    How::Registers
+                ),
+                (BASE + 0x1805, outer + 8, Some(0x4000), How::Analysis),
+                (0x4000, outer + 8, None, How::Analysis),
+            ]
+        );
+        // At the call: rbx and rbp from the callee's save slots, rax (the
+        // call's to change) unavailable.
+        assert_eq!(frames[1].registers.get("rbx"), Some(0xb0b));
+        assert_eq!(frames[1].registers.get("rbp"), Some(outer - 0x10));
+        assert_eq!(frames[1].registers.get("rax"), None);
+        assert_eq!(frames[1].registers.get("rsp"), Some(inner + 8));
+        // Its caller's rbx from its own save slot.
+        assert_eq!(frames[2].registers.get("rbx"), Some(0x1234));
+        assert_eq!(frames[2].registers.get("rip"), Some(0x4000));
     }
 
     #[test]

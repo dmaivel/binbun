@@ -2,9 +2,14 @@
  * parse_header with the input in its first argument, a signal the program
  * handles itself, a chain of three calls (frames with depth), and, with
  * `crash`, a fault at a known address; with `crash-libc`, a fault inside
- * libc's memset, called from fault_in_libc. */
+ * libc's memset, called from fault_in_libc. With `dynamic`, a frame sized
+ * at run time (a VLA: its stack pointer known only through rbp) between a
+ * caller keeping a value in rbx across the call and a leaf; with `pops`, a
+ * call whose callee pops its stack argument (`ret 8`); with `fail`, a call
+ * that does not return. */
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -51,6 +56,56 @@ __attribute__((noipa)) void fault_in_libc(void) {
     __asm__ volatile("" ::: "memory");
 }
 
+/* The dynamic chain: keeps_rbx keeps its value in rbx across its call;
+ * dynamic_frame's frame is a VLA's (rsp moved by a register, rbp its
+ * base), and it keeps a value of its own in rbx (saving the caller's)
+ * across its call of dynamic_leaf. */
+__attribute__((noipa)) int dynamic_leaf(volatile int *values, int n) {
+    return values[n] + 1;
+}
+
+__attribute__((noipa)) int dynamic_frame(int n) {
+    volatile int values[n + 1];
+    for (int i = 0; i <= n; i++)
+        values[i] = i * 3;
+    int kept = n * 11;
+    int got = dynamic_leaf(values, n);
+    return kept + got + values[0];
+}
+
+__attribute__((noipa)) long keeps_rbx(long x) {
+    long kept = x * 5 + 3;
+    long got = dynamic_frame((int)(x & 15));
+    return kept ^ got;
+}
+
+/* A callee that pops its stack argument on return (`ret 8`, as a
+ * callee-pops convention's would), and a caller pushing it one: the
+ * caller's stack pointer after the call is above where it was at it. */
+long pushes_argument(long x);
+__asm__(
+    ".text\n"
+    ".globl pops_argument\n"
+    ".type pops_argument, @function\n"
+    "pops_argument:\n"
+    "    movq 8(%rsp), %rax\n"
+    "    addq $1, %rax\n"
+    "    ret $8\n"
+    ".size pops_argument, .-pops_argument\n"
+    ".globl pushes_argument\n"
+    ".type pushes_argument, @function\n"
+    "pushes_argument:\n"
+    "    pushq %rdi\n"
+    "    call pops_argument\n"
+    "    ret\n"
+    ".size pushes_argument, .-pushes_argument\n");
+
+/* Does not return. */
+__attribute__((noipa, noreturn)) void fail(const char *why) {
+    fputs(why, stderr);
+    exit(2);
+}
+
 int main(int argc, char **argv) {
     size_t n = 0;
     ssize_t got;
@@ -67,6 +122,12 @@ int main(int argc, char **argv) {
         *(volatile int *)0x10 = 1;
     if (argc > 1 && strcmp(argv[1], "crash-libc") == 0)
         fault_in_libc();
+    if (argc > 1 && strcmp(argv[1], "dynamic") == 0)
+        printf("dynamic %ld\n", keeps_rbx((long)n));
+    if (argc > 1 && strcmp(argv[1], "pops") == 0)
+        printf("pops %ld\n", pushes_argument((long)n));
+    if (argc > 1 && strcmp(argv[1], "fail") == 0)
+        fail("failed\n");
     printf("header %zu of %zu\n", header, n);
     return 3;
 }

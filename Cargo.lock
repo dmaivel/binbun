@@ -384,6 +384,7 @@ dependencies = [
  "binbun-x86",
  "binbun-x86-lift",
  "blake3",
+ "gimli",
  "msvc-demangler",
  "serde",
  "sha2",
@@ -502,6 +503,7 @@ dependencies = [
 name = "binbun-debugger"
 version = "0.1.0"
 dependencies = [
+ "binbun",
  "binbun-loader",
  "binbun-semantics",
  "gdb-remote",

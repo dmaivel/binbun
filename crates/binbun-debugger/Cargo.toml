@@ -25,6 +25,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# The engine's stack pointer tables and save slots, as `StackOffsets`.
+binbun.workspace = true
 # The fixture's symbols.
 binbun-loader.workspace = true
 
