@@ -28,7 +28,7 @@ use std::rc::Rc;
 use binbun_gui_view::collab::{local_full, shown_name};
 use binbun_gui_view::findings::{
     self, CLOSE_PICKS, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text,
-    ago, kind_text, mark_tip, moves, severity_text, status_shown,
+    ago, kind_text, moves, severity_text, status_shown,
 };
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{PostGroup, group_posts, mentions_in};
@@ -41,8 +41,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, KeyDownEvent, Keystroke, MouseButton, ScrollHandle, Stateful, StyledText,
-    Subscription, Window, div, px,
+    HighlightStyle, KeyDownEvent, Keystroke, ScrollHandle, Stateful, StyledText, Subscription,
+    Window, div, px,
 };
 
 use crate::context_menu::Run as MenuRun;
@@ -52,8 +52,8 @@ use crate::theme::hsla;
 use crate::threads_view::Completion;
 use crate::ui::button::Kind;
 use crate::ui::scale::{
-    CONTROL, HEADLINE, HEADLINE_LINE, ICON, ICON_SMALL, RADIUS, ROW_INSIDE, ROW_OUTSIDE, SMALL,
-    face, space,
+    CONTROL, HEADLINE, HEADLINE_LINE, ICON, ICON_SMALL, RADIUS, ROW_GAP, ROW_INSIDE, ROW_OUTSIDE,
+    SMALL, face, space,
 };
 use crate::ui::status::Status;
 use crate::ui::tag::Tone as TagTone;
@@ -127,7 +127,7 @@ fn run(f: impl Fn(&mut Workspace) + 'static) -> MenuRun {
 }
 
 /// The status a finding's `tone` is drawn as.
-const fn status_of(tone: Tone) -> Status {
+pub(crate) const fn status_of(tone: Tone) -> Status {
     match tone {
         Tone::Open => Status::Open,
         Tone::Confirmed => Status::Success,
@@ -690,7 +690,9 @@ impl Workspace {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.review.findings.scroll)
-                    .when(listing, |d| d.p(self.z(ROW_OUTSIDE)))
+                    // The rows are the scroller's own children (it scrolls
+                    // to one by its index), so it parts them itself.
+                    .when(listing, |d| d.p(self.z(ROW_OUTSIDE)).gap(self.z(ROW_GAP)))
                     .when(!listing, |d| {
                         d.px(self.z(space::S12)).py(self.z(space::S10))
                     })
@@ -1535,38 +1537,5 @@ impl Workspace {
             Completion::pick(&mut self.review.findings.completion, i, &input, window, cx);
             cx.notify();
         }
-    }
-
-    /// The gutter's mark of a line one of whose threads is `finding`'s: a
-    /// speech mark in its status's tone, its title and status in the
-    /// tooltip; a click opens it in the review panel.
-    pub(crate) fn finding_mark(
-        &self,
-        id: impl Into<ElementId>,
-        finding: &Finding,
-        (x, row_h): (f32, f32),
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let color = status_of(status_shown(&finding.status).tone).color(self.theme);
-        let tip = mark_tip(finding);
-        let open = finding.id;
-        let size = (f32::from(self.z(ICON_SMALL))).min(row_h - 2.0);
-        div()
-            .id(id)
-            .absolute()
-            .left(px(x))
-            .top(px(((row_h - size) / 2.0).round()))
-            .size(px(size))
-            .cursor_pointer()
-            .tooltip(self.ui().tooltip(tip, None))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_finding(open, window, cx);
-            }))
-            .child(icon(IconName::MessageSquareText, px(size), hsla(color)))
-            .into_any_element()
     }
 }

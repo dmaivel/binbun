@@ -1,5 +1,7 @@
-//! A C pane: the function's C in rows, a line-number gutter whose numbers
-//! carry the statements' link tints, the tokens a hovered instruction
+//! A C pane: the function's C in rows, the mark column (a line's threads
+//! and findings, the cursor line's hint at its end) left of a line-number
+//! gutter whose numbers carry the statements' link tints, the tokens a
+//! hovered instruction
 //! came to, and the rename field in place (a variable's or a member's:
 //! every occurrence edited at once, a variable's default name dimmed when
 //! emptied; a double click on a variable or member opens it, on a
@@ -47,6 +49,7 @@ use crate::search_view::{FindKind, bookmarked_lines, marked};
 use crate::struct_editor::GUTTER;
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla, solid, with_alpha};
+use crate::ui::code_mark::COLUMN;
 use crate::workspace::{CHighlight, FieldEdit, Link, Renamed, TabKind, Workspace, f};
 
 /// The C text's left margin after the gutter (logical pixels).
@@ -56,17 +59,23 @@ const PAD: f32 = 12.0;
 const REVEAL: f32 = 3.0;
 
 impl Workspace {
-    /// The C gutter's width for `document` in pane `id`, zoomed: the line
-    /// numbers', or the struct editor's while a definition is edited in
-    /// place there.
-    fn c_gutter(&self, id: PaneId, document: &CDocument) -> f32 {
+    /// The C gutter's width for `document` in pane `id`, zoomed: the mark
+    /// column, then the line numbers' (or the struct editor's while a
+    /// definition is edited in place there).
+    pub(crate) fn c_gutter(&self, id: PaneId, document: &CDocument) -> f32 {
         let digits = document.lines.len().max(1).to_string().len().max(3);
         let chars = if self.inline_struct.as_ref().is_some_and(|s| s.pane == id) {
             GUTTER.max(digits as u64 + 2)
         } else {
             digits as u64 + 2
         };
-        self.char_width.unwrap_or(8.0) * f(chars)
+        f32::from(self.z(COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
+    }
+
+    /// The C text's left edge in pane `id` showing `document`, before any
+    /// sideways scroll: past the gutter and the margin after it.
+    pub(crate) fn c_text_left(&self, id: PaneId, document: &CDocument) -> f32 {
+        self.c_gutter(id, document) + f32::from(self.z(PAD))
     }
 
     /// The reveal mark of line `n` of pane `id`'s reading view: a faint
@@ -227,6 +236,8 @@ impl Workspace {
             return div().into_any_element();
         };
         let bounds = Rc::clone(&state.bounds);
+        // The pane's place in the window, for the marks' hover cards.
+        let origin = bounds.get().origin;
         let mut pane = div()
             .id(("c", id.0))
             .key_context(if editing { "CEdit" } else { "Code" })
@@ -386,6 +397,10 @@ impl Workspace {
         };
         let bookmarked = bookmarked_lines(&document, &self.bookmark_colors(), inside);
         let talked = c_marks(&self.threads.all, &document, inside);
+        // The mark column's width; a thread being started on a line keeps
+        // it lit.
+        let column = f32::from(self.z(COLUMN));
+        let starting = self.starting_row(id);
         // The others' cursors in a shared session.
         let remote = self.c_carets(&document);
         // The others' selections, then this one's.
@@ -458,11 +473,15 @@ impl Workspace {
                     .map_or(0.0, |(lines, edited)| {
                         (f(*edited as u64) - f(lines.len() as u64)) * row_h
                     });
-            let background = (n == state.c.line).then_some(if focused {
-                theme.active_line
+            let background = if starting == Some(n as u64) {
+                Some(theme.active_line)
             } else {
-                theme.lit()
-            });
+                (n == state.c.line).then_some(if focused {
+                    theme.active_line
+                } else {
+                    theme.lit()
+                })
+            };
             let shown = document.shown_line(n, field);
             let runs: Vec<TextRun> = shown
                 .pieces
@@ -542,7 +561,7 @@ impl Workspace {
                         .as_ref()
                         .map(|exact| (Arc::clone(exact), reveal.exact.clone(), y));
                 }
-                self.reveal_mark(id, n, row_h, gutter, cx)
+                self.reveal_mark(id, n, row_h, gutter - column, cx)
             });
             let mut row = div()
                 .absolute()
@@ -552,13 +571,14 @@ impl Workspace {
                 .h(px(row_h))
                 .overflow_hidden()
                 .when_some(background, |d, b| d.bg(hsla(b)));
-            // The gutter stays put; the rest, laid out from the row's left
-            // edge, scrolls sideways past it.
+            // The gutter stays put (the numbers past the mark column); the
+            // rest, laid out from the row's left edge, scrolls sideways
+            // past it.
             let numbers = div()
                 .absolute()
                 .top_0()
-                .left_0()
-                .w(px(gutter))
+                .left(px(column))
+                .w(px(gutter - column))
                 .h_full()
                 .text_color(hsla(number_color))
                 .when_some(line.tint, |d, t| d.bg(hsla(theme.tint(t))))
@@ -748,22 +768,23 @@ impl Workspace {
                         .children(stub),
                 )
             });
+            let mark = talked.get(&n).and_then(|mark| self.line_mark_of(mark));
+            // The cursor line's threads and findings, said at its end.
+            if n == state.c.line
+                && let Some(mark) = &mark
+            {
+                body = body.child(self.mark_hint(mark));
+            }
             let here: Vec<_> = remote.get(&n).into_iter().flatten().collect();
             if !here.is_empty() {
                 body = body.child(self.line_badges(&here, row_h));
             }
             body = body.children(marks);
             row = row.child(scrolled(gutter, sx, body)).child(numbers);
-            // A thread's mark sits in the margin between the numbers and
-            // the text.
-            if let Some(mark) = talked.get(&n) {
-                row = row.child(self.thread_mark(
-                    ("c-thread", n),
-                    &mark.threads,
-                    mark.resolved,
-                    (gutter + 0.5, row_h),
-                    cx,
-                ));
+            // The line's threads and findings, in the mark column.
+            if let Some(mark) = mark {
+                let at = gpui_kit::point(origin.x, origin.y + px(y));
+                row = row.child(self.code_mark((id, n), mark, (at, row_h), cx));
             }
             // A caret scrolled under the gutter is not drawn.
             let caret_at =

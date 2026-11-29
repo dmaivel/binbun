@@ -1598,7 +1598,7 @@ impl Workspace {
         };
         let y = f(line.saturating_sub(top) + 1) * self.row(height);
         Some(point(
-            b.origin.x + px(self.gutter_width()),
+            b.origin.x + px(self.listing_left()),
             b.origin.y + px(y),
         ))
     }

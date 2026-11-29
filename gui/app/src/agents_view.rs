@@ -2,8 +2,10 @@
 //! ([`agents::launchables`]), each in a terminal of the bottom dock: a
 //! click shows the agent used last (or hides the dock showing it), and with
 //! none running starts the default (the one started last; asked the first
-//! time). Its right-click menu lists the agents running here, a new one of each,
-//! Change Agent…, Hide Agents Not Found and Customize…
+//! time). Its right-click menu lists the agents running here under a
+//! Running header, New Agent › (each agent by its harness's mark, its
+//! command at its right), Change Default Agent…, Hide Agents Not Found
+//! and Customize…
 //! (Settings › Agents, where the commands are changed and the user's own
 //! agents added).
 
@@ -177,15 +179,20 @@ impl Workspace {
         }
     }
 
-    /// The robot's right-click menu: the agents it started that run here
-    /// (shown when picked), a new one of each agent (greyed when its
-    /// program is not found), Change Agent…, Hide Agents Not Found and
-    /// Customize….
+    /// The robot's right-click menu: under Running, the agents it started
+    /// that run here (shown when picked, checked while shown); New Agent ›
+    /// a new one of each agent (its command at its right, or why it cannot
+    /// start, greyed; the default checked); Change Default Agent…, Hide
+    /// Agents Not Found (checked while on) and Customize….
     pub fn agent_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let shown =
             |this: &Self, kind: &TabKind| this.place_of(kind).is_some_and(|(_, _, shown)| shown);
         let mut items = Vec::new();
-        for (id, name) in self.launched_agents() {
+        let running = self.launched_agents();
+        if !running.is_empty() {
+            items.push(OwnItem::header("Running"));
+        }
+        for (id, name) in running {
             items.push(OwnItem {
                 checked: shown(self, &TabKind::Terminal(id)),
                 icon: Some(agent_icon(&name)),
@@ -194,11 +201,15 @@ impl Workspace {
                 })
             });
         }
+        if !items.is_empty() {
+            items.push(OwnItem::separator());
+        }
+        let mut new = Vec::new();
         for choice in self.agent_choices(false, cx) {
-            let label = match (choice.runnable(), choice.found) {
-                (false, _) => format!("New {} (no command)", choice.name),
-                (true, Some(false)) => format!("New {} (not found)", choice.name),
-                (true, Some(true) | None) => format!("New {}", choice.name),
+            let key = match (agents::command_program(&choice.command), choice.found) {
+                (None, _) => "no command".to_owned(),
+                (Some(_), Some(false)) => "not found".to_owned(),
+                (Some(program), Some(true) | None) => program.to_owned(),
             };
             let enabled = choice.runnable() && choice.found != Some(false);
             let checked = choice.name == self.settings.agent;
@@ -208,18 +219,27 @@ impl Workspace {
                 icon,
                 ..
             } = choice;
-            items.push(OwnItem {
+            new.push(OwnItem {
                 enabled,
                 checked,
+                key: Some(key),
                 icon: Some(icon),
-                ..OwnItem::new(label, move |this, window, cx| {
+                ..OwnItem::new(name.clone(), move |this, window, cx| {
                     this.start_agent(&name, &command, window, cx);
                 })
             });
         }
-        items.push(OwnItem::new("Change Agent…", |this, window, cx| {
-            this.choose_agent(false, window, cx);
-        }));
+        items.push(OwnItem {
+            icon: Some(IconName::Plus.path()),
+            ..OwnItem::submenu("New Agent", new)
+        });
+        items.push(OwnItem {
+            icon: Some(IconName::ArrowRightLeft.path()),
+            ..OwnItem::new("Change Default Agent…", |this, window, cx| {
+                this.choose_agent(false, window, cx);
+            })
+        });
+        items.push(OwnItem::separator());
         items.push(OwnItem {
             checked: self.settings.hide_missing_agents,
             ..OwnItem::new("Hide Agents Not Found", |this, window, cx| {
@@ -227,7 +247,10 @@ impl Workspace {
                 this.set_setting("agents.hide_missing", &Setting::Bool(hide), window, cx);
             })
         });
-        items.push(OwnItem::new("Customize…", Self::customize_agents));
+        items.push(OwnItem {
+            icon: Some(IconName::Settings.path()),
+            ..OwnItem::new("Customize…", Self::customize_agents)
+        });
         self.toggle_own_menu("agent-launch", at, items, window, cx);
     }
 

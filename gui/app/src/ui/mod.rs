@@ -10,6 +10,7 @@
 pub mod avatar;
 pub mod button;
 pub mod card;
+pub mod code_mark;
 pub mod composer;
 pub mod empty_state;
 pub mod filter_field;

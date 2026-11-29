@@ -8,6 +8,19 @@
 
 use crate::commands::{self, Command, Entry, Facts};
 
+/// The listing's submenu of what the bytes are made (code, data, a
+/// string, an array, or nothing).
+pub const CONVERT_TO: &str = "Convert To";
+
+/// What [`CONVERT_TO`] holds.
+const CONVERSIONS: [Command; 5] = [
+    Command::MakeCode,
+    Command::Undefine,
+    Command::Data,
+    Command::MakeString,
+    Command::MakeArray,
+];
+
 /// Where a context menu opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -46,7 +59,9 @@ pub enum Target {
 
 /// The menu for `target` on `surface`, separators between groups. With
 /// text `selected` in the pane (the C's characters, the listing's lines),
-/// Copy comes first, whatever is under the pointer.
+/// Copy comes first, whatever is under the pointer. The listing's
+/// corrections are Convert To › (code, data, a string…) then the
+/// function's.
 pub fn menu(surface: Surface, target: Target, selected: bool) -> Vec<Entry> {
     use Command as C;
     let graph_toggle: &[Command] = match surface {
@@ -60,18 +75,10 @@ pub fn menu(surface: Surface, target: Target, selected: bool) -> Vec<Entry> {
             &[C::Comment, C::StartThread, C::CopyAddress]
         }
     };
-    // The corrections of recovery, in the listing.
+    // The corrections of recovery, in the listing (the conversions in
+    // their submenu, first).
     let corrections: &[Command] = match surface {
-        Surface::Listing | Surface::Graph => &[
-            C::MakeCode,
-            C::Undefine,
-            C::Data,
-            C::MakeString,
-            C::MakeArray,
-            C::MakeFunction,
-            C::EditFunction,
-            C::DeleteFunction,
-        ],
+        Surface::Listing | Surface::Graph => &[C::MakeFunction, C::EditFunction, C::DeleteFunction],
         Surface::C | Surface::Row | Surface::Folder | Surface::FeatureMap => &[],
     };
     let mut groups: Vec<&[Command]> = match (surface, target) {
@@ -139,7 +146,31 @@ pub fn menu(surface: Surface, target: Target, selected: bool) -> Vec<Entry> {
         }
         entries.extend(group.into_iter().map(Entry::Command));
     }
+    // The conversions head the corrections (Create Function is theirs
+    // alone).
+    if let Some(at) = entries
+        .iter()
+        .position(|e| *e == Entry::Command(C::MakeFunction))
+    {
+        entries.insert(
+            at,
+            Entry::Submenu {
+                label: CONVERT_TO,
+                entries: CONVERSIONS.into_iter().map(Entry::Command).collect(),
+            },
+        );
+    }
     entries
+}
+
+/// `entry`'s icon in a context menu (a Lucide icon's name): its command's
+/// ([`commands::icon`]); Convert To's, braces.
+pub fn icon(entry: &Entry) -> Option<&'static str> {
+    match entry {
+        Entry::Command(c) => commands::icon(*c),
+        Entry::Submenu { label, .. } if *label == CONVERT_TO => Some("braces"),
+        Entry::Submenu { .. } | Entry::Separator => None,
+    }
 }
 
 /// `command`'s title in `surface`'s menu: the feature map's own menu
@@ -160,7 +191,7 @@ pub fn title(surface: Surface, command: Command, facts: &Facts) -> &'static str 
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Surface, Target, menu, title};
+    use super::{CONVERT_TO, Surface, Target, icon, menu, title};
     use crate::commands::{Command, Entry, Facts, lookup};
 
     const SURFACES: [Surface; 6] = [
@@ -185,13 +216,93 @@ mod tests {
     }
 
     fn selected_commands(surface: Surface, target: Target, selected: bool) -> Vec<Command> {
-        menu(surface, target, selected)
-            .into_iter()
-            .filter_map(|e| match e {
-                Entry::Command(c) => Some(c),
-                Entry::Submenu { .. } | Entry::Separator => None,
+        fn flat(entries: Vec<Entry>, out: &mut Vec<Command>) {
+            for entry in entries {
+                match entry {
+                    Entry::Command(c) => out.push(c),
+                    Entry::Submenu { entries, .. } => flat(entries, out),
+                    Entry::Separator => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        flat(menu(surface, target, selected), &mut out);
+        out
+    }
+
+    /// The listing's conversions are one submenu, Convert To, right before
+    /// Create Function; the C has none.
+    #[test]
+    fn the_listings_conversions_are_one_submenu_before_the_functions() {
+        for target in [Target::Line, Target::Function] {
+            let entries = menu(Surface::Listing, target, false);
+            let at = entries
+                .iter()
+                .position(|e| matches!(e, Entry::Submenu { label, .. } if *label == CONVERT_TO))
+                .expect("Convert To");
+            let Some(Entry::Submenu {
+                entries: inside, ..
+            }) = entries.get(at)
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                *inside,
+                [
+                    Command::MakeCode,
+                    Command::Undefine,
+                    Command::Data,
+                    Command::MakeString,
+                    Command::MakeArray,
+                ]
+                .map(Entry::Command)
+            );
+            assert_eq!(
+                entries.get(at + 1..at + 4),
+                Some(
+                    [
+                        Command::MakeFunction,
+                        Command::EditFunction,
+                        Command::DeleteFunction
+                    ]
+                    .map(Entry::Command)
+                    .as_slice()
+                )
+            );
+            // None of them at the top too.
+            assert!(!entries.contains(&Entry::Command(Command::Undefine)));
+        }
+        for target in TARGETS {
+            assert!(
+                !menu(Surface::C, target, false)
+                    .iter()
+                    .any(|e| matches!(e, Entry::Submenu { .. })),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// Every item of the code's and the rows' menus has its icon; the
+    /// feature map's two (Hide, Show at the Top) have none.
+    #[test]
+    fn the_code_menus_items_have_icons() {
+        fn all_have(entries: &[Entry]) -> bool {
+            entries.iter().all(|e| match e {
+                Entry::Separator => true,
+                Entry::Submenu { entries, .. } => icon(e).is_some() && all_have(entries),
+                Entry::Command(_) => icon(e).is_some(),
             })
-            .collect()
+        }
+        for surface in SURFACES {
+            for target in TARGETS {
+                let entries = menu(surface, target, true);
+                assert_eq!(
+                    all_have(&entries),
+                    surface != Surface::FeatureMap,
+                    "{surface:?} {target:?}"
+                );
+            }
+        }
     }
 
     #[test]

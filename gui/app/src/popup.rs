@@ -5,11 +5,15 @@
 //!
 //! An item shows its command's keys as the registry writes them
 //! ([`commands::key_label`]): a sequence whole (`Ctrl-K S`), where GPUI
-//! Kit's own key hint shows only its first keystroke.
+//! Kit's own key hint shows only its first keystroke; a command that
+//! destroys is in the error's colour. A menu that shows icons (the
+//! context menus) gives each item its command's icon from the registry
+//! ([`commands::icon`]), each submenu one too ([`IconOf`]).
 
 use std::rc::Rc;
 
 use binbun_gui_view::commands::{self, Binding, Command, Entry};
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{Context, Pixels, SharedString, Window, px};
 
@@ -33,16 +37,30 @@ const SUBMENU_WIDTH: f32 = 200.0;
 /// Makes a command's item.
 pub type ItemOf = Rc<dyn Fn(Command) -> PopupMenuItem>;
 
+/// Makes a submenu's icon in a menu that shows icons (of its entry).
+pub type IconOf = Rc<dyn Fn(&Entry) -> Icon>;
+
 /// Command `command`'s item ([`Ui::menu_item`]), titled `title`, its keys
-/// under `keymap` whole at its right; it runs the command's action.
+/// under `keymap` whole at its right, in the error's colour if it
+/// destroys ([`commands::destroys`]) and can run; it runs the command's
+/// action, unless not `enabled`.
 pub fn command_item(
     title: impl Into<SharedString>,
     command: Command,
+    enabled: bool,
     keymap: &[Binding],
     ui: Ui,
 ) -> PopupMenuItem {
-    ui.menu_item(title, commands::key_label(keymap, command), false)
+    let danger = enabled && commands::destroys(command);
+    ui.menu_item(title, commands::key_label(keymap, command), danger)
         .action(action(command))
+        .disabled(!enabled)
+}
+
+/// The asset path of the registry's icon `name` (a Lucide icon's,
+/// [`commands::icon`]).
+pub fn icon_path(name: &str) -> SharedString {
+    format!("icons/{name}.svg").into()
 }
 
 /// The height a menu's items have below `top` (the window's y of the
@@ -76,11 +94,13 @@ pub fn capped_anywhere(m: PopupMenu, entries: &[Entry], window: &Window) -> Popu
 }
 
 /// `m` with `entries` added: each command the item `item` makes of it,
-/// each submenu a submenu of its own (capped too).
+/// each submenu a submenu of its own (capped too), its icon `icon`'s if
+/// the menu shows icons.
 pub fn with_entries(
     mut m: PopupMenu,
     entries: &[Entry],
     item: &ItemOf,
+    icon: Option<&IconOf>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -88,15 +108,44 @@ pub fn with_entries(
         m = match entry {
             Entry::Separator => m.separator(),
             Entry::Command(c) => m.item(item(*c)),
-            Entry::Submenu { label, entries } => {
-                let entries = entries.clone();
+            Entry::Submenu {
+                label,
+                entries: inside,
+            } => {
+                let inside = inside.clone();
                 let item = Rc::clone(item);
-                m.submenu(*label, window, cx, move |sub, window, cx| {
-                    let sub = with_entries(sub, &entries, &item, window, cx);
-                    capped_anywhere(sub, &entries, window).min_w(px(SUBMENU_WIDTH))
+                let shown = icon.map(|of| of(entry));
+                let icon = icon.map(Rc::clone);
+                m.submenu_with_icon(shown, *label, window, cx, move |sub, window, cx| {
+                    let sub = with_entries(sub, &inside, &item, icon.as_ref(), window, cx);
+                    capped_anywhere(sub, &inside, window).min_w(px(SUBMENU_WIDTH))
                 })
             }
         };
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use binbun_gui_view::commands::{COMMANDS, icon};
+    use gpui_kit::AssetSource;
+
+    use super::icon_path;
+    use crate::icons::AppAssets;
+
+    /// Every icon the registry names is one the window has.
+    #[test]
+    fn every_registry_icon_is_embedded() {
+        for info in COMMANDS {
+            if let Some(name) = icon(info.command) {
+                let path = icon_path(name);
+                assert!(
+                    AppAssets.load(&path).ok().flatten().is_some(),
+                    "{:?}: no {path}",
+                    info.command
+                );
+            }
+        }
+    }
 }

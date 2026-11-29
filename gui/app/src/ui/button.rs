@@ -45,6 +45,9 @@ const DANGER_HOVER: u8 = 0x24;
 /// How strongly a primary button shows under the pointer.
 const PRIMARY_HOVER: f32 = 0.85;
 
+/// A small icon button's square ([`Button::small`]).
+const SMALL_SQUARE: f32 = ICON_SMALL + space::S2;
+
 /// A button being built ([`Ui::button`]).
 #[derive(Debug)]
 #[must_use = "a button is drawn by `build`"]
@@ -63,6 +66,7 @@ pub struct Button {
     enabled: bool,
     keeps_focus: bool,
     tall: bool,
+    small: bool,
 }
 
 impl Ui {
@@ -79,6 +83,7 @@ impl Ui {
             enabled: true,
             keeps_focus: false,
             tall: false,
+            small: false,
         }
     }
 
@@ -275,6 +280,13 @@ impl Button {
         self
     }
 
+    /// A ghost icon button 14 square, its icon 12: for a 28 px tab bar,
+    /// 6 from each line it sits between.
+    pub const fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
     /// The button, for its caller's click and tooltip.
     pub fn build(self) -> Stateful<Div> {
         let Self {
@@ -288,6 +300,7 @@ impl Button {
             enabled,
             keeps_focus,
             tall,
+            small,
         } = self;
         let theme = ui.theme;
         let text = match (enabled, kind) {
@@ -311,6 +324,7 @@ impl Button {
             .whitespace_nowrap()
             .text_color(hsla(text))
             .map(|d| match kind {
+                Kind::Ghost if square && small => d.size(ui.z(SMALL_SQUARE)),
                 Kind::Ghost if square => d.size(ui.z(ICON_BUTTON)),
                 Kind::Ghost if tall => d.h(ui.z(ICON_BUTTON)).px(ui.z(space::S6)),
                 Kind::Ghost => d.h(ui.z(CONTROL)).px(ui.z(space::S6)),
@@ -345,7 +359,10 @@ impl Button {
                     cx.stop_propagation();
                 })
             })
-            .children(glyph.map(|g| icon(g, ui.z(ICON), hsla(glyph_color))))
+            .children(glyph.map(|g| {
+                let size = if small { ICON_SMALL } else { ICON };
+                icon(g, ui.z(size), hsla(glyph_color))
+            }))
             .children(label)
     }
 }

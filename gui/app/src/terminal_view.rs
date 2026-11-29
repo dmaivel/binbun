@@ -1034,6 +1034,7 @@ impl Workspace {
         let shown = |kind: &TabKind| self.place_of(kind).is_some_and(|(_, _, shown)| shown);
         let mut items = vec![OwnItem {
             checked: shown(&TabKind::Console),
+            icon: Some(IconName::SquareTerminal.path()),
             ..OwnItem::new("Console", |this, window, cx| {
                 this.show_shell(TabKind::Console, false, window, cx);
             })
@@ -1049,6 +1050,7 @@ impl Workspace {
         for id in plain {
             items.push(OwnItem {
                 checked: shown(&TabKind::Terminal(id)),
+                icon: Some(IconName::Terminal.path()),
                 ..OwnItem::new(self.terminal_title(id), move |this, window, cx| {
                     this.show_shell(TabKind::Terminal(id), false, window, cx);
                 })
@@ -1056,6 +1058,7 @@ impl Workspace {
         }
         items.push(OwnItem {
             key: commands::key_label(&self.keymap, Command::NewTerminal),
+            icon: Some(IconName::Plus.path()),
             ..OwnItem::new("New Terminal", Workspace::new_terminal)
         });
         // The bottom dock as it is (a click on the button no longer

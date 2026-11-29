@@ -24,13 +24,17 @@
 //!   it goes and its round trip; addresses only in its tooltip), a peer's
 //!   last change for a while, and the conflicts and refused changes when
 //!   there are any (a click opens their list).
-//! - **The session panels** (right dock tabs) are the chat (messages grouped by author, the
-//!   session's comings and goings small and muted, their time only in a
-//!   tooltip, the times in the user's
-//!   zone; the places a message names as links, resolved when it was sent
-//!   (`binbun_gui_view::chat`), code in the code font, mentions in the
-//!   accent; a message box with `@` completion and Insert Location), or
-//!   the conflicts or refused changes the status bar opened.
+//! - **The session panels** (right dock tabs) are the chat (under each
+//!   day's header, messages grouped by author as Threads' posts, this
+//!   person as `You`; the session's comings and goings as timed lines with
+//!   their icon, one person leaving and joining again within minutes
+//!   folded; the times in the user's zone; gaps, no lines, between them;
+//!   a "New" label where unread starts; the places a message names as links, resolved when it was
+//!   sent (`binbun_gui_view::chat`), Insert Location's as chips, code in
+//!   the code font, mentions in the links' colour, `@You` washed and its
+//!   message barred in the accent; the framed message box with `@`
+//!   completion and Insert Location), or the conflicts or refused changes
+//!   the status bar opened.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -41,10 +45,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use binbun_gui_view::cdoc::CDocument;
-use binbun_gui_view::chat;
+use binbun_gui_view::chat::{self, Coming, Run};
 use binbun_gui_view::collab::{
     Avatar, ChatGroup, ChatItem, ChatText, Colours, Cursor, Person, Place, Role, Selection, Trust,
-    Whereabouts, fingerprint, group_chat, link_text, local_clock, local_full, spread_ticks, stack,
+    Whereabouts, fingerprint, group_chat, link_text, local_full, spread_ticks, stack,
 };
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::feature_map::Across;
@@ -52,8 +56,8 @@ use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{Listing, Role as TokenRole, Token};
 use binbun_gui_view::selection::{TextPos, item_lines};
 use binbun_gui_view::session::Session;
-use binbun_gui_view::sharing::pending_text;
-use binbun_gui_view::talk::{Dot, Participant, mention_ranges};
+use binbun_gui_view::sharing::{EditsOff, pending_text};
+use binbun_gui_view::talk::{Dot, Participant, YOU, mention_ranges};
 use binbun_gui_view::{Node, View};
 use binbun_session::journal::{EngineVersion, Key, PublicKey};
 use gpui_kit::assets::IconName;
@@ -63,9 +67,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
-    HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, canvas, div, px,
+    HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, div, px,
 };
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use super::{CHAT, ChatJump, CollabUi, Popover, Tab, unix_ms};
@@ -76,16 +81,38 @@ use crate::listing_view::SCROLLBAR;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::theme::{hsla, solid, with_alpha};
-use crate::threads_view::{Completion, type_mention};
+use crate::threads_view::{Completion, MENTION_WASH, type_mention};
 use crate::ui::avatar;
-use crate::ui::scale::face;
+use crate::ui::button::Kind as ButtonKind;
+use crate::ui::popover::Dismiss;
+use crate::ui::scale::CODE_CARD;
+use crate::ui::scale::{
+    AVATAR_GAP, GROUP_GAP, HEADER_ABOVE, ICON_SMALL, INSET, ROW_OUTSIDE, SMALL, SMALL_LINE,
+    STACK_GAP, face, space,
+};
+use crate::ui::scale::{PILE_OVERLAP, RADIUS, RING};
+use crate::ui::status::Dot as StatusDot;
+use crate::ui::status::Status;
+use crate::ui::tag::Tone;
+use crate::ui::tooltip::Tip;
 use crate::workspace::{ICON, ICON_BUTTON, TITLE_PAD, Workspace};
+use binbun_gui_view::collab::{count_text, session_text};
 
 /// How long the status bar says a peer's change or a follow.
 const NOTICE: Duration = Duration::from_secs(6);
 
+/// A person's card's width (logical).
+const CARD_WIDTH: f32 = 280.0;
+
+/// The width of a person's card's property labels (logical).
+const CARD_LABEL: f32 = 72.0;
+
 /// How long the chat message gone to from the chat icon stays washed.
 const CHAT_WASH: Duration = Duration::from_millis(1500);
+
+/// The width of the accent bar at the left of a chat message that
+/// mentions this person.
+const MENTION_BAR: f32 = 3.0;
 
 /// The gap between a line's text and the badges of who is on it
 /// (logical).
@@ -268,28 +295,61 @@ fn others_selection(avatar: &Avatar, dark: bool) -> Hsla {
     avatar::color(avatar, dark).opacity(0.10)
 }
 
-/// What `person`'s card says under their name, and the version below it
-/// (whether it is another build): an agent "Agent" (and its role in a
-/// session if another) and its harness's version if it said; a person
-/// their role and their binbun.
-fn card_header(person: &Person) -> (String, Option<String>, bool) {
+/// `role`'s name as a card writes it, capitalized (`Editor`).
+fn role_title(role: Role) -> String {
+    let name = role.name();
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The tooltip of `person`'s face in the title bar's pile: `Ann —
+/// editor`, `Codex 0.42 — agent`, `, followed` after it while they are.
+fn pile_tip(person: &Person, followed: bool) -> String {
+    let followed = if followed { ", followed" } else { "" };
+    match &person.agent {
+        Some(agent) => format!(
+            "{}{} \u{2014} {}{followed}",
+            person.name,
+            agent
+                .version
+                .as_ref()
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default(),
+            person.role.map_or("agent", Role::name),
+        ),
+        None => format!(
+            "{} \u{2014} {}{followed}",
+            person.name,
+            person.role.map_or("joining", Role::name),
+        ),
+    }
+}
+
+/// What `person`'s card says under their name, and its version property
+/// (its label and value; whether it is another build): an agent "Agent"
+/// (and its role in a session if another) and its harness's version if
+/// it said; a person their role ("Joining" before they have one) and
+/// their binbun.
+fn card_header(person: &Person) -> (String, Option<(&'static str, String)>, bool) {
     if let Some(agent) = &person.agent {
         (
             match person.role {
                 None | Some(Role::Agent) => "Agent".to_owned(),
-                Some(role) => format!("Agent \u{b7} {}", role.name()),
+                Some(role) => format!("Agent \u{b7} {}", role_title(role)),
             },
-            agent
-                .version
-                .as_ref()
-                .map(|v| format!("{} {v}", person.name)),
+            agent.version.clone().map(|v| ("Version", v)),
             false,
         )
     } else {
         let (version, other) = person.version(&EngineVersion::this());
+        let version = version
+            .strip_prefix("binbun ")
+            .map_or_else(|| version.clone(), str::to_owned);
         (
-            person.role.map_or("joining", Role::name).to_owned(),
-            Some(version),
+            person.role.map_or_else(|| "Joining".to_owned(), role_title),
+            Some(("binbun", version)),
             other,
         )
     }
@@ -439,39 +499,48 @@ impl Workspace {
         let time = u64::try_from(unix_ms()).unwrap_or(u64::MAX);
         let live = self.collab.live();
         let now: HashSet<PublicKey> = self.collab.people.iter().map(|p| p.key).collect();
-        let was: HashMap<PublicKey, &str> =
-            before.iter().map(|p| (p.key, p.name.as_str())).collect();
+        let was: HashMap<PublicKey, &Person> = before.iter().map(|p| (p.key, p)).collect();
         let mut ordered: HashSet<PublicKey> = HashSet::with_capacity(now.len());
         let mut order = Vec::with_capacity(now.len());
-        let mut lines = Vec::new();
+        let mut comings = Vec::new();
+        let me = self.collab.net.as_ref().map(Net::me);
         for key in &self.collab.order {
             if now.contains(key) {
                 ordered.insert(*key);
                 order.push(*key);
             } else if live {
-                let name = was
-                    .get(key)
-                    .map_or_else(|| self.person_name(*key), |name| (*name).to_owned());
-                lines.push(format!("{name} left"));
+                let person = was.get(key);
+                comings.push(Coming {
+                    key: *key,
+                    name: person
+                        .map_or_else(|| self.person_name(*key), |person| person.name.clone()),
+                    role: person.and_then(|person| person.role),
+                    came: false,
+                    time,
+                });
             }
         }
         for person in &self.collab.people {
             if ordered.insert(person.key) {
                 order.push(person.key);
                 if live {
-                    let me = self
-                        .collab
-                        .net
-                        .as_ref()
-                        .is_some_and(|net| net.me() == person.key);
-                    let name = if me { "You" } else { person.name.as_str() };
-                    lines.push(format!("{name} joined"));
+                    comings.push(Coming {
+                        key: person.key,
+                        name: if me == Some(person.key) {
+                            YOU.to_owned()
+                        } else {
+                            person.name.clone()
+                        },
+                        role: person.role,
+                        came: true,
+                        time,
+                    });
                 }
             }
         }
         self.collab.order = order;
-        for text in lines {
-            self.collab.say(ChatItem::System { text, time });
+        for coming in comings {
+            self.collab.say(ChatItem::Coming(coming));
         }
     }
 
@@ -489,8 +558,12 @@ impl Workspace {
         }));
     }
 
-    /// The title bar's right side: the others' avatars, stacked newest
-    /// last, then the session's button (Share, or the chat once in one).
+    /// The title bar's right side: the others' avatars (16 px, the newest
+    /// three overlapping, each ringed in the bar's colour, the one
+    /// followed in the accent, an impostor in red; a click shows their
+    /// card) and `+N` for the rest; then Share, or once in a session
+    /// Shared (its popover) and the chat. A tooltip shows only while what
+    /// its control opens is closed.
     pub fn collab_titlebar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme;
         let ui = self.ui();
@@ -516,38 +589,19 @@ impl Workspace {
                     // circles.
                     theme.background
                 };
-                let followed = if leader == Some(key) {
-                    ", followed"
-                } else {
-                    ""
-                };
-                let tip = match &person.agent {
-                    // `Codex 0.42 — agent`.
-                    Some(agent) => format!(
-                        "{}{} \u{2014} {}{followed}",
-                        person.name,
-                        agent
-                            .version
-                            .as_ref()
-                            .map(|v| format!(" {v}"))
-                            .unwrap_or_default(),
-                        person.role.map_or("agent", Role::name),
-                    ),
-                    None => format!(
-                        "{} \u{2014} {}{followed}",
-                        person.name,
-                        person.role.map_or("joining", Role::name),
-                    ),
-                };
+                let tip = pile_tip(person, leader == Some(key));
                 div()
                     .id(("avatar", i))
                     .flex_none()
                     .rounded_full()
-                    .border_2()
+                    .border(self.z(RING))
                     .border_color(hsla(ring))
-                    .when(i > 0, |d| d.ml(self.z(-6.0)))
+                    .when(i > 0, |d| d.ml(self.z(-PILE_OVERLAP)))
                     .cursor_pointer()
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tip(
+                        self.collab.popover == Some(Popover::Person(key)),
+                        ui.tooltip(tip, None),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -563,38 +617,55 @@ impl Workspace {
                         };
                         cx.notify();
                     }))
-                    .child(ui.avatar(&person.avatar(&self.collab.colours), face::ROW))
+                    .child(ui.avatar(&person.avatar(&self.collab.colours), face::POST))
                     .into_any_element()
             })
             .collect();
         if hidden > 0 {
             avatars.push(self.more_chip(hidden, cx));
         }
-        let enabled = self.session.is_some();
-        // Share; in a session, its popover (the chat: the status bar's).
-        let button = self
-            .icon_button(
+        let live = self.collab.live();
+        // Share; in a session, Shared: its popover.
+        let button = if live {
+            let open = matches!(self.collab.popover, Some(Popover::Session { .. }));
+            ui.button("collab-button", ButtonKind::Ghost)
+                .icon(IconName::Users)
+                .label("Shared")
+                .lit(true)
+                .selected(open)
+                .tall()
+                .build()
+                .tip(open, self.key_tooltip("Session", Command::ShareProject))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.run(Command::ShareProject, window, cx);
+                }))
+        } else {
+            self.icon_button(
                 "collab-button",
                 IconName::Users,
                 Command::ShareProject,
-                enabled,
-                matches!(self.collab.popover, Some(Popover::Session { .. })),
+                self.session.is_some(),
+                false,
                 cx,
             )
-            .ml(self.z(6.0))
-            .into_any_element();
-        // Avatars · chat · share.
-        let mut out = vec![
+        };
+        // Avatars · Shared · chat.
+        let pile = (!avatars.is_empty()).then(|| {
             div()
                 .flex()
                 .items_center()
                 .children(avatars)
-                .into_any_element(),
-        ];
-        if self.collab.live() {
+                .into_any_element()
+        });
+        let mut out: Vec<AnyElement> = pile.into_iter().collect();
+        out.push(button.into_any_element());
+        if live {
             out.push(self.chat_button(cx));
         }
-        out.push(button);
         out
     }
 
@@ -636,7 +707,6 @@ impl Workspace {
             .flex_none()
             .items_center()
             .justify_center()
-            .ml(self.z(2.0))
             .size(self.z(ICON_BUTTON))
             .rounded(self.z(4.0))
             .when(open, |d| d.bg(hsla(theme.element_selected)))
@@ -693,109 +763,300 @@ impl Workspace {
         }
     }
 
-    /// The card of the avatar clicked: who, their role and binbun; Follow,
-    /// and for the owner their role controls.
+    /// The card of the avatar clicked (a person's, an agent's): their
+    /// avatar with the online dot, name, role and where they are (a click
+    /// goes there); their fingerprint (in the code font) and version; for
+    /// the owner their role as a dropdown; Follow, and for the owner
+    /// Remove… (asked again in its menu), in the footer. Its blocks are
+    /// apart by space, not rules.
     pub fn render_avatar_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Popover::Person(key)) = self.collab.popover else {
             return None;
         };
         let person = self.collab.people.iter().find(|p| p.key == key)?;
-        let theme = self.theme;
-        let ui = self.ui();
         let owner = self.collab.net.as_ref().and_then(Net::role) == Some(Role::Owner);
-        let following = self.collab.follow.leader() == Some(key);
-        let cursor = person.cursor;
-        let (what, version, other) = card_header(person);
-        let buttons = div().flex().child(
-            self.collab_button(
-                "popover-follow",
-                if following {
-                    "Stop following"
-                } else {
-                    "Follow"
-                }
-                .to_owned(),
-                !following,
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.collab.popover = None;
-                this.follow_person(key, cursor);
-                cx.notify();
-            })),
-        );
-        // The owner's say over the others: a row of its own.
-        let roles = (owner && person.role.is_some_and(|r| r != Role::Owner)).then(|| {
-            div()
-                .pt(self.z(6.0))
-                .border_t_1()
-                .border_color(hsla(theme.border))
-                .child(self.role_buttons(0, key, person.role, person.agent.is_some(), cx))
-        });
+        // The owner's say over the others.
+        let managed = owner && person.role.is_some_and(|r| r != Role::Owner);
         Some(
-            div()
+            self.ui()
+                .popover()
                 .id("avatar-popover")
                 .absolute()
                 .top(self.bar(TITLE_PAD))
-                .right(self.z(8.0))
-                .w(self.z(280.0))
-                .p(self.z(12.0))
-                .flex()
-                .flex_col()
-                .gap(self.z(6.0))
-                .bg(hsla(theme.panel))
-                .border_1()
-                .border_color(hsla(theme.border))
-                .rounded(self.z(8.0))
-                .shadow_lg()
+                .right(self.z(space::S8))
+                .w(self.z(CARD_WIDTH))
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.collab.dismiss();
                     cx.notify();
                 }))
+                .child(self.person_card_head(person, cx))
+                .child(self.person_card_properties(person))
+                .children(managed.then(|| self.person_card_role(person, cx)))
+                .child(self.person_card_footer(person, managed, cx))
+                .into_any_element(),
+        )
+    }
+
+    /// A person's card's head: their avatar, its online dot ringed in the
+    /// card's fill; their name; their role and where they are (a click
+    /// goes there).
+    fn person_card_head(&self, person: &Person, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let ui = self.ui();
+        let key = person.key;
+        let (what, _, _) = card_header(person);
+        let face = div()
+            .relative()
+            .flex_none()
+            .child(ui.avatar(&person.avatar(&self.collab.colours), face::CARD))
+            .child(
+                ui.dot(StatusDot::Online, Some(solid(theme.elevated)))
+                    .absolute()
+                    .right(self.z(-1.0))
+                    .bottom(self.z(-1.0)),
+            );
+        let place = person.cursor.map(|cursor| {
+            let location = self.whereabouts(&cursor);
+            let tip = format!("Go to {}", location.text());
+            let at = location
+                .function
+                .clone()
+                .unwrap_or_else(|| location.address.clone());
+            div()
+                .id("popover-where")
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .cursor_pointer()
+                .hover(Styled::underline)
+                .tooltip(ui.tooltip(tip, None))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.collab.popover = None;
+                    this.go_to_person(key);
+                    cx.notify();
+                }))
+                .child(format!("at {at}"))
+        });
+        ui.popover_section(true).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(self.z(AVATAR_GAP))
+                .child(face)
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(self.z(8.0))
-                        .child(ui.avatar(&person.avatar(&self.collab.colours), face::CARD))
+                        .flex_col()
+                        .min_w_0()
+                        .gap(self.z(STACK_GAP))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(person.name.clone()),
+                        )
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(person.name.clone()),
-                                )
-                                .child(self.muted(what)),
+                                .min_w_0()
+                                .gap(self.z(space::S4))
+                                .text_size(self.z(SMALL))
+                                .line_height(self.z(SMALL_LINE))
+                                .text_color(hsla(theme.text_muted))
+                                .whitespace_nowrap()
+                                .child(div().flex_none().child(what))
+                                .children(place.is_some().then(|| div().child("\u{b7}")))
+                                .children(place),
                         ),
-                )
-                .children(version.map(|version| {
-                    let (color, text) = if other {
-                        (
-                            theme.warning,
-                            format!("{version}: another build, view-only"),
-                        )
-                    } else {
-                        (theme.text_muted, version)
-                    };
-                    div().text_color(hsla(color)).child(text)
-                }))
-                .children(cursor.map(|cursor| {
-                    let location = self.whereabouts(&cursor);
-                    self.location_row("popover-where", key, &location, cx)
-                        .child(self.location_line(&location))
-                }))
-                .children(person.view_only.clone().map(|why| {
-                    div()
-                        .text_color(hsla(theme.warning))
-                        .child(format!("View-only: {why}"))
-                }))
-                .child(self.muted(format!("Fingerprint {}", fingerprint(key))))
-                .child(buttons)
-                .children(roles)
-                .into_any_element(),
+                ),
         )
+    }
+
+    /// One of a person's card's properties: `label` in its column, `value`
+    /// beside it.
+    fn person_card_property(&self, label: &str, value: Div) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(self.z(space::S8))
+            .child(
+                div()
+                    .flex_none()
+                    .w(self.z(CARD_LABEL))
+                    .text_size(self.z(SMALL))
+                    .text_color(hsla(self.theme.text_muted))
+                    .child(label.to_owned()),
+            )
+            .child(value.min_w_0())
+    }
+
+    /// A person's card's properties: their fingerprint in the code font,
+    /// their version (in the warning's colour if another build), why they
+    /// are view-only if they are.
+    fn person_card_properties(&self, person: &Person) -> Div {
+        let theme = self.theme;
+        let (_, version, other) = card_header(person);
+        let small = |color: u32, text: String| {
+            div()
+                .text_size(self.z(SMALL))
+                .text_color(hsla(color))
+                .child(text)
+        };
+        self.ui()
+            .popover_section(true)
+            .gap(self.z(space::S4))
+            .child(
+                self.person_card_property(
+                    "Fingerprint",
+                    div()
+                        .font_family(self.settings.code_font.clone())
+                        .text_size(self.z(CODE_CARD))
+                        .child(fingerprint(person.key)),
+                ),
+            )
+            .children(version.map(|(label, version)| {
+                let value = if other {
+                    small(theme.warning, format!("{version}: another build"))
+                } else {
+                    small(theme.text, version)
+                };
+                self.person_card_property(label, value)
+            }))
+            .children(
+                person
+                    .view_only
+                    .clone()
+                    .map(|why| self.person_card_property("View-only", small(theme.warning, why))),
+            )
+    }
+
+    /// A person's card's role, for the owner: a dropdown of the roles
+    /// they may have (Agent for an agent).
+    fn person_card_role(&self, person: &Person, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let key = person.key;
+        let current = person.role;
+        let agent = person.agent.is_some();
+        let label = current.map_or_else(|| "Joining".to_owned(), role_title);
+        let dropdown = ui
+            .dropdown("popover-role", &label, self.menu_opened_by("popover-role"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let mut roles = vec![Role::Editor, Role::Viewer];
+                    if agent {
+                        roles.push(Role::Agent);
+                    }
+                    let items = roles
+                        .into_iter()
+                        .map(|to| OwnItem {
+                            checked: current == Some(to),
+                            ..OwnItem::new(role_title(to), move |this, _, cx| {
+                                this.set_person_role(key, to);
+                                cx.notify();
+                            })
+                        })
+                        .collect();
+                    this.toggle_own_menu("popover-role", e.position, items, window, cx);
+                }),
+            );
+        ui.popover_section(true).py(self.z(space::S10)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(self.z(space::S8))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(self.z(CARD_LABEL))
+                        .text_color(hsla(self.theme.text_muted))
+                        .child("Role"),
+                )
+                .child(dropdown),
+        )
+    }
+
+    /// A person's card's footer: Follow (Stop Following while followed);
+    /// for the owner (`managed`) Remove… at its right, asked again in its
+    /// menu.
+    fn person_card_footer(&self, person: &Person, managed: bool, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let key = person.key;
+        let cursor = person.cursor;
+        let following = self.collab.follow.leader() == Some(key);
+        let follow = ui
+            .button("popover-follow", ButtonKind::Ghost)
+            .icon(IconName::Eye)
+            .label(if following {
+                "Stop Following"
+            } else {
+                "Follow"
+            })
+            .selected(following)
+            .tall()
+            .build()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.collab.popover = None;
+                this.follow_person(key, cursor);
+                cx.notify();
+            }));
+        let name = person.name.clone();
+        let remove = managed.then(|| {
+            ui.button("popover-remove", ButtonKind::Danger)
+                .label("Remove…")
+                .build()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let items = vec![OwnItem {
+                            danger: true,
+                            ..OwnItem::new(
+                                format!("Remove {name} from the Project"),
+                                move |this, _, cx| {
+                                    this.collab.popover = None;
+                                    this.remove_person(key);
+                                    cx.notify();
+                                },
+                            )
+                        }];
+                        this.toggle_own_menu("popover-remove", e.position, items, window, cx);
+                    }),
+                )
+        });
+        ui.popover_section(true).py(self.z(space::S10)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(follow)
+                .children(remove),
+        )
+    }
+
+    /// `key`'s role in the shared project set to `to` (the owner's say);
+    /// why it was refused in the session's status.
+    fn set_person_role(&mut self, key: PublicKey, to: Role) {
+        if let Some(net) = &self.collab.net
+            && let Err(error) = net.set_role(key, to)
+        {
+            self.collab.status = Some(error);
+        }
+        self.refresh_people();
+    }
+
+    /// `key` removed from the shared project (the owner's say); why it was
+    /// refused in the session's status.
+    fn remove_person(&mut self, key: PublicKey) {
+        if let Some(net) = &self.collab.net
+            && let Err(error) = net.remove(key)
+        {
+            self.collab.status = Some(error);
+        }
+        self.refresh_people();
     }
 
     /// One of the session's people: avatar, name, role.
@@ -909,26 +1170,26 @@ impl Workspace {
                 }
             })
             .collect();
-        let mut card = div()
+        // A press outside closes it (one on its own button too: that
+        // button's click then leaves it closed, `just_dismissed`); Escape,
+        // whatever has the focus (`close_collab_dialog`).
+        let this = cx.weak_entity();
+        let mut card = self
+            .ui()
+            .popover()
             .id("session-popover")
             .absolute()
             .top(self.bar(TITLE_PAD))
             .right(self.z(8.0))
             .w(self.z(if hosting { 400.0 } else { 280.0 }))
             .p(self.z(12.0))
-            .flex()
-            .flex_col()
             .gap(self.z(8.0))
-            .bg(hsla(theme.panel))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .rounded(self.z(8.0))
-            .shadow_lg()
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.collab.dismiss();
-                cx.notify();
-            }))
+            .dismissed_by(move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.collab.dismiss();
+                    cx.notify();
+                });
+            })
             .child(div().font_weight(FontWeight::BOLD).child(if hosting {
                 "Sharing this project"
             } else {
@@ -1034,41 +1295,37 @@ impl Workspace {
 
     // ---- carets ----
 
-    /// The stack's last place when more came than it shows: "+N", opening
-    /// the session's popover (everyone).
+    /// `+N` after the title bar's pile when more came than it shows, small
+    /// and muted; a click opens the session's popover (everyone).
     fn more_chip(&self, hidden: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let tip = format!("{hidden} more in the session");
-        let more = format!("+{hidden}");
-        let color = hsla(theme.text);
+        let open = matches!(self.collab.popover, Some(Popover::Session { .. }));
         div()
             .id("avatar-more")
+            .flex()
             .flex_none()
-            .rounded_full()
-            .border_2()
-            .border_color(hsla(theme.background))
-            .ml(self.z(-6.0))
+            .items_center()
+            .h(self.z(ICON_BUTTON))
+            .ml(self.z(space::S2))
+            .px(self.z(space::S4))
+            .rounded(self.z(RADIUS))
+            .text_size(self.z(SMALL))
+            .text_color(hsla(theme.text_muted))
+            .hover(|s| s.bg(hsla(theme.element_hover)))
             .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tip(
+                open,
+                self.ui()
+                    .tooltip(format!("{hidden} more in the session"), None),
+            )
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.run(Command::ShareProject, window, cx);
             }))
-            .child(
-                div()
-                    .size(self.z(20.0))
-                    .rounded_full()
-                    .bg(hsla(theme.element_selected))
-                    // Set as the avatars' initials are, beside them.
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, (), window, cx| {
-                                avatar::paint_initials(&more, color, bounds, window, cx);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+            .child(format!("+{hidden}"))
             .into_any_element()
     }
 
@@ -1466,9 +1723,9 @@ impl Workspace {
     }
 
     /// The status bar's session item, status only (no badge: the title
-    /// bar's chat button and the threads button carry those): how many,
-    /// sharing or joined, the link (its addresses in the tooltip only); a
-    /// click shows the chat.
+    /// bar's chat button and the threads button carry those): sharing or
+    /// joined, how many, the link (`Sharing · 3 people · loopback
+    /// 0.7 ms`; its addresses in the tooltip only); a click shows the chat.
     fn status_session(&self, hosting: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = self.theme;
         let count = self.collab.people.len() + 1;
@@ -1479,6 +1736,7 @@ impl Workspace {
             .filter_map(|p| p.path.clone())
             .collect();
         let link = paths.first().map(|p| link_text(p));
+        let text = session_text(hosting, self.collab.joining(), count, link.as_deref());
         let tip = if paths.is_empty() {
             format!("{count} in the session")
         } else {
@@ -1491,27 +1749,43 @@ impl Workspace {
                 this.run(Command::SessionPanel, window, cx);
             }))
             .child(icon(IconName::Users, self.z(ICON), hsla(theme.accent)))
-            .child(div().text_color(hsla(theme.text)).child(count.to_string()))
-            .child(self.muted(if hosting {
-                "sharing"
-            } else if self.collab.joining() {
-                "joining"
-            } else {
-                "joined"
-            }))
-            .children(link.map(|l| self.muted(format!("\u{b7} {l}"))))
+            .child(self.muted(text))
+    }
+
+    /// The status bar's View only, while this window is view-only in the
+    /// session (said before an edit is tried, for as long as it holds;
+    /// why in its tooltip).
+    fn status_view_only(&self) -> Option<Stateful<Div>> {
+        let Some(EditsOff::ViewOnly(why)) = self.edits_off() else {
+            return None;
+        };
+        let ui = self.ui();
+        Some(
+            div()
+                .id("status-view-only")
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(self.z(ICON_BUTTON))
+                .px(self.z(space::S6))
+                .tooltip(ui.tooltip(format!("View only in this session: {why}"), None))
+                .child(ui.tag("View only", Tone::Of(Status::Warning))),
+        )
     }
 
     /// The status bar's session part: the people and the link, `threads`
-    /// (the threads button) beside them, a peer's last change; the
-    /// conflicts and refused changes when there are any, and in a share's
-    /// project the edits not yet shared and those not in it.
+    /// (the threads button) beside them; the conflicts, the edits not yet
+    /// shared, those not in this project and the changes refused, each an
+    /// icon and its number in its meaning's colour while there are any (a
+    /// click opens their list; the tooltip says what); View only while
+    /// this window may not edit the session; a peer's last change.
     pub fn render_collab_status(
         &self,
         threads: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let theme = self.theme;
+        let ui = self.ui();
         let conflicts = self.session.as_ref().map_or(0, |s| s.conflicts().len());
         let refused = self
             .collab
@@ -1523,81 +1797,68 @@ impl Workspace {
             self.collab.local.pending.len(),
             self.collab.local.apart.len(),
         );
-        if net.is_none() && conflicts == 0 && threads.is_none() && pending == 0 && apart == 0 {
+        let view_only = self.status_view_only();
+        if net.is_none()
+            && conflicts == 0
+            && threads.is_none()
+            && pending == 0
+            && apart == 0
+            && view_only.is_none()
+        {
             return None;
         }
         let session = net.map(|net| self.status_session(net.hosting(), cx));
-        let item = |id: &'static str| self.status_item(id);
         // Each counter in its meaning: conflicts and edits kept apart ask
-        // for attention, refused edits failed.
-        let counter = |id: &'static str, glyph: IconName, n: usize, label: &str, tab: Tab| {
-            let color = match tab {
-                Tab::Conflicts => theme.conflict,
-                Tab::Local => theme.warning,
-                Tab::Refused | Tab::Chat => theme.error,
+        // for attention, refused edits failed, edits not yet shared wait.
+        let counter =
+            |id: &'static str, glyph: IconName, n: usize, color: u32, tip: String, tab: Tab| {
+                (n > 0).then(|| {
+                    self.status_item(id)
+                        .tooltip(ui.tooltip(tip, None))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_panel(Panel::Session(tab));
+                            cx.notify();
+                        }))
+                        .child(icon(glyph, self.z(ICON), hsla(color)))
+                        .child(div().text_color(hsla(color)).child(n.to_string()))
+                })
             };
-            (n > 0).then(|| {
-                item(id)
-                    .text_color(hsla(color))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_panel(Panel::Session(tab));
-                        cx.notify();
-                    }))
-                    .child(icon(glyph, self.z(ICON), hsla(color)))
-                    .child(format!("{n} {label}"))
-            })
-        };
         let conflicts = counter(
             "status-conflicts",
             IconName::GitMergeConflict,
             conflicts,
-            if conflicts == 1 {
-                "conflict"
-            } else {
-                "conflicts"
-            },
+            theme.conflict,
+            count_text(conflicts, "conflict", "conflicts"),
             Tab::Conflicts,
         );
         let refused = counter(
             "status-refused",
             IconName::Ban,
             refused,
-            "refused",
+            theme.error,
+            count_text(refused, "change refused", "changes refused"),
             Tab::Refused,
         );
         let not_in = counter(
             "status-apart",
             IconName::Ban,
             apart,
-            "not in this project",
+            theme.warning,
+            count_text(
+                apart,
+                "edit not in this project",
+                "edits not in this project",
+            ),
             Tab::Local,
         );
-        let pending = pending_text(pending).map(|text| {
-            item("status-pending")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open_panel(Panel::Session(Tab::Local));
-                    cx.notify();
-                }))
-                .child(icon(IconName::Upload, self.z(ICON), hsla(theme.text_muted)))
-                .child(self.muted(text))
-        });
-        let notice = self
-            .collab
-            .notice
-            .as_ref()
-            .filter(|(_, at)| at.elapsed() < NOTICE)
-            .map(|(text, at)| {
-                // Fades through its last second.
-                let left = NOTICE.saturating_sub(at.elapsed()).as_secs_f32().min(1.0);
-                div()
-                    .min_w_0()
-                    .pl(self.z(6.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .opacity(left.max(0.2))
-                    .child(text.clone())
-            });
+        let pending = counter(
+            "status-pending",
+            IconName::Upload,
+            pending,
+            theme.text_muted,
+            pending_text(pending).unwrap_or_default(),
+            Tab::Local,
+        );
         Some(
             div()
                 .flex()
@@ -1606,11 +1867,33 @@ impl Workspace {
                 .children(session)
                 .children(threads)
                 .children(conflicts)
-                .children(refused)
                 .children(pending)
                 .children(not_in)
-                .children(notice)
+                .children(refused)
+                .children(view_only)
+                .children(self.status_notice())
                 .into_any_element(),
+        )
+    }
+
+    /// The status bar's line of a peer's last change, for a while; it
+    /// fades through its last second.
+    fn status_notice(&self) -> Option<Div> {
+        let (text, at) = self
+            .collab
+            .notice
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < NOTICE)?;
+        let left = NOTICE.saturating_sub(at.elapsed()).as_secs_f32().min(1.0);
+        Some(
+            div()
+                .min_w_0()
+                .pl(self.z(6.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .opacity(left.max(0.2))
+                .child(text.clone()),
         )
     }
 
@@ -1637,16 +1920,7 @@ impl Workspace {
             Tab::Chat => self.render_chat_panel(window.modifiers().secondary(cx), cx),
             Tab::Conflicts => self.render_conflicts(cx),
             Tab::Local => self.render_local(cx),
-            Tab::Refused => div()
-                .flex()
-                .flex_col()
-                .gap(self.z(6.0))
-                .children(
-                    self.refused_lines()
-                        .into_iter()
-                        .map(|line| div().child(line)),
-                )
-                .into_any_element(),
+            Tab::Refused => self.render_refused(),
         };
         let input = (tab == Tab::Chat)
             .then(|| self.collab.chat_input.clone())
@@ -1679,17 +1953,24 @@ impl Workspace {
                     .when(tab == Tab::Chat, |d| {
                         d.track_scroll(&self.collab.chat_scroll)
                     })
-                    .p(self.z(10.0))
+                    // The lists (conflicts, own edits, refused) keep their
+                    // rows' own inset from the panel.
+                    .when(tab == Tab::Chat, |d| d.p(self.z(10.0)))
                     .child(body),
             )
             .children(input)
             .into_any_element()
     }
 
-    /// The chat: messages grouped by author (avatar, name, time, then each
-    /// message), the session's own lines small and muted.
+    /// The chat under its days' headers (space above, no rule): messages
+    /// grouped by author (avatar, name, [`YOU`] for this person, time,
+    /// then each message under the name; one mentioning this person marked
+    /// by an accent bar at the panel's left), the comings and goings as
+    /// timed lines with their icon, gaps and no lines between them; a short
+    /// "New" label in the error's colour where unread starts (a state, not
+    /// a separator).
     fn render_chat_panel(&mut self, ctrl: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
+        let ui = self.ui();
         if self.collab.chat.is_empty() {
             return div().into_any_element();
         }
@@ -1699,99 +1980,217 @@ impl Workspace {
             .get_or_insert_with(TimeZone::system)
             .clone();
         let now = u64::try_from(unix_ms()).unwrap_or(u64::MAX);
-        let groups = group_chat(&self.collab.chat);
-        let line = |text: ChatText| {
-            let id = text.id;
-            self.jumped_to(
-                div().id(ElementId::Name(format!("chat-line-{id:x}").into())),
-                id,
-            )
-            .when(text.removed, |d| {
-                d.italic().text_color(hsla(theme.text_muted))
+        let today = chat::day_of(now, &zone);
+        let groups = group_chat(&self.collab.chat, &zone, self.collab.unread.new_from());
+        // The air above each: 12 over a day's header, 10 between groups,
+        // 4 between comings and goings and under a header or the divider
+        // (the column's gap, 4, counted in).
+        let above: Vec<f32> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let before = i.checked_sub(1).and_then(|b| groups.get(b));
+                match (group, before) {
+                    (_, None | Some(ChatGroup::Day(_) | ChatGroup::New))
+                    | (ChatGroup::Comings(_), Some(ChatGroup::Comings(_))) => 0.0,
+                    (ChatGroup::Day(_), Some(_)) => HEADER_ABOVE - space::S4,
+                    (_, Some(_)) => GROUP_GAP - space::S4,
+                }
             })
-            .when(!text.removed, |d| {
-                let whole = text.text.clone();
-                d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                        this.open_chat_menu(id, &whole, e.position, window, cx);
-                    }),
-                )
-            })
-            .when(!text.removed, |d| {
-                d.child(self.chat_message(&text, ctrl, cx))
-            })
-            .when(text.removed, |d| d.child(text.shown().to_owned()))
-        };
+            .collect();
         div()
             .flex()
             .flex_col()
-            .gap(self.z(10.0))
-            .children(groups.into_iter().enumerate().map(|(i, group)| {
-                match group {
-                    // Its time only on hover, as a message's full time.
-                    ChatGroup::System(text, time) => {
-                        let full = local_full(time, &zone);
+            .gap(ui.z(space::S4))
+            .children(
+                groups
+                    .into_iter()
+                    .zip(above)
+                    .enumerate()
+                    .map(|(i, (group, above))| {
                         div()
-                            .id(("chat-system", i))
-                            .text_size(self.z(11.0))
-                            .text_color(hsla(theme.text_placeholder))
-                            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                            .child(text)
-                            .into_any_element()
-                    }
-                    ChatGroup::Messages {
-                        from,
-                        name,
-                        time,
-                        texts,
-                    } => {
-                        let face = self.face(from, &name);
-                        let full = local_full(time, &zone);
-                        div()
-                            .flex()
-                            .gap(self.z(8.0))
-                            .child(self.ui().avatar(&face, 22.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .gap(self.z(2.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(self.z(6.0))
-                                            .child(div().font_weight(FontWeight::BOLD).child(name))
-                                            .child(
-                                                div()
-                                                    .id(("chat-time", i))
-                                                    .text_size(self.z(11.0))
-                                                    .text_color(hsla(theme.text_muted))
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(full.clone()).build(window, cx)
-                                                    })
-                                                    .child(local_clock(time, now, &zone)),
-                                            ),
-                                    )
-                                    .children(texts.into_iter().map(&line)),
-                            )
-                            .into_any_element()
-                    }
-                }
-            }))
+                            .pt(ui.z(above))
+                            .child(self.chat_group(i, group, today, ctrl, cx))
+                    }),
+            )
             .into_any_element()
     }
 
-    /// A chat message's text: its links in the accent (an ordinary word
-    /// that is a name only while Ctrl is held, underlined then), the one
-    /// under the pointer underlined, a click going there (the focused pane
-    /// and its sync group), the pointer resting on one opening its peek
-    /// card; code in the code font; mentions in the accent, this person's
-    /// on a wash of it. `ctrl`: Ctrl (Cmd on macOS) is held.
-    fn chat_message(&self, text: &ChatText, ctrl: bool, cx: &Context<Self>) -> AnyElement {
+    /// Group `i` of the chat ([`Self::render_chat_panel`]), `today` the
+    /// user's day.
+    fn chat_group(
+        &self,
+        i: usize,
+        group: ChatGroup,
+        today: Option<Date>,
+        ctrl: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ui = self.ui();
         let theme = self.theme;
+        match group {
+            ChatGroup::Day(day) => {
+                let label =
+                    today.map_or_else(|| day.to_string(), |today| chat::day_label(day, today));
+                ui.section_header(label).build().into_any_element()
+            }
+            ChatGroup::New => div()
+                .text_size(ui.z(SMALL))
+                .line_height(ui.z(SMALL_LINE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(theme.error))
+                .child("New")
+                .into_any_element(),
+            ChatGroup::Comings(comings) => div()
+                .flex()
+                .items_center()
+                .gap(ui.z(AVATAR_GAP))
+                .text_size(ui.z(SMALL))
+                .line_height(ui.z(SMALL_LINE))
+                .text_color(hsla(theme.text_muted))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(ui.z(face::POST))
+                        .child(icon(
+                            if comings.came {
+                                IconName::LogIn
+                            } else {
+                                IconName::LogOut
+                            },
+                            ui.z(ICON_SMALL),
+                            hsla(theme.text_muted),
+                        )),
+                )
+                .child(div().flex_1().min_w_0().child(comings.text()))
+                .child(self.chat_clock(("chat-coming-time", i), comings.time))
+                .into_any_element(),
+            ChatGroup::Messages {
+                from,
+                name,
+                time,
+                texts,
+            } => div()
+                .flex()
+                .flex_col()
+                .gap(ui.z(STACK_GAP))
+                .child(self.chat_header(i, from, &name, time))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(ui.z(STACK_GAP))
+                        .pl(ui.z(face::POST + AVATAR_GAP))
+                        .children(
+                            texts
+                                .into_iter()
+                                .map(|text| self.chat_line(from, &text, ctrl, cx)),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// A chat group's header: the author's avatar, name ([`YOU`] for this
+    /// person), the time.
+    fn chat_header(&self, i: usize, from: PublicKey, name: &str, time: u64) -> Div {
+        let ui = self.ui();
+        let me = self.session.as_ref().map(Session::identity);
+        div()
+            .flex()
+            .items_center()
+            .gap(ui.z(AVATAR_GAP))
+            .min_w_0()
+            .child(ui.avatar(&self.face(from, name), face::POST).flex_none())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui.z(space::S4))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if me == Some(from) { YOU } else { name }.to_owned()),
+                    )
+                    .child(self.chat_clock(("chat-time", i), time)),
+            )
+    }
+
+    /// A chat line's time of day, its whole date and zone in its tooltip.
+    fn chat_clock(&self, id: (&'static str, usize), time: u64) -> Stateful<Div> {
+        let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
+        let full = local_full(time, &zone);
+        div()
+            .id(id)
+            .flex_none()
+            .text_size(self.z(SMALL))
+            .text_color(hsla(self.theme.text_placeholder))
+            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            .child(chat::clock(time, &zone))
+    }
+
+    /// Message `text` by `from` under its header: barred in the accent at
+    /// the panel's left if it mentions this person, its menu on a right
+    /// click; once removed, saying so.
+    fn chat_line(
+        &self,
+        from: PublicKey,
+        text: &ChatText,
+        ctrl: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let theme = self.theme;
+        let id = text.id;
+        let me = self.session.as_ref().map(Session::identity);
+        let mentioned = me.is_some_and(|me| me != from && text.mentions.contains(&me));
+        let line = self
+            .jumped_to(
+                div().id(ElementId::Name(format!("chat-line-{id:x}").into())),
+                id,
+            )
+            .relative()
+            .when(mentioned, |d| {
+                // At the panel's left, 4 from its edge, as a row's fill.
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(ui.z(-(INSET + face::POST + AVATAR_GAP - ROW_OUTSIDE)))
+                        .w(ui.z(MENTION_BAR))
+                        .rounded(ui.z(MENTION_BAR / 2.0))
+                        .bg(hsla(theme.accent)),
+                )
+            });
+        if text.removed {
+            return line
+                .italic()
+                .text_color(hsla(theme.text_muted))
+                .child(text.shown().to_owned());
+        }
+        let whole = text.text.clone();
+        line.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                this.open_chat_menu(id, &whole, e.position, window, cx);
+            }),
+        )
+        .child(self.chat_message(text, ctrl, cx))
+    }
+
+    /// A chat message: its text ([`Self::chat_text`]), and each place
+    /// Insert Location wrote as a chip on one line, a click going there,
+    /// the pointer on it opening its peek card. `ctrl`: Ctrl (Cmd on
+    /// macOS) is held.
+    fn chat_message(&self, text: &ChatText, ctrl: bool, cx: &Context<Self>) -> AnyElement {
         let me = self.session.as_ref().map(Session::identity);
         let mut marks: Vec<(Range<usize>, bool)> = Vec::new();
         for &key in &text.mentions {
@@ -1815,11 +2214,70 @@ impl Workspace {
         marks.sort_by_key(|(range, _)| range.start);
         let shown = chat::shown(&text.text, &text.links, &marks);
         let id = text.id;
+        let mut runs = chat::runs(&shown);
+        if let [Run::Text(_)] = runs.as_slice()
+            && let Some(Run::Text(only)) = runs.pop()
+        {
+            return self.chat_text(id, 0, only, ctrl, cx);
+        }
+        let ui = self.ui();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(ui.z(space::S4))
+            .gap_y(ui.z(STACK_GAP))
+            .children(runs.into_iter().enumerate().map(|(k, run)| {
+                match run {
+                    Run::Text(shown) => self.chat_text(id, k, shown, ctrl, cx),
+                    Run::Place {
+                        link,
+                        address,
+                        label,
+                    } => ui
+                        .place(
+                            ElementId::Name(format!("chat-place-{id:x}-{k}").into()),
+                            label,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.jump(address, cx);
+                        }))
+                        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                            this.hover_chat_link(id, Some((link, address)), e.position, window, cx);
+                        }))
+                        .on_hover(cx.listener(move |this, &on: &bool, window, cx| {
+                            if !on {
+                                let at = window.mouse_position();
+                                this.hover_chat_link(id, None, at, window, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// Run `k` of chat message `id`'s text, as `shown`: its links in the
+    /// links' colour (an ordinary word that is a name only while Ctrl is
+    /// held, underlined then), the one under the pointer underlined, a
+    /// click going there (the focused pane and its sync group), the pointer
+    /// resting on one opening its peek card; code in the code font;
+    /// mentions in the links' colour, this person's (`@You`) on a wash of
+    /// the accent, as in Threads.
+    fn chat_text(
+        &self,
+        id: u64,
+        k: usize,
+        shown: chat::Shown,
+        ctrl: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
         let hovered = self
             .collab
             .hovered
             .and_then(|(message, n)| (message == id).then_some(n));
-        let accent = hsla(theme.accent);
+        let accent = hsla(theme.text_accent);
         let underline = UnderlineStyle {
             thickness: px(1.0),
             color: Some(accent),
@@ -1835,7 +2293,7 @@ impl Workspace {
                 style.color = Some(accent);
                 style.font_weight = Some(FontWeight::SEMIBOLD);
                 if mine {
-                    style.background_color = Some(hsla(with_alpha(theme.accent, 0x30)));
+                    style.background_color = Some(hsla(with_alpha(theme.accent, MENTION_WASH)));
                 }
             }
             if let Some((n, address, word)) = piece.link
@@ -1876,7 +2334,7 @@ impl Workspace {
             })
         };
         SelectableText::new(
-            ElementId::Name(format!("chat-text-{id:x}").into()),
+            ElementId::Name(format!("chat-text-{id:x}-{k}").into()),
             shown,
             styled,
             hsla(theme.selection),
@@ -2008,9 +2466,62 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use binbun_gui_view::agents::Agent;
+    use binbun_gui_view::collab::{Person, Role as PersonRole};
     use binbun_gui_view::listing::{Role, Token};
+    use binbun_session::journal::{EngineVersion, PublicKey};
 
-    use super::token_column;
+    use super::{card_header, token_column};
+
+    fn person(role: Option<PersonRole>, agent: Option<Agent>, engine: EngineVersion) -> Person {
+        Person {
+            key: PublicKey([7; 32]),
+            name: "Alice".to_owned(),
+            engine,
+            analysis: None,
+            cursor: None,
+            following: None,
+            role,
+            path: None,
+            view_only: None,
+            agent,
+        }
+    }
+
+    /// A person's card names their role capitalized (Joining before they
+    /// have one) and their binbun under its own label, saying whether it
+    /// is another build; an agent's says Agent (and its role if another)
+    /// and its harness's version.
+    #[test]
+    fn a_card_names_the_role_and_the_version_apart() {
+        let mine = EngineVersion::this();
+        let (role, version, other) =
+            card_header(&person(Some(PersonRole::Editor), None, mine.clone()));
+        assert_eq!(role, "Editor");
+        let (label, value) = version.expect("a person's binbun");
+        assert_eq!(label, "binbun");
+        assert!(value.starts_with(&mine.release) && !value.starts_with("binbun"));
+        assert!(!other);
+        let another = EngineVersion {
+            build: format!("{}x", mine.build),
+            ..mine.clone()
+        };
+        let (role, _, other) = card_header(&person(None, None, another));
+        assert_eq!(role, "Joining");
+        assert!(other);
+        let codex = Agent {
+            version: Some("0.42".to_owned()),
+        };
+        let (role, version, _) = card_header(&person(
+            Some(PersonRole::Viewer),
+            Some(codex.clone()),
+            mine.clone(),
+        ));
+        assert_eq!(role, "Agent \u{b7} Viewer");
+        assert_eq!(version, Some(("Version", "0.42".to_owned())));
+        let (role, ..) = card_header(&person(Some(PersonRole::Agent), Some(codex), mine));
+        assert_eq!(role, "Agent");
+    }
 
     fn token(text: &str, role: Role) -> Token {
         Token {

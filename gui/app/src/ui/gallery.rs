@@ -13,7 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
     SharedString, Window, div,
 };
 
@@ -164,28 +164,48 @@ impl Workspace {
         let open = self.menu_opened_by(MENU);
         let menu = ui
             .dropdown(MENU, "Menu", open)
-            .tip(open, ui.tooltip("Items, keys, a danger", None))
+            .tip(
+                open,
+                ui.tooltip("Icons, a header, keys, a submenu, a danger", None),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                     let items = vec![
+                        OwnItem::header("Header"),
                         OwnItem {
                             key: Some("N".to_owned()),
+                            icon: Some(IconName::Pencil.path()),
                             ..noted("Rename")
                         },
                         OwnItem {
                             checked: true,
                             ..noted("Show Addresses")
                         },
+                        OwnItem::separator(),
                         OwnItem {
-                            enabled: false,
-                            ..noted("Undefine")
+                            icon: Some(IconName::Braces.path()),
+                            ..OwnItem::submenu(
+                                "Convert To",
+                                vec![
+                                    OwnItem {
+                                        icon: Some(IconName::CodeXml.path()),
+                                        ..noted("Code")
+                                    },
+                                    OwnItem {
+                                        enabled: false,
+                                        icon: Some(IconName::CircleDashed.path()),
+                                        ..noted("Undefine")
+                                    },
+                                ],
+                            )
                         },
                         OwnItem {
                             danger: true,
                             key: Some("Ctrl-Del".to_owned()),
+                            icon: Some(IconName::X.path()),
                             ..noted("Delete Function")
                         },
                     ];
@@ -263,6 +283,7 @@ impl Workspace {
                         .child(ui.dropdown_field("g-field", "IBM Plex Sans", false))
                         .child(ui.link("g-link", "and 3 more"))
                         .child(ui.chip("g-chip", IconName::SquareFunction, "loop_sum"))
+                        .child(ui.place("g-place", "checked_add \u{b7} 11EB"))
                         .children(self.gallery.as_ref().and_then(|g| g.chosen.clone()).map(
                             |chosen| {
                                 div()
@@ -546,11 +567,48 @@ impl Workspace {
             .gap(ui.z(space::S8))
             .child(statuses)
             .child(tags)
+            .child(self.gallery_code_marks())
             .child(sizes)
             .child(brands)
             .child(named)
             .child(piles);
         self.gallery_section("Statuses, tags, avatars", body)
+    }
+
+    /// The code's marks on the code's surface: a thread unread, seen,
+    /// resolved; findings by status; a thread with a finding's dot, a
+    /// finding with an unread thread's.
+    fn gallery_code_marks(&self) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let bubble = IconName::MessageSquareText;
+        div()
+            .flex()
+            .items_center()
+            .gap(ui.z(space::S12))
+            .p(ui.z(space::S6))
+            .rounded(ui.z(RADIUS))
+            .bg(hsla(theme.editor))
+            .children(
+                [theme.accent, theme.text_muted, theme.text_placeholder]
+                    .map(|color| ui.code_mark(bubble, color, None, theme.editor)),
+            )
+            .children(
+                [Status::Open, Status::Success, Status::Error, Status::Closed]
+                    .map(|s| ui.code_mark(s.icon(), s.color(theme), None, theme.editor)),
+            )
+            .child(ui.code_mark(
+                bubble,
+                theme.text_muted,
+                Some(Status::Success.color(theme)),
+                theme.editor,
+            ))
+            .child(ui.code_mark(
+                Status::Open.icon(),
+                Status::Open.color(theme),
+                Some(theme.accent),
+                theme.editor,
+            ))
     }
 
     /// Switches, checkboxes and setting rows.
@@ -587,8 +645,19 @@ impl Workspace {
                 "Share history",
                 Some("What was done before sharing, for those who join".into()),
                 switch("g-switch-off", false),
-            ));
-        self.gallery_section("Switches and settings", body)
+            ))
+            .child(
+                ui.setting_row(
+                    "g-set-step",
+                    "Code font size",
+                    Some("At its most: + is off".into()),
+                    ui.stepper("g-stepper", div().flex().justify_end().child("40"))
+                        .on_down(Some(|_: &ClickEvent, _: &mut Window, _: &mut App| {}))
+                        .on_up(None::<fn(&ClickEvent, &mut Window, &mut App)>)
+                        .build(),
+                ),
+            );
+        self.gallery_section("Switches, steppers and settings", body)
     }
 
     /// A card, a popover, a composer.

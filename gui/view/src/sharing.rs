@@ -27,9 +27,10 @@
 //!   than the one the owner's signed chain names is opened again as that
 //!   one; the slice a ticket names, unsigned, decides nothing.
 
-use binbun_session::journal::{Bringable, ChainId, LocalEdit, PublicKey};
+use binbun_session::journal::{Bringable, ChainId, LocalEdit, PublicKey, Refused};
 
-use crate::collab::{Role, key_text, shown_name, value_text};
+use crate::collab::{Role, key_text, shown_name, shown_value, subject, value_is_code, value_text};
+use crate::talk::Names;
 
 /// Why the window takes no edits now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,54 +80,97 @@ pub struct ValueRow {
     pub what: String,
     /// Its address, if it has one (a click goes there).
     pub address: Option<u64>,
-    /// The value.
+    /// The value, on one line ([`shown_value`]).
     pub value: String,
+    /// Whether the value is code ([`value_is_code`]).
+    pub code: bool,
 }
 
-/// A local edit as listed: what it did, its values.
+/// A local edit as listed: what it is about, its values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalRow {
-    /// What it did.
-    pub label: String,
+    /// What it is about by name (its one value's subject), else what it
+    /// did (its label).
+    pub title: String,
+    /// Where it goes, if at an address.
+    pub address: Option<u64>,
     /// Its values.
     pub values: Vec<ValueRow>,
 }
 
-/// `edits` as listed, in order.
-pub fn local_rows(edits: &[LocalEdit]) -> Vec<LocalRow> {
+/// `edits` as listed, in order, `names` naming what they are about
+/// ([`subject`]): `Comment at checked_add` and its text; an edit of
+/// several values by its label.
+pub fn local_rows(edits: &[LocalEdit], names: &Names<'_>) -> Vec<LocalRow> {
     edits
         .iter()
-        .map(|edit| LocalRow {
-            label: edit.label.clone(),
-            values: edit
+        .map(|edit| {
+            let values: Vec<ValueRow> = edit
                 .values
                 .iter()
                 .map(|(key, value)| {
-                    let (what, address) = key_text(key);
+                    let subject = subject(key, None, names);
                     ValueRow {
-                        what,
-                        address,
-                        value: value_text(value),
+                        what: subject.title,
+                        address: subject.address,
+                        value: shown_value(value),
+                        code: value_is_code(value),
                     }
                 })
-                .collect(),
+                .collect();
+            let title = match values.as_slice() {
+                [one] => one.what.clone(),
+                _ => shown_name(&edit.label),
+            };
+            LocalRow {
+                title,
+                address: values.iter().find_map(|v| v.address),
+                values,
+            }
         })
         .collect()
 }
 
-/// `edit` as text to copy out: what it did, then each value on a line.
+/// `edit` as text to copy out: what it did, then each value on a line,
+/// by what it is about and its address.
 pub fn copy_text(edit: &LocalEdit) -> String {
     let mut text = edit.label.clone();
-    for row in local_rows(std::slice::from_ref(edit))
-        .into_iter()
-        .flat_map(|row| row.values)
-    {
+    for (key, value) in &edit.values {
         text.push('\n');
-        text.push_str(&row.what);
+        text.push_str(&key_text(key).0);
         text.push_str(": ");
-        text.push_str(&row.value);
+        text.push_str(&value_text(value));
     }
     text
+}
+
+/// A change refused, as its row says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedRow {
+    /// Why, as a sentence starts.
+    pub title: String,
+    /// Its meta line's parts: whose (`who` naming them, else `Someone`),
+    /// which change (its chain's first eight digits and its number).
+    pub meta: Vec<String>,
+}
+
+/// `refused` as its row says it, `who` naming its author.
+pub fn refused_row(refused: &Refused, who: &dyn Fn(PublicKey) -> String) -> RefusedRow {
+    let why = shown_name(&refused.why);
+    let mut chars = why.chars();
+    let title = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    let by = refused.author.map_or_else(|| "Someone".to_owned(), who);
+    let change = refused.change.map(|id| {
+        let chain = id.chain.to_string();
+        format!("Change {}:{}", chain.get(..8).unwrap_or(&chain), id.seq)
+    });
+    RefusedRow {
+        title,
+        meta: [by].into_iter().chain(change).collect(),
+    }
 }
 
 /// Whether a share's project may bring values in, with role `role` in the
@@ -179,7 +223,8 @@ pub fn bring_rows(values: &[Bringable], me: PublicKey) -> Vec<BringRow> {
                 row: ValueRow {
                     what,
                     address,
-                    value: value_text(&brought.value),
+                    value: shown_value(&brought.value),
+                    code: value_is_code(&brought.value),
                 },
                 mine,
                 chosen: mine,
@@ -316,14 +361,17 @@ pub fn reopen_as(
 
 #[cfg(test)]
 mod tests {
-    use binbun_session::journal::{ChainId, ChangeId, Key, LocalEdit, Origin, PublicKey, Value};
+    use binbun_session::journal::{
+        ChainId, ChangeId, Key, LocalEdit, Origin, PublicKey, Refused, Value,
+    };
 
     use super::{
         EditsOff, Flushed, Listed, brought, copy_text, flush_text, listed_text, listing_text,
-        local_rows, may_bring, pending_text, reopen_as,
+        local_rows, may_bring, pending_text, refused_row, reopen_as,
     };
     use crate::collab::Role;
     use crate::commands::{self, Command, Facts};
+    use crate::talk::Names;
 
     /// A ticket naming `arm64` while `x86_64` is open in the share's
     /// project: its word alone (nothing verified yet) opens nothing again;
@@ -414,10 +462,11 @@ mod tests {
         assert_eq!(EditsOff::of(false, None), None);
     }
 
-    /// The list of what is not in this project shows each refused edit's
-    /// values; copying one gives its values as text; bringing them again
-    /// takes each value by its author, and only a role that edits may
-    /// while in the session.
+    /// The list of what is not in this project shows each refused edit by
+    /// what it is about, by name, and its values unquoted (a comment's
+    /// line break shown as its code point); copying one gives its values
+    /// as text; bringing them again takes each value by its author, and
+    /// only a role that edits may while in the session.
     #[test]
     fn what_is_not_in_this_project_is_listed_with_its_values() {
         let me = PublicKey([5; 32]);
@@ -431,24 +480,50 @@ mod tests {
                 (Key::Comment(0x1004), Value::Text(None)),
             ],
         );
-        let rows = local_rows(std::slice::from_ref(&refused));
+        let engine = |key: &Key| matches!(key, Key::FunctionName(_)).then(|| "sub_1000".to_owned());
+        let place = |address: u64| match address - 0x1000 {
+            0 => "sub_1000".to_owned(),
+            offset => format!("sub_1000+{offset:X}"),
+        };
+        let names = Names {
+            engine: &engine,
+            place: &place,
+        };
+        let rows = local_rows(std::slice::from_ref(&refused), &names);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].label, "Rename");
-        let values: Vec<(&str, Option<u64>, &str)> = rows[0]
+        assert_eq!(rows[0].title, "Rename");
+        assert_eq!(rows[0].address, Some(0x1000));
+        let values: Vec<(&str, Option<u64>, &str, bool)> = rows[0]
             .values
             .iter()
-            .map(|v| (v.what.as_str(), v.address, v.value.as_str()))
+            .map(|v| (v.what.as_str(), v.address, v.value.as_str(), v.code))
             .collect();
         assert_eq!(
             values,
             [
-                ("Function name at 1000", Some(0x1000), "`parse`"),
-                ("Comment at 1004", Some(0x1004), "nothing (removed)"),
+                ("Name of sub_1000", Some(0x1000), "parse", true),
+                (
+                    "Comment at sub_1000+4",
+                    Some(0x1004),
+                    "nothing (removed)",
+                    false
+                ),
             ]
         );
+        // One value: the row is named by it.
+        let comment = edit(
+            me,
+            vec![(
+                Key::Comment(0x1000),
+                Value::Text(Some("one caller:\nmain".to_owned())),
+            )],
+        );
+        let rows = local_rows(std::slice::from_ref(&comment), &names);
+        assert_eq!(rows[0].title, "Comment at sub_1000");
+        assert_eq!(rows[0].values[0].value, "one caller:\\u{a}main");
         assert_eq!(
             copy_text(&refused),
-            "Rename\nFunction name at 1000: `parse`\nComment at 1004: nothing (removed)"
+            "Rename\nFunction name at 1000: parse\nComment at 1004: nothing (removed)"
         );
         let again = brought(std::slice::from_ref(&refused));
         assert_eq!(again.len(), 2);
@@ -464,6 +539,37 @@ mod tests {
         assert!(may_bring(None, false));
         assert_eq!(pending_text(0), None);
         assert_eq!(pending_text(2).as_deref(), Some("2 edits not yet shared"));
+    }
+
+    /// A refused change's row says why as a sentence, whose it is by
+    /// name (else someone's) and which change, its reason escaped.
+    #[test]
+    fn a_refused_change_says_why_whose_and_which() {
+        let ann = PublicKey([7; 32]);
+        let who = |key: PublicKey| if key == ann { "Ann" } else { "?" }.to_owned();
+        let row = refused_row(
+            &Refused {
+                change: Some(ChangeId {
+                    chain: ChainId([0xab; 16]),
+                    seq: 12,
+                }),
+                author: Some(ann),
+                why: "signature does not verify\u{202e}".to_owned(),
+            },
+            &who,
+        );
+        assert_eq!(row.title, "Signature does not verify\\u{202e}");
+        assert_eq!(row.meta, ["Ann", "Change abababab:12"]);
+        let unknown = refused_row(
+            &Refused {
+                change: None,
+                author: None,
+                why: String::new(),
+            },
+            &who,
+        );
+        assert_eq!(unknown.title, "");
+        assert_eq!(unknown.meta, ["Someone"]);
     }
 
     /// Leaving says who holds this window's changes, who had not said so,

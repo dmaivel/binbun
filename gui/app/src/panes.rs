@@ -36,6 +36,7 @@ use crate::icons::icon;
 use crate::sidebar::{MAX_WIDTH as SIDEBAR_MAX, MIN_WIDTH as SIDEBAR_MIN, kind_icon, tabular};
 use crate::tab_drag::{DraggedTab, TabPreview};
 use crate::theme::hsla;
+use crate::ui::tooltip::Tip;
 use crate::workspace::{
     EdgeDrag, ICON, ICON_BUTTON, STATUS_PAD, TAB_PAD, TOOLBAR_PAD, TabKind, Workspace,
 };
@@ -508,7 +509,8 @@ impl Workspace {
     }
 
     /// [`Self::icon_button`] without its click: for a button whose click
-    /// does something else (opens a menu), its tooltip `command`'s.
+    /// does something else (opens a menu), its tooltip `command`'s; none
+    /// while the menu it opened (its id the menu's opener) is open.
     pub fn icon_button_look(
         &self,
         id: impl Into<ElementId>,
@@ -526,6 +528,8 @@ impl Workspace {
             theme.text_muted
         };
         let title = commands::lookup(command).map_or("", |i| i.title);
+        let id = id.into();
+        let open = matches!(&id, ElementId::Name(opener) if self.menu_opened_by(opener));
         div()
             .id(id)
             .flex()
@@ -536,7 +540,7 @@ impl Workspace {
             .rounded(self.z(4.0))
             .when(on, |d| d.bg(hsla(theme.element_selected)))
             .when(enabled, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
-            .tooltip(self.key_tooltip(title, command))
+            .tip(open, self.key_tooltip(title, command))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -1592,6 +1596,8 @@ impl Render for Workspace {
             .or_else(|| self.render_session_popover(cx));
         let peek = self.render_peek(window, cx);
         let why = self.render_why_card(window, cx);
+        let mark_card = self.render_mark_card(cx);
+        let start_thread = self.render_start_popover(window, cx);
         let state_menu = self.render_state_menu(cx);
         let state_form = self.render_state_form(cx);
         let stub_menu = self.render_stub_menu(cx);
@@ -1644,7 +1650,10 @@ impl Render for Workspace {
             .text_size(self.z(self.settings.ui_font_size))
             .line_height(self.z(self.ui_line()))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if this.menu_keys(e, window, cx) || this.overlay_keys(e, cx) {
+                if this.menu_keys(e, window, cx)
+                    || this.overlay_keys(e, cx)
+                    || this.mark_card_keys(e, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -1682,6 +1691,8 @@ impl Render for Workspace {
             .children(popover)
             .children(peek)
             .children(why)
+            .children(mark_card)
+            .children(start_thread)
             .children(state_menu)
             .children(state_form)
             .children(stub_menu)

@@ -2445,10 +2445,10 @@ impl Workspace {
         // A disabled command does nothing, whichever way it came (its
         // keys, the palette, a menu).
         if !commands::state(command, &self.facts()).enabled {
-            // An edit while joining or in a view-only session: said why,
-            // as the CLI does.
+            // An edit while joining: said why, as the CLI does. View-only
+            // is said by the status bar's View only for as long as it holds.
             if (commands::edits(command) || command == Command::BringValues)
-                && let Some(off) = self.edits_off()
+                && let Some(off @ binbun_gui_view::sharing::EditsOff::Joining) = self.edits_off()
             {
                 self.error = Some(off.text());
                 cx.notify();

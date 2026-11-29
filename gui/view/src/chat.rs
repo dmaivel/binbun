@@ -1,6 +1,9 @@
 //! The chat's messages: the
 //! places a message names, found once as it is sent ([`links`]), so a
-//! later rename keeps them, and how a message shows them ([`shown`]).
+//! later rename keeps them, and how a message shows them ([`shown`],
+//! [`runs`]); the session's comings and goings ([`Coming`], folded as
+//! [`Comings`]) and the days the chat is told under ([`day_of`],
+//! [`day_label`]).
 //!
 //! - **Addresses** link only when mapped in the image (as Go To finds
 //!   them) and written as hex of four or more digits: bare with a letter
@@ -20,8 +23,21 @@
 //!   code font, the backticks dropped.
 //! - **Insert Location**'s text ([`location_text`]) links whole to the
 //!   place it was inserted for while it stays as inserted.
+//!   It shows as a chip of its own ([`Run::Place`]), never broken across
+//!   lines.
+//! - A mention of this person reads `@You`, as Threads write it.
+//! - Someone leaving and joining again within minutes is one line
+//!   ([`Comings::fold`]).
 
 use std::ops::Range;
+
+use binbun_session::journal::PublicKey;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, Zoned};
+
+use crate::collab::Role;
+use crate::talk::YOU;
 
 /// The fewest hex digits an address is written with.
 const DIGITS: usize = 4;
@@ -357,7 +373,7 @@ pub fn shown(text: &str, links: &[ChatLink], mentions: &[(Range<usize>, bool)]) 
     cuts.extend(mentions.iter().flat_map(|(r, _)| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
-    let shown_at = |at: usize| at - ticks.iter().filter(|&&t| t < at).count();
+    let mut out = String::with_capacity(text.len());
     let mut pieces = Vec::new();
     for pair in cuts.windows(2) {
         let &[a, b] = pair else {
@@ -374,29 +390,257 @@ pub fn shown(text: &str, links: &[ChatLink], mentions: &[(Range<usize>, bool)]) 
         let mention = mentions
             .iter()
             .find(|(r, _)| r.start <= a && b <= r.end)
-            .map(|(_, me)| *me);
-        if code || link.is_some() || mention.is_some() {
+            .map(|(r, me)| (r.start, *me));
+        let start = out.len();
+        match mention {
+            // This person's: `@You`, written once for the whole mention.
+            Some((from, true)) => {
+                if a == from {
+                    out.push('@');
+                    out.push_str(YOU);
+                }
+            }
+            _ => out.push_str(text.get(a..b).unwrap_or_default()),
+        }
+        if (code || link.is_some() || mention.is_some()) && out.len() > start {
             pieces.push(Piece {
-                range: shown_at(a)..shown_at(b),
+                range: start..out.len(),
                 code,
                 link,
-                mention,
+                mention: mention.map(|(_, me)| me),
             });
         }
     }
-    let text = text
-        .char_indices()
-        .filter(|(i, _)| !ticks.contains(i))
-        .map(|(_, c)| c)
+    Shown { text: out, pieces }
+}
+
+/// A part of a message as drawn: text, or a place Insert Location wrote
+/// (`checked_add · 11EB`), drawn as a chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// Text, its pieces' ranges in its own.
+    Text(Shown),
+    /// A place: its link's number among the message's links, where it
+    /// goes, what it says.
+    Place {
+        /// Its number among the message's links.
+        link: usize,
+        /// Where it goes.
+        address: u64,
+        /// What it says (`checked_add · 11EB`).
+        label: String,
+    },
+}
+
+/// `shown` cut into runs: each link that reads as Insert Location writes
+/// a named place (`name · ADDRESS`, the address its own) a
+/// [`Run::Place`], the text around it [`Run::Text`]s without the spaces
+/// that touch the place; a message without one a single run.
+pub fn runs(shown: &Shown) -> Vec<Run> {
+    // Each link's range, number, address, and whether it is plain text
+    // (no code, no mention in it).
+    let mut links: Vec<(Range<usize>, usize, u64, bool)> = Vec::new();
+    for piece in &shown.pieces {
+        let Some((n, address, false)) = piece.link else {
+            continue;
+        };
+        let plain = !piece.code && piece.mention.is_none();
+        match links.last_mut() {
+            Some((range, last, _, was)) if *last == n && range.end == piece.range.start => {
+                range.end = piece.range.end;
+                *was &= plain;
+            }
+            _ => links.push((piece.range.clone(), n, address, plain)),
+        }
+    }
+    let places = links.into_iter().filter(|(range, _, address, plain)| {
+        *plain
+            && shown
+                .text
+                .get(range.clone())
+                .and_then(|label| label.rsplit_once(" \u{b7} "))
+                .is_some_and(|(name, hex)| !name.trim().is_empty() && hex == format!("{address:X}"))
+    });
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (range, link, address, _) in places {
+        push_text(&mut out, shown, at..range.start);
+        out.push(Run::Place {
+            link,
+            address,
+            label: shown.text.get(range.clone()).unwrap_or_default().to_owned(),
+        });
+        at = range.end;
+    }
+    push_text(&mut out, shown, at..shown.text.len());
+    out
+}
+
+/// `range` of `shown` as a [`Run::Text`] onto `runs`, the spaces at its
+/// ends dropped where a place is beside it; nothing if that leaves none.
+fn push_text(runs: &mut Vec<Run>, shown: &Shown, range: Range<usize>) {
+    let whole = range == (0..shown.text.len());
+    let Some(part) = shown.text.get(range.clone()) else {
+        return;
+    };
+    let (start, end) = if whole {
+        (range.start, range.end)
+    } else {
+        let start = range.start + (part.len() - part.trim_start().len());
+        (start, start + part.trim().len())
+    };
+    if start >= end && !whole {
+        return;
+    }
+    let pieces = shown
+        .pieces
+        .iter()
+        .filter_map(|piece| {
+            let from = piece.range.start.max(start);
+            let to = piece.range.end.min(end);
+            (from < to).then(|| Piece {
+                range: from - start..to - start,
+                ..piece.clone()
+            })
+        })
         .collect();
-    Shown { text, pieces }
+    runs.push(Run::Text(Shown {
+        text: shown.text.get(start..end).unwrap_or_default().to_owned(),
+        pieces,
+    }));
+}
+
+/// How far apart one person's comings and goings may be and fold into
+/// one line.
+const FOLD_MS: u64 = 5 * 60 * 1000;
+
+/// Someone came into the session or went: a line of the chat's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coming {
+    /// Who.
+    pub key: PublicKey,
+    /// Their name ([`YOU`] for this person).
+    pub name: String,
+    /// Their role in the session, if known.
+    pub role: Option<Role>,
+    /// They came (else went).
+    pub came: bool,
+    /// When (Unix milliseconds).
+    pub time: u64,
+}
+
+/// One person's comings and goings, each within minutes of the one
+/// before, as one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comings {
+    /// Who.
+    pub key: PublicKey,
+    /// Their name as the last one says.
+    pub name: String,
+    /// Their role as the last one says.
+    pub role: Option<Role>,
+    /// The first came (else went).
+    pub first: bool,
+    /// The last came: they are in the session after.
+    pub came: bool,
+    /// How many.
+    pub count: usize,
+    /// The last's time (Unix milliseconds).
+    pub time: u64,
+}
+
+impl Comings {
+    /// `coming` alone.
+    pub fn of(coming: &Coming) -> Self {
+        Self {
+            key: coming.key,
+            name: coming.name.clone(),
+            role: coming.role,
+            first: coming.came,
+            came: coming.came,
+            count: 1,
+            time: coming.time,
+        }
+    }
+
+    /// Takes `coming` in if it is the same person's within [`FOLD_MS`]
+    /// of the last; whether it did.
+    pub fn fold(&mut self, coming: &Coming) -> bool {
+        let near = coming.time.saturating_sub(self.time) <= FOLD_MS;
+        if coming.key != self.key || !near {
+            return false;
+        }
+        self.name.clone_from(&coming.name);
+        self.role = coming.role;
+        self.came = coming.came;
+        self.count += 1;
+        self.time = coming.time;
+        true
+    }
+
+    /// What the line says: `Alice joined as editor`, `Alice left`; folded,
+    /// how it ended: `Alice joined again` (gone and back), `Alice left
+    /// again`, `Alice joined and left`.
+    pub fn text(&self) -> String {
+        let name = &self.name;
+        match (self.count, self.first, self.came) {
+            (1, _, true) => match self.role {
+                Some(role) => format!("{name} joined as {}", role.name()),
+                None => format!("{name} joined"),
+            },
+            (1, _, false) => format!("{name} left"),
+            (_, _, true) => format!("{name} joined again"),
+            (_, false, false) => format!("{name} left again"),
+            (_, true, false) => format!("{name} joined and left"),
+        }
+    }
+}
+
+/// `ms` (Unix milliseconds) in `zone`.
+fn zoned(ms: u64, zone: &TimeZone) -> Option<Zoned> {
+    let ms = i64::try_from(ms).ok()?;
+    Some(Timestamp::from_millisecond(ms).ok()?.to_zoned(zone.clone()))
+}
+
+/// The day `ms` (Unix milliseconds) falls on in `zone`.
+pub fn day_of(ms: u64, zone: &TimeZone) -> Option<Date> {
+    zoned(ms, zone).map(|then| then.date())
+}
+
+/// The time of day of `ms` in `zone`, as the chat's lines say it under
+/// their day's header: `16:55` (24-hour).
+pub fn clock(ms: u64, zone: &TimeZone) -> String {
+    zoned(ms, zone).map_or_else(String::new, |then| then.strftime("%H:%M").to_string())
+}
+
+/// A day's header, `today` being the user's: `Today`, `Yesterday`, the
+/// weekday and date this year (`Thursday, Nov 12`), with the year
+/// before (`Dec 31, 2025`).
+pub fn day_label(day: Date, today: Date) -> String {
+    if day == today {
+        "Today".to_owned()
+    } else if today.yesterday().ok() == Some(day) {
+        "Yesterday".to_owned()
+    } else if day.year() == today.year() {
+        day.strftime("%A, %b %-d").to_string()
+    } else {
+        day.strftime("%b %-d, %Y").to_string()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use super::{ChatLink, Piece, Places, links, location_text, shown};
+    use binbun_session::journal::PublicKey;
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
+
+    use super::{
+        ChatLink, Coming, Comings, Piece, Places, Run, clock, day_label, day_of, links,
+        location_text, runs, shown,
+    };
+    use crate::collab::Role;
 
     /// An image mapped from `0x1000` to `0x40_0000` (and a page at
     /// `0x40_1000`, as a non-PIE binary's text), with a few names.
@@ -569,7 +813,7 @@ mod tests {
             link(20..28, 2, false),
         ];
         let got = shown(text, &links, &[(0..4, true)]);
-        assert_eq!(got.text, "@Bob see push_stream+3A and main, x");
+        assert_eq!(got.text, "@You see push_stream+3A and main, x");
         let piece = |range, code, link, mention| Piece {
             range,
             code,
@@ -589,5 +833,131 @@ mod tests {
         let multibyte = shown("é `a`", &[link(1..2, 3, false)], &[]);
         assert_eq!(multibyte.text, "é a");
         assert_eq!(multibyte.pieces, [piece(3..4, true, None, None)]);
+    }
+
+    #[test]
+    fn this_persons_mention_reads_at_you_and_what_follows_keeps_its_pieces() {
+        let text = "hi @ketchup_k and @Bob, see `main`";
+        let main = ChatLink {
+            range: 29..33,
+            address: 0x1130,
+            word: false,
+        };
+        let got = shown(text, &[main], &[(3..13, true), (18..22, false)]);
+        assert_eq!(got.text, "hi @You and @Bob, see main");
+        let drawn: Vec<(&str, bool, Option<bool>)> = got
+            .pieces
+            .iter()
+            .map(|p| (got.text.get(p.range.clone()).unwrap(), p.code, p.mention))
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                ("@You", false, Some(true)),
+                ("@Bob", false, Some(false)),
+                ("main", true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inserted_place_is_a_chip_of_its_own_the_text_around_it_trimmed() {
+        let text = "@Bob see checked_add \u{b7} 11EB, then `main` \u{b7} 1130 or x \u{b7} 12";
+        let at = |s: &str| {
+            let start = text.find(s).unwrap();
+            start..start + s.len()
+        };
+        let link = |range, address| ChatLink {
+            range,
+            address,
+            word: false,
+        };
+        let links = [
+            link(at("checked_add \u{b7} 11EB"), 0x11EB),
+            // Code inside: a link, not a chip.
+            link(at("`main` \u{b7} 1130"), 0x1130),
+            // Its address is not what it says: a link, not a chip.
+            link(at("x \u{b7} 12"), 0x13),
+        ];
+        let got = runs(&shown(text, &links, &[(0..4, false)]));
+        let [Run::Text(before), place, Run::Text(after)] = got.as_slice() else {
+            panic!("not text, a place, text: {got:?}");
+        };
+        assert_eq!(before.text, "@Bob see");
+        assert_eq!(
+            *place,
+            Run::Place {
+                link: 0,
+                address: 0x11EB,
+                label: "checked_add \u{b7} 11EB".to_owned(),
+            }
+        );
+        assert_eq!(after.text, ", then main \u{b7} 1130 or x \u{b7} 12");
+        // The pieces after it count from its own start.
+        let linked: Vec<&str> = after
+            .pieces
+            .iter()
+            .filter(|p| p.link.is_some())
+            .map(|p| after.text.get(p.range.clone()).unwrap())
+            .collect();
+        assert_eq!(linked, ["main", " \u{b7} 1130", "x \u{b7} 12"]);
+        // Without a place, one run, the text whole.
+        let plain = shown(" see main ", &[link(5..9, 0x1130)], &[]);
+        assert_eq!(runs(&plain), [Run::Text(plain.clone())]);
+        // A place alone: no empty text around it.
+        // (The middle dot is two bytes.)
+        let alone = shown("main \u{b7} 1130", &[link(0..12, 0x1130)], &[]);
+        assert!(matches!(runs(&alone).as_slice(), [Run::Place { .. }]));
+    }
+
+    #[test]
+    fn comings_and_goings_of_one_person_within_minutes_fold_into_how_they_ended() {
+        let minute = 60_000;
+        let coming = |who: u8, came: bool, time: u64| Coming {
+            key: PublicKey([who; 32]),
+            name: "Alice".to_owned(),
+            role: Some(Role::Editor),
+            came,
+            time,
+        };
+        let mut run = Comings::of(&coming(1, true, 0));
+        assert_eq!(run.text(), "Alice joined as editor");
+        assert!(run.fold(&coming(1, false, 3 * minute)));
+        assert_eq!(run.text(), "Alice joined and left");
+        // Five minutes after the last at most; another person never.
+        assert!(!run.fold(&coming(2, true, 4 * minute)));
+        assert!(!run.fold(&coming(1, true, 8 * minute + 1)));
+        assert!(run.fold(&coming(1, true, 8 * minute)));
+        assert_eq!(
+            (run.text().as_str(), run.count, run.time),
+            ("Alice joined again", 3, 8 * minute)
+        );
+        let mut gone = Comings::of(&coming(1, false, 0));
+        assert_eq!(gone.text(), "Alice left");
+        assert!(gone.fold(&coming(1, true, minute)));
+        assert_eq!(gone.text(), "Alice joined again");
+        assert!(gone.fold(&coming(1, false, 2 * minute)));
+        assert_eq!(gone.text(), "Alice left again");
+        let unknown = Comings::of(&Coming {
+            role: None,
+            ..coming(1, true, 0)
+        });
+        assert_eq!(unknown.text(), "Alice joined");
+    }
+
+    #[test]
+    fn days_read_today_yesterday_the_weekday_then_the_year() {
+        let today = date(2026, 11, 13);
+        assert_eq!(day_label(today, today), "Today");
+        assert_eq!(day_label(date(2026, 11, 12), today), "Yesterday");
+        assert_eq!(day_label(date(2026, 11, 10), today), "Tuesday, Nov 10");
+        assert_eq!(day_label(date(2025, 12, 31), today), "Dec 31, 2025");
+        // New Year's Day: yesterday is last year's.
+        assert_eq!(day_label(date(2025, 12, 31), date(2026, 1, 1)), "Yesterday");
+        // The day and time are the user's zone's.
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let ms = 1_763_006_102_000; // 2025-11-13T03:55:02Z
+        assert_eq!(day_of(ms, &zone), Some(date(2025, 11, 12)));
+        assert_eq!(clock(ms, &zone), "22:55");
     }
 }

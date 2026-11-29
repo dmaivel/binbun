@@ -61,12 +61,11 @@ impl Workspace {
                     Some(undo) if c == Command::Undo => undo.clone().into(),
                     _ => SharedString::from(commands::title(c, &facts)),
                 };
-                popup::command_item(title, c, &keymap, ui)
-                    .disabled(!state.enabled)
+                popup::command_item(title, c, state.enabled, &keymap, ui)
                     .checked(state.checked.unwrap_or(false))
             });
             let entries = commands::menu_for(menu, &facts);
-            let m = popup::with_entries(m, &entries, &item, window, cx);
+            let m = popup::with_entries(m, &entries, &item, None, window, cx);
             popup::capped(m, &entries, window, top).min_w(px(240.0))
         });
         let sub = cx.subscribe_in(&popup, window, |this, _, _: &DismissEvent, window, cx| {
@@ -205,7 +204,8 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(self.z(4.0))
+                            // Controls side by side keep 6 between them.
+                            .gap(self.z(6.0))
                             .pr(self.z(8.0))
                             .children(avatars),
                     ),

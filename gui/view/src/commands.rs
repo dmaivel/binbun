@@ -2066,6 +2066,83 @@ pub fn by_id(id: &str) -> Option<&'static Info> {
     COMMANDS.iter().find(|info| info.id == id)
 }
 
+/// The commands' icons, where they have one: a Lucide icon's name (its
+/// file under `icons/`), shown at the left of their menu items.
+const ICONS: &[(Command, &str)] = &[
+    (C::Open, "folder-open"),
+    (C::ShareProject, "users"),
+    (C::SessionPanel, "message-square"),
+    (C::Conflicts, "git-merge-conflict"),
+    (C::Threads, "message-square-text"),
+    (C::Review, "list-checks"),
+    (C::Settings, "settings"),
+    (C::KeyMap, "keyboard"),
+    (C::Undo, "undo-2"),
+    (C::Redo, "redo-2"),
+    (C::Rename, "pencil"),
+    (C::SetType, "type"),
+    (C::EditStruct, "shapes"),
+    (C::Comment, "message-square"),
+    (C::StartThread, "message-square-text"),
+    (C::MakeCode, "code-xml"),
+    (C::Undefine, "circle-dashed"),
+    (C::Data, "database"),
+    (C::MakeString, "case-sensitive"),
+    (C::MakeArray, "grid-3x3"),
+    (C::MakeFunction, "plus"),
+    (C::EditFunction, "pencil-line"),
+    (C::DeleteFunction, "x"),
+    (C::CopyAddress, "copy"),
+    (C::CopyName, "copy"),
+    (C::NumberHex, "hash"),
+    (C::NumberDecimal, "binary"),
+    (C::NumberChar, "quote"),
+    (C::NumberEnum, "list"),
+    (C::ToggleGraph, "workflow"),
+    (C::ShowInIr, "layers"),
+    (C::SplitRight, "columns-2"),
+    (C::ToggleLeftSidebar, "panel-left"),
+    (C::ToggleRightSidebar, "panel-right"),
+    (C::ToggleConsole, "square-terminal"),
+    (C::NewTerminal, "plus"),
+    (C::ToggleAgents, "bot"),
+    (C::OpenAsTab, "app-window"),
+    (C::SearchEverywhere, "search"),
+    (C::GoAnywhere, "search"),
+    (C::Follow, "arrow-right"),
+    (C::ShowInHex, "binary"),
+    (C::Pathfinder, "route"),
+    (C::PathFrom, "route"),
+    (C::PathTo, "map-pin"),
+    (C::Xrefs, "arrow-right-left"),
+    (C::OpenInNewPane, "columns-2"),
+    (C::Peek, "eye"),
+    (C::Origin, "waypoints"),
+    (C::Why, "info"),
+    (C::Verify, "check-check"),
+    (C::RejectSignature, "ban"),
+    (C::RunFromHere, "play"),
+    (C::Functions, "square-function"),
+    (C::Strings, "quote"),
+    (C::Bookmark, "bookmark"),
+    (C::CloseTab, "x"),
+];
+
+/// `command`'s icon, if it has one: a Lucide icon's name (`copy`, its
+/// file `icons/copy.svg`).
+pub fn icon(command: Command) -> Option<&'static str> {
+    ICONS
+        .iter()
+        .find(|&&(c, _)| c == command)
+        .map(|&(_, name)| name)
+}
+
+/// Whether `command` destroys what it acts on: its items are in the
+/// error's colour.
+pub fn destroys(command: Command) -> bool {
+    matches!(command, C::DeleteFunction)
+}
+
 /// An entry of a menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -2964,8 +3041,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        COMMANDS, Command, Entry, Facts, MENU_LIMIT, Menu, Processor, State, Submenu, bindings,
-        in_palette, label_of, lookup, menu, menu_for, reason, state, title,
+        COMMANDS, Command, Entry, Facts, ICONS, MENU_LIMIT, Menu, Processor, State, Submenu,
+        bindings, in_palette, label_of, lookup, menu, menu_for, reason, state, title,
     };
 
     #[test]
@@ -2974,6 +3051,13 @@ mod tests {
         let commands: BTreeSet<Command> = COMMANDS.iter().map(|info| info.command).collect();
         assert_eq!(ids.len(), COMMANDS.len());
         assert_eq!(commands.len(), COMMANDS.len());
+    }
+
+    /// A command has one icon at most (a second would never show).
+    #[test]
+    fn a_command_has_one_icon_at_most() {
+        let commands: BTreeSet<Command> = ICONS.iter().map(|&(c, _)| c).collect();
+        assert_eq!(commands.len(), ICONS.len());
     }
 
     /// The palette lists the Analysis menu's actions (Run from Here, the

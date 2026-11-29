@@ -38,6 +38,7 @@ use gpui_kit::{
 use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::theme::{Theme, hsla, solid};
+use crate::ui::tooltip::Tip;
 use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace, f};
 
 /// A function in a view.
@@ -1548,6 +1549,8 @@ impl Workspace {
         let k = key(document.function, document.view);
         let shown = self.facts.runs.get(&k);
         let label = shown.map(|s| s.state.name.clone());
+        // Its tooltip never over its own menu.
+        let open = self.facts.menu == Some(id);
         let failed = shown.and_then(|s| s.error.clone()).or_else(|| {
             shown
                 .and_then(|s| s.run.as_ref())
@@ -1566,7 +1569,9 @@ impl Workspace {
                 .rounded(self.z(4.0))
                 .hover(|s| s.bg(hsla(theme.element_hover)))
                 .when_some(failed, |d, why| {
-                    d.tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+                    d.tip(open, move |window, cx| {
+                        Tooltip::new(why.clone()).build(window, cx)
+                    })
                 })
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();

@@ -1,11 +1,23 @@
 //! Conversation in the window: the threads panel in the right dock,
-//! a thread started on the cursor's line, the mentions' badge.
+//! threads and findings in the code, a thread started on the cursor's
+//! line, the mentions' badge.
 //!
+//! - **In the code**: the mark column of the C and the listing, a line's
+//!   mark the more urgent of its threads and findings (a thread's bubble:
+//!   the accent while unread, muted once seen, the placeholder's resolved;
+//!   a finding's status icon), a dot in the other's colour where it has
+//!   both; the cursor line's hint at its end (`8 · Claude, 20:08 · 1
+//!   finding`). Pointed at, the mark opens its hover card: a block per
+//!   item (a finding's status, title and line; a thread's first post, who
+//!   is in it and its line), Reply (`R`) and Open Thread; a click on the
+//!   mark opens what it shows.
 //! - **Starting a thread** (Start Thread, `Ctrl+K C`, the code's context
 //!   menu): on the cursor's line of the listing, the graph or the C,
 //!   anchored as the engine anchors (a listing line by its instruction or
 //!   data item, a C line by the first instruction it was made from), the
-//!   line's text kept as its quote. The thread is made with its first post.
+//!   line's text kept as its quote: a popover under the line (kept lit)
+//!   with the box for its first post; Enter makes the thread with it and
+//!   opens it in the panel, Escape leaves it.
 //! - **The threads panel** (`Ctrl+K D`): the function's threads or all
 //!   (a segmented control with their counts, `+` starting one on the
 //!   cursor's line), in sections: the suggestions waiting for you, the
@@ -22,8 +34,7 @@
 //!   when, and why), its resolving; the reply box pinned under it (Enter
 //!   sends, Shift+Enter breaks the line; `@` offers the participants in a
 //!   menu over it), each post's menu (Edit and Delete one's own; the
-//!   owner's Remove on anyone's), Resolve and Reopen. A thread being
-//!   started has its box under the line's quote.
+//!   owner's Remove on anyone's), Resolve and Reopen.
 //! - **A suggestion's card**: who (an agent marked), what, why; each
 //!   proposed edit with a checkbox, what its key shows now against the
 //!   proposal and whether it moved since; the evidence, folded (a click
@@ -38,23 +49,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use binbun_gui_view::collab::{avatar_rgb, local_clock, local_full};
+use binbun_gui_view::collab::{avatar_rgb, local_clock, local_full, shown_name};
 use binbun_gui_view::commands::{self, Command};
-use binbun_gui_view::findings::marked;
+use binbun_gui_view::findings::{self, status_shown};
+use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{LineKind, Role as TokenRole};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{
-    AnchorShown, Chosen, Dot, EvidenceRow, Goes, MentionOf, Moment, Names, Participant, PostGroup,
-    PostLine, PostText, ThreadsUnread, YOU, anchor_shown, c_marks, complete, completions,
-    decision_text, edit_rows, evidence_rows, gone_text, mark_mentions, may_decide, mention_at,
-    mentions_in, participant_meta, quote_of, resolved_text, state_text, thread_summary, timeline,
+    AnchorShown, Bubble, Chosen, Dot, EvidenceRow, Glyph, Goes, LineItem, LineMark, Mark,
+    MentionOf, Moment, Names, Participant, PostGroup, PostLine, ThreadsUnread, YOU, anchor_shown,
+    c_marks, card_meta, complete, completions, decision_text, edit_rows, evidence_rows, gone_text,
+    line_hint, line_mark, mark_mentions, may_decide, mention_at, mentions_in, participant_meta,
+    quote_of, resolved_text, state_text, thread_summary, timeline,
 };
 use binbun_gui_view::{FunctionId, View};
 use binbun_session::journal::{Key, OpId, PublicKey};
 use binbun_session::talk::{
-    Anchor, Evidence, Mention, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
+    Anchor, Evidence, Finding, Mention, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
 };
 use binbun_session::{Located, Rechecked};
 use gpui_kit::assets::IconName;
@@ -64,13 +77,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    FontWeight, HighlightStyle, Hsla, Keystroke, MouseButton, MouseDownEvent, SharedString,
-    Stateful, StyledText, Subscription, Window, div, px,
+    FontWeight, HighlightStyle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, Pixels,
+    Point, SharedString, Stateful, StyledText, Subscription, Task, Window, anchored, deferred, div,
+    point, px,
 };
 use jiff::tz::TimeZone;
 
 use crate::collab_net::default_name;
 use crate::context_menu::OwnItem;
+use crate::findings_view::status_of;
 use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
@@ -78,31 +93,59 @@ use crate::start_page::unix_now;
 use crate::theme::{hsla, solid, with_alpha};
 use crate::ui::avatar;
 use crate::ui::button::Kind;
+use crate::ui::code_mark::COLUMN;
+use crate::ui::popover::Dismiss;
 use crate::ui::scale::{
-    AVATAR_GAP, CODE_CARD, GROUP_GAP, ICON_GAP, ICON_SMALL, INSET, RADIUS, ROW_OUTSIDE, SMALL,
-    SMALL_LINE, STACK_GAP, UNDER_TITLE, face, space,
+    AVATAR_GAP, CODE_CARD, GROUP_GAP, ICON_GAP, ICON_SMALL, INSET, RADIUS, ROW_INSIDE, ROW_OUTSIDE,
+    SMALL, SMALL_LINE, STACK_GAP, UNDER_TITLE, face, space,
 };
 use crate::ui::status::{Dot as StatusDot, Status};
 use crate::ui::tag::Tone;
-use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace};
+use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace, f};
 
 /// The right dock's width while the threads or the review are in it.
 pub const DOCK_WIDTH: f32 = 380.0;
 
-/// The alpha of the accent's wash under a mention of this person.
-const MENTION_WASH: u8 = 0x30;
+/// The alpha of the accent's wash under a mention of this person (in the
+/// threads and the chat).
+pub(crate) const MENTION_WASH: u8 = 0x30;
 
-/// A thread being started: where, its quote, its title.
+/// The width of a popover in the code: a mark's hover card, Start
+/// Thread's.
+const CODE_POPOVER: f32 = 372.0;
+
+/// How long the pointer may be off a mark and its hover card before the
+/// card closes (time to cross from one to the other).
+const CARD_GRACE: Duration = Duration::from_millis(250);
+
+/// A thread being started: where, its quote, its title, the popover's
+/// place.
 #[derive(Clone, Debug)]
 pub struct Composing {
     /// What it is about.
     pub anchor: Anchor,
     /// The line's text.
     pub quote: String,
-    /// The C line's number (from 1), if it is one.
-    pub line: Option<usize>,
     /// Where, as its title says it.
     pub title: String,
+    /// The pane it was started in.
+    pub pane: PaneId,
+    /// Its line there (the listing's or the C's, from 0), the popover
+    /// under it; none in the graph (the popover at the pane's top).
+    pub row: Option<u64>,
+    /// Why making it was refused.
+    pub error: Option<String>,
+}
+
+/// A mark's hover card in the code: its line's items.
+#[derive(Clone, Debug)]
+pub(crate) struct MarkCard {
+    /// The mark's pane and line.
+    at: (PaneId, usize),
+    /// What the line is about.
+    mark: LineMark,
+    /// The mark's row: its top left in the window, and its height.
+    row: (Point<Pixels>, f32),
 }
 
 /// The `@` completion open under a message box (the threads' reply box,
@@ -229,6 +272,17 @@ pub struct ThreadsUi {
     /// The suggestion whose dismissal's reason is asked, and its box.
     reason: Option<(OpId, Entity<InputState>)>,
     completion: Option<Completion>,
+    /// Start Thread's box, and its `@` completion.
+    start: Option<Entity<TextareaState>>,
+    start_completion: Option<Completion>,
+    /// A mark's hover card, open.
+    mark_card: Option<MarkCard>,
+    /// The mark the pointer is on (its pane and line), and whether it is
+    /// on the hover card.
+    pointed: Option<(PaneId, usize)>,
+    on_card: bool,
+    /// The hover card opening or closing, after its delay.
+    mark_task: Option<Task<()>>,
     /// The evidence unfolded, by the suggestion or post citing it.
     unfolded: HashSet<OpId>,
     /// Each card's evidence asked again, by suggestion.
@@ -516,8 +570,10 @@ impl Workspace {
                 Some(Composing {
                     title: format!("{} \u{b7} {address:X}", self.place_name(address)),
                     quote: quote_of(&text),
-                    line: None,
                     anchor,
+                    pane: id,
+                    row: (!state.graph.on).then_some(n),
+                    error: None,
                 })
             }
             kind @ TabKind::C { view, .. } if !state.ir.on => {
@@ -535,8 +591,10 @@ impl Workspace {
                 Some(Composing {
                     title: format!("{} \u{b7} line {}", self.place_name(document.entry), n + 1),
                     quote: quote_of(document.line_text(n)),
-                    line: Some(n + 1),
                     anchor,
+                    pane: id,
+                    row: Some(n as u64),
+                    error: None,
                 })
             }
             TabKind::Listing
@@ -552,17 +610,147 @@ impl Workspace {
         }
     }
 
-    /// Start Thread: the panel open on a new thread at the cursor's line,
-    /// its first post typed in the reply box.
+    /// Start Thread: the popover under the cursor's line, its box for the
+    /// first post empty and focused.
     fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(place) = self.thread_place() else {
             return;
         };
-        self.open_panel(Panel::Threads);
-        self.threads.open = None;
-        self.threads.card = None;
         self.threads.composing = Some(place);
-        self.focus_reply(window, cx);
+        self.close_mark_card();
+        let input = self.start_box(window, cx);
+        input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.threads.start_completion = None;
+    }
+
+    /// The line of pane `id` a thread is being started on, if one is: kept
+    /// lit under its popover.
+    pub(crate) fn starting_row(&self, id: PaneId) -> Option<u64> {
+        self.threads
+            .composing
+            .as_ref()
+            .filter(|c| c.pane == id)
+            .and_then(|c| c.row)
+    }
+
+    /// Start Thread's popover closed, the keys back in its pane.
+    fn cancel_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(new) = self.threads.composing.take()
+            && let Some(state) = self.panes.get(&new.pane)
+        {
+            window.focus(&state.focus, cx);
+        }
+        self.threads.start_completion = None;
+        cx.notify();
+    }
+
+    /// Start Thread's box (Enter starts the thread, Shift+Enter breaks the
+    /// line, `@` completes a participant), made once with its key
+    /// interception.
+    fn start_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        if let Some(input) = &self.threads.start {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("What about this line?")
+        });
+        let changes =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, input, e: &InputEvent, window, cx| match e {
+                    InputEvent::Change => {
+                        let (text, cursor) = {
+                            let state = input.read(cx);
+                            (state.value().to_string(), state.cursor())
+                        };
+                        this.threads.start_completion =
+                            Completion::offer(&text, cursor, &this.participants());
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { shift: true, .. }
+                    | InputEvent::Focus
+                    | InputEvent::Blur => {}
+                    InputEvent::PressEnter { .. } => this.send_start(window, cx),
+                },
+            );
+        let this = cx.weak_entity();
+        let handle = window.window_handle();
+        let field = input.clone();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle
+                || event.keystroke.modifiers.modified()
+                || !field.read(cx).focus_handle(cx).is_focused(window)
+            {
+                return;
+            }
+            let taken = this
+                .update(cx, |this, cx| {
+                    let taken = Completion::key(
+                        &mut this.threads.start_completion,
+                        &event.keystroke.key,
+                        &field,
+                        window,
+                        cx,
+                    );
+                    if taken {
+                        cx.notify();
+                    }
+                    taken
+                })
+                .unwrap_or(false);
+            if taken {
+                cx.stop_propagation();
+            }
+        });
+        self.threads.subs.push(changes);
+        self.threads.subs.push(keys);
+        self.threads.start = Some(input.clone());
+        input
+    }
+
+    /// Enter in Start Thread's box: the thread made with this first post
+    /// (the mentions it names taken) and opened in the panel, the keys
+    /// back in the code; else why not, in the popover.
+    fn send_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(input), Some(new)) = (self.threads.start.clone(), &self.threads.composing) else {
+            return;
+        };
+        let body = input.read(cx).value().trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let say = Say {
+            mentions: mentions_in(&body, &self.participants()),
+            body,
+            ..Say::default()
+        };
+        let posted = session
+            .open_thread(new.anchor.clone(), &new.quote)
+            .and_then(|thread| session.post(thread, say).map(|_| thread));
+        match posted {
+            Ok(thread) => {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.cancel_start(window, cx);
+                self.refresh_talk();
+                self.show_thread(thread);
+            }
+            Err(why) => {
+                if let Some(new) = &mut self.threads.composing {
+                    new.error = Some(why);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Opens thread `id` in the panel: what is new in it seen, the reply box
@@ -572,21 +760,25 @@ impl Workspace {
             self.open_finding(finding, window, cx);
             return;
         }
+        self.show_thread(id);
+        self.focus_reply(window, cx);
+        cx.notify();
+    }
+
+    /// Shows thread `id` in the panel, what is new in it seen, the keys
+    /// left where they are.
+    fn show_thread(&mut self, id: OpId) {
         self.open_panel(Panel::Threads);
         self.threads.open = Some(id);
         self.threads.card = None;
-        self.threads.composing = None;
         self.threads.editing = None;
         self.threads.unread.seen(id);
-        self.focus_reply(window, cx);
-        cx.notify();
     }
 
     /// Opens suggestion `id`'s card on its own.
     fn open_card(&mut self, id: OpId) {
         self.threads.card = Some(id);
         self.threads.open = None;
-        self.threads.composing = None;
         self.threads.reason = None;
     }
 
@@ -716,11 +908,13 @@ impl Workspace {
         taken
     }
 
-    /// Enter in the reply box: the thread being started made with this
-    /// first post, or the post added to the thread open; the mentions it
-    /// names taken.
+    /// Enter in the reply box: the post added to the thread open, the
+    /// mentions it names taken.
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.threads.reply.clone() else {
+            return;
+        };
+        let Some(thread) = self.threads.open else {
             return;
         };
         let body = input.read(cx).value().trim().to_owned();
@@ -736,17 +930,9 @@ impl Workspace {
             mentions,
             ..Say::default()
         };
-        let posted = match (self.threads.composing.take(), self.threads.open) {
-            (Some(new), _) => session
-                .open_thread(new.anchor, &new.quote)
-                .and_then(|thread| session.post(thread, say).map(|_| thread)),
-            (None, Some(thread)) => session.post(thread, say).map(|_| thread),
-            (None, None) => return,
-        };
-        match posted {
-            Ok(thread) => {
+        match session.post(thread, say) {
+            Ok(_) => {
                 self.threads.error = None;
-                self.threads.open = Some(thread);
                 input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.refresh_talk();
             }
@@ -994,14 +1180,8 @@ impl Workspace {
             .open
             .and_then(|id| self.threads.all.iter().find(|t| t.id == id));
         let focused = reply.read(cx).focus_handle(cx).is_focused(window);
-        let listing =
-            self.threads.composing.is_none() && self.threads.card.is_none() && open.is_none();
-        let (toolbar, body) = if let Some(new) = &self.threads.composing {
-            (
-                self.detail_toolbar("composing-back", new.title.clone(), None, cx),
-                self.render_composing(new, reply, focused, cx),
-            )
-        } else if let Some(id) = self.threads.card {
+        let listing = self.threads.card.is_none() && open.is_none();
+        let (toolbar, body) = if let Some(id) = self.threads.card {
             (
                 self.detail_toolbar("card-back", "Suggestion".to_owned(), None, cx),
                 self.render_card(id, cx),
@@ -1014,8 +1194,8 @@ impl Workspace {
         } else {
             (self.list_toolbar(cx), self.render_thread_list(cx))
         };
-        let input = (open.is_some() && self.threads.composing.is_none()).then(|| {
-            self.reply_composer(reply, focused, true, cx)
+        let input = open.is_some().then(|| {
+            self.reply_composer(reply, focused, cx)
                 .when(self.right_dock.lowest(Panel::Threads), |d| {
                     d.rounded_b(self.island_corner())
                 })
@@ -1099,7 +1279,6 @@ impl Workspace {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.threads.open = None;
                 this.threads.card = None;
-                this.threads.composing = None;
                 this.threads.editing = None;
                 this.threads.reason = None;
                 cx.notify();
@@ -1178,13 +1357,12 @@ impl Workspace {
             .child(resolve)
     }
 
-    /// The reply box (`pinned` under the panel, else in place under a
-    /// line's quote): `@` and send, the completion over it.
+    /// The reply box pinned under the panel: `@` and send, the completion
+    /// over it.
     fn reply_composer(
         &self,
         reply: &Entity<TextareaState>,
         focused: bool,
-        pinned: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let ui = self.ui();
@@ -1216,17 +1394,12 @@ impl Workspace {
             .completion
             .as_ref()
             .map(|c| self.render_completion(c, Self::pick_reply, cx));
-        let composer = ui
-            .composer(reply)
+        ui.composer(reply)
             .focused(focused)
             .completion(completion)
             .tool(mention)
-            .send(send, "\u{23ce} send");
-        if pinned {
-            composer.build()
-        } else {
-            composer.in_place().build()
-        }
+            .send(send, "\u{23ce} send")
+            .build()
     }
 
     /// Row `i` of the reply box's completion pressed.
@@ -1237,55 +1410,53 @@ impl Workspace {
         }
     }
 
-    /// The `@` completion's menu: who it may mean (avatar, name, what they
-    /// are), the one Enter takes selected; a press on one takes it
-    /// (`pick`, its message box's).
+    /// The `@` completion's menu: [`Self::completion_rows`] over the box.
     pub(crate) fn render_completion(
         &self,
         completion: &Completion,
         pick: Pick,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ui = self.ui();
-        ui.completion_menu(completion.offered.iter().enumerate().map(|(i, who)| {
-            let avatar = self.face(who.key, &who.name);
-            let role = self
-                .collab
-                .people()
-                .iter()
-                .find(|p| p.key == who.key)
-                .and_then(|p| p.role);
-            let online = self.collab.people().iter().any(|p| p.key == who.key);
-            let agent = who.agent.is_some() || self.is_agent(who.key);
-            ui.completion_row(
-                ("completion", i),
-                ui.avatar(&avatar, face::POST),
-                who.name.clone(),
-                participant_meta(agent, role, online),
-                i == completion.selected,
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                pick(this, i, window, cx);
-            }))
-        }))
+        self.ui()
+            .completion_menu(self.completion_rows(completion, pick, cx))
     }
 
-    /// A thread being started: the line's quote, the box for its first
-    /// post right under it.
-    fn render_composing(
+    /// The `@` completion's rows: who it may mean (avatar, name, what they
+    /// are), the one Enter takes selected; a press on one takes it
+    /// (`pick`, its message box's).
+    fn completion_rows(
         &self,
-        new: &Composing,
-        reply: &Entity<TextareaState>,
-        focused: bool,
+        completion: &Completion,
+        pick: Pick,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(self.z(space::S8))
-            .child(self.quote_card(&new.quote, new.line))
-            .child(self.reply_composer(reply, focused, false, cx))
-            .into_any_element()
+    ) -> Vec<Stateful<Div>> {
+        let ui = self.ui();
+        completion
+            .offered
+            .iter()
+            .enumerate()
+            .map(|(i, who)| {
+                let avatar = self.face(who.key, &who.name);
+                let role = self
+                    .collab
+                    .people()
+                    .iter()
+                    .find(|p| p.key == who.key)
+                    .and_then(|p| p.role);
+                let online = self.collab.people().iter().any(|p| p.key == who.key);
+                let agent = who.agent.is_some() || self.is_agent(who.key);
+                ui.completion_row(
+                    ("completion", i),
+                    ui.avatar(&avatar, face::POST),
+                    who.name.clone(),
+                    participant_meta(agent, role, online),
+                    i == completion.selected,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    pick(this, i, window, cx);
+                }))
+            })
+            .collect()
     }
 
     /// The threads `every` (else the function's at the cursor) the list
@@ -1450,9 +1621,14 @@ impl Workspace {
                     .in_list()
                     .build(),
             );
-            for (i, s) in waiting.into_iter().enumerate() {
-                list = list.child(self.suggestion_row(i, s, cx));
-            }
+            list = list.child(
+                ui.rows(
+                    waiting
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, s)| self.suggestion_row(i, s, cx)),
+                ),
+            );
         }
         list = self.thread_section(list, "Open", "thread-row", &open, cx);
         if !resolved.is_empty() {
@@ -1474,9 +1650,14 @@ impl Workspace {
                     ),
             );
             if unfolded {
-                for (i, (t, a)) in resolved.iter().enumerate() {
-                    list = list.child(self.thread_row(("resolved-row", i), t, a, cx));
-                }
+                list = list.child(
+                    ui.rows(
+                        resolved
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (t, a))| self.thread_row(("resolved-row", i), t, a, cx)),
+                    ),
+                );
             }
         }
         self.thread_section(list, "Detached", "detached-row", &detached, cx)
@@ -1502,11 +1683,13 @@ impl Workspace {
             .count(threads.len())
             .in_list()
             .build();
-        list.child(header).children(
-            threads
-                .iter()
-                .enumerate()
-                .map(|(i, (t, a))| self.thread_row((row, i), t, a, cx)),
+        list.child(header).child(
+            self.ui().rows(
+                threads
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (t, a))| self.thread_row((row, i), t, a, cx)),
+            ),
         )
     }
 
@@ -2172,8 +2355,6 @@ impl Workspace {
             div()
                 .px(ui.z(space::S10))
                 .py(ui.z(space::S8))
-                .border_t_1()
-                .border_color(hsla(theme.border_variant))
                 .child(self.evidence_list(&s.evidence, rechecked, asking, None, cx))
         });
         ui.card()
@@ -2253,8 +2434,6 @@ impl Workspace {
                     .gap(ui.z(ICON_GAP))
                     .px(ui.z(space::S10))
                     .py(ui.z(space::S6))
-                    .border_t_1()
-                    .border_color(hsla(theme.border_variant))
                     .when(pending, |d| {
                         d.child(ui.checkbox(("edit-chosen", n), chosen.is_on(n)).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2278,7 +2457,8 @@ impl Workspace {
     }
 
     /// Evidence (a card's, a finding's): each item a hairline card of what
-    /// it cites (a click goes there) over its quote in the code font, stale
+    /// it cites (a click goes there) over its quote in the code font (on
+    /// the quote's own fill, no rule between), stale
     /// ones marked with what `rechecked` says now; a spinner by its title
     /// while `asking` it again, `recheck` (a button) at the title's right.
     pub(crate) fn evidence_list(
@@ -2353,8 +2533,6 @@ impl Workspace {
                             .rounded(self.z(0.0))
                             .px(self.z(8.0))
                             .py(self.z(4.0))
-                            .border_t_1()
-                            .border_color(hsla(theme.border_variant))
                     }))
                     .children(row.stale.map(|now| {
                         div()
@@ -2362,8 +2540,6 @@ impl Workspace {
                             .gap(self.z(4.0))
                             .px(self.z(8.0))
                             .py(self.z(4.0))
-                            .border_t_1()
-                            .border_color(hsla(theme.border_variant))
                             .child(self.quiet("now"))
                             .child(
                                 self.code_quote(&now)
@@ -2425,10 +2601,8 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(ui.z(space::S6))
-                // Its controls 6 from the card's edges and the divider.
+                // Its controls 6 from the card's edges.
                 .p(ui.z(space::S6))
-                .border_t_1()
-                .border_color(hsla(theme.border_variant))
                 .children(reason)
                 .child(
                     div()
@@ -2541,83 +2715,613 @@ impl Workspace {
 
     // ---- marks ----
 
-    /// The gutter's mark of a line `threads` are about: a speech mark
-    /// (muted when all are resolved, the accent when one has a mention not
-    /// seen), their first posts in its tooltip; a click opens the first.
-    /// One of them a finding's: the finding's (an open one first), in its
-    /// status's tone, its title and status in the tooltip; a click opens it
-    /// in the Review.
-    pub fn thread_mark(
+    /// What a line's `mark` (its threads, findings' among them) shows, if
+    /// any of them is known.
+    pub(crate) fn line_mark_of(&self, mark: &Mark) -> Option<LineMark> {
+        line_mark(
+            mark,
+            &self.threads.all,
+            &self.review.findings.all,
+            |thread| self.threads.unread.has(thread),
+        )
+    }
+
+    /// `glyph`'s icon and colour: a thread's bubble by its state, a
+    /// finding's status.
+    fn glyph_look(&self, glyph: Glyph) -> (IconName, u32) {
+        let theme = self.theme;
+        match glyph {
+            Glyph::Thread(bubble) => (
+                IconName::MessageSquareText,
+                match bubble {
+                    Bubble::Unread => theme.accent,
+                    Bubble::Read => theme.text_muted,
+                    Bubble::Resolved => theme.text_placeholder,
+                },
+            ),
+            Glyph::Finding(tone) => {
+                let status = status_of(tone);
+                (status.icon(), status.color(theme))
+            }
+        }
+    }
+
+    /// Opens `item`: a finding in the Review, a thread in the panel.
+    fn open_item(&mut self, item: LineItem, window: &mut Window, cx: &mut Context<Self>) {
+        match item {
+            LineItem::Finding(id) => self.open_finding(id, window, cx),
+            LineItem::Thread(id) => self.open_thread(id, window, cx),
+        }
+    }
+
+    /// The mark of line `line` of pane `pane`, the mark column's: what
+    /// `mark` shows, the whole column's width and its `row`'s height
+    /// (its top left in the window) to point at. Pointed at, it opens its
+    /// hover card under the row; a click opens what it shows.
+    pub(crate) fn code_mark(
         &self,
-        id: impl Into<ElementId>,
-        threads: &[OpId],
-        resolved: bool,
-        (x, row_h): (f32, f32),
+        (pane, line): (PaneId, usize),
+        mark: LineMark,
+        row: (Point<Pixels>, f32),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(finding) = marked(threads, &self.review.findings.all) {
-            return self.finding_mark(id, finding, (x, row_h), cx);
-        }
-        let theme = self.theme;
-        let unread = threads.iter().any(|t| self.threads.unread.has(*t));
-        let color = if unread {
-            theme.accent
-        } else if resolved {
-            theme.text_placeholder
-        } else {
-            theme.hint
-        };
-        let tip: Vec<String> = threads
-            .iter()
-            .filter_map(|t| self.threads.all.iter().find(|thread| thread.id == *t))
-            .map(|thread| {
-                let first = thread.posts.first();
-                let who = first
-                    .map(|p| self.talk_name(p.author.key))
-                    .unwrap_or_default();
-                let text = first
-                    .map(|p| PostText::of(p).shown().to_owned())
-                    .unwrap_or_default();
-                let text: String = text.chars().take(120).collect();
-                let replies = thread.posts.len().saturating_sub(1);
-                if replies == 0 {
-                    format!("{who}: {text}")
-                } else {
-                    format!("{who}: {text} (+{replies})")
-                }
-            })
-            .collect();
-        let tip = tip.join("\n");
-        let first = threads
-            .iter()
-            .find(|t| {
-                self.threads
-                    .all
-                    .iter()
-                    .any(|thread| thread.id == **t && !thread.resolved)
-            })
-            .or(threads.first())
-            .copied();
-        let size = (f32::from(self.z(11.0))).min(row_h - 2.0);
+        let ui = self.ui();
+        let (glyph, color) = self.glyph_look(mark.glyph);
+        let dot = mark.dot.map(|glyph| self.glyph_look(glyph).1);
+        let first = mark.first();
+        let drawn = ui.code_mark(glyph, color, dot, self.theme.editor);
         div()
-            .id(id)
+            .id(("code-mark", line))
             .absolute()
-            .left(px(x))
-            .top(px(((row_h - size) / 2.0).round()))
-            .size(px(size))
+            .left_0()
+            .top_0()
+            .w(ui.z(COLUMN))
+            .h(px(row.1))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.hover_mark((pane, line), *hovered, mark.clone(), row, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.close_mark_card();
                 if let Some(first) = first {
-                    this.open_thread(first, window, cx);
+                    this.open_item(first, window, cx);
                 }
             }))
-            .child(icon(IconName::MessageSquareText, px(size), hsla(color)))
+            .child(drawn)
             .into_any_element()
+    }
+
+    /// The pointer on (or off) the mark `at`: its hover card opens after
+    /// the peek's delay (not while a thread is being started), or closes
+    /// once the pointer is on neither it nor the card.
+    fn hover_mark(
+        &mut self,
+        at: (PaneId, usize),
+        hovered: bool,
+        mark: LineMark,
+        row: (Point<Pixels>, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered {
+            if self.threads.pointed == Some(at) {
+                self.threads.pointed = None;
+            }
+            self.leave_mark(window, cx);
+            return;
+        }
+        self.threads.pointed = Some(at);
+        if self.threads.mark_card.as_ref().is_some_and(|c| c.at == at) {
+            self.threads.mark_task = None;
+            return;
+        }
+        let delay = Duration::from_millis(u64::from(self.settings.peek_delay_ms));
+        self.threads.mark_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.threads.mark_task = None;
+                if this.threads.pointed == Some(at) && this.threads.composing.is_none() {
+                    this.threads.mark_card = Some(MarkCard { at, mark, row });
+                    this.threads.on_card = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The pointer left a mark or its hover card: the card closes after
+    /// a grace, unless the pointer is back on either; a card not open yet
+    /// does not open.
+    fn leave_mark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.threads.mark_card.is_none() {
+            self.threads.mark_task = None;
+            return;
+        }
+        self.threads.mark_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CARD_GRACE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.threads.mark_task = None;
+                let back = this.threads.on_card
+                    || this
+                        .threads
+                        .mark_card
+                        .as_ref()
+                        .is_some_and(|c| this.threads.pointed == Some(c.at));
+                if !back {
+                    this.close_mark_card();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The mark's hover card closed.
+    pub(crate) fn close_mark_card(&mut self) {
+        self.threads.mark_card = None;
+        self.threads.on_card = false;
+        self.threads.mark_task = None;
+    }
+
+    /// `R` while a mark's hover card is open over the code that has the
+    /// keys: Reply, its thread open in the panel and the reply box
+    /// focused. Whether it took the key.
+    pub fn mark_card_keys(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(thread) = self
+            .threads
+            .mark_card
+            .as_ref()
+            .and_then(|c| c.mark.thread())
+        else {
+            return false;
+        };
+        let code = self
+            .panes
+            .get(&self.layout.focused())
+            .is_some_and(|s| s.focus.is_focused(window));
+        if !code || e.keystroke.key != "r" || e.keystroke.modifiers.modified() {
+            return false;
+        }
+        self.close_mark_card();
+        self.open_thread(thread, window, cx);
+        true
+    }
+
+    /// The open mark's hover card, under its row (over it where there is
+    /// no room below): a block per item (a click opens it), then Reply
+    /// (`R`) and Open Thread for its first thread, Open Finding on a line
+    /// with none. It never has a tooltip over it: it says what a tooltip
+    /// would.
+    pub(crate) fn render_mark_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.threads.mark_card.as_ref()?;
+        let ui = self.ui();
+        let theme = self.theme;
+        let blocks: Vec<AnyElement> = card
+            .mark
+            .items
+            .iter()
+            .filter_map(|(item, glyph)| {
+                let content = match item {
+                    LineItem::Finding(id) => {
+                        let finding = self.review.findings.all.iter().find(|f| f.id == *id)?;
+                        self.card_finding(finding)
+                    }
+                    LineItem::Thread(id) => {
+                        let thread = self.threads.all.iter().find(|t| t.id == *id)?;
+                        self.card_thread(thread, *glyph)
+                    }
+                };
+                Some((content, *item))
+            })
+            .enumerate()
+            .map(|(i, (content, item))| {
+                // A row of the card: its own fill under the pointer, 4
+                // from the next.
+                div()
+                    .id(("mark-card-item", i))
+                    .px(ui.z(ROW_INSIDE))
+                    .py(ui.z(space::S6))
+                    .rounded(ui.z(RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.close_mark_card();
+                        this.open_item(item, window, cx);
+                    }))
+                    .child(content)
+                    .into_any_element()
+            })
+            .collect();
+        if blocks.is_empty() {
+            return None;
+        }
+        let footer = self.mark_card_footer(&card.mark, cx);
+        let (top, row_h) = card.row;
+        let popover = ui
+            .popover()
+            .id("mark-card")
+            .w(ui.z(CODE_POPOVER))
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.threads.on_card = *hovered;
+                if !*hovered {
+                    this.leave_mark(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(ui.z(ROW_OUTSIDE))
+                    .p(ui.z(ROW_OUTSIDE))
+                    .children(blocks)
+                    // Apart by space, not a rule; Reply 8 from the card's
+                    // edges it faces.
+                    .child(
+                        div()
+                            .pt(ui.z(space::S8))
+                            .px(ui.z(ROW_OUTSIDE))
+                            .pb(ui.z(ROW_OUTSIDE))
+                            .child(footer),
+                    ),
+            );
+        Some(self.under_row(top, row_h, popover.into_any_element()))
+    }
+
+    /// A hover card's footer: Reply (`R`) and Open Thread for `mark`'s
+    /// first thread, Open Finding on a line with none.
+    fn mark_card_footer(&self, mark: &LineMark, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        if let Some(thread) = mark.thread() {
+            let reply = ui
+                .button("mark-card-reply", Kind::Secondary)
+                .icon(IconName::Reply)
+                .label("Reply")
+                .keeps_focus()
+                .build()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.close_mark_card();
+                    this.open_thread(thread, window, cx);
+                }));
+            let open = ui
+                .link("mark-card-open", "Open thread \u{203a}")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.close_mark_card();
+                    this.show_thread(thread);
+                    cx.notify();
+                }));
+            div()
+                .flex()
+                .items_center()
+                .gap(ui.z(space::S6))
+                .child(reply)
+                .child(ui.key_label("R"))
+                .child(div().flex_1())
+                .child(open)
+        } else {
+            let first = mark.first();
+            div().flex().justify_end().child(
+                ui.link("mark-card-open", "Open finding \u{203a}")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.close_mark_card();
+                        if let Some(first) = first {
+                            this.open_item(first, window, cx);
+                        }
+                    })),
+            )
+        }
+    }
+
+    /// `popover` under a row of the code (`top` its top left in the window,
+    /// `row_h` its height), 4 apart; over it, as far, where there is no
+    /// room below.
+    fn under_row(&self, top: Point<Pixels>, row_h: f32, popover: AnyElement) -> AnyElement {
+        let gap = self.z(space::S4);
+        // The anchor switches to the bottom where the window ends: the row
+        // and the gap above the popover, the gap alone below it.
+        deferred(
+            anchored()
+                .position(top)
+                .child(div().pt(px(row_h) + gap).pb(gap).child(popover)),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// A finding's block in a hover card: its status and title, its line
+    /// (kind, status and by whom, who filed it and when).
+    fn card_finding(&self, finding: &Finding) -> Div {
+        let ui = self.ui();
+        let (zone, now) = self.talk_clock();
+        let status = status_of(status_shown(&finding.status).tone);
+        let meta = findings::card_meta(
+            finding,
+            |key| self.header_name(key),
+            |time| local_clock(time, now, &zone),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui.z(STACK_GAP))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui.z(ICON_GAP))
+                    .child(ui.status_icon(status, ICON).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(shown_name(&finding.title)),
+                    ),
+            )
+            .child(self.card_meta_line(meta).pl(ui.z(UNDER_TITLE)))
+    }
+
+    /// A thread's block in a hover card: its bubble, who wrote its first
+    /// post and when, the post (three lines at most), who is in it and its
+    /// line (posts, the last word, suggestions).
+    fn card_thread(&self, thread: &Thread, glyph: Glyph) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let (zone, now) = self.talk_clock();
+        let (bubble, color) = self.glyph_look(glyph);
+        let first = thread.posts.iter().find(|p| p.deleted.is_none());
+        let faces: Vec<_> = thread_summary(thread)
+            .participants
+            .iter()
+            .map(|&key| self.face(key, &self.talk_name(key)))
+            .collect();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(ui.z(ICON_GAP))
+            .child(icon(bubble, ui.z(ICON), hsla(color)))
+            .children(first.map(|post| {
+                let key = post.author.key;
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(ui.z(AVATAR_GAP))
+                    .min_w_0()
+                    .child(
+                        ui.avatar(&self.face(key, &self.talk_name(key)), face::POST)
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.header_name(key)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui.z(SMALL))
+                            .text_color(hsla(theme.text_placeholder))
+                            .child(local_clock(post.time.millis(), now, &zone)),
+                    )
+            }));
+        let text = first.map_or_else(
+            || thread.quote.trim().to_owned(),
+            |post| mark_mentions(&post.body, &self.mentioned(&post.mentions)).text,
+        );
+        let meta = card_meta(
+            thread,
+            |key| self.header_name(key),
+            |time| local_clock(time, now, &zone),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui.z(STACK_GAP))
+            .child(header)
+            .child(div().pl(ui.z(UNDER_TITLE)).line_clamp(3).child(text))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui.z(space::S6))
+                    .pl(ui.z(UNDER_TITLE))
+                    .min_w_0()
+                    .when(!faces.is_empty(), |d| {
+                        d.child(ui.facepile(&faces, face::META, theme.elevated))
+                    })
+                    .child(self.card_meta_line(meta)),
+            )
+    }
+
+    /// A hover card's small line: muted, on one line.
+    fn card_meta_line(&self, text: String) -> Div {
+        let ui = self.ui();
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(ui.z(SMALL))
+            .line_height(ui.z(SMALL_LINE))
+            .text_color(hsla(self.theme.text_muted))
+            .child(text)
+    }
+
+    /// The cursor line's hint at its end, in the UI's small type and the
+    /// muted text: a bubble if it has threads of its own, their posts,
+    /// the last word and its time, how many findings.
+    pub(crate) fn mark_hint(&self, mark: &LineMark) -> Div {
+        let ui = self.ui();
+        let muted = hsla(self.theme.text_muted);
+        let (zone, now) = self.talk_clock();
+        let hint = line_hint(mark, &self.threads.all);
+        let text = hint.text(
+            |key| self.header_name(key),
+            |time| local_clock(time, now, &zone),
+        );
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(ui.z(space::S4))
+            .ml(ui.z(space::S16))
+            .font_family(self.settings.ui_font.clone())
+            .text_size(ui.z(SMALL))
+            .text_color(muted)
+            .when(hint.threads > 0, |d| {
+                d.child(icon(IconName::MessageSquareText, ui.z(ICON_SMALL), muted))
+            })
+            .child(text)
+    }
+
+    /// Start Thread's popover, under the line the thread is being started
+    /// on: where (`New thread on loop_sum · line 12`), the box for its
+    /// first post with `@` and its keys, who it may mention under it while
+    /// `@` offers them, why it was refused. Escape or a press outside it
+    /// leaves it.
+    pub(crate) fn render_start_popover(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let new = self.threads.composing.as_ref()?;
+        let input = self.threads.start.as_ref()?;
+        let (top, row_h) = self.start_place(new)?;
+        let ui = self.ui();
+        let theme = self.theme;
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let typed = !input.read(cx).value().trim().is_empty();
+        let send = ui
+            .icon_button("start-send", IconName::SendHorizontal)
+            .enabled(typed)
+            .lit(typed)
+            .keeps_focus()
+            .build()
+            .tooltip(ui.tooltip("Start Thread", Some("Enter".to_owned())))
+            .when(typed, |d| {
+                d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.send_start(window, cx);
+                }))
+            });
+        let mention = ui
+            .icon_button("start-mention", IconName::AtSign)
+            .keeps_focus()
+            .build()
+            .tooltip(ui.tooltip("Mention Someone", Some("@".to_owned())))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                if let Some(input) = this.threads.start.clone() {
+                    type_mention(&input, window, cx);
+                }
+            }));
+        let composer = ui
+            .composer(input)
+            .focused(focused)
+            .in_place()
+            .tool(mention)
+            .send(send, "Esc cancel \u{b7} \u{23ce} start thread")
+            .build();
+        // Who `@` offers, in the popover under the box: a menu over it
+        // would fall outside the popover.
+        let offered = self
+            .threads
+            .start_completion
+            .as_ref()
+            .map(|c| self.completion_rows(c, Self::pick_start, cx));
+        let weak = cx.entity().downgrade();
+        let popover = ui
+            .popover()
+            .id("start-thread")
+            .w(ui.z(CODE_POPOVER))
+            .dismissed_by(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.cancel_start(window, cx));
+            })
+            .child(ui.popover_header(format!("New thread on {}", new.title)))
+            .child(
+                // A control in it: the same air on every side.
+                ui.popover_section(true)
+                    .p(ui.z(INSET))
+                    .child(composer)
+                    .children(new.error.clone().map(|why| {
+                        div()
+                            .text_size(ui.z(SMALL))
+                            .text_color(hsla(theme.error))
+                            .child(why)
+                    })),
+            )
+            .children(offered.map(|rows| {
+                // A menu's rows, flush, under the box's section.
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(ui.z(space::S4))
+                    .pb(ui.z(space::S4))
+                    .children(rows)
+            }));
+        Some(self.under_row(top, row_h, popover.into_any_element()))
+    }
+
+    /// Row `i` of Start Thread's completion pressed.
+    fn pick_start(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.threads.start.clone() {
+            Completion::pick(&mut self.threads.start_completion, i, &input, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Where Start Thread's popover goes: under its line, at the text's
+    /// left edge (its row's top left in the window, and its height); in
+    /// the graph, at the pane's top left.
+    fn start_place(&self, new: &Composing) -> Option<(Point<Pixels>, f32)> {
+        let state = self.panes.get(&new.pane)?;
+        let b = state.bounds.get();
+        let inset = self.z(INSET);
+        let Some(row) = new.row else {
+            return Some((point(b.origin.x + inset, b.origin.y + inset), 0.0));
+        };
+        let (left, row_h, anchor) = match self.layout.active(new.pane)? {
+            kind @ TabKind::C { .. } => {
+                let document = self.document(kind)?;
+                (
+                    self.c_text_left(new.pane, document),
+                    self.row(self.settings.c_line_height),
+                    state.c.scroll.anchor,
+                )
+            }
+            TabKind::Listing => (
+                self.listing_left(),
+                self.row(self.settings.listing_line_height),
+                state.listing.scroll.anchor,
+            ),
+            TabKind::Settings
+            | TabKind::Console
+            | TabKind::Terminal(_)
+            | TabKind::Strings
+            | TabKind::Xrefs { .. }
+            | TabKind::Struct(_)
+            | TabKind::Found(_)
+            | TabKind::Folder(_) => return None,
+        };
+        // Kept in the pane while its line is scrolled out of it.
+        let y = (f(row) - f(anchor.line)) * row_h - anchor.offset;
+        let y = y.clamp(0.0, (f32::from(b.size.height) - row_h).max(0.0));
+        Some((point(b.origin.x + px(left), b.origin.y + px(y)), row_h))
     }
 
     /// The status bar's threads button (left, beside the session), the

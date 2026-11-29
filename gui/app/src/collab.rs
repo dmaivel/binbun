@@ -49,7 +49,7 @@
 //! removed. File › Connect an Agent… shows how each harness starts
 //! `binbun mcp`.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,10 +60,11 @@ use binbun_gui_view::agents::{self, Agent, SetupRow, setup_rows};
 use binbun_gui_view::banners::Banner;
 use binbun_gui_view::chat::{self, Places};
 use binbun_gui_view::collab::{
-    Analysis, Approvals, Avatar, CardRefused, ChatItem, ChatLine, Colours, Cursor, Fetching,
-    Follow, Known, Offered, Person, Place, Role, Trust, admits_unasked, analysis_banner,
-    card_refused, card_text, change_text, conflict_text, fetch_text, fingerprint, key_text,
-    link_text, remove_chat, shown_name, size_text, stop_text, trust_text, value_text,
+    Analysis, Approvals, Avatar, CONFLICTS_TEXT, CardRefused, ChatItem, ChatLine, Colours,
+    ConflictRow, Cursor, Fetching, Follow, Known, Offered, Person, Place, RESOLVE_LABEL, Role,
+    Trust, admits_unasked, analysis_banner, card_refused, card_text, change_text, conflict_row,
+    fetch_text, fingerprint, link_text, local_clock, remove_chat, resolved_row, shown_name,
+    size_text, stop_text, trust_text,
 };
 use binbun_gui_view::commands::Command;
 use binbun_gui_view::layout::PaneId;
@@ -73,14 +74,17 @@ use binbun_gui_view::session::Session;
 use binbun_gui_view::session::project;
 use binbun_gui_view::sharing::{
     EditsOff, Flushed, Listed, LocalRow, bring_rows, bring_text, brought, copy_text, flush_text,
-    listed_text, listing_text, local_rows, may_bring,
+    listed_text, listing_text, local_rows, may_bring, refused_row,
 };
-use binbun_gui_view::talk::{ChatUnread, Participant, mentions_in};
+use binbun_gui_view::talk::{ChatUnread, Names, Participant, mentions_in};
 use binbun_gui_view::{Stage, View};
 use binbun_protocol::messages::Member;
 use binbun_session::identity::{self, Identity};
-use binbun_session::journal::{Bringable, EngineVersion, LocalEdit, PublicKey};
+use binbun_session::journal::{
+    Bringable, ChangeId, EngineVersion, Key, LocalEdit, PublicKey, Refused, Value,
+};
 use binbun_session::{Conflict, HistoryEntry};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -97,10 +101,17 @@ use crate::collab_net::{
     Asked, Decision, FLUSH, Mode, Net, NetEvent, Report, Sends, card_of, default_name, listable,
     my_card,
 };
+use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::start_page::unix_now;
 use crate::theme::hsla;
 use crate::threads_view::Completion;
+use crate::ui::button::Kind;
+use crate::ui::list_row::ListRow;
+use crate::ui::scale::{
+    CODE_CARD, ICON, ICON_GAP, ROW_INSIDE, ROW_OUTSIDE, SMALL, UNDER_TITLE, face, space,
+};
+use crate::ui::status::Status;
 use crate::workspace::{ICON_BUTTON, TabKind, Workspace, titled_file, window_title};
 
 #[path = "presence.rs"]
@@ -232,13 +243,29 @@ pub(crate) struct Bringing {
     error: Option<String>,
 }
 
-/// A share's project's own edits, as last read from its journal.
+/// What the session panels list of the journal, as last read: a share's
+/// project's own edits, and the conflicts resolved.
 #[derive(Debug, Default)]
 pub(crate) struct LocalEdits {
     /// Not yet shared: pending, judged when a link is a reader's.
     pub(crate) pending: Vec<LocalEdit>,
     /// Not in this project: refused, or kept apart.
     pub(crate) apart: Vec<LocalEdit>,
+    /// When each of those edits was made (Unix milliseconds), those the
+    /// history holds.
+    pub(crate) times: HashMap<ChangeId, u64>,
+    /// The conflicts resolved, newest first.
+    pub(crate) resolved: Vec<Resolved>,
+}
+
+/// A conflict resolved: its key, the value kept, who kept it and when
+/// (Unix milliseconds).
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub(crate) key: Key,
+    pub(crate) kept: Value,
+    pub(crate) by: PublicKey,
+    pub(crate) ms: u64,
 }
 
 /// A chat message gone to from the title bar's chat icon (the newest
@@ -389,6 +416,8 @@ pub struct CollabUi {
     flush_task: Option<Task<()>>,
     /// A share's project's own edits.
     pub(crate) local: LocalEdits,
+    /// The Conflicts panel's Resolved section is unfolded.
+    pub(crate) resolved_open: bool,
     /// The Bring dialog's values.
     pub(crate) bringing: Bringing,
     /// The share's owner as last kept in its project (its title).
@@ -440,20 +469,20 @@ impl CollabUi {
             .into_iter()
             .filter(|key| !agent(key))
             .collect();
-        let mut agents: BTreeMap<PublicKey, &str> = BTreeMap::new();
-        for (key, name) in &self.local_agents {
-            agents.insert(*key, name);
-        }
-        for person in self.people.iter().filter(|p| p.agent.is_some()) {
-            agents.entry(person.key).or_insert(&person.name);
-        }
-        for &(key, role) in &self.members {
-            if role == Role::Agent {
-                agents.entry(key).or_insert("");
-            }
-        }
-        let agents: Vec<(PublicKey, &str)> = agents.into_iter().collect();
-        self.colours = Colours::of(&people).with_agents(&agents);
+        let connected: Vec<(PublicKey, &str)> = self
+            .people
+            .iter()
+            .filter(|p| p.agent.is_some())
+            .map(|p| (p.key, p.name.as_str()))
+            .collect();
+        let members: Vec<PublicKey> = self
+            .members
+            .iter()
+            .filter(|&&(_, role)| role == Role::Agent)
+            .map(|&(key, _)| key)
+            .collect();
+        self.colours =
+            Colours::of(&people).with_known_agents(&self.journal_agents, &connected, &members);
     }
 
     /// Why this window is view-only in the session, if it is: its edits
@@ -1848,7 +1877,7 @@ impl Workspace {
 
     // ---- dialogs ----
 
-    /// A button of the dialogs and the panel : `strong`,
+    /// A button of the dialogs and the panel: `strong`,
     /// the primary (the accent's fill); else a secondary (the resting fill
     /// and the panes' edge), either seen as a button at rest.
     fn collab_button(
@@ -2050,6 +2079,13 @@ impl Workspace {
                             .child(Input::new(name).appearance(false)),
                     );
             }
+            // What of the history goes, said by the button that sends it.
+            let listing = self
+                .collab
+                .history
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .map(|c| listing_text(c.iter().filter(|(_, on)| *on).count(), c.len()));
             card = card
                 .child(self.render_modes(cx))
                 .child(self.render_sends(cx))
@@ -2068,6 +2104,9 @@ impl Workspace {
                             .to_owned(),
                             true,
                         )
+                        .when_some(listing, |d, listing| {
+                            d.tooltip(self.ui().tooltip(listing, None))
+                        })
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| {
                                 if !this.collab.live() {
@@ -2088,18 +2127,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The share's ticket: what holding it means, its QR code and text,
-    /// whether people admitted before come in unasked, Copy (Stop sharing
-    /// is the session's popover's, which shows the ticket again).
+    /// The share's ticket: its QR code and text, whether people admitted
+    /// before come in unasked, Copy (what holding the ticket means in its
+    /// tooltip; Stop sharing is the session's popover's, which shows the
+    /// ticket again).
     fn render_ticket(&self, ticket: &str, cx: &mut Context<Self>) -> Div {
-        let about = "Members you added join with this ticket; anyone else holding it can ask to \
-                     join, and you approve each. It holds no secret, but it carries your IP \
-                     addresses.";
         div()
             .flex()
             .flex_col()
             .gap(self.z(8.0))
-            .child(self.muted(about))
             .child(self.ticket_code(ticket))
             .child(self.admit_known_toggle(cx))
             .child(self.render_sends(cx))
@@ -2151,7 +2187,6 @@ impl Workspace {
     /// its agents' chosen at first); none for a share's project.
     fn render_share_history(&self, cx: &mut Context<Self>) -> Option<Div> {
         let chains = self.collab.history.as_ref().filter(|c| !c.is_empty())?;
-        let chosen = chains.iter().filter(|(_, on)| *on).count();
         let rows = chains.iter().enumerate().map(|(i, (chain, on))| {
             self.share_switch(
                 ("collab-history", i),
@@ -2172,7 +2207,6 @@ impl Workspace {
                 .flex_col()
                 .gap(self.z(4.0))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("History"))
-                .child(self.muted(listing_text(chosen, chains.len())))
                 .children(rows),
         )
     }
@@ -2242,6 +2276,12 @@ impl Workspace {
                 .child(self.card_role_buttons(cx))
                 .child(
                     self.collab_button("collab-add-member", "Add".to_owned(), false)
+                        .tooltip(self.ui().tooltip(
+                            "Add the person whose identity card is pasted (File › Copy My \
+                             Identity Card gives one's own): members are in before anyone \
+                             connects, and join with the ticket",
+                            None,
+                        ))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.add_member(window, cx);
                         })),
@@ -2252,10 +2292,6 @@ impl Workspace {
             .flex_col()
             .gap(self.z(6.0))
             .child(self.muted("Members"))
-            .child(self.muted(
-                "Add people by their identity card (File › Copy My Identity Card gives one's \
-                 own): they are members before anyone connects, and join with the ticket.",
-            ))
             .children(rows)
             .children(field)
             .children(
@@ -2315,13 +2351,18 @@ impl Workspace {
     /// Copy ticket.
     fn copy_button(&self, ticket: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let copied = ticket.to_owned();
-        self.copy_shaped(Copied::Ticket, true).on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
+        self.copy_shaped(Copied::Ticket, true)
+            .tooltip(self.ui().tooltip(
+                "Members you added join with this ticket; anyone else holding it can ask to \
+                 join, and you approve each. It holds no secret, but it carries your IP \
+                 addresses.",
+                None,
+            ))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                 this.collab.copied = Some(Copied::Ticket);
                 cx.notify();
-            },
-        ))
+            }))
     }
 
     /// The Copy button `which` (`primary` or not), saying Copied once it
@@ -2765,9 +2806,12 @@ impl Workspace {
             )
     }
 
-    /// Esc on a dialog: closed (the approval card stays until answered).
+    /// Esc on a dialog or the title bar's popover (a person's card, the
+    /// session's): closed, whatever has the focus (the approval card stays
+    /// until answered).
     pub fn close_collab_dialog(&mut self) -> bool {
-        self.collab.dialog.take().is_some()
+        let popover = self.collab.popover.take().is_some();
+        self.collab.dialog.take().is_some() || popover
     }
 
     /// The chat's message box, made once: Enter sends, Shift+Enter breaks
@@ -2886,6 +2930,7 @@ impl Workspace {
                 input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.collab.placed.clear();
                 self.collab.completion = None;
+                self.collab.unread.sent();
             }
             Err(error) => self.collab.notice = Some((error, Instant::now())),
         }
@@ -2931,130 +2976,302 @@ impl Workspace {
         self.collab.placed.push((text, address));
     }
 
-    /// The owner's controls for member `key`: its role (editor, viewer,
-    /// agent for an agent) as one segmented control, then Remove.
-    pub(crate) fn role_buttons(
-        &self,
-        i: usize,
-        key: PublicKey,
-        role: Option<Role>,
-        agent: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let set = |id: &'static str, label: &str, to: Role| {
-            self.choice_button((id, i), label, role == Some(to))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(net) = &this.collab.net
-                        && let Err(error) = net.set_role(key, to)
-                    {
-                        this.collab.status = Some(error);
-                    }
-                    this.refresh_people();
-                    cx.notify();
-                }))
-        };
-        let mut roles = vec![
-            set("as-editor", "Editor", Role::Editor),
-            set("as-viewer", "Viewer", Role::Viewer),
-        ];
-        if agent {
-            roles.push(set("as-agent", "Agent", Role::Agent));
-        }
-        div()
-            .flex()
-            .items_center()
-            .gap(self.z(6.0))
-            .child(self.ui().segmented(roles))
-            .child(
-                self.collab_button(("remove", i), "Remove".to_owned(), false)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(net) = &this.collab.net
-                            && let Err(error) = net.remove(key)
-                        {
-                            this.collab.status = Some(error);
-                        }
-                        this.refresh_people();
-                        cx.notify();
-                    })),
-            )
-    }
-
-    /// The conflicts tab: each conflict's card, its values to keep or
-    /// use; its title goes to its address.
-    pub(crate) fn render_conflicts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        if self.collab.conflicts.is_empty() {
-            return self
-                .muted("No conflicts: concurrent edits of one thing show here.")
-                .into_any_element();
-        }
-        let name = |key: PublicKey| self.person_name(key);
+    /// A session panel's list (Conflicts, Your Edits, Refused): its rows
+    /// at the list's inset from the panel.
+    fn session_list(&self) -> Div {
         div()
             .flex()
             .flex_col()
-            .gap(self.z(10.0))
-            .children(
-                self.collab
-                    .conflicts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, conflict)| {
-                        let (what, address) = key_text(&conflict.key);
-                        let buttons: Vec<Stateful<Div>> = conflict
-                            .leaves
-                            .iter()
-                            .enumerate()
-                            .map(|(j, leaf)| {
-                                let key = conflict.key.clone();
-                                let value = leaf.value.clone();
-                                let shown = leaf.op == conflict.shown;
-                                let label = format!(
-                                    "{} {}",
-                                    if shown { "Keep" } else { "Use" },
-                                    value_text(&leaf.value)
-                                );
-                                self.collab_button(("resolve", i * 64 + j), label, shown)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(session) = &mut this.session
-                                            && let Err(error) =
-                                                session.resolve(key.clone(), value.clone())
-                                        {
-                                            this.collab.status = Some(error);
-                                        }
-                                        cx.notify();
-                                    }))
-                            })
-                            .collect();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(self.z(4.0))
-                            .p(self.z(6.0))
-                            .rounded(self.z(4.0))
-                            .border_1()
-                            .border_color(hsla(theme.border))
-                            .child(
-                                div()
-                                    .id(("conflict", i))
-                                    .font_weight(FontWeight::BOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(address) = address {
-                                            this.jump(address, cx);
-                                        }
-                                    }))
-                                    .child(what),
-                            )
-                            .child(div().child(conflict_text(conflict, &name)))
-                            .child(div().flex().flex_wrap().gap(self.z(4.0)).children(buttons))
-                    }),
-            )
-            .into_any_element()
+            .px(self.z(ROW_OUTSIDE))
+            .pb(self.z(space::S8))
     }
 
-    /// The refused changes, by this peer's checks and the session's: the
-    /// change, its author, why.
-    fn refused_lines(&self) -> Vec<String> {
+    /// A session panel's rows under one header: apart by a gap, never by
+    /// a line, never flush.
+    fn session_rows(&self) -> Div {
+        div().flex().flex_col().gap(self.z(space::S4))
+    }
+
+    /// A value as a row shows it: code (`code`) in the code font, else
+    /// words; on one line, ellipsized.
+    fn value_span(&self, value: String, code: bool) -> Div {
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .when(code, |d| {
+                d.font_family(self.settings.code_font.clone())
+                    .text_size(self.z(CODE_CARD))
+            })
+            .child(value)
+    }
+
+    /// A row's meta line of `parts`, a dot between each two.
+    fn meta_of(&self, parts: Vec<AnyElement>) -> Div {
+        let ui = self.ui();
+        let mut line = div();
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                line = line.child(ui.meta_dot());
+            }
+            line = line.child(part);
+        }
+        line
+    }
+
+    /// What a name `key` was called before change `change` (one of its
+    /// values) set it, if the journal says: what a conflict is named by.
+    fn called(&self, key: &Key, change: Option<ChangeId>) -> Option<String> {
+        let session = self.session.as_ref()?;
+        session
+            .edits_of(change?)
+            .into_iter()
+            .find_map(|(k, _, before)| {
+                if let Value::Text(Some(name)) = before
+                    && k == *key
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// The conflicts tab: each open conflict's row (what by name, where,
+    /// who and when: a click goes there; what a conflict is, in its icon's
+    /// tooltip) over a choice per value (who set it, the value, the one
+    /// shown; Keep resolves to it); then those resolved, folded.
+    pub(crate) fn render_conflicts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ui = self.ui();
+        let resolved = &self.collab.local.resolved;
+        if self.collab.conflicts.is_empty() && resolved.is_empty() {
+            return self
+                .session_list()
+                .child(ui.empty_state(
+                    IconName::GitMergeConflict,
+                    "No conflicts: two people setting one thing at once show here.",
+                    None,
+                ))
+                .into_any_element();
+        }
+        let engine = |key: &Key| self.engine_name(key);
+        let place = |address: u64| self.place_name(address);
+        let names = Names {
+            engine: &engine,
+            place: &place,
+        };
+        let who = |key: PublicKey| self.header_name(key);
+        let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
+        let now = u64::try_from(unix_ms()).unwrap_or(u64::MAX);
+        let clock = |ms: u64| local_clock(ms, now, &zone);
+        let mut rows = self.session_rows();
+        for (i, conflict) in self.collab.conflicts.iter().enumerate() {
+            let first = conflict.leaves.first().map(|leaf| leaf.op.change);
+            let called = self.called(&conflict.key, first);
+            let row = conflict_row(conflict, called.as_deref(), &names, &who, &clock);
+            rows = rows.child(self.conflict_item(i, conflict, row, cx));
+        }
+        let mut list = self
+            .session_list()
+            .child(
+                ui.section_header("Open")
+                    .count(self.collab.conflicts.len())
+                    .in_list()
+                    .build(),
+            )
+            .child(rows);
+        let open = self.collab.resolved_open;
+        list = list.child(
+            div()
+                .id("conflicts-resolved")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.collab.resolved_open = !this.collab.resolved_open;
+                    cx.notify();
+                }))
+                .child(
+                    ui.section_header("Resolved")
+                        .count(resolved.len())
+                        .folds(open)
+                        .in_list()
+                        .build(),
+                ),
+        );
+        if open {
+            let mut rows = self.session_rows();
+            for (i, done) in resolved.iter().enumerate() {
+                let by = who(done.by);
+                let row = resolved_row(&done.key, &done.kept, None, &names, &by, &clock(done.ms));
+                let address = row.subject.address;
+                let meta = self.meta_of(vec![
+                    self.value_span(row.kept, row.code).into_any_element(),
+                    div().flex_none().child(row.by).into_any_element(),
+                ]);
+                rows = rows.child(
+                    ui.list_row(("conflict-resolved", i))
+                        .leading(ui.status_icon(Status::Closed, ICON))
+                        .title(row.subject.title)
+                        .muted(true)
+                        .meta(meta)
+                        .build_with(|d| Self::goes_to(d, address, cx)),
+                );
+            }
+            list = list.child(rows);
+        }
+        list.into_any_element()
+    }
+
+    /// `summary` (a row's lines) going to `address` on a click, if it has
+    /// one.
+    fn goes_to(
+        summary: Stateful<Div>,
+        address: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        match address {
+            Some(address) => summary.cursor_pointer().on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.jump(address, cx);
+                },
+            )),
+            None => summary,
+        }
+    }
+
+    /// Open conflict `i`'s row (what a conflict is in its icon's tooltip)
+    /// and under its title its choices, a card per value apart by a gap:
+    /// its author's avatar and name, the value, `shown` on the one shown,
+    /// Keep.
+    fn conflict_item(
+        &self,
+        i: usize,
+        conflict: &Conflict,
+        row: ConflictRow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let address = row.subject.address;
+        let meta = self.meta_of(
+            row.meta
+                .into_iter()
+                .map(|part| div().flex_none().child(part).into_any_element())
+                .collect(),
+        );
+        let head = ui
+            .list_row(("conflict", i))
+            .leading(
+                div()
+                    .id(("conflict-why", i))
+                    .tooltip(ui.tooltip(CONFLICTS_TEXT, None))
+                    .child(ui.status_icon(Status::Conflict, ICON)),
+            )
+            .title(row.subject.title)
+            .meta(meta)
+            .build_with(|d| Self::goes_to(d, address, cx));
+        let mut choices = self
+            .session_rows()
+            .ml(self.z(ROW_INSIDE + UNDER_TITLE))
+            .mr(self.z(ROW_INSIDE));
+        for (j, (choice, leaf)) in row.choices.into_iter().zip(&conflict.leaves).enumerate() {
+            let key = conflict.key.clone();
+            let value = leaf.value.clone();
+            let name = self.talk_name(choice.author);
+            let avatar = self.face(choice.author, &name);
+            choices = choices.child(
+                ui.card()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(self.z(ICON_GAP))
+                    .px(self.z(space::S8))
+                    .py(self.z(space::S4))
+                    .child(ui.avatar(&avatar, face::POST))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(theme.text_muted))
+                            .child(self.header_name(choice.author)),
+                    )
+                    .child(self.value_span(choice.value, choice.code).flex_1())
+                    .when(choice.shown, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(self.z(SMALL))
+                                .text_color(hsla(theme.text_placeholder))
+                                .child("shown"),
+                        )
+                    })
+                    .child(
+                        ui.link(("conflict-keep", i * 64 + j), "Keep")
+                            .flex_none()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(session) = &mut this.session
+                                    && let Err(error) = session.resolve(key.clone(), value.clone())
+                                {
+                                    this.collab.status = Some(error);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.z(space::S4))
+            .child(head)
+            .child(choices)
+    }
+
+    /// The Refused tab: each change refused (by this peer's checks and the
+    /// session's) as a row: why, whose, which.
+    pub(crate) fn render_refused(&self) -> AnyElement {
+        let ui = self.ui();
+        let refused = self.refused();
+        let list = self.session_list();
+        if refused.is_empty() {
+            return list
+                .child(ui.empty_state(
+                    IconName::Ban,
+                    "Nothing was refused: every change taken passed the checks.",
+                    None,
+                ))
+                .into_any_element();
+        }
+        let who = |key: PublicKey| self.header_name(key);
+        list.child(
+            ui.section_header("Refused")
+                .count(refused.len())
+                .in_list()
+                .build(),
+        )
+        .child(
+            self.session_rows()
+                .children(refused.iter().enumerate().map(|(i, refused)| {
+                    let row = refused_row(refused, &who);
+                    ui.list_row(("refused", i))
+                        .leading(ui.status_icon(Status::Error, ICON))
+                        .title(row.title)
+                        .meta(
+                            self.meta_of(
+                                row.meta
+                                    .into_iter()
+                                    .map(|part| div().flex_none().child(part).into_any_element())
+                                    .collect(),
+                            ),
+                        )
+                        .build()
+                })),
+        )
+        .into_any_element()
+    }
+
+    /// The refused changes, by this peer's checks and the session's, each
+    /// once.
+    fn refused(&self) -> Vec<Refused> {
         let mut refused = self
             .collab
             .net
@@ -3064,18 +3281,6 @@ impl Workspace {
             .unwrap_or_default();
         refused.dedup();
         refused
-            .into_iter()
-            .map(|r| {
-                let change = r.change.map_or_else(
-                    || "A change".to_owned(),
-                    |id| format!("Change {}:{}", id.chain, id.seq),
-                );
-                let by = r
-                    .author
-                    .map_or_else(|| "someone".to_owned(), |a| self.person_name(a));
-                format!("{change} by {by}: {}", r.why)
-            })
-            .collect()
     }
 
     /// Why this window takes no edits now, if it does not: it is joining
@@ -3098,18 +3303,52 @@ impl Workspace {
             .is_some_and(|session| session.core().genesis().is_some())
     }
 
-    /// Reads again the share's project's own edits: those not yet shared
-    /// and those not in this project (none in a private project).
+    /// Reads again what the session panels list of the journal: the
+    /// share's project's own edits, those not yet shared and those not in
+    /// this project (none in a private project), with when each was made;
+    /// and the conflicts resolved, by whom and when.
     pub fn refresh_local(&mut self) {
-        let core = self
-            .session
-            .as_ref()
-            .map(Session::core)
-            .filter(|core| core.genesis().is_some());
-        self.collab.local = core.map_or_else(LocalEdits::default, |core| LocalEdits {
-            pending: core.pending(),
-            apart: core.not_in_project(),
-        });
+        let Some(session) = &self.session else {
+            self.collab.local = LocalEdits::default();
+            return;
+        };
+        let core = session.core();
+        let (pending, apart) = if core.genesis().is_some() {
+            (core.pending(), core.not_in_project())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut times: HashMap<ChangeId, u64> = pending
+            .iter()
+            .chain(&apart)
+            .map(|edit| (edit.change, 0))
+            .collect();
+        let mut resolved = Vec::new();
+        for entry in session.history() {
+            if let Some(time) = times.get_mut(&entry.id) {
+                *time = entry.time.millis();
+            }
+            if entry.label == RESOLVE_LABEL {
+                resolved.extend(
+                    session
+                        .edits_of(entry.id)
+                        .into_iter()
+                        .map(|(key, kept, _)| Resolved {
+                            key,
+                            kept,
+                            by: entry.author,
+                            ms: entry.time.millis(),
+                        }),
+                );
+            }
+        }
+        times.retain(|_, ms| *ms > 0);
+        self.collab.local = LocalEdits {
+            pending,
+            apart,
+            times,
+            resolved,
+        };
     }
 
     /// A joiner keeps who owns the share in its project (the window's
@@ -3379,94 +3618,158 @@ impl Workspace {
     }
 
     /// The session panel's Your Edits: those not yet shared, then those
-    /// not in this project with their values (Copy; Bring where the role
-    /// allows); Bring From Your Own Project….
+    /// not in this project, each a row (what by name, its values, when;
+    /// Copy, and Bring where the role allows, as its actions); Bring From
+    /// Your Own Project….
     pub(crate) fn render_local(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ui = self.ui();
         let local = &self.collab.local;
         if !self.share_open() {
             return self
-                .muted("This project is not a share's: every edit is in it.")
+                .session_list()
+                .child(ui.empty_state(
+                    IconName::Upload,
+                    "This project is not a share's: every edit is in it.",
+                    None,
+                ))
                 .into_any_element();
         }
         let bring = may_bring(self.collab.role(), self.collab.live()) && self.edits_off().is_none();
-        let pending: Vec<Div> = local_rows(&local.pending)
+        let engine = |key: &Key| self.engine_name(key);
+        let place = |address: u64| self.place_name(address);
+        let names = Names {
+            engine: &engine,
+            place: &place,
+        };
+        let pending: Vec<Div> = local_rows(&local.pending, &names)
             .into_iter()
-            .map(|row| self.local_card(row))
-            .collect();
-        let apart = local
-            .apart
-            .iter()
-            .zip(local_rows(&local.apart))
+            .zip(&local.pending)
             .enumerate()
-            .map(|(i, (edit, row))| {
-                self.local_card(row)
-                    .child(self.apart_buttons(i, edit, bring, cx))
+            .map(|(i, (row, edit))| self.local_row(("local-pending", i), row, edit, None, cx))
+            .collect();
+        let apart: Vec<Div> = local_rows(&local.apart, &names)
+            .into_iter()
+            .zip(&local.apart)
+            .enumerate()
+            .map(|(i, (row, edit))| {
+                let actions = self.apart_buttons(i, edit, bring, cx);
+                self.local_row(("local-apart", i), row, edit, Some(actions), cx)
             })
-            .collect::<Vec<Div>>();
-        let heading = |text: String| div().font_weight(FontWeight::SEMIBOLD).child(text);
-        div()
-            .flex()
-            .flex_col()
-            .gap(self.z(8.0))
-            .child(heading(format!("Not yet shared ({})", local.pending.len())))
-            .child(self.muted(if local.pending.is_empty() {
-                "None."
-            } else {
-                "Shown here on top of the share; the share judges them once you are linked."
-            }))
-            .children(pending)
-            .child(heading(format!(
-                "Not in this project ({})",
-                local.apart.len()
-            )))
-            .child(self.muted(if local.apart.is_empty() {
-                "None."
-            } else if bring {
-                "Refused by the share or kept apart: applied to nothing. Copy their values, or \
-                 bring them in as a new change of yours."
-            } else {
-                "Refused by the share or kept apart: applied to nothing. Copy their values."
-            }))
-            .children(apart)
+            .collect();
+        let empty = |glyph: IconName, sentence: &'static str| ui.empty_state(glyph, sentence, None);
+        self.session_list()
+            .child(
+                ui.section_header("Not yet shared")
+                    .count(local.pending.len())
+                    .in_list()
+                    .build(),
+            )
+            .when(pending.is_empty(), |d| {
+                d.child(empty(IconName::Upload, "Every edit of yours is shared."))
+            })
+            .child(self.session_rows().children(pending))
+            .child(
+                ui.section_header("Not in this project")
+                    .count(local.apart.len())
+                    .in_list()
+                    .build(),
+            )
+            .when(apart.is_empty(), |d| {
+                d.child(empty(IconName::Ban, "Nothing was refused or kept apart."))
+            })
+            .child(self.session_rows().children(apart))
             .when(bring, |d| {
                 d.child(
-                    div().flex().justify_end().child(
-                        self.collab_button(
-                            "local-bring",
-                            "Bring From Your Own Project…".to_owned(),
-                            false,
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                this.run(Command::BringValues, window, cx);
-                            },
-                        )),
-                    ),
+                    div()
+                        .flex()
+                        .px(self.z(ROW_INSIDE))
+                        .pt(self.z(space::S8))
+                        .child(
+                            ui.button("local-bring", Kind::Secondary)
+                                .label("Bring From Your Own Project\u{2026}")
+                                .build()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.run(Command::BringValues, window, cx);
+                                })),
+                        ),
                 )
             })
             .into_any_element()
     }
 
-    /// A local edit's card: what it did, its values.
-    fn local_card(&self, row: LocalRow) -> Div {
+    /// A local edit's row: not yet shared (no `actions`: the Upload icon,
+    /// muted), or not in this project (its `actions`: the Ban icon, in the
+    /// warning's colour), what that means in the icon's tooltip; what it
+    /// is about by name, its values in the meta line (each by what it is
+    /// about if it has several), when at the right; a click goes to it.
+    fn local_row(
+        &self,
+        id: impl Into<ElementId>,
+        row: LocalRow,
+        edit: &LocalEdit,
+        actions: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = self.ui();
         let theme = self.theme;
-        div()
-            .flex()
-            .flex_col()
-            .gap(self.z(4.0))
-            .p(self.z(6.0))
-            .rounded(self.z(4.0))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .child(div().font_weight(FontWeight::BOLD).child(row.label))
-            .children(row.values.into_iter().map(|value| {
-                div()
-                    .text_color(hsla(theme.text_muted))
-                    .child(format!("{}: {}", value.what, value.value))
-            }))
+        let (glyph, color, why) = if actions.is_some() {
+            (
+                IconName::Ban,
+                theme.warning,
+                "Not in this project: refused by the share or kept apart, applied to nothing",
+            )
+        } else {
+            (
+                IconName::Upload,
+                theme.text_muted,
+                "Not yet shared: shown here on top of the share, which judges it once you are \
+                 linked",
+            )
+        };
+        let several = row.values.len() > 1;
+        let values: Vec<AnyElement> = row
+            .values
+            .into_iter()
+            .map(|value| {
+                let span = self.value_span(value.value, value.code);
+                if several {
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .gap(self.z(space::S4))
+                        .child(div().flex_none().child(value.what))
+                        .child(span)
+                        .into_any_element()
+                } else {
+                    span.into_any_element()
+                }
+            })
+            .collect();
+        let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
+        let now = u64::try_from(unix_ms()).unwrap_or(u64::MAX);
+        let when = self.collab.local.times.get(&edit.change).map(|&ms| {
+            div()
+                .text_size(self.z(SMALL))
+                .text_color(hsla(theme.text_placeholder))
+                .child(local_clock(ms, now, &zone))
+        });
+        let address = row.address;
+        // Its id is scoped by the row's, as GPUI scopes ids by their parents'.
+        let leading = div().id("why").tooltip(ui.tooltip(why, None)).child(icon(
+            glyph,
+            self.z(ICON),
+            hsla(color),
+        ));
+        ui.list_row(id)
+            .leading(leading)
+            .title(row.title)
+            .meta(self.meta_of(values).overflow_hidden())
+            .when_some(when, ListRow::end)
+            .when_some(actions, ListRow::actions)
+            .build_with(|d| Self::goes_to(d, address, cx))
     }
 
-    /// The buttons of `edit`, the `i`th not in this project: Copy its
+    /// The actions of `edit`, the `i`th not in this project: Copy its
     /// values; Bring them in as a change of this install's (`bring`: the
     /// role allows it).
     fn apart_buttons(
@@ -3476,21 +3779,25 @@ impl Workspace {
         bring: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let ui = self.ui();
         let copied = copy_text(edit);
         let again = brought(std::slice::from_ref(edit));
         div()
             .flex()
-            .justify_end()
-            .gap(self.z(4.0))
+            .gap(self.z(space::S2))
             .child(
-                self.collab_button(("apart-copy", i), "Copy".to_owned(), false)
+                ui.icon_button(("apart-copy", i), IconName::Copy)
+                    .build()
+                    .tooltip(ui.tooltip("Copy Values", None))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                     })),
             )
             .when(bring, |d| {
                 d.child(
-                    self.collab_button(("apart-bring", i), "Bring".to_owned(), false)
+                    ui.icon_button(("apart-bring", i), IconName::Import)
+                        .build()
+                        .tooltip(ui.tooltip("Bring Into This Project", None))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Err(why) = this.bring(&again) {
                                 this.error = Some(why);

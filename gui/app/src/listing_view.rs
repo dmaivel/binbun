@@ -1,5 +1,7 @@
 //! A listing pane: the listing's lines drawn in rows,
-//! the branch-arrow gutter, the function under the cursor as a lit area
+//! the mark column (a line's threads and findings, the cursor line's hint
+//! at its end) and the branch-arrow gutter, the function under the cursor
+//! as a lit area
 //! (a lighter background and a 2 px edge band), the C statements' tints
 //! on their instructions' addresses, the links a hovered C token makes,
 //! long hex numbers in two tones per 4-digit group, and the landing pulse.
@@ -40,6 +42,7 @@ use crate::scrolling::{scrolled, wheel};
 use crate::search_view::{FindKind, marked};
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla};
+use crate::ui::code_mark::COLUMN;
 use crate::workspace::{Link, PULSE, TabKind, Workspace, f};
 
 /// The scrollbar: 14 px and its 1 px track border.
@@ -49,6 +52,12 @@ impl Workspace {
     /// The arrow gutter's width, zoomed: fixed by `listing.arrow_lanes`.
     pub fn gutter_width(&self) -> f32 {
         self.row(arrows::width(self.settings.arrow_lanes))
+    }
+
+    /// The listing text's left edge, before any sideways scroll: past the
+    /// mark column and the arrow gutter.
+    pub fn listing_left(&self) -> f32 {
+        f32::from(self.z(COLUMN)) + self.gutter_width()
     }
 
     /// The C document linked to the listing panes: the first synced pane
@@ -78,6 +87,8 @@ impl Workspace {
             return div().into_any_element();
         };
         let bounds = Rc::clone(&state.bounds);
+        // The pane's place in the window, for the marks' hover cards.
+        let origin = bounds.get().origin;
         let mut pane = div()
             .id(("listing", id.0))
             .key_context(if commenting { "CEdit" } else { "Code" })
@@ -166,7 +177,8 @@ impl Workspace {
             (_, None) => None,
         };
         // The text scrolled sideways, the cursor's token kept in view.
-        let gutter = self.gutter_width();
+        let gutter = self.listing_left();
+        let column = f32::from(self.z(COLUMN));
         let char_w = self.char_width.unwrap_or(8.0);
         let view = self.sideways_view(id, gutter);
         let cursor_band = self.panes.get(&id).map(|s| {
@@ -245,6 +257,7 @@ impl Workspace {
         let mut widest: f32 = 0.0;
         let bookmarks = self.bookmark_colors();
         let threads = listing_marks(&self.threads.all);
+        let starting = self.starting_row(id);
         for n in first..end {
             let Some(line) = listing.line(n) else {
                 break;
@@ -286,7 +299,9 @@ impl Workspace {
                 field_box = Some(self.comment_box(edit, x - sx, y, row_h));
             }
             let in_lit = lit.as_ref().is_some_and(|r| r.contains(&n));
-            let mut background = if n == state.listing.cursor {
+            let mut background = if starting == Some(n) {
+                Some(theme.active_line)
+            } else if n == state.listing.cursor {
                 Some(if focused {
                     theme.active_line
                 } else {
@@ -377,6 +392,16 @@ impl Workspace {
             });
             widest = widest.max(f(text.chars().count() as u64 + 1) * char_w + written_w);
             let here: Vec<_> = remote.get(&n).into_iter().flatten().collect();
+            let content = matches!(line.kind, LineKind::Instruction | LineKind::Data);
+            let mark = threads
+                .get(&line.address)
+                .filter(|_| content)
+                .and_then(|mark| self.line_mark_of(mark));
+            // The cursor line's threads and findings, said at its end.
+            let hint = mark
+                .as_ref()
+                .filter(|_| n == state.listing.cursor)
+                .map(|mark| self.mark_hint(mark));
             // The text, laid out from the row's left edge past the arrows,
             // scrolls sideways; the gutter and its marks stay put.
             let body = div()
@@ -395,7 +420,8 @@ impl Workspace {
                 })
                 .when(!here.is_empty(), |d| {
                     d.child(self.line_badges(&here, row_h))
-                });
+                })
+                .children(hint);
             let mut row = div()
                 .absolute()
                 .top(px(y))
@@ -417,21 +443,15 @@ impl Workspace {
                         .bg(hsla(theme.lit_edge())),
                 );
             }
-            let content = matches!(line.kind, LineKind::Instruction | LineKind::Data);
             let colors = bookmarks.get(&line.address).filter(|_| content);
             if let Some(colors) = colors {
-                row = row.children(self.bookmark_marks(colors, row_h, 0.0));
+                row = row.children(self.bookmark_marks(colors, row_h, column));
             }
-            if content && let Some(mark) = threads.get(&line.address) {
-                let bars = colors.map_or(0, |c| c.len().min(3));
-                let x = f32::from(self.z(3.0 + 4.0 * f(bars as u64)));
-                row = row.child(self.thread_mark(
-                    ("listing-thread", usize::try_from(n).unwrap_or(usize::MAX)),
-                    &mark.threads,
-                    mark.resolved,
-                    (x, row_h),
-                    cx,
-                ));
+            // The line's threads and findings, in the mark column.
+            if let Some(mark) = mark {
+                let at = gpui_kit::point(origin.x, origin.y + px(y));
+                let line = usize::try_from(n).unwrap_or(usize::MAX);
+                row = row.child(self.code_mark((id, line), mark, (at, row_h), cx));
             }
             // A caret scrolled under the gutter is not drawn.
             let caret_at = |column: u32| {
@@ -621,7 +641,10 @@ impl Workspace {
         let b = state.bounds.get();
         let x = f32::from(position.x - b.origin.x);
         let y = f32::from(position.y - b.origin.y);
-        arrows::hit_at(&state.listing.arrow_hits, x, y).filter(|_| x < self.gutter_width())
+        // The arrows' own coordinates: past the mark column.
+        let x = x - f32::from(self.z(COLUMN));
+        arrows::hit_at(&state.listing.arrow_hits, x, y)
+            .filter(|_| (0.0..self.gutter_width()).contains(&x))
     }
 
     /// The line and column under `position` in pane `id`'s listing, and
@@ -640,7 +663,7 @@ impl Workspace {
         let line = state.listing.scroll.anchor.line
             + crate::workspace::rows_in(y + state.listing.scroll.anchor.offset + 1.0, row)
             - 1;
-        let text_x = (x - self.gutter_width()).max(0.0) + state.listing.side.x;
+        let text_x = (x - self.listing_left()).max(0.0) + state.listing.side.x;
         let col = column(text_x, self.char_width.unwrap_or(8.0));
         Some((line, col, on_bar))
     }
@@ -1014,7 +1037,7 @@ impl Workspace {
         let gutter = div()
             .absolute()
             .top_0()
-            .left_0()
+            .left(self.z(COLUMN))
             .w(px(g.width))
             .h_full()
             .child(arrows::paint(drawn.quads))

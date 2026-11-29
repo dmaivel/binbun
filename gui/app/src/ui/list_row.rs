@@ -21,7 +21,8 @@ use gpui_kit::{AnyElement, Div, ElementId, SharedString, Stateful, div};
 
 use super::Ui;
 use super::scale::{
-    ICON_GAP, RADIUS, ROW, ROW_INSIDE, ROW_TWO, SMALL, SMALL_LINE, STACK_GAP, UNDER_TITLE, space,
+    ICON_GAP, RADIUS, ROW, ROW_GAP, ROW_INSIDE, ROW_TWO, SMALL, SMALL_LINE, STACK_GAP, UNDER_TITLE,
+    space,
 };
 use crate::theme::hsla;
 
@@ -83,6 +84,13 @@ impl Ui {
             .flex_none()
             .text_color(hsla(self.theme.text_placeholder))
             .child("\u{2022}")
+    }
+
+    /// A list's rows ([`Ui::list_row`]s), [`ROW_GAP`] apart: never flush,
+    /// never ruled. A list with sections puts each section's header
+    /// before its rows.
+    pub fn rows(self, rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
+        div().flex().flex_col().gap(self.z(ROW_GAP)).children(rows)
     }
 
     /// A two-line row's second line, `line`'s parts: small, muted, under

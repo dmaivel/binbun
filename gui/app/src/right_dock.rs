@@ -5,7 +5,10 @@
 //! makes a half of its own under the first, the divider between them
 //! dragged. A panel reopens in the half it was last in. The dock's width
 //! drags at its left edge; its › hides it with its panels kept, as View ›
-//! Right Dock does. Its tabs stay in it (they are panels, not panes).
+//! Right Dock does. Its tabs stay in it (they are panels, not panes);
+//! those that do not fit its width are in the » menu at the strip's end,
+//! the one shown always on the strip. A tab's menu moves it below (or to
+//! the other half), closes it or the others.
 //! The panels that restore from the project alone (Threads, Review, the
 //! Pathfinder) are saved with the layout, as they were placed; the
 //! binary's panels close with it.
@@ -21,7 +24,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Pixels, Point,
-    Window, div, px, relative,
+    TextRun, Window, div, font, px, relative,
 };
 
 use crate::collab::Tab;
@@ -34,10 +37,52 @@ use crate::pathfinder_view::PATHFINDER_WIDTH;
 use crate::tab_drag::{DraggedTab, TabPreview};
 use crate::theme::{hsla, with_alpha};
 use crate::threads_view::DOCK_WIDTH;
+use crate::ui::scale::{ICON_SMALL, space};
+use crate::ui::tooltip::Tip;
 use crate::workspace::{EdgeDrag, ICON, TAB_PAD, Workspace};
 
 /// The session panels' width, the chat's.
 const SESSION_WIDTH: f32 = 320.0;
+
+/// A dock tab's width but its title's (logical): its insets (10 and 4),
+/// its icon and the gaps (6 each), its close button (16), its edge (1)
+/// and a pixel to spare.
+const TAB_FRAME: f32 = 10.0 + ICON + 6.0 + 6.0 + 16.0 + 4.0 + 1.0 + 1.0;
+
+/// A button at the strip's end (the hide button, the overflow's): a
+/// small icon button (14) and 6 at each side (logical).
+const STRIP_BUTTON: f32 = ICON_SMALL + space::S2 + 2.0 * space::S6;
+
+/// Which of a strip's tabs show, by their `widths`: all, if they fit
+/// `room`; else those that fit before the overflow's button (`more`
+/// wide), in order, the `active` one among them (in place of those at
+/// the end it needs the room of). The others are in the overflow's menu.
+fn fitting(widths: &[f32], room: f32, more: f32, active: usize) -> Vec<usize> {
+    if widths.iter().sum::<f32>() <= room {
+        return (0..widths.len()).collect();
+    }
+    let room = room - more;
+    let width = |i: usize| widths.get(i).copied().unwrap_or(0.0);
+    let mut shown = Vec::new();
+    let mut used = 0.0;
+    for i in 0..widths.len() {
+        if used + width(i) > room {
+            break;
+        }
+        used += width(i);
+        shown.push(i);
+    }
+    if active < widths.len() && !shown.contains(&active) {
+        while used + width(active) > room {
+            let Some(last) = shown.pop() else {
+                break;
+            };
+            used -= width(last);
+        }
+        shown.push(active);
+    }
+    shown
+}
 
 /// A panel of the right dock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -482,6 +527,7 @@ impl Workspace {
                 (true, _) => 1.0 - split,
             };
             let body = self.panel_body(panel, window, cx);
+            let strip = self.dock_strip(h, width, window, cx);
             let half = div()
                 .relative()
                 .flex()
@@ -490,7 +536,7 @@ impl Workspace {
                 .flex_grow(share)
                 .min_h_0()
                 .when(h > 0, |d| d.border_t_1().border_color(hsla(theme.border)))
-                .child(self.dock_strip(h, cx))
+                .child(strip)
                 .child(div().flex_1().min_h_0().flex().flex_col().child(body))
                 .when(h > 0, |d| d.child(Self::dock_divider(cx)));
             column = column.child(half);
@@ -587,13 +633,20 @@ impl Workspace {
         self.right_dock.split = (f32::from(y - bounds.origin.y) / height).clamp(0.2, 0.8);
     }
 
-    /// Half `half`'s tabs: each its panel's icon (the chat's and the
-    /// threads' unread dot on it while another tab shows), title and close
-    /// button, dragged along the bar, to the other half or below; a
-    /// right-click's menu moves it between the halves. The top's ends with
-    /// the dock's hide button.
+    /// Half `half`'s tabs in a dock `width` wide (logical): each its
+    /// panel's icon (the chat's and the threads' unread dot on it while
+    /// another tab shows), title and close button, dragged along the bar,
+    /// to the other half or below; a right-click's menu moves it between
+    /// the halves or closes it or the others. Those that do not fit are in
+    /// the » menu after them. The top's ends with the dock's hide button.
     #[expect(clippy::too_many_lines, reason = "each tab's parts, then the bar's")]
-    fn dock_strip(&self, half: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn dock_strip(
+        &self,
+        half: usize,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let Some((_, panels, active)) = self.right_dock.shown_halves().find(|(h, ..)| *h == half)
         else {
@@ -601,6 +654,36 @@ impl Workspace {
         };
         let count = panels.len();
         let (scale, text) = (self.settings.ui_scale, self.settings.ui_font_size);
+        // Each tab's width, its title measured in the UI font.
+        let run = |len| TextRun {
+            len,
+            font: font(self.settings.ui_font.clone()),
+            color: hsla(theme.text),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let widths: Vec<f32> = panels
+            .iter()
+            .map(|panel| {
+                let title = panel.title();
+                let line = window.text_system().shape_line(
+                    title.into(),
+                    px(text * scale),
+                    &[run(title.len())],
+                    None,
+                );
+                f32::from(line.width) / scale + TAB_FRAME
+            })
+            .collect();
+        let ends = if half == 0 { STRIP_BUTTON } else { 0.0 };
+        let shown = fitting(&widths, width - ends, STRIP_BUTTON, active);
+        let hidden: Vec<Panel> = panels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !shown.contains(i))
+            .map(|(_, &panel)| panel)
+            .collect();
         // As a pane's bar: each part paints the bar's colour itself, a
         // pixel on top centring what is in it.
         let edge = |d: Div| {
@@ -616,17 +699,20 @@ impl Workspace {
             .flex_initial()
             .h_full()
             .min_w_0()
-            .overflow_x_scroll();
-        for (index, &panel) in panels.iter().enumerate() {
+            .overflow_hidden();
+        // The chat's and the threads' unread dot.
+        let dot_of = |panel: Panel| match panel {
+            Panel::Session(Tab::Chat) => self.collab.unread.dot(),
+            Panel::Threads => self.threads.unread.dot(),
+            Panel::Review | Panel::Session(_) | Panel::Origin | Panel::Pathfinder => None,
+        };
+        for index in shown {
+            let Some(&panel) = panels.get(index) else {
+                continue;
+            };
             let on = index == active;
             let group = format!("dock-tab-{half}-{index}");
-            let dot = match panel {
-                Panel::Session(Tab::Chat) => self.collab.unread.dot(),
-                Panel::Threads => self.threads.unread.dot(),
-                Panel::Review | Panel::Session(_) | Panel::Origin | Panel::Pathfinder => None,
-            }
-            .filter(|_| !on)
-            .map(|dot| {
+            let dot = dot_of(panel).filter(|_| !on).map(|dot| {
                 self.notification_dot(dot)
                     .top(self.z(-3.0))
                     .right(self.z(-4.0))
@@ -729,21 +815,74 @@ impl Workspace {
                 this.right_dock.move_to(d.panel, half, count);
                 cx.notify();
             }));
+        // The tabs that do not fit: », their menu (the dot of one of
+        // theirs on it).
+        let more = (!hidden.is_empty()).then(|| {
+            let opener = format!("dock-more-{half}");
+            let open = self.menu_opened_by(&opener);
+            let dot = hidden
+                .iter()
+                .find_map(|&panel| dot_of(panel))
+                .map(|dot| self.notification_dot(dot));
+            edge(div())
+                .flex()
+                .flex_none()
+                .items_center()
+                .relative()
+                .px(self.z(space::S6))
+                .child(
+                    self.ui()
+                        .icon_button(("dock-more", half), IconName::ChevronsRight)
+                        .small()
+                        .selected(open)
+                        .build()
+                        .tip(
+                            open,
+                            self.ui()
+                                .tooltip(format!("{} More Panels", hidden.len()), None),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                let items = hidden
+                                    .iter()
+                                    .map(|&panel| OwnItem {
+                                        icon: Some(panel.icon().path()),
+                                        ..OwnItem::new(panel.title(), move |this, _, cx| {
+                                            this.open_panel(panel);
+                                            cx.notify();
+                                        })
+                                    })
+                                    .collect();
+                                this.toggle_own_menu(opener.clone(), e.position, items, window, cx);
+                            }),
+                        ),
+                )
+                .children(dot)
+        });
+        // Beside the », 6 from it (its own inset), not twice that.
+        let after_more = more.is_some();
         let hide = (half == 0).then(|| {
             edge(div())
                 .flex()
                 .flex_none()
                 .items_center()
-                .px(self.z(4.0))
+                .px(self.z(space::S6))
+                .when(after_more, Styled::pl_0)
                 .rounded_tr(self.island_corner())
-                .child(self.icon_button(
-                    "dock-hide",
-                    IconName::ChevronRight,
-                    Command::ToggleRightSidebar,
-                    true,
-                    false,
-                    cx,
-                ))
+                .child(
+                    self.ui()
+                        .icon_button("dock-hide", IconName::ChevronRight)
+                        .small()
+                        .keeps_focus()
+                        .build()
+                        .tooltip(self.key_tooltip("Hide Right Dock", Command::ToggleRightSidebar))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.run(Command::ToggleRightSidebar, window, cx);
+                        })),
+                )
         });
         div()
             .flex()
@@ -753,12 +892,14 @@ impl Workspace {
             .when(half == 0, |d| d.rounded_t(self.island_corner()))
             .child(tabs)
             .child(rest)
+            .children(more)
             .children(hide)
             .into_any_element()
     }
 
-    /// A panel tab's menu: Move Below (or Move Above, in the bottom half),
-    /// and Close.
+    /// A panel tab's menu: Move Below (a lone half: stacks it under), or
+    /// Move to Other Half (two halves); Close, and Close Other Panels
+    /// (every other panel of the dock).
     fn panel_menu(
         &mut self,
         panel: Panel,
@@ -768,30 +909,50 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let mut items = Vec::new();
-        if half == 0 {
-            // A lone panel has nothing to stack under.
-            let alone = !self.right_dock.stacked()
-                && self
-                    .right_dock
-                    .shown_halves()
-                    .all(|(_, panels, _)| panels.len() < 2);
+        let to = usize::from(half == 0);
+        let others: Vec<Panel> = self
+            .right_dock
+            .halves
+            .iter()
+            .flat_map(|h| h.panels.iter().copied())
+            .filter(|&p| p != panel)
+            .collect();
+        if self.right_dock.stacked() {
             items.push(OwnItem {
-                enabled: !alone,
+                icon: Some(IconName::Rows2.path()),
+                ..OwnItem::new("Move to Other Half", move |this, _, cx| {
+                    this.right_dock.move_to(panel, to, usize::MAX);
+                    cx.notify();
+                })
+            });
+        } else {
+            // A lone panel has nothing to stack under.
+            items.push(OwnItem {
+                enabled: !others.is_empty(),
+                icon: Some(IconName::ArrowDown.path()),
                 ..OwnItem::new("Move Below", move |this, _, cx| {
                     this.right_dock.move_to(panel, 1, usize::MAX);
                     cx.notify();
                 })
             });
-        } else {
-            items.push(OwnItem::new("Move Above", move |this, _, cx| {
-                this.right_dock.move_to(panel, 0, usize::MAX);
-                cx.notify();
-            }));
         }
-        items.push(OwnItem::new("Close", move |this, _, cx| {
-            this.close_panel(panel);
-            cx.notify();
-        }));
+        items.push(OwnItem::separator());
+        items.push(OwnItem {
+            icon: Some(IconName::X.path()),
+            ..OwnItem::new("Close", move |this, _, cx| {
+                this.close_panel(panel);
+                cx.notify();
+            })
+        });
+        items.push(OwnItem {
+            enabled: !others.is_empty(),
+            ..OwnItem::new("Close Other Panels", move |this, _, cx| {
+                for &other in &others {
+                    this.close_panel(other);
+                }
+                cx.notify();
+            })
+        });
         self.toggle_own_menu("dock-panel", at, items, window, cx);
     }
 
@@ -825,8 +986,25 @@ impl Workspace {
 mod tests {
     use binbun_gui_view::layout_file::SavedPanel;
 
-    use super::{Panel, RightDock};
+    use super::{Panel, RightDock, fitting};
     use crate::collab::Tab;
+
+    /// Tabs that fit all show; past the room, those that fit before the
+    /// overflow's button, the active one always among them in order, in
+    /// place of the last ones it needs the room of.
+    #[test]
+    fn tabs_past_the_room_overflow_but_the_active_one_shows() {
+        let widths = [100.0, 90.0, 110.0, 80.0];
+        assert_eq!(fitting(&widths, 380.0, 30.0, 3), [0, 1, 2, 3]);
+        // 379 less the button: the first three fit, not the fourth.
+        assert_eq!(fitting(&widths, 379.0, 30.0, 0), [0, 1, 2]);
+        assert_eq!(fitting(&widths, 320.0, 30.0, 1), [0, 1]);
+        // The active one past them takes the place of the last.
+        assert_eq!(fitting(&widths, 320.0, 30.0, 3), [0, 1, 3]);
+        assert_eq!(fitting(&widths, 250.0, 30.0, 2), [0, 2]);
+        // Too narrow for it beside any: alone.
+        assert_eq!(fitting(&widths, 100.0, 30.0, 2), [2]);
+    }
 
     fn halves(dock: &RightDock) -> Vec<(Vec<Panel>, usize)> {
         dock.halves

@@ -7,7 +7,11 @@
 //! need of the item under the cursor: its kind, its number (for the
 //! number conversions), opening it in a new pane. Things that are no command of
 //! the registry (a bookmark's, a chat message's, a post's) have menus of
-//! their own items ([`OwnItem`]).
+//! their own items ([`OwnItem`]: items, headers, separators, submenus).
+//! Every menu draws its items alike ([`crate::ui::menu`]): the context
+//! menus give each its command's icon from the registry; a menu of its
+//! own items with icons keeps the slot for those without, a checked one
+//! without an icon of its own showing its check there.
 
 use std::rc::Rc;
 
@@ -19,16 +23,18 @@ use binbun_gui_view::layout::Axis;
 use binbun_gui_view::listing::{Overlay, Role};
 use binbun_gui_view::map::Kind;
 use binbun_gui_view::number::{Radix, Written, parse, same};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Side;
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::{Icon, Side};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, DismissEvent, Entity, Focusable, Pixels, Point, SharedString,
-    Subscription, Window, anchored, deferred, div, px,
+    Subscription, WeakEntity, Window, anchored, deferred, div, px,
 };
 
 use crate::overlays::enum_label;
-use crate::popup::{self, ItemOf, MARGIN};
+use crate::popup::{self, IconOf, ItemOf, MARGIN};
+use crate::ui::Ui;
 use crate::workspace::{PickerKind, TabKind, Workspace};
 
 /// An open context menu.
@@ -46,7 +52,21 @@ pub struct ContextMenu {
 /// What an item of a menu of the window's own runs.
 pub type Run = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
+/// What an entry of a menu of the window's own is.
+#[derive(Clone)]
+pub enum Shape {
+    /// An item that runs.
+    Item,
+    /// A header over a group (its label alone).
+    Header,
+    /// A separator between groups.
+    Separator,
+    /// A submenu of these items (its label and icon).
+    Submenu(Vec<OwnItem>),
+}
+
 /// An item of a menu of the window's own.
+#[derive(Clone)]
 pub struct OwnItem {
     /// Its title.
     pub label: SharedString,
@@ -63,6 +83,8 @@ pub struct OwnItem {
     pub danger: bool,
     /// What it runs.
     pub run: Run,
+    /// What it is: an item, unless made otherwise.
+    pub shape: Shape,
 }
 
 impl OwnItem {
@@ -79,8 +101,104 @@ impl OwnItem {
             icon: None,
             danger: false,
             run: Rc::new(run),
+            shape: Shape::Item,
         }
     }
+
+    /// A header, `label`, over the items after it.
+    pub fn header(label: impl Into<SharedString>) -> Self {
+        Self {
+            shape: Shape::Header,
+            ..Self::new(label, |_, _, _| {})
+        }
+    }
+
+    /// A separator.
+    pub fn separator() -> Self {
+        Self {
+            shape: Shape::Separator,
+            ..Self::new("", |_, _, _| {})
+        }
+    }
+
+    /// A submenu titled `label`, of `items`.
+    pub fn submenu(label: impl Into<SharedString>, items: Vec<Self>) -> Self {
+        Self {
+            shape: Shape::Submenu(items),
+            ..Self::new(label, |_, _, _| {})
+        }
+    }
+}
+
+/// `m` with `items` added (a submenu's, a submenu of its own), each
+/// running on `this`. With icons among them, every item and submenu has
+/// the icon slot, a check of one without an icon of its own in it.
+fn with_own_items(
+    mut m: PopupMenu,
+    items: &Rc<Vec<OwnItem>>,
+    this: &WeakEntity<Workspace>,
+    ui: Ui,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let icons = items.iter().any(|item| item.icon.is_some());
+    if icons {
+        m = m.check_side(Side::Right);
+    }
+    for item in items.iter() {
+        let icon = |checked: bool| {
+            let path = item
+                .icon
+                .clone()
+                .or_else(|| (checked && item.checked).then(|| IconName::Check.path()));
+            ui.menu_icon(path, item.danger, item.enabled)
+        };
+        m = match &item.shape {
+            Shape::Separator => m.separator(),
+            Shape::Header => m.item(ui.menu_header(item.label.clone(), icons)),
+            Shape::Submenu(inside) => {
+                let inside = Rc::new(inside.clone());
+                let this = this.clone();
+                let shown = icons.then(|| icon(false));
+                m.submenu_with_icon(
+                    shown,
+                    item.label.clone(),
+                    window,
+                    cx,
+                    move |sub, window, cx| {
+                        with_own_items(sub, &inside, &this, ui, window, cx).min_w(px(200.0))
+                    },
+                )
+            }
+            Shape::Item => {
+                let run = Rc::clone(&item.run);
+                let this = this.clone();
+                let entry = ui.menu_item(
+                    item.label.clone(),
+                    item.key.clone(),
+                    item.danger && item.enabled,
+                );
+                let entry = if icons {
+                    entry
+                        .icon(icon(true))
+                        .checked(item.checked && item.icon.is_some())
+                } else {
+                    entry.checked(item.checked)
+                };
+                m.item(
+                    entry
+                        .disabled(!item.enabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                run(this, window, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+            }
+        };
+    }
+    m
 }
 
 impl Workspace {
@@ -340,12 +458,30 @@ impl Workspace {
             if let Some(focus) = focus {
                 m = m.action_context(focus);
             }
-            let item: ItemOf = Rc::new(move |c| {
-                popup::command_item(context::title(surface, c, &facts), c, &keymap, ui)
-                    .disabled(!commands::state(c, &facts).enabled)
-            });
             let entries = context::menu(surface, target, selected);
-            let m = popup::with_entries(m, &entries, &item, window, cx);
+            // The icons: each command's, the slot kept for one without;
+            // none in a menu without any (the feature map's).
+            let icons = entries.iter().any(|e| context::icon(e).is_some());
+            let item: ItemOf = Rc::new(move |c| {
+                let enabled = commands::state(c, &facts).enabled;
+                let item = popup::command_item(
+                    context::title(surface, c, &facts),
+                    c,
+                    enabled,
+                    &keymap,
+                    ui,
+                );
+                if icons {
+                    let path = commands::icon(c).map(popup::icon_path);
+                    item.icon(ui.menu_icon(path, commands::destroys(c), enabled))
+                } else {
+                    item
+                }
+            });
+            let icon: IconOf = Rc::new(move |entry| {
+                ui.menu_icon(context::icon(entry).map(popup::icon_path), false, true)
+            });
+            let m = popup::with_entries(m, &entries, &item, icons.then_some(&icon), window, cx);
             popup::capped_anywhere(m, &entries, window).min_w(px(200.0))
         });
         self.show_menu(position, popup, window, cx);
@@ -413,32 +549,9 @@ impl Workspace {
         self.close_peek();
         let this = cx.entity().downgrade();
         let ui = self.ui();
-        let icons = items.iter().any(|item| item.icon.is_some());
-        let popup = PopupMenu::build(window, cx, move |mut m, _, _| {
-            if icons {
-                m = m.check_side(Side::Right);
-            }
-            for item in &items {
-                let run = Rc::clone(&item.run);
-                let this = this.clone();
-                let entry = ui.menu_item(item.label.clone(), item.key.clone(), item.danger);
-                let entry = match &item.icon {
-                    Some(path) => entry.icon(Icon::default().path(path.clone())),
-                    None => entry,
-                };
-                m = m.item(
-                    entry
-                        .checked(item.checked)
-                        .disabled(!item.enabled)
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                run(this, window, cx);
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            m.min_w(px(200.0))
+        let items = Rc::new(items);
+        let popup = PopupMenu::build(window, cx, move |m, window, cx| {
+            with_own_items(m, &items, &this, ui, window, cx).min_w(px(200.0))
         });
         self.show_menu(position, popup, window, cx);
     }

@@ -409,10 +409,16 @@ impl Workspace {
         let mut r = 0;
         for day in review::days(listed.rows, now, &zone) {
             list = list.child(ui.section_header(day.title).in_list().build());
-            for row in &day.rows {
-                list = list.child(self.review_row(r, row, cx));
-                r += 1;
-            }
+            let first = r;
+            r += day.rows.len();
+            list = list.child(
+                ui.rows(
+                    day.rows
+                        .iter()
+                        .enumerate()
+                        .map(|(k, row)| self.review_row(first + k, row, cx)),
+                ),
+            );
         }
         if empty {
             let filtered = self.review.filters != Filters::default();

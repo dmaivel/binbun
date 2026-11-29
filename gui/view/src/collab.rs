@@ -35,13 +35,15 @@ use std::path::{Path, PathBuf};
 
 use binbun_session::Conflict;
 use binbun_session::journal::{EngineVersion, Key, PublicKey, Value};
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::agents::{self, Agent, Face};
 use crate::banners::{Action, Banner, Button, Kind, Priority, Tone};
-use crate::chat::ChatLink;
+use crate::chat::{self, ChatLink, Coming, Comings};
+use crate::talk::{Names, key_place};
 
 /// `key`'s fingerprint, to compare by voice: 20 hexadecimal digits
 /// of its BLAKE3, in groups of 4 (as `binbun id` prints it).
@@ -1078,30 +1080,53 @@ pub fn link_text(path: &str) -> String {
     }
 }
 
+/// The status bar's session part, its parts apart by `·`: `Sharing ·
+/// 3 people · loopback 0.7 ms` (`hosting`), `Joined · 2 people · relay
+/// 31 ms`, `Joining…` (`joining`: not in yet); `count` everyone in the
+/// session, this person too; `link` the link's ([`link_text`]), if any.
+pub fn session_text(hosting: bool, joining: bool, count: usize, link: Option<&str>) -> String {
+    if joining {
+        return "Joining\u{2026}".to_owned();
+    }
+    let people = match count {
+        0 | 1 => "only you".to_owned(),
+        n => format!("{n} people"),
+    };
+    [if hosting { "Sharing" } else { "Joined" }, &people]
+        .into_iter()
+        .chain(link)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// `n` things, `one` or `many` of them: `1 conflict`, `2 conflicts`.
+pub fn count_text(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// Stop sharing's question while `names` are linked: "Stop sharing? Bob
 /// will be disconnected." (`None`: no one is, nothing to ask).
 pub fn stop_text(names: &[String]) -> Option<String> {
-    let who = match names {
-        [] => return None,
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
-    Some(format!("Stop sharing? {who} will be disconnected."))
+    (!names.is_empty()).then(|| format!("Stop sharing? {} will be disconnected.", and_list(names)))
 }
 
-/// The most avatars the title bar stacks; more, and the last place is a
-/// "+N" chip (the session's popover lists everyone).
+/// The most avatars a facepile stacks; more, and the last place is a
+/// "+N" chip.
 pub const STACK: usize = 4;
 
-/// The avatars to stack of `order` (as they came, newest last), at most
-/// [`STACK`]: all if they fit, else the newest `STACK - 1` and a chip for
-/// the rest, the followed person (`leader`) always among those shown.
-/// Returns the keys shown, in order, and how many the chip stands for.
+/// The most avatars the title bar's pile shows; the others are counted
+/// after it as `+N` (the session's popover lists everyone).
+pub const TITLE_PILE: usize = 3;
+
+/// The avatars the title bar shows of `order` (as they came, newest
+/// last), at most [`TITLE_PILE`]: all if they fit, else the newest, the
+/// followed person (`leader`) always among them. Returns the keys shown,
+/// in order, and how many the `+N` after them stands for.
 pub fn stack(order: &[PublicKey], leader: Option<PublicKey>) -> (Vec<PublicKey>, usize) {
-    if order.len() <= STACK {
+    if order.len() <= TITLE_PILE {
         return (order.to_vec(), 0);
     }
-    let newest = order.len() - (STACK - 1);
+    let newest = order.len() - TITLE_PILE;
     let mut shown: Vec<PublicKey> = order.iter().skip(newest).copied().collect();
     if let Some(leader) = leader.filter(|l| !shown.contains(l) && order.contains(l)) {
         // The oldest shown makes way; the followed one goes first (the
@@ -1229,18 +1254,19 @@ pub fn change_text(
 pub enum ChatItem {
     /// A message.
     Message(ChatLine),
-    /// The session's line: its text, when (Unix milliseconds).
-    System {
-        /// What it says.
-        text: String,
-        /// When.
-        time: u64,
-    },
+    /// Someone came or went.
+    Coming(Coming),
 }
 
-/// Messages one after another by one author: under one header.
+/// The chat as shown: under each day's header, messages one after
+/// another by one author under one header, the comings and goings
+/// folded, the unread divider where unread starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatGroup {
+    /// The day what follows was said on, in the user's zone.
+    Day(Date),
+    /// Unread starts here.
+    New,
     /// An author's messages: the first one's author and time, then each
     /// text.
     Messages {
@@ -1253,8 +1279,8 @@ pub enum ChatGroup {
         /// The texts, in order.
         texts: Vec<ChatText>,
     },
-    /// A line of the session's: its text, when (Unix milliseconds).
-    System(String, u64),
+    /// Someone's comings and goings, folded.
+    Comings(Comings),
 }
 
 /// One message under its author's header.
@@ -1305,15 +1331,43 @@ pub fn remove_chat<'a>(items: impl IntoIterator<Item = &'a mut ChatItem>, id: u6
 /// How long apart two messages of one author may be and share a header.
 const GROUPED_MS: u64 = 5 * 60 * 1000;
 
-/// `items` grouped for showing: consecutive messages of one author (5
-/// minutes apart at most) under one header; the session's lines alone.
-pub fn group_chat<'a>(items: impl IntoIterator<Item = &'a ChatItem>) -> Vec<ChatGroup> {
+/// `items` grouped for showing in `zone`: a header for each day;
+/// consecutive messages of one author (5 minutes apart at most, on one
+/// day) under one header; consecutive comings and goings of one person
+/// folded ([`Comings::fold`]); [`ChatGroup::New`] before message `new`
+/// (where unread starts), if there.
+pub fn group_chat<'a>(
+    items: impl IntoIterator<Item = &'a ChatItem>,
+    zone: &TimeZone,
+    new: Option<u64>,
+) -> Vec<ChatGroup> {
     let mut groups: Vec<ChatGroup> = Vec::new();
     let mut last_time = 0;
+    let mut last_day = None;
     for item in items {
+        let time = match item {
+            ChatItem::Message(line) => line.time,
+            ChatItem::Coming(coming) => coming.time,
+        };
+        let day = chat::day_of(time, zone);
+        if day != last_day {
+            groups.extend(day.map(ChatGroup::Day));
+            last_day = day;
+        }
         match item {
-            ChatItem::System { text, time } => groups.push(ChatGroup::System(text.clone(), *time)),
+            ChatItem::Coming(coming) => {
+                let folded = match groups.last_mut() {
+                    Some(ChatGroup::Comings(run)) => run.fold(coming),
+                    _ => false,
+                };
+                if !folded {
+                    groups.push(ChatGroup::Comings(Comings::of(coming)));
+                }
+            }
             ChatItem::Message(line) => {
+                if new == Some(line.id) {
+                    groups.push(ChatGroup::New);
+                }
                 let joins = matches!(
                     groups.last(),
                     Some(ChatGroup::Messages { from, .. }) if *from == line.from
@@ -1445,10 +1499,12 @@ pub fn key_text(key: &Key) -> (String, Option<u64>) {
     }
 }
 
-/// A value as a conflict card shows it.
+/// A value as the session panels show it, never quoted: a name, a
+/// comment, a number as itself (set in the code font, [`value_is_code`]),
+/// else in words (`nothing (removed)`, `reviewed`).
 pub fn value_text(value: &Value) -> String {
     match value {
-        Value::Text(Some(text)) => format!("`{text}`"),
+        Value::Text(Some(text)) => text.clone(),
         Value::Text(None)
         | Value::Number(None)
         | Value::Item(None)
@@ -1479,26 +1535,214 @@ pub fn value_text(value: &Value) -> String {
     }
 }
 
-/// A conflict's card: what it is about, each value by whom (the one
-/// shown marked), as `name` names authors. "Ann named it `aes_init` and
-/// Bob named it `key_setup` at the same time: `key_setup` shows."
-pub fn conflict_text(conflict: &Conflict, name: &dyn Fn(PublicKey) -> String) -> String {
-    let (what, _) = key_text(&conflict.key);
-    let values: Vec<String> = conflict
-        .leaves
-        .iter()
-        .map(|leaf| format!("{} chose {}", name(leaf.author), value_text(&leaf.value)))
-        .collect();
-    let shown = conflict
-        .leaves
-        .iter()
-        .find(|leaf| leaf.op == conflict.shown)
-        .map(|leaf| value_text(&leaf.value))
-        .unwrap_or_default();
-    format!(
-        "{what}: {} at the same time; {shown} shows (the later).",
-        values.join(" and ")
+/// Whether [`value_text`] gives `value` as code (a name, a comment's
+/// text, a number, a correction) rather than in words.
+pub const fn value_is_code(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Text(Some(_))
+            | Value::Number(Some(_))
+            | Value::Item(Some(_))
+            | Value::Bounds(Some(_))
     )
+}
+
+/// `value` as a row shows it on its one line: [`value_text`], each
+/// character that shows nothing (a comment's line break) written as its
+/// code point ([`shown_name`]: a peer wrote it).
+pub fn shown_value(value: &Value) -> String {
+    shown_name(&value_text(value))
+}
+
+/// What a conflict is, as a conflict's icon says in its tooltip.
+pub const CONFLICTS_TEXT: &str =
+    "Two people set the same thing at once. The later value shows until someone keeps one.";
+
+/// The label of the change that resolves a conflict
+/// (`binbun_session::Session::resolve` writes it): such changes are the
+/// conflicts resolved.
+pub const RESOLVE_LABEL: &str = "Resolve conflict";
+
+/// What a conflict, an edit of one's own or a resolved conflict is about,
+/// as the session panels name it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subject {
+    /// By name: `Name of classify_value`, `Comment at checked_add+C`.
+    pub title: String,
+    /// Where: `Function at 1190`, `Variable in loop_sum`, `11DC`.
+    pub place: Option<String>,
+    /// Its address, if it has one (a click goes there).
+    pub address: Option<u64>,
+}
+
+/// `key`'s subject, `names` naming places and what the engine calls a
+/// key. A name is said by what it was `called` (before the edits about it,
+/// if known), else by the engine's name: `Name of classify_value` with
+/// its kind and address apart (`Function at 1190`), never `Function name
+/// at 1190`; anything else by name and place ([`key_place`]), its address
+/// apart.
+pub fn subject(key: &Key, called: Option<&str>, names: &Names<'_>) -> Subject {
+    let called = called
+        .map(str::to_owned)
+        .or_else(|| (names.engine)(key))
+        .map(|name| shown_name(&name));
+    let name = |fallback: &str| {
+        called.as_ref().map_or_else(
+            || format!("Name of {fallback}"),
+            |name| format!("Name of {name}"),
+        )
+    };
+    match key {
+        Key::FunctionName(a) => Subject {
+            title: name(&format!("the function at {a:X}")),
+            place: Some(format!("Function at {a:X}")),
+            address: Some(*a),
+        },
+        Key::GlobalName(a) => Subject {
+            title: name(&format!("the global at {a:X}")),
+            place: Some(format!("Global at {a:X}")),
+            address: Some(*a),
+        },
+        Key::VariableName(v) => Subject {
+            title: name("a variable"),
+            place: Some(format!("Variable in {}", (names.place)(v.function))),
+            address: Some(v.function),
+        },
+        Key::Slot(..)
+        | Key::Comment(_)
+        | Key::Bookmark(..)
+        | Key::Number(..)
+        | Key::Type(_)
+        | Key::Definition(_)
+        | Key::Item(_)
+        | Key::Bounds(_)
+        | Key::DebugFile
+        | Key::Thread(_)
+        | Key::Post(_)
+        | Key::Suggestion(_)
+        | Key::Signature(_)
+        | Key::Finding(_)
+        | Key::Reviewed(..) => {
+            let (title, address) = key_place(key, names);
+            Subject {
+                title,
+                place: address.map(|a| format!("{a:X}")),
+                address,
+            }
+        }
+    }
+}
+
+/// `names` as people read a list of them: `Ann`, `Ann and Bob`, `Ann, Bob
+/// and Cy`.
+pub fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// One of a conflict's values, as its choice row shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// Who set it.
+    pub author: PublicKey,
+    /// The value ([`shown_value`]).
+    pub value: String,
+    /// Whether it is code ([`value_is_code`]).
+    pub code: bool,
+    /// Whether it is the one shown now.
+    pub shown: bool,
+}
+
+/// A conflict as its row says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRow {
+    /// What it is about.
+    pub subject: Subject,
+    /// Its meta line: where, who and when (`Function at 1190 • Alice and
+    /// You at 21:32`), its parts in order.
+    pub meta: Vec<String>,
+    /// One choice per value, in the order they were set.
+    pub choices: Vec<Choice>,
+}
+
+/// `conflict`'s row: its [`subject`] (a name by what it was `called`),
+/// where, who set its values (`who` naming them, each once) and when the
+/// last was set (`clock` saying a Unix time in milliseconds), and a
+/// choice per value.
+pub fn conflict_row(
+    conflict: &Conflict,
+    called: Option<&str>,
+    names: &Names<'_>,
+    who: &dyn Fn(PublicKey) -> String,
+    clock: &dyn Fn(u64) -> String,
+) -> ConflictRow {
+    let subject = subject(&conflict.key, called, names);
+    let mut authors: Vec<PublicKey> = Vec::new();
+    for leaf in &conflict.leaves {
+        if !authors.contains(&leaf.author) {
+            authors.push(leaf.author);
+        }
+    }
+    let authors: Vec<String> = authors.into_iter().map(who).collect();
+    let last = conflict
+        .leaves
+        .iter()
+        .map(|leaf| leaf.stamp.hlc.millis())
+        .max();
+    let mut by = and_list(&authors);
+    if let Some(last) = last {
+        by = format!("{by} at {}", clock(last));
+    }
+    let meta = subject.place.clone().into_iter().chain([by]).collect();
+    let choices = conflict
+        .leaves
+        .iter()
+        .map(|leaf| Choice {
+            author: leaf.author,
+            value: shown_value(&leaf.value),
+            code: value_is_code(&leaf.value),
+            shown: leaf.op == conflict.shown,
+        })
+        .collect();
+    ConflictRow {
+        subject,
+        meta,
+        choices,
+    }
+}
+
+/// A conflict resolved, as its row says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRow {
+    /// What it was about.
+    pub subject: Subject,
+    /// The value kept ([`shown_value`]).
+    pub kept: String,
+    /// Whether it is code.
+    pub code: bool,
+    /// Who kept it and when: `Kept by You at 21:40`.
+    pub by: String,
+}
+
+/// The conflict on `key` resolved by keeping `kept`, by `by` at `at`
+/// (as the panels say a time), a name said by what it was `called`.
+pub fn resolved_row(
+    key: &Key,
+    kept: &Value,
+    called: Option<&str>,
+    names: &Names<'_>,
+    by: &str,
+    at: &str,
+) -> ResolvedRow {
+    ResolvedRow {
+        subject: subject(key, called, names),
+        kept: shown_value(kept),
+        code: value_is_code(kept),
+        by: format!("Kept by {by} at {at}"),
+    }
 }
 
 /// The banner saying this analysis differs from a participant's, if one
@@ -1924,10 +2168,13 @@ mod tests {
             line(1, 0, "a"),
             line(1, 1000, "b"),
             line(2, 2000, "c"),
-            ChatItem::System {
-                text: "p3 joined".to_owned(),
+            ChatItem::Coming(Coming {
+                key: key(3),
+                name: "p3".to_owned(),
+                role: None,
+                came: true,
                 time: 2500,
-            },
+            }),
             line(2, 3000, "d"),
             // Six minutes later: a header again.
             line(2, 363_000, "e"),
@@ -1948,11 +2195,20 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            group_chat(&items),
+            group_chat(&items, &TimeZone::UTC, None),
             [
+                ChatGroup::Day(jiff::civil::date(1970, 1, 1)),
                 messages(1, 0, &[(0, "a"), (1000, "b")]),
                 messages(2, 2000, &[(2000, "c")]),
-                ChatGroup::System("p3 joined".to_owned(), 2500),
+                ChatGroup::Comings(Comings {
+                    key: key(3),
+                    name: "p3".to_owned(),
+                    role: None,
+                    first: true,
+                    came: true,
+                    count: 1,
+                    time: 2500,
+                }),
                 messages(2, 3000, &[(3000, "d")]),
                 messages(2, 363_000, &[(363_000, "e")]),
             ]
@@ -1961,13 +2217,91 @@ mod tests {
         // line saying so; an id not there changes nothing.
         assert!(remove_chat(items.iter_mut(), 1000));
         assert!(!remove_chat(items.iter_mut(), 42));
-        let groups = group_chat(&items);
-        let Some(ChatGroup::Messages { texts, .. }) = groups.first() else {
+        let groups = group_chat(&items, &TimeZone::UTC, None);
+        let Some(ChatGroup::Messages { texts, .. }) = groups.get(1) else {
             panic!("no first group");
         };
         let shown: Vec<(&str, bool)> = texts.iter().map(|t| (t.shown(), t.removed)).collect();
         assert_eq!(shown, [("a", false), ("removed by the owner", true)]);
         assert!(texts.get(1).is_some_and(|t| t.text.is_empty()));
+    }
+
+    #[test]
+    fn chat_breaks_at_days_folds_comings_and_goings_and_marks_where_unread_starts() {
+        let at = |t: &str| u64::try_from(t.parse::<Timestamp>().unwrap().as_millisecond()).unwrap();
+        let line = |id: u64, from: u8, time: &str| {
+            ChatItem::Message(ChatLine {
+                id,
+                from: key(from),
+                name: format!("p{from}"),
+                time: at(time),
+                text: format!("m{id}"),
+                removed: false,
+                links: Vec::new(),
+                mentions: Vec::new(),
+            })
+        };
+        let coming = |from: u8, came: bool, time: &str| {
+            ChatItem::Coming(Coming {
+                key: key(from),
+                name: format!("p{from}"),
+                role: Some(Role::Editor),
+                came,
+                time: at(time),
+            })
+        };
+        let items = [
+            coming(2, true, "2026-11-12T23:58:00Z"),
+            line(1, 2, "2026-11-12T23:59:00Z"),
+            // A minute later, past midnight: another day, another header.
+            line(2, 2, "2026-11-13T00:00:30Z"),
+            // Gone and back two minutes later: one line.
+            coming(2, false, "2026-11-13T00:01:00Z"),
+            coming(2, true, "2026-11-13T00:03:00Z"),
+            // Gone seven minutes after that: a line of its own.
+            coming(2, false, "2026-11-13T00:10:00Z"),
+            // Someone else: their own.
+            coming(3, true, "2026-11-13T00:10:30Z"),
+            line(3, 3, "2026-11-13T00:11:00Z"),
+            // Unread from here: the divider, and a header after it.
+            line(4, 3, "2026-11-13T00:12:00Z"),
+        ];
+        let told = |new| -> Vec<String> {
+            group_chat(&items, &TimeZone::UTC, new)
+                .iter()
+                .map(|group| match group {
+                    ChatGroup::Day(day) => day.to_string(),
+                    ChatGroup::New => "New".to_owned(),
+                    ChatGroup::Messages { name, texts, .. } => {
+                        let texts: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                        format!("{name}: {}", texts.join(", "))
+                    }
+                    ChatGroup::Comings(comings) => comings.text(),
+                })
+                .collect()
+        };
+        assert_eq!(
+            told(Some(4)),
+            [
+                "2026-11-12",
+                "p2 joined as editor",
+                "p2: m1",
+                "2026-11-13",
+                "p2: m2",
+                "p2 joined again",
+                "p2 left",
+                "p3 joined as editor",
+                "p3: m3",
+                "New",
+                "p3: m4",
+            ]
+        );
+        // Nothing unread, or an id not there: no divider, one header.
+        for new in [None, Some(42)] {
+            let told = told(new);
+            assert!(!told.iter().any(|t| t == "New"));
+            assert_eq!(told.last().map(String::as_str), Some("p3: m3, m4"));
+        }
     }
 
     fn key(n: u8) -> PublicKey {
@@ -2026,14 +2360,12 @@ mod tests {
     }
 
     #[test]
-    fn the_stack_shows_four_or_three_and_a_chip_with_the_followed_one_kept() {
+    fn the_title_pile_shows_three_and_counts_the_rest_with_the_followed_one_kept() {
         let order: Vec<PublicKey> = (1..=8).map(key).collect();
         let three = order.get(..3).unwrap_or_default();
-        assert_eq!(stack(three, None), (three.to_vec(), 0));
+        assert_eq!(stack(three, Some(key(1))), (three.to_vec(), 0));
         let four = order.get(..4).unwrap_or_default();
-        assert_eq!(stack(four, Some(key(1))), (four.to_vec(), 0));
-        let five = order.get(..5).unwrap_or_default();
-        assert_eq!(stack(five, None), (vec![key(3), key(4), key(5)], 2));
+        assert_eq!(stack(four, None), (vec![key(2), key(3), key(4)], 1));
         // Following the first who came: kept, in front.
         assert_eq!(
             stack(&order, Some(key(1))),
@@ -2043,6 +2375,111 @@ mod tests {
             stack(&order, Some(key(8))),
             (vec![key(6), key(7), key(8)], 5)
         );
+    }
+
+    /// A conflict's row names what it is about by name (what it was
+    /// called, else the engine's), says where apart, who set its values
+    /// (each once) and when the last was, and has a choice per value,
+    /// unquoted, the one shown marked.
+    #[test]
+    fn a_conflict_is_named_and_offers_each_value_once() {
+        use binbun_session::journal::{ChainId, ChangeId, Hlc, LeafInfo, OpId, Stamp};
+
+        let (ann, me) = (key(1), key(2));
+        let leaf = |author: PublicKey, seq: u64, ms: u64, text: &str| {
+            let chain = ChainId([u8::try_from(seq).unwrap_or(0); 16]);
+            LeafInfo {
+                op: OpId {
+                    change: ChangeId { chain, seq },
+                    index: 0,
+                },
+                author,
+                stamp: Stamp {
+                    hlc: Hlc::new(ms, 0),
+                    chain,
+                    seq,
+                    index: 0,
+                },
+                value: Value::Text(Some(text.to_owned())),
+            }
+        };
+        let leaves = vec![
+            leaf(ann, 1, 1_000, "classify_mod7"),
+            leaf(me, 2, 3_000, "classify"),
+            leaf(ann, 3, 2_000, "classify_7"),
+        ];
+        let conflict = Conflict {
+            key: Key::FunctionName(0x1190),
+            shown: leaves[1].op,
+            leaves,
+        };
+        let engine = |_: &Key| Some("sub_1190".to_owned());
+        let place = |address: u64| format!("f+{address:X}");
+        let names = Names {
+            engine: &engine,
+            place: &place,
+        };
+        let who = |k: PublicKey| if k == ann { "Ann" } else { "You" }.to_owned();
+        let clock = |ms: u64| format!("t{ms}");
+        let row = conflict_row(&conflict, Some("classify_value"), &names, &who, &clock);
+        assert_eq!(row.subject.title, "Name of classify_value");
+        assert_eq!(row.subject.address, Some(0x1190));
+        assert_eq!(row.meta, ["Function at 1190", "Ann and You at t3000"]);
+        let choices: Vec<(&str, bool, bool)> = row
+            .choices
+            .iter()
+            .map(|c| (c.value.as_str(), c.code, c.shown))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("classify_mod7", true, false),
+                ("classify", true, true),
+                ("classify_7", true, false)
+            ]
+        );
+        // Not known what it was called: the engine's name.
+        let row = conflict_row(&conflict, None, &names, &who, &clock);
+        assert_eq!(row.subject.title, "Name of sub_1190");
+        // Anything but a name: by its place, its address apart.
+        let comment = subject(&Key::Comment(0x11F4), None, &names);
+        assert_eq!(comment.title, "Comment at f+11F4");
+        assert_eq!(comment.place.as_deref(), Some("11F4"));
+        let removed = resolved_row(
+            &Key::Comment(0x11F4),
+            &Value::Text(None),
+            None,
+            &names,
+            "You",
+            "t9",
+        );
+        assert_eq!(
+            (removed.kept.as_str(), removed.code, removed.by.as_str()),
+            ("nothing (removed)", false, "Kept by You at t9")
+        );
+    }
+
+    #[test]
+    fn the_status_bar_says_sharing_how_many_and_the_link() {
+        assert_eq!(
+            session_text(true, false, 3, Some("loopback 0.7 ms")),
+            "Sharing \u{b7} 3 people \u{b7} loopback 0.7 ms"
+        );
+        assert_eq!(
+            session_text(true, false, 1, None),
+            "Sharing \u{b7} only you"
+        );
+        assert_eq!(
+            session_text(false, false, 2, Some("relay 31 ms")),
+            "Joined \u{b7} 2 people \u{b7} relay 31 ms"
+        );
+        // Joining: nothing to count yet.
+        assert_eq!(
+            session_text(false, true, 2, Some("relay")),
+            "Joining\u{2026}"
+        );
+        assert_eq!(count_text(1, "conflict", "conflicts"), "1 conflict");
+        assert_eq!(count_text(2, "conflict", "conflicts"), "2 conflicts");
     }
 
     #[test]

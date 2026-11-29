@@ -11,8 +11,8 @@
 //! - **Activity** ([`activity_text`], [`activity_mark`]): what someone did
 //!   to a finding and its mark on the timeline, a title, kind or severity
 //!   from anyone but its author said not to count.
-//! - **Marks** ([`marked`]): the finding a gutter mark of threads shows,
-//!   colored by its status, its tooltip ([`mark_tip`]).
+//! - **In the code** ([`card_meta`]): a finding as the hover card of its
+//!   line's mark says it (the mark itself: `talk::line_mark`).
 //! - **Moves** ([`moves`]): the status buttons a finding offers, which
 //!   ask a reason ([`Move::asks`]), Close's quick picks ([`CLOSE_PICKS`]).
 
@@ -262,30 +262,35 @@ pub fn moves(status: &FindingStatus) -> Vec<Move> {
         .collect()
 }
 
-/// The tooltip of a gutter mark showing `finding`: its title, its status
-/// (and why).
-pub fn mark_tip(finding: &Finding) -> String {
-    let status = status_shown(&finding.status);
-    let title = shown_name(&finding.title);
-    match status.reason {
-        Some(reason) => format!("{title}\n{}: {reason}", status.text),
-        None => format!("{title}\n{}", status.text),
+/// `finding` as its line's hover card says it under its title: `Finding
+/// · claim · Confirmed by You · Codex, 20:08` (a vulnerability with its
+/// severity, a rejected or closed one with why); `name` names an
+/// identity, `clock` says a time.
+pub fn card_meta(
+    finding: &Finding,
+    name: impl Fn(PublicKey) -> String,
+    clock: impl Fn(u64) -> String,
+) -> String {
+    let kind = kind_text(finding.kind).to_lowercase();
+    let kind = match finding.severity {
+        Some(severity) => format!("{kind}, {}", severity_text(severity).to_lowercase()),
+        None => kind,
+    };
+    let shown = status_shown(&finding.status);
+    let mut status = shown.text.to_owned();
+    if finding.status != FindingStatus::Open
+        && let Some(by) = &finding.status_by
+    {
+        status = format!("{status} by {}", name(by.key));
     }
-}
-
-/// The finding a gutter mark of `threads` (a line's) shows, if one of
-/// them is a finding's: the first open one, else the first; its tag's
-/// color is the mark's, and a click opens it.
-pub fn marked<'a>(threads: &[OpId], findings: &'a [Finding]) -> Option<&'a Finding> {
-    let of = |thread: &OpId| findings.iter().find(|finding| finding.thread == *thread);
-    let mut first = None;
-    for finding in threads.iter().filter_map(of) {
-        if finding.status == FindingStatus::Open {
-            return Some(finding);
-        }
-        first = first.or(Some(finding));
+    if let Some(reason) = shown.reason {
+        status = format!("{status}: {reason}");
     }
-    first
+    format!(
+        "Finding \u{b7} {kind} \u{b7} {status} \u{b7} {}, {}",
+        name(finding.author.key),
+        clock(finding.time.millis())
+    )
 }
 
 /// A severity as its tag says it.
@@ -483,18 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_shows_its_lines_open_finding_first_and_none_for_plain_threads() {
-        let findings = [
-            finding(1, 1, FindingKind::Claim, FindingStatus::Confirmed),
-            finding(2, 1, FindingKind::Claim, FindingStatus::Open),
-        ];
-        let shown = |threads: &[OpId]| marked(threads, &findings).map(|f| f.id);
-        assert_eq!(shown(&[id(101), id(102)]), Some(id(2)));
-        assert_eq!(shown(&[id(7), id(101)]), Some(id(1)));
-        assert_eq!(shown(&[id(7)]), None);
-    }
-
-    #[test]
     fn a_status_says_its_reason_and_activity_says_what_did_not_count() {
         let rejected = status_shown(&FindingStatus::Rejected("masked\u{202e}".into()));
         assert_eq!(
@@ -561,10 +554,29 @@ mod tests {
     }
 
     #[test]
-    fn a_marks_tip_says_the_title_and_the_status_with_its_reason() {
-        let mut f = finding(1, 1, FindingKind::Claim, FindingStatus::Open);
-        assert_eq!(mark_tip(&f), "finding 1\nOpen");
+    fn a_hover_cards_line_says_the_kind_the_status_by_whom_and_who_filed_it_when() {
+        let name = |k: PublicKey| if k == key(1) { "You" } else { "Codex" }.to_owned();
+        let clock = |ms: u64| format!("t{ms}");
+        let mut f = finding(1, 2, FindingKind::Claim, FindingStatus::Open);
+        assert_eq!(
+            card_meta(&f, name, clock),
+            "Finding \u{b7} claim \u{b7} Open \u{b7} Codex, t1"
+        );
+        f.status = FindingStatus::Confirmed;
+        f.status_by = Some(author(1));
+        assert_eq!(
+            card_meta(&f, name, clock),
+            "Finding \u{b7} claim \u{b7} Confirmed by You \u{b7} Codex, t1"
+        );
+        f.kind = FindingKind::Vulnerability;
+        f.severity = Some(Severity::High);
         f.status = FindingStatus::Rejected("not reachable".into());
-        assert_eq!(mark_tip(&f), "finding 1\nRejected: not reachable");
+        assert_eq!(
+            card_meta(&f, name, clock),
+            "Finding \u{b7} vulnerability, high \u{b7} Rejected by You: not reachable \u{b7} Codex, t1"
+        );
+        // Reopened: open again, by no one in particular.
+        f.status = FindingStatus::Open;
+        assert!(card_meta(&f, name, clock).contains("\u{b7} Open \u{b7}"));
     }
 }

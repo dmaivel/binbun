@@ -8,6 +8,10 @@
 //! - A reference is what a post cites, folded to a line (`References to
 //!   checked_add · 1`): its icon and words, small, in the control's edge
 //!   (it is one); a click unfolds it (on the selected fill while unfolded).
+//! - A place is a link to a place in the code a message names
+//!   (`checked_add · 11EB`, as Insert Location writes it): the map pin and
+//!   the place in the links' colour, small, on one line, in the control's
+//!   edge and fill; a click goes there.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -117,6 +121,42 @@ impl Ui {
                     .hover(|s| s.bg(hsla(theme.element_hover)))
             })
             .child(icon(glyph, self.z(ICON_SMALL), hsla(theme.text_muted)))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label.into()),
+            )
+    }
+
+    /// A place named `label` (`checked_add · 11EB`) as a link. Its
+    /// caller's click goes there.
+    pub fn place(self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(self.z(space::S4))
+            .h(self.z(CONTROL))
+            .max_w_full()
+            .px(self.z(space::S6))
+            .rounded(self.z(RADIUS))
+            .border_1()
+            .border_color(hsla(theme.border_control))
+            .bg(hsla(theme.element))
+            .hover(|s| s.bg(hsla(theme.element_hover)))
+            .text_size(self.z(SMALL))
+            .text_color(hsla(theme.text_accent))
+            .cursor_pointer()
+            .child(icon(
+                IconName::MapPin,
+                self.z(ICON_SMALL),
+                hsla(theme.text_accent),
+            ))
             .child(
                 div()
                     .min_w_0()

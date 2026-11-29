@@ -6,7 +6,10 @@
 //! - **Marks** ([`listing_marks`], [`c_marks`]): the lines of the listing
 //!   and of a function's C that a thread is about, found as the engine
 //!   finds a thread's place (a C line by the first instruction it was made
-//!   from), resolved ones apart.
+//!   from); what a line's mark shows of its findings and threads
+//!   ([`line_mark`]: the more urgent of them, a dot in the other's tone),
+//!   the cursor line's hint ([`line_hint`]) and a thread's line in the
+//!   mark's hover card ([`card_meta`]).
 //! - **Anchors** ([`anchor_shown`]): where a thread is now, as its title
 //!   says it and a click goes there; a detached one by the quote kept.
 //! - **Posts** ([`group_posts`]): consecutive posts of one author (5
@@ -44,13 +47,14 @@ use binbun_session::HistoryEntry;
 use binbun_session::Rechecked;
 use binbun_session::journal::{Key, OpId, Origin, PublicKey, Value};
 use binbun_session::talk::{
-    Anchor, Author, Evidence, EvidenceRef, Mention, Mentioned, Post, Suggestion, SuggestionState,
-    Thread,
+    Anchor, Author, Evidence, EvidenceRef, Finding, Mention, Mentioned, Post, Suggestion,
+    SuggestionState, Thread,
 };
 use binbun_session::{Located, Typed, View};
 
 use crate::cdoc::CDocument;
 use crate::collab::{Role, value_text};
+use crate::findings::{Tone, status_shown};
 
 /// How long apart two posts of one author may be and share a header.
 const GROUPED_MS: u64 = 5 * 60 * 1000;
@@ -61,21 +65,11 @@ pub const YOU: &str = "You";
 /// The most participants the `@` completion offers.
 const OFFERED: usize = 8;
 
-/// The threads about one line: how many, and whether every one of them
-/// is resolved (the mark muted).
+/// The threads about one line (a finding's own among them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
     /// The threads, in the order opened.
     pub threads: Vec<OpId>,
-    /// Whether all of them are resolved.
-    pub resolved: bool,
-}
-
-impl Mark {
-    fn add(&mut self, thread: &Thread) {
-        self.resolved = thread.resolved && (self.threads.is_empty() || self.resolved);
-        self.threads.push(thread.id);
-    }
 }
 
 /// The listing's marks: by address (a function's entry, an instruction's
@@ -85,7 +79,7 @@ pub fn listing_marks(threads: &[Thread]) -> BTreeMap<u64, Mark> {
     let mut marks: BTreeMap<u64, Mark> = BTreeMap::new();
     for thread in threads {
         if let Some(address) = thread.anchor.address() {
-            marks.entry(address).or_default().add(thread);
+            marks.entry(address).or_default().threads.push(thread.id);
         }
     }
     marks
@@ -135,10 +129,226 @@ pub fn c_marks(
             Anchor::Type(_) | Anchor::Suggestion(_) => None,
         };
         if let Some(line) = line {
-            marks.entry(line).or_default().add(thread);
+            marks.entry(line).or_default().threads.push(thread.id);
         }
     }
     marks
+}
+
+/// A thread's state, as its bubble in the code's mark column is colored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bubble {
+    /// Something in it this person has not seen: the accent.
+    Unread,
+    /// Open, and seen: muted.
+    Read,
+    /// Resolved: the placeholder's.
+    Resolved,
+}
+
+/// What a line's mark (or its dot) shows: a thread's bubble, or a
+/// finding's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    /// A thread of its own.
+    Thread(Bubble),
+    /// A finding, by its status's tone.
+    Finding(Tone),
+}
+
+impl Glyph {
+    /// How much it asks to be looked at, the most first: a thread with
+    /// something unread, an open finding, an open thread, a confirmed or
+    /// rejected finding, a closed one, a resolved thread.
+    const fn urgency(self) -> u8 {
+        match self {
+            Self::Thread(Bubble::Unread) => 0,
+            Self::Finding(Tone::Open) => 1,
+            Self::Thread(Bubble::Read) => 2,
+            Self::Finding(Tone::Confirmed | Tone::Rejected) => 3,
+            Self::Finding(Tone::Closed) => 4,
+            Self::Thread(Bubble::Resolved) => 5,
+        }
+    }
+}
+
+/// One of the things a line is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineItem {
+    /// A finding, by its id.
+    Finding(OpId),
+    /// A thread of its own (no finding's), by its id.
+    Thread(OpId),
+}
+
+/// A line's mark in the code's mark column, and what its hover card
+/// lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineMark {
+    /// What it shows: its most urgent item's glyph.
+    pub glyph: Glyph,
+    /// On a line with findings and threads both: the most urgent glyph
+    /// of the kind the mark does not show, as a dot at its corner.
+    pub dot: Option<Glyph>,
+    /// Its items: the findings, then the threads, each the most urgent
+    /// first (in the order opened among equals).
+    pub items: Vec<(LineItem, Glyph)>,
+}
+
+impl LineMark {
+    /// What a click on the mark opens: the item it shows.
+    pub fn first(&self) -> Option<LineItem> {
+        self.items
+            .iter()
+            .find(|(_, glyph)| *glyph == self.glyph)
+            .map(|(item, _)| *item)
+    }
+
+    /// The thread its hover card's Reply and Open Thread are for: the
+    /// first of its own threads, else none.
+    pub fn thread(&self) -> Option<OpId> {
+        self.items.iter().find_map(|(item, _)| match item {
+            LineItem::Thread(id) => Some(*id),
+            LineItem::Finding(_) => None,
+        })
+    }
+}
+
+/// What `mark`'s line shows: each of its threads a finding's (in
+/// `findings`) by the finding's status, the others (in `threads`) by
+/// their state, `unread` saying which have something not seen; the most
+/// urgent of them as the mark, the most urgent of the other kind as its
+/// dot, so neither hides the other. None if none of them is known.
+pub fn line_mark(
+    mark: &Mark,
+    threads: &[Thread],
+    findings: &[Finding],
+    unread: impl Fn(OpId) -> bool,
+) -> Option<LineMark> {
+    let mut found = Vec::new();
+    let mut talked = Vec::new();
+    for id in &mark.threads {
+        if let Some(finding) = findings.iter().find(|f| f.thread == *id) {
+            let tone = status_shown(&finding.status).tone;
+            found.push((LineItem::Finding(finding.id), Glyph::Finding(tone)));
+        } else if let Some(thread) = threads.iter().find(|t| t.id == *id) {
+            let bubble = if unread(thread.id) {
+                Bubble::Unread
+            } else if thread.resolved {
+                Bubble::Resolved
+            } else {
+                Bubble::Read
+            };
+            talked.push((LineItem::Thread(thread.id), Glyph::Thread(bubble)));
+        }
+    }
+    // Stable: equals keep the order opened.
+    found.sort_by_key(|(_, glyph)| glyph.urgency());
+    talked.sort_by_key(|(_, glyph)| glyph.urgency());
+    let most = |items: &[(LineItem, Glyph)]| items.first().map(|(_, glyph)| *glyph);
+    let (glyph, dot) = match (most(&found), most(&talked)) {
+        (Some(finding), Some(thread)) if thread.urgency() < finding.urgency() => {
+            (thread, Some(finding))
+        }
+        (Some(finding), Some(thread)) => (finding, Some(thread)),
+        (Some(one), None) | (None, Some(one)) => (one, None),
+        (None, None) => return None,
+    };
+    found.extend(talked);
+    Some(LineMark {
+        glyph,
+        dot,
+        items: found,
+    })
+}
+
+/// The cursor line's hint at its end: its own threads' posts, who wrote
+/// the last of them and when, how many findings it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineHint {
+    /// How many threads of its own (the hint's bubble shown if any).
+    pub threads: usize,
+    /// Their posts still shown.
+    pub posts: usize,
+    /// Who wrote the last of them, and when (Unix milliseconds).
+    pub last: Option<(Who, u64)>,
+    /// How many findings.
+    pub findings: usize,
+}
+
+impl LineHint {
+    /// As the line says it after its bubble: `8 · Claude, 20:08 · 1
+    /// finding`; `name` names an identity, `clock` says a time.
+    pub fn text(
+        &self,
+        name: impl Fn(PublicKey) -> String,
+        clock: impl Fn(u64) -> String,
+    ) -> String {
+        let mut parts = Vec::new();
+        if self.threads > 0 {
+            parts.push(self.posts.to_string());
+            if let Some((who, time)) = &self.last {
+                parts.push(format!("{}, {}", name(who.key), clock(*time)));
+            }
+        }
+        match self.findings {
+            0 => {}
+            1 => parts.push("1 finding".to_owned()),
+            n => parts.push(format!("{n} findings")),
+        }
+        parts.join(" \u{b7} ")
+    }
+}
+
+/// `mark`'s line's hint, its threads looked up in `threads`.
+pub fn line_hint(mark: &LineMark, threads: &[Thread]) -> LineHint {
+    let mut hint = LineHint::default();
+    for (item, _) in &mark.items {
+        match item {
+            LineItem::Finding(_) => hint.findings += 1,
+            LineItem::Thread(id) => {
+                let Some(thread) = threads.iter().find(|t| t.id == *id) else {
+                    continue;
+                };
+                let summary = thread_summary(thread);
+                hint.threads += 1;
+                hint.posts += summary.posts;
+                if let Some((who, time)) = summary.last
+                    && hint.last.as_ref().is_none_or(|(_, last)| time >= *last)
+                {
+                    hint.last = Some((who, time));
+                }
+            }
+        }
+    }
+    hint
+}
+
+/// A thread as a line's hover card says it under its first post: `8 posts
+/// · last Claude 20:08 · 1 suggestion`, `resolved` if it is; `name`
+/// names an identity, `clock` says a time.
+pub fn card_meta(
+    thread: &Thread,
+    name: impl Fn(PublicKey) -> String,
+    clock: impl Fn(u64) -> String,
+) -> String {
+    let summary = thread_summary(thread);
+    let mut parts = vec![match summary.posts {
+        1 => "1 post".to_owned(),
+        n => format!("{n} posts"),
+    }];
+    if let Some((who, time)) = &summary.last {
+        parts.push(format!("last {} {}", name(who.key), clock(*time)));
+    }
+    match thread.suggestions.len() {
+        0 => {}
+        1 => parts.push("1 suggestion".to_owned()),
+        n => parts.push(format!("{n} suggestions")),
+    }
+    if thread.resolved {
+        parts.push("resolved".to_owned());
+    }
+    parts.join(" \u{b7} ")
 }
 
 /// Where a click on an anchor or an evidence item goes.
@@ -789,13 +999,18 @@ pub enum Dot {
 /// What this person has not seen of the chat: messages that came while
 /// it was not shown, and those mentioning them in the order they came;
 /// the chat icon's dot says it ([`Self::dot`]) and a click goes to the
-/// newest mention ([`Self::newest`]).
+/// newest mention ([`Self::newest`]). The chat's "New" divider stands
+/// before the first of those that came since it was last shown
+/// ([`Self::new_from`]), there until more come unseen or this person
+/// sends a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatUnread {
     /// Messages not seen.
     messages: usize,
     /// The messages mentioning this person not seen, oldest first.
     mentions: Vec<u64>,
+    /// Where the divider stands: the first message that came unseen.
+    new: Option<u64>,
 }
 
 impl ChatUnread {
@@ -804,6 +1019,9 @@ impl ChatUnread {
     pub fn chat(&mut self, id: u64, mentions_me: bool, shown: bool) {
         if shown {
             return;
+        }
+        if self.messages == 0 {
+            self.new = Some(id);
         }
         self.messages += 1;
         if mentions_me && !self.mentions.contains(&id) {
@@ -820,6 +1038,17 @@ impl ChatUnread {
     /// Message `id` was removed (by the owner): not to go to.
     pub fn removed(&mut self, id: u64) {
         self.mentions.retain(|&m| m != id);
+    }
+
+    /// This person sent a message: they have read up to it, the divider
+    /// gone.
+    pub fn sent(&mut self) {
+        self.new = None;
+    }
+
+    /// The message the divider stands before, if any.
+    pub fn new_from(&self) -> Option<u64> {
+        self.new
     }
 
     /// The chat icon's dot: red for a mention not seen, else the accent
@@ -1571,6 +1800,28 @@ mod tests {
     }
 
     #[test]
+    fn the_new_divider_stands_where_unseen_messages_began_until_more_come_or_one_sends() {
+        let mut unread = ChatUnread::default();
+        // Seen as they come: no divider.
+        unread.chat(1, false, true);
+        assert_eq!(unread.new_from(), None);
+        // Two come unseen: before the first, and still once shown.
+        unread.chat(2, false, false);
+        unread.chat(3, true, false);
+        unread.seen();
+        assert_eq!(unread.new_from(), Some(2));
+        // More while shown leave it; more unseen move it to the first.
+        unread.chat(4, false, true);
+        assert_eq!(unread.new_from(), Some(2));
+        unread.chat(5, false, false);
+        unread.chat(6, false, false);
+        assert_eq!(unread.new_from(), Some(5));
+        // This person writes: read, the divider gone.
+        unread.sent();
+        assert_eq!(unread.new_from(), None);
+    }
+
+    #[test]
     fn thread_news_and_mentions_are_unread_until_the_thread_shows() {
         let mention = |thread: OpId, post: u64, agent: Option<&str>| Mentioned {
             thread,
@@ -2029,15 +2280,155 @@ mod tests {
                 goes: None
             }
         );
-        // The listing marks the line's instruction; resolved apart.
+        // The listing marks the line's instruction.
         let resolved = thread(Anchor::Instruction(0x108), true);
         let other = thread(Anchor::Data(0x2000), true);
-        let marks = listing_marks(&[line, resolved.clone(), other]);
-        assert_eq!(marks[&0x108].threads.len(), 2);
-        assert!(!marks[&0x108].resolved);
-        assert!(marks[&0x2000].resolved);
-        let only = listing_marks(std::slice::from_ref(&resolved));
-        assert!(only[&0x108].resolved);
+        let marks = listing_marks(&[line, resolved, other]);
+        assert_eq!(marks[&0x108].threads, [op(7, 0), op(8, 0)]);
+        assert_eq!(marks[&0x2000].threads, [op(8, 0)]);
+    }
+
+    fn finding_on(thread: OpId, n: u64, status: binbun_session::talk::FindingStatus) -> Finding {
+        Finding {
+            id: op(n, 1),
+            thread,
+            author: author(3, Origin::User),
+            time: Hlc::new(0, 0),
+            kind: binbun_session::talk::FindingKind::Claim,
+            title: "claim".to_owned(),
+            severity: None,
+            status,
+            status_by: None,
+            evidence: Evidence::default(),
+            activity: Vec::new(),
+        }
+    }
+
+    /// A line with a finding and a thread shows both: the more urgent as
+    /// the mark, the other as its dot (the thread no longer hidden behind
+    /// the finding); the card lists the findings, then the threads.
+    #[test]
+    fn a_lines_mark_shows_the_more_urgent_of_its_finding_and_thread_and_dots_the_other() {
+        use binbun_session::talk::FindingStatus as S;
+        let at = |n: u64, resolved: bool| Thread {
+            id: op(n, 0),
+            ..thread(Anchor::Instruction(0x10), resolved)
+        };
+        let threads = [at(1, false), at(2, false), at(3, true)];
+        let findings = [
+            finding_on(op(1, 0), 11, S::Confirmed),
+            finding_on(op(4, 0), 14, S::Open),
+        ];
+        let mark = |ids: &[u64], unread: &[u64]| {
+            let mark = Mark {
+                threads: ids.iter().map(|&n| op(n, 0)).collect(),
+            };
+            line_mark(&mark, &threads, &findings, |t| {
+                unread.contains(&t.change.seq)
+            })
+        };
+        // A confirmed finding and an open thread: the thread, the
+        // finding's dot.
+        let both = mark(&[1, 2], &[]).expect("marked");
+        assert_eq!(both.glyph, Glyph::Thread(Bubble::Read));
+        assert_eq!(both.dot, Some(Glyph::Finding(Tone::Confirmed)));
+        assert_eq!(
+            both.items,
+            [
+                (
+                    LineItem::Finding(op(11, 1)),
+                    Glyph::Finding(Tone::Confirmed)
+                ),
+                (LineItem::Thread(op(2, 0)), Glyph::Thread(Bubble::Read)),
+            ]
+        );
+        assert_eq!(both.first(), Some(LineItem::Thread(op(2, 0))));
+        assert_eq!(both.thread(), Some(op(2, 0)));
+        // An open finding comes before a thread seen, after one unread.
+        let open = mark(&[2, 4], &[]).expect("marked");
+        assert_eq!(open.glyph, Glyph::Finding(Tone::Open));
+        assert_eq!(open.dot, Some(Glyph::Thread(Bubble::Read)));
+        assert_eq!(open.first(), Some(LineItem::Finding(op(14, 1))));
+        let unread = mark(&[2, 4], &[2]).expect("marked");
+        assert_eq!(unread.glyph, Glyph::Thread(Bubble::Unread));
+        assert_eq!(unread.dot, Some(Glyph::Finding(Tone::Open)));
+        // Among threads, the open one first though opened later; a
+        // resolved one alone muted, without a dot.
+        let threads_only = mark(&[3, 2], &[]).expect("marked");
+        assert_eq!(threads_only.glyph, Glyph::Thread(Bubble::Read));
+        assert_eq!(threads_only.dot, None);
+        assert_eq!(threads_only.items[0].0, LineItem::Thread(op(2, 0)));
+        assert_eq!(
+            mark(&[3], &[]).map(|m| m.glyph),
+            Some(Glyph::Thread(Bubble::Resolved))
+        );
+        // A finding alone: no thread for Reply.
+        let alone = mark(&[4], &[]).expect("marked");
+        assert_eq!((alone.dot, alone.thread()), (None, None));
+        assert_eq!(mark(&[9], &[]), None, "no thread known");
+    }
+
+    #[test]
+    fn the_cursor_lines_hint_counts_posts_names_the_last_word_and_the_findings() {
+        use binbun_session::talk::FindingStatus as S;
+        let mut early = Thread {
+            id: op(1, 0),
+            ..thread(Anchor::Instruction(0x10), false)
+        };
+        early.posts = vec![
+            post(10, 1, Origin::User, 1, "why"),
+            post(11, 2, Origin::User, 30, "because"),
+        ];
+        let mut late = Thread {
+            id: op(2, 0),
+            ..thread(Anchor::Instruction(0x10), false)
+        };
+        late.posts = vec![post(12, 3, Origin::User, 20, "and")];
+        late.posts.push(Post {
+            deleted: Some(Deleted {
+                by: key(3),
+                origin: Origin::User,
+                by_owner: false,
+                time: Hlc::new(0, 0),
+            }),
+            ..post(13, 3, Origin::User, 40, "gone")
+        });
+        let threads = [early, late];
+        let findings = [finding_on(op(5, 0), 15, S::Open)];
+        let mark = Mark {
+            threads: vec![op(1, 0), op(2, 0), op(5, 0)],
+        };
+        let lined = line_mark(&mark, &threads, &findings, |_| false).expect("marked");
+        let hint = line_hint(&lined, &threads);
+        let name = |k: PublicKey| format!("p{}", k.0[0]);
+        let clock = |ms: u64| format!("m{}", ms / 60_000);
+        // The deleted post neither counts nor is the last word.
+        assert_eq!(hint.text(name, clock), "3 \u{b7} p2, m30 \u{b7} 1 finding");
+        let none = Mark {
+            threads: vec![op(5, 0)],
+        };
+        let found = line_mark(&none, &threads, &findings, |_| false).expect("marked");
+        let hint = line_hint(&found, &threads);
+        assert_eq!(
+            (hint.threads, hint.text(name, clock).as_str()),
+            (0, "1 finding")
+        );
+    }
+
+    #[test]
+    fn a_threads_card_line_says_its_posts_the_last_word_its_suggestions_and_resolving() {
+        let mut t = thread(Anchor::Instruction(0x10), false);
+        t.posts = vec![post(10, 1, Origin::User, 1, "why")];
+        let name = |k: PublicKey| format!("p{}", k.0[0]);
+        let clock = |ms: u64| format!("m{}", ms / 60_000);
+        assert_eq!(card_meta(&t, name, clock), "1 post \u{b7} last p1 m1");
+        t.posts.push(post(11, 2, Origin::User, 5, "because"));
+        t.suggestions = vec![op(20, 0)];
+        t.resolved = true;
+        assert_eq!(
+            card_meta(&t, name, clock),
+            "2 posts \u{b7} last p2 m5 \u{b7} 1 suggestion \u{b7} resolved"
+        );
     }
 
     #[test]
