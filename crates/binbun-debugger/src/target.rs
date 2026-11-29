@@ -420,9 +420,16 @@ impl Target {
         self.launched().map(Launched::stdin)
     }
 
-    /// What the program has written so far (nothing, connected to).
+    /// What the program has written so far (nothing, connected to); once
+    /// it has ended, all of it ([`Launched::settle`]).
     pub fn output(&self) -> Output {
-        self.launched().map(Launched::output).unwrap_or_default()
+        let Some(launched) = self.launched() else {
+            return Output::default();
+        };
+        if self.stop().is_some_and(|stop| stop.kind.is_end()) {
+            launched.settle();
+        }
+        launched.output()
     }
 
     /// Resumes the program, the signal it stopped on delivered unless

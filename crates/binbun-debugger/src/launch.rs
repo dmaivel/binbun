@@ -18,9 +18,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,12 @@ use crate::pty::Pty;
 /// up, and for the program's outputs to end, before it kills and leaves.
 const TEARDOWN: Duration = Duration::from_secs(2);
 
-/// How often a FIFO pump looks whether it should stop.
+/// How often an output's pump looks whether it should stop or drain.
 const PUMP_TICK: Duration = Duration::from_millis(50);
+
+/// How long [`Launched::settle`] waits for the pumps to read what the
+/// outputs hold.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// What to run, and how.
 #[derive(Clone, Debug)]
@@ -76,6 +80,8 @@ pub struct Launched {
     pumps: Receiver<()>,
     /// How many pumps run.
     pumping: usize,
+    /// The program's outputs' pumps, asked to drain by [`Launched::settle`].
+    drains: [Arc<Drain>; 2],
     /// Asks the FIFO's pump to stop.
     stop: Arc<AtomicBool>,
     _dir: PrivateDir,
@@ -155,15 +161,37 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
     let stderr = Arc::new(Mutex::new(Tail::new(limit)));
     let server = Arc::new(Mutex::new(Tail::new(limit)));
     let mut pumping = 0;
+    let drains = [Arc::new(Drain::default()), Arc::new(Drain::default())];
     if let Some(out) = child.stdout.take() {
-        pump(out, Arc::clone(&stdout), done.clone());
+        let out = OwnedFd::from(out);
+        let flags = rustix::fs::fcntl_getfl(&out)
+            .and_then(|flags| rustix::fs::fcntl_setfl(&out, flags | OFlags::NONBLOCK))
+            .map_err(|error| Error::Launch(format!("gdbserver's stdout: {error}")));
+        if let Err(error) = flags {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        pump_fd(
+            out,
+            Arc::clone(&stdout),
+            None,
+            Arc::clone(&drains[0]),
+            done.clone(),
+        );
         pumping += 1;
     }
     if let Some(err) = child.stderr.take() {
         pump(err, Arc::clone(&server), done.clone());
         pumping += 1;
     }
-    pump_fifo(stderr_fifo, Arc::clone(&stderr), Arc::clone(&stop), done);
+    pump_fd(
+        stderr_fifo,
+        Arc::clone(&stderr),
+        Some(Arc::clone(&stop)),
+        Arc::clone(&drains[1]),
+        done,
+    );
     pumping += 1;
     let stdin = Stdin::new(child.stdin.take());
     Ok(Launched {
@@ -175,6 +203,7 @@ pub fn launch(launch: &Launch) -> Result<Launched, Error> {
         server,
         pumps,
         pumping,
+        drains,
         stop,
         _dir: dir,
     })
@@ -303,6 +332,19 @@ impl Launched {
     /// What gdbserver itself has written (its lines, not the program's).
     pub fn server_log(&self) -> String {
         String::from_utf8_lossy(&lock(&self.server).snapshot().0).into_owned()
+    }
+
+    /// Waits until the pumps have read what the program's outputs held
+    /// when asked, at most [`SETTLE`]. Once the program has ended, all it
+    /// wrote is in them (it wrote, then exited, then gdbserver said so),
+    /// so [`Self::output`] after this is all of it; an output a child of
+    /// the program still writes to is read as far as it got.
+    pub fn settle(&self) {
+        let deadline = Instant::now() + SETTLE;
+        let asked = self.drains.each_ref().map(|drain| drain.ask());
+        for (drain, want) in self.drains.iter().zip(asked) {
+            drain.wait(want, deadline);
+        }
     }
 
     /// gdbserver's process id.
@@ -454,18 +496,88 @@ fn pump(mut from: impl Read + Send + 'static, into: Arc<Mutex<Tail>>, done: Send
     });
 }
 
-/// Reads the stderr FIFO `fifo` (non-blocking) into `into` until its
-/// writers have come and gone, or `stop`; then says so on `done`.
-fn pump_fifo(fifo: OwnedFd, into: Arc<Mutex<Tail>>, stop: Arc<AtomicBool>, done: Sender<()>) {
+/// One output's drains: [`Launched::settle`] asks, the pump serves once it
+/// has read what the output held when asked.
+#[derive(Debug, Default)]
+struct Drain {
+    asked: AtomicU64,
+    served: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Drain {
+    /// A new drain asked for; the number [`Self::wait`] waits for.
+    fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The drains asked for so far.
+    fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Every drain up to `asked` served.
+    fn serve(&self, asked: u64) {
+        let mut served = lock(&self.served);
+        if *served < asked {
+            *served = asked;
+            self.changed.notify_all();
+        }
+    }
+
+    /// The pump ended: every drain, now and later, is served.
+    fn close(&self) {
+        *lock(&self.served) = u64::MAX;
+        self.changed.notify_all();
+    }
+
+    /// Waits until drain `want` is served or `deadline` passes.
+    fn wait(&self, want: u64, deadline: Instant) {
+        let mut served = lock(&self.served);
+        while *served < want {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            served = self
+                .changed
+                .wait_timeout(served, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Reads `fd` (non-blocking: the program's stdout pipe, or its stderr
+/// FIFO) into `into` until its writers have come and gone, or `stop`;
+/// then says so on `done`. Each poll serves the drains asked for before
+/// it: what the output held then has been read when it ends.
+fn pump_fd(
+    fd: OwnedFd,
+    into: Arc<Mutex<Tail>>,
+    stop: Option<Arc<AtomicBool>>,
+    drain: Arc<Drain>,
+    done: Sender<()>,
+) {
     thread::spawn(move || {
         let tick = Timespec::try_from(PUMP_TICK).unwrap_or_default();
-        let mut file = File::from(fifo);
+        let mut file = File::from(fd);
         let mut buffer = [0; 8192];
-        'pump: while !stop.load(Ordering::Relaxed) {
+        'pump: while !stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            let asked = drain.asked();
             let fd = file.as_fd();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             match rustix::event::poll(&mut fds, Some(&tick)) {
-                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                // Nothing came within the tick: the output held nothing
+                // when the drains were asked for.
+                Ok(0) => {
+                    drain.serve(asked);
+                    continue;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -480,7 +592,9 @@ fn pump_fifo(fifo: OwnedFd, into: Arc<Mutex<Tail>>, stop: Arc<AtomicBool>, done:
                     Err(_) => break 'pump,
                 }
             }
+            drain.serve(asked);
         }
+        drain.close();
         let _ = done.send(());
     });
 }
