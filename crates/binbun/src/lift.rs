@@ -759,9 +759,8 @@ pub fn lift_function_leaving(
     lift_with(image, program, function, summaries, true, false)
 }
 
-/// [`lift_function`] (where `leaving`, [`lift_function_leaving`]), the
-/// stack pointer and the frame pointer recorded
-/// ([`build_recorded`]): the same function, with its
+/// [`lift_function`] (where `leaving`, [`lift_function_leaving`]), every
+/// register recorded ([`build_recorded`]): the same function, with its
 /// [`recording`](Function::recording).
 ///
 /// # Errors
@@ -779,7 +778,7 @@ pub fn lift_function_recorded(
 
 /// [`lift_function`]; where `leaving`, the computed jumps recovery did
 /// not resolve, or resolved to code outside the function, leave it;
-/// where `record`, the stack pointer and the frame pointer recorded.
+/// where `record`, every register recorded.
 fn lift_with(
     image: &Image<'_>,
     program: &Program,
@@ -809,10 +808,7 @@ fn lift_with(
     }
     let declarations = environment.declarations();
     if record {
-        let registers: Vec<RegisterId> = core::iter::once(environment.stack_pointer())
-            .chain(environment.frame_pointer())
-            .collect();
-        build_recorded(&code, declarations, &environment, &registers)
+        build_recorded(&code, declarations, &environment)
     } else {
         build(&code, declarations, &environment)
     }

@@ -516,6 +516,9 @@ class Frame:
             if data is not None:
                 return made(data=data, place=row.place)
         if rows:
+            parts = rows[0].parts
+            if self.index > 0 and isinstance(parts, RegisterPlace) and parts.register not in _KEPT:
+                return made(why=f"{name} is in {rows[0].place} at {pc:#x}, which the call may change")
             return made(why=f"{name} is in {rows[0].place} at {pc:#x}, which is not recovered in frame {self.index}")
         return made(why=f"{name} is not live at {pc:#x}: no place is known to hold its value there")
 
@@ -875,6 +878,10 @@ class Output:
 
 ARGUMENTS: tuple[str, ...] = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
 """The registers of the first six integer arguments (the SysV ABI's)."""
+
+_KEPT = frozenset(("rbx", "rbp", "rsp", "r12", "r13", "r14", "r15"))
+"""The registers a callee keeps for its caller (the SysV ABI's): any other
+a caller holds a variable in at its call, the call may change."""
 
 
 def _name(function: Function | None) -> str | None:

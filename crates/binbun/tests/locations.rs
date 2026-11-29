@@ -25,12 +25,20 @@
 //! instruction whose stack pointer is known; one stack slot reused for two
 //! values (`reuses_slot`) two variables, each live from its own store to
 //! the other's and each access named by its own; a stack parameter
-//! (`pops_argument`'s) from the entry on. On the `-O0` fixture with its
-//! debug information (`debuggee-O0-x86_64.elf`), `count_request`'s
-//! parameters in their registers at the entry only, its locals live from
-//! their first store (not before) through its calls. On every function of
-//! several fixtures, in both views, no row's place and no access named is
-//! a save slot's, and the rows are sorted and not empty.
+//! (`pops_argument`'s) from the entry on. Variables in registers, by the
+//! current-value rule: a loop's sum and the pointer it walks in their
+//! registers across the loop (its call too), not before; parameters in
+//! theirs until overwritten, and in the registers they are copied to; a
+//! copy in both registers while both hold it, then only in the one
+//! holding the counter's new value (the other's old value no row); a
+//! variable in a callee-saved register across a call. On the `-O0`
+//! fixture with its debug information (`debuggee-O0-x86_64.elf`),
+//! `count_request`'s parameters in their registers, then in the slots
+//! they are spilled to (each access of those named by its parameter), its
+//! locals live from their first store (not before) through its calls. On
+//! every function of several fixtures, in both views, no row's place and
+//! no access named is a save slot's, and the rows are sorted and not
+//! empty.
 
 use std::fs;
 
@@ -39,11 +47,13 @@ use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
 use binbun::decompile::{Decompiled, Options, View};
 use binbun::lift::{lift_function_leaving, lift_function_recorded};
-use binbun::locations::{Location, Locations, Source, SpTable, stack_operands};
-use binbun_ast::ir::{VarId, VarKind};
+use binbun::locations::{Location, Locations, Piece, Source, SpTable, stack_operands};
+use binbun_ast::ir::{Origin, VarId, VarKind};
 use binbun_decompile::mapping::StackAccess;
 use binbun_loader::Image;
 use binbun_semantics::core::Memory as _;
+use binbun_semantics::ir::Binary;
+use binbun_ssa::ir::Op;
 use binbun_ssa::locations::{Base, Save};
 use binbun_x86_lift::registers::X86;
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, UnwindContext, UnwindSection};
@@ -444,11 +454,13 @@ fn two_reuses_of_one_slot_are_two_variables_each_from_its_own_store() {
         bytes: 8,
     }];
     // The first is there from after its store to the second's store; the
-    // second from after its own.
-    assert_eq!(places(&locations, of(first), first.address), []);
+    // second from after its own. Each is in rax at its store, which
+    // computed it.
+    let rax = register("rax", 64);
+    assert_eq!(places(&locations, of(first), first.address), [rax]);
     assert_eq!(places(&locations, of(first), first_read.address), slot);
     assert_eq!(places(&locations, of(first), second.address), slot);
-    assert_eq!(places(&locations, of(second), second.address), []);
+    assert_eq!(places(&locations, of(second), second.address), [rax]);
     assert_eq!(places(&locations, of(first), second_read.address), []);
     assert_eq!(places(&locations, of(second), second_read.address), slot);
     // `push rbx`'s slot is no variable's.
@@ -480,17 +492,19 @@ fn a_stack_parameter_is_there_from_the_entry() {
     for address in [start, start + 5, start + 9] {
         assert_eq!(places(&locations, var, address), place, "{address:#x}");
     }
-    // Its register parameters, at the entry only.
+    // Its register parameters in theirs, which it never overwrites.
     let rdi = decompiled.l2.parameters[0];
-    assert!(matches!(
-        places(&locations, rdi, start)[..],
-        [Source::Register(_)]
-    ));
-    assert_eq!(places(&locations, rdi, start + 5), []);
+    for address in [start, start + 5, start + 9] {
+        assert_eq!(
+            places(&locations, rdi, address),
+            [register("rdi", 64)],
+            "{address:#x}"
+        );
+    }
 }
 
 #[test]
-fn at_o0_parameters_are_at_the_entry_and_locals_from_their_first_store() {
+fn at_o0_parameters_are_in_their_registers_then_their_spills_and_locals_from_their_first_store() {
     let data = fixture(DEBUGGEE_O0);
     let image = Image::parse(&data).unwrap();
     let model = binbun_debuginfo::info::read(&data, &data).unwrap();
@@ -499,16 +513,42 @@ fn at_o0_parameters_are_at_the_entry_and_locals_from_their_first_store() {
     let start = symbol(&image, "count_request");
     let rdi = X86.find("rdi").unwrap();
     let rsi = X86.find("rsi").unwrap();
-    // `req` in rdi, `scale` in esi, at the entry; not after it.
+    // `req` in rdi, `scale` in esi, at the entry; still there after the
+    // prologue, until the loop's head (+0x47) joins the loop's back edge,
+    // where the call of weigh has left them none of theirs.
     let req = named(&decompiled, "req");
     let scale = named(&decompiled, "scale");
-    assert!(
-        matches!(places(&locations, req, start)[..], [Source::Register(piece)] if piece.register == rdi && piece.width == 64)
-    );
-    assert!(
-        matches!(places(&locations, scale, start)[..], [Source::Register(piece)] if piece.register == rsi && piece.width == 32)
-    );
-    assert_eq!(places(&locations, req, start + 1), []);
+    let in_rdi = Source::Register(Piece {
+        register: rdi,
+        offset: 0,
+        width: 64,
+    });
+    let in_esi = Source::Register(Piece {
+        register: rsi,
+        offset: 0,
+        width: 32,
+    });
+    assert_eq!(places(&locations, req, start), [in_rdi]);
+    assert_eq!(places(&locations, scale, start), [in_esi]);
+    assert_eq!(places(&locations, req, start + 1), [in_rdi]);
+    // Spilled (`mov [rbp-0x18], rdi` at +8, `mov [rbp-0x1c], esi` at
+    // +0xc, rbp the entry's less 8): in their slots from after the
+    // stores, through the loop and its call of weigh (+0x38), to the end.
+    let req_slot = Source::Stack {
+        offset: -0x20,
+        bytes: 8,
+    };
+    let scale_slot = Source::Stack {
+        offset: -0x24,
+        bytes: 4,
+    };
+    assert_eq!(places(&locations, req, start + 8), [in_rdi]);
+    assert_eq!(places(&locations, req, start + 0xc), [in_rdi, req_slot]);
+    assert_eq!(places(&locations, scale, start + 0xf), [in_esi, scale_slot]);
+    for at in [start + 0x38, start + 0x47, start + 0x71] {
+        assert_eq!(places(&locations, req, at), [req_slot], "{at:#x}");
+        assert_eq!(places(&locations, scale, at), [scale_slot], "{at:#x}");
+    }
     // `total` (`movq [rbp-8], 0` at +0xf, rbp the entry's less 0x10) and
     // `i` (`movl [rbp-0xc], 0` at +0x17): live from after their first
     // stores, through the loop's call of `weigh` (+0x38).
@@ -533,6 +573,172 @@ fn at_o0_parameters_are_at_the_entry_and_locals_from_their_first_store() {
     let operands = stack_operands(&decompiled);
     assert_eq!(operands.get(&(start + 0xf)).unwrap().variable, total);
     assert_eq!(operands.get(&(start + 0x17)).unwrap().variable, i);
+    // And each of a spill's: `[rbp-0x18 {req}]` stored and loaded.
+    assert_eq!(operands.get(&(start + 8)).unwrap().variable, req);
+    assert_eq!(operands.get(&(start + 0x20)).unwrap().variable, req);
+    assert_eq!(operands.get(&(start + 0x31)).unwrap().variable, scale);
+}
+
+/// The variable of `decompiled` one of whose members is the value an
+/// `add` of the instruction at `address` makes (one the body uses: an L2
+/// pass leaves the variables it removed in the table, origins and all).
+fn added_at(decompiled: &Decompiled, locations: &Locations, address: u64) -> VarId {
+    let l1 = &decompiled.l1;
+    let value = l1
+        .insts
+        .iter()
+        .find(|inst| inst.address == address && matches!(inst.op, Op::Binary(Binary::Add, ..)))
+        .and_then(|inst| inst.results.first().copied())
+        .unwrap();
+    let value = decompiled
+        .mapping
+        .canon
+        .get(&value)
+        .copied()
+        .unwrap_or(value);
+    let candidates: Vec<VarId> = (0..decompiled.l2.variables.len())
+        .map(|index| VarId(u32::try_from(index).unwrap()))
+        .filter(|&var| {
+            decompiled
+                .l2
+                .var(var)
+                .unwrap()
+                .origins
+                .contains(&Origin::Value(value))
+        })
+        .filter(|&var| locations.rows().iter().any(|row| row.variable == var))
+        .collect();
+    let [var] = candidates[..] else {
+        panic!("{address:#x}: {candidates:?}");
+    };
+    var
+}
+
+/// `width` bits of register `name`.
+fn register(name: &str, width: u16) -> Source {
+    Source::Register(Piece {
+        register: X86.find(name).unwrap(),
+        offset: 0,
+        width,
+    })
+}
+
+#[test]
+fn a_loop_variable_is_in_its_register_across_the_loop_not_before() {
+    let data = fixture(DEBUGGEE);
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let (locations, decompiled) = locations(&database, "count_request");
+    let start = symbol(&image, "count_request");
+    // `total += weigh(...)`: `add r14, rax` at +0x29. From the loop's head
+    // (+0x19) on, through the call (+0x22), to its `pop r14` (+0x46); not
+    // at the entry, where r14 is the caller's.
+    let total = added_at(&decompiled, &locations, start + 0x29);
+    for at in [
+        start + 0x19,
+        start + 0x22,
+        start + 0x29,
+        start + 0x2c,
+        start + 0x46,
+    ] {
+        assert_eq!(
+            places(&locations, total, at),
+            [register("r14", 64)],
+            "{at:#x}"
+        );
+    }
+    for at in [start, start + 2, start + 0x48] {
+        assert_eq!(places(&locations, total, at), [], "{at:#x}");
+    }
+    // The pointer the loop walks (`add rbx, 4` at +0x1e) in rbx, across the
+    // loop too.
+    let walked = added_at(&decompiled, &locations, start + 0x1e);
+    for at in [
+        start + 0x19,
+        start + 0x1b,
+        start + 0x1e,
+        start + 0x22,
+        start + 0x2f,
+    ] {
+        assert_eq!(
+            places(&locations, walked, at),
+            [register("rbx", 64)],
+            "{at:#x}"
+        );
+    }
+    // `req` in rdi until `mov edi, [rbx]` (+0x19) in the loop, and in rbp
+    // from `mov rbp, rdi` (+0x11) to its `pop rbp` (+0x3e); `scale` in esi,
+    // and in r13d from `mov r13d, esi` (+7).
+    let (req, scale) = (decompiled.l2.parameters[0], decompiled.l2.parameters[1]);
+    assert_eq!(places(&locations, req, start), [register("rdi", 64)]);
+    assert_eq!(
+        places(&locations, req, start + 0x15),
+        [register("rdi", 64), register("rbp", 64)]
+    );
+    assert_eq!(places(&locations, req, start + 0x22), [register("rbp", 64)]);
+    assert_eq!(places(&locations, req, start + 0x3f), []);
+    assert_eq!(
+        places(&locations, scale, start + 0xa),
+        [register("rsi", 32), register("r13", 32)]
+    );
+}
+
+#[test]
+fn a_copy_is_where_both_hold_it_and_a_dead_member_is_nowhere() {
+    let data = fixture(DEBUGGEE);
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let (locations, decompiled) = locations(&database, "level_two");
+    let start = symbol(&image, "level_two");
+    // The loop: `lea ecx, [rax+rdi]` (+0x20), `mov edx, eax` (+0x23),
+    // `add eax, 1` (+0x25). The counter in eax; after the `mov` in edx
+    // too; after the `add`, its new value in eax only: edx holds the old
+    // one, a member no longer current.
+    let counter = added_at(&decompiled, &locations, start + 0x25);
+    assert_eq!(
+        places(&locations, counter, start + 0x23),
+        [register("rax", 32)]
+    );
+    assert_eq!(
+        places(&locations, counter, start + 0x25),
+        [register("rax", 32), register("rdx", 32)]
+    );
+    assert_eq!(
+        places(&locations, counter, start + 0x28),
+        [register("rax", 32)]
+    );
+    // Up to the call of level_three (+0x36), which returns in eax.
+    assert_eq!(
+        places(&locations, counter, start + 0x36),
+        [register("rax", 32)]
+    );
+    assert_eq!(places(&locations, counter, start + 0x3b), []);
+    // `x` in edi until `and edi, 0xf` (+0x30) makes it another value.
+    let x = decompiled.l2.parameters[0];
+    assert_eq!(places(&locations, x, start + 0x30), [register("rdi", 64)]);
+    assert_eq!(places(&locations, x, start + 0x33), []);
+}
+
+#[test]
+fn a_callee_saved_register_holds_its_variable_across_a_call() {
+    let data = fixture(DEBUGGEE);
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let (locations, decompiled) = locations(&database, "keeps_rbx");
+    let start = symbol(&image, "keeps_rbx");
+    // `push rbx; mov rbx, rdi; and edi, 0xf; call dynamic_frame`: `x` in
+    // rdi to the `and`, in rbx from the `mov` across the call to its
+    // `pop rbx` (+0x14).
+    let x = decompiled.l2.parameters[0];
+    assert_eq!(places(&locations, x, start + 1), [register("rdi", 64)]);
+    assert_eq!(
+        places(&locations, x, start + 4),
+        [register("rdi", 64), register("rbx", 64)]
+    );
+    for at in [start + 7, start + 0xc, start + 0x14] {
+        assert_eq!(places(&locations, x, at), [register("rbx", 64)], "{at:#x}");
+    }
+    assert_eq!(places(&locations, x, start + 0x15), []);
 }
 
 /// Whether the bytes of `place` overlap one of `saves`.

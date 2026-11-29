@@ -228,10 +228,10 @@ pub fn build(
     builder.finish()
 }
 
-/// [`build`], recording `registers` ([`Recording`]: their writes, each
-/// machine instruction's arrival, their values at blocks' starts) in the
-/// function's [`recording`](Function::recording). The function is the one
-/// [`build`] builds: recording reads no variable.
+/// [`build`], recording every register ([`Recording`]: the writes, each
+/// machine instruction's arrival, the registers' values at blocks'
+/// starts) in the function's [`recording`](Function::recording). The
+/// function is the one [`build`] builds: recording reads no variable.
 ///
 /// # Errors
 ///
@@ -240,17 +240,16 @@ pub fn build_recorded(
     code: &Code,
     declarations: &Declarations,
     environment: &dyn Environment,
-    registers: &[RegisterId],
 ) -> Result<Function, BuildError> {
     let mut builder = Builder::new(code, declarations, environment)?;
-    let widths = registers
-        .iter()
-        .map(
-            |&register| match builder.var_type(Var::Register(register)) {
-                Type::Bits(width) => (register, width),
-                Type::Memory => (register, 0),
-            },
-        )
+    let widths = (0..declarations.registers.len())
+        .map(|index| {
+            let register = RegisterId(u16::try_from(index).unwrap_or(u16::MAX));
+            match builder.var_type(Var::Register(register)) {
+                Type::Bits(width) => width,
+                Type::Memory => 0,
+            }
+        })
         .collect();
     builder.f.recording = Some(Box::new(Recording::new(widths)));
     builder.instructions(code)?;
@@ -596,12 +595,10 @@ impl<'a> Builder<'a> {
     }
 
     /// Logs the write of `value` to `width` bits of `register` from bit
-    /// `offset` in the current block, if `register` is recorded.
+    /// `offset` in the current block, if recording.
     fn record(&mut self, register: RegisterId, offset: u16, width: u16, value: Value) {
         let counter = self.f.insts.len();
-        if let (Some(block), Some(recording)) = (self.current, self.f.recording.as_deref_mut())
-            && recording.records(register)
-        {
+        if let (Some(block), Some(recording)) = (self.current, self.f.recording.as_deref_mut()) {
             let counter = u32::try_from(counter).unwrap_or(u32::MAX);
             recording.writes.push(Write {
                 counter,
@@ -1776,17 +1773,15 @@ impl<'a> Builder<'a> {
         Ok(self.f)
     }
 
-    /// Records each recorded register's value at the start of each block
-    /// the builder made it a parameter of: the parameter, or what replaces
-    /// it.
+    /// Records each register's value at the start of each block the
+    /// builder made it a parameter of: the parameter, or what replaces it.
     fn record_entries(&mut self) {
-        let Some(recording) = self.f.recording.as_deref() else {
+        if self.f.recording.is_none() {
             return;
-        };
+        }
         let entries: Vec<Entry> = self
             .parameter_held
             .iter()
-            .filter(|&&(_, register)| recording.records(register))
             .filter_map(|&(parameter, register)| {
                 let Definition::Parameter { block, .. } = self.f.value(parameter)?.definition
                 else {

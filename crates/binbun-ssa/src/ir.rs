@@ -410,7 +410,7 @@ pub struct Function {
     /// register): presentation only, for naming what the value becomes.
     /// A value a pass makes has none.
     pub held: BTreeMap<Value, RegisterId>,
-    /// What the builder recorded of the registers it was asked to
+    /// What the builder recorded of the registers
     /// ([`build_recorded`](crate::build::build_recorded)): none unless asked
     /// (the analysis pays nothing for it). Passes keep it current through
     /// [`Function::replace_values`].

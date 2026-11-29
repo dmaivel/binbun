@@ -118,4 +118,11 @@ pub struct Mapping {
     /// The loads and stores of the function's own stack at known offsets
     /// (but a call's push of its return address), by L1 instruction.
     pub accesses: Vec<StackAccess>,
+    /// Each L1 value lowering sees through to another, with that other
+    /// (the one a variable's `Origin::Value` names): a block parameter
+    /// that only gets one value, the low or high part of a concatenation
+    /// or the low part of an extension, `a & a` and `a | a`, a repeat of
+    /// an earlier pure operation of its block on the same operands. A
+    /// value not here is its own.
+    pub canon: BTreeMap<Value, Value>,
 }

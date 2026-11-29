@@ -1144,8 +1144,8 @@ pub(crate) fn lift_l1(
 /// Function `id` of `program` (recovered from `image`) in L1 as its
 /// decompilation in `view` has it ([`decompile_l1`], then
 /// [`reading_l1`] in the reading view; the passes `disabled`), lifted
-/// with the stack pointer and the frame pointer recorded
-/// ([`lift_function_recorded`]): the same L1, with its
+/// with every register recorded ([`lift_function_recorded`]): the same
+/// L1, with its
 /// [`recording`](Function::recording) kept current through the passes.
 ///
 /// # Errors

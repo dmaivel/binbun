@@ -533,10 +533,10 @@ fn a_stack_operand_names_the_variable_its_own_access_is_unless_turned_off() {
             ".text:148D                 push    rbp",
             ".text:148E                 mov     rbp, rsp",
             ".text:1491                 sub     rsp, 20h",
-            // The parameters' spills: no variable of the C is there (it
-            // reads the parameters), so the frame's names stay.
-            ".text:1495                 mov     [rbp+var_18], rdi",
-            ".text:1499                 mov     [rbp+var_1C], esi",
+            // The parameters' spills: each slot every store to which
+            // stores one parameter is that parameter's.
+            ".text:1495                 mov     [rbp-18h {req}], rdi",
+            ".text:1499                 mov     [rbp-1Ch {scale}], esi",
             // The locals' own stores: the displacement, and the variable.
             ".text:149C                 mov     qword ptr [rbp-8 {total}], 0",
             ".text:14A4                 mov     dword ptr [rbp-0Ch {i}], 0",

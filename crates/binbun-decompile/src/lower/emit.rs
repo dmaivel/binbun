@@ -165,6 +165,13 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                     .collect(),
                 saves: lw.save_slots(),
                 accesses: lw.stack_accesses(),
+                canon: lw
+                    .canon
+                    .iter()
+                    .zip(0u32..)
+                    .filter(|&(&canonical, index)| canonical.0 != index)
+                    .map(|(&canonical, index)| (Value(index), canonical))
+                    .collect(),
                 ..Mapping::default()
             },
             copies: 0,
@@ -318,6 +325,13 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             }
             let parameter = class.parameter.and_then(|index| self.params.get(index));
             let var = if let Some(&var) = parameter {
+                // The parameter's variable holds every value coalesced
+                // into it.
+                if let Some(variable) = self.ast.variables.get_mut(var.0 as usize) {
+                    variable
+                        .origins
+                        .extend(class.members.iter().map(|&v| Origin::Value(v)));
+                }
                 var
             } else {
                 let solved = typed.and_then(|t| t.classes.get(index).copied().flatten());
@@ -1250,7 +1264,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     }
 
     /// Where a statement writes value `v`: its variable, else a new one
-    /// (named, as a class's, by the register `v` was held in).
+    /// (of `v`, and named, as a class's, by the register `v` was held in).
     fn place_of(&mut self, v: Value) -> Place {
         if let Some(var) = self.class_var(v) {
             return Place::Var(var);
@@ -1258,6 +1272,9 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         let canonical = self.lw.canonical(v);
         let width = self.lw.var_width(canonical);
         let var = self.temporary(width);
+        if let Some(variable) = self.ast.variables.get_mut(var.0 as usize) {
+            variable.origins.push(Origin::Value(canonical));
+        }
         let held = self
             .lw
             .l1

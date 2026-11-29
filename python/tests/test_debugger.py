@@ -16,7 +16,11 @@ address is refused before any connection. ``t.frames()`` with ``db=``
 unwinds a copy of the fixture whose functions have their call frame
 information hidden by the database's stack pointer tables, read at each
 call, a caller's registers there as recovered (``frame.registers``: a
-register callees keep from its save slot, the call's ``None``)."""
+register callees keep from its save slot, the call's ``None``). A
+frame's variables are read where they live: at ``-O0`` in their slots,
+at ``-O2`` in registers (the running sum in the one it accumulates in, a
+caller's in a register its callee keeps through the callee's save slot,
+and one in a register the call may change not live there, saying so)."""
 
 from __future__ import annotations
 
@@ -611,5 +615,58 @@ def test_a_frames_variables_are_typed_values_read_where_they_live(db_o0: binbun.
             int(held)
         with pytest.raises(binbun.StaleHandleError):
             caller["i"]
+
+
+def test_variables_in_registers_are_read_where_they_live(tmp_path: Path) -> None:
+    with binbun.open(DEBUGGEE, project=tmp_path / "project", debug="none") as db:
+        # -O2 has no names: give the variables read here theirs, each the
+        # one a register holds at an instruction.
+        def rename(f: binbun.Function, address: int, register: str, name: str) -> None:
+            [held] = [row.variable for row in f.variables_at(address) if row.place == register]
+            [named] = [
+                v
+                for v in f.decompile(view="exact").variables
+                if tuple(v.origins) == held.identity and v.ordinal == held.ordinal
+            ]
+            named.rename(name)
+
+        # `call weigh` in the loop: the sum in r14.
+        count = function(db, "count_request")
+        rename(count, count.entry + 0x22, "r14", "total")
+        keeps = function(db, "keeps_rbx")
+        [x] = [v for v in keeps.decompile(view="exact").variables if v.kind == "parameter"]
+        x.rename("x")
+        dynamic = function(db, "dynamic_frame")
+        # `call dynamic_leaf`: the values' pointer in rdi, which the call
+        # does not keep.
+        rename(dynamic, dynamic.entry + 0x62, "rdi", "values")
+        with debugger.launch([str(DEBUGGEE), "values"], input=INPUT, db=db) as t:
+            # The loop's third call of weigh: the sum of the first two (codes
+            # 14 and 15 at scale 2), in r14, where S1 had it not live.
+            site = t.breakpoints.add(count.entry + 0x22)
+            for _ in range(3):
+                stop = t.run(timeout=LONG)
+                assert isinstance(stop, Stop.Breakpoint) and stop.hit(site)
+            running = t.frames()[0]["total"]
+            assert running.place == "r14" and int(running) == 2 * (14 + 15)
+        with debugger.launch([str(DEBUGGEE), "dynamic"], input=INPUT, db=db) as t:
+            leaf = t.breakpoints.add(function(db, "dynamic_leaf"))
+            stop = t.run(timeout=LONG)
+            assert isinstance(stop, Stop.Breakpoint) and stop.hit(leaf)
+            frames = t.frames()
+            assert [f.function.name if f.function else None for f in frames[:3]] == [
+                "dynamic_leaf",
+                "dynamic_frame",
+                "keeps_rbx",
+            ]
+            # keeps_rbx keeps x in rbx across its call; dynamic_frame saved
+            # rbx, so its save slot holds keeps_rbx's.
+            kept = frames[2]["x"]
+            assert kept.place == "rbx" and int(kept) == len(INPUT)
+            # dynamic_frame's pointer is in rdi at its call: not live above.
+            lost = frames[1]["values"]
+            assert not lost.live
+            with pytest.raises(binbun.NotLiveError, match=r"values is in rdi at 0x[0-9a-f]+, which the call may change"):
+                int(lost)
 
 

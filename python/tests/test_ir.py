@@ -68,11 +68,10 @@ def test_loop_sums_records_say_what_its_c_does(fixture_db: binbun.Database) -> N
     doc = loop_sum.decompile()
     l2 = doc.l2
     [parameter] = l2.parameters
-    assert (parameter.kind, parameter.position, parameter.identity) == (
-        "parameter",
-        0,
-        ("register rdi",),
-    )
+    # Its register, then the values it holds (as a local lists its own).
+    assert (parameter.kind, parameter.position) == ("parameter", 0)
+    assert parameter.identity is not None and parameter.identity[0] == "register rdi"
+    assert parameter.identity[1:] and all(o.startswith("value ") for o in parameter.identity[1:])
     assert (parameter.type.kind, parameter.type.width, parameter.type.signed) == ("int", 32, True)
     assert parameter.name in doc.text and l2.returns is not None and l2.returns.width == 32
 

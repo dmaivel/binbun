@@ -1,6 +1,9 @@
 //! The run of a function's machine code, instruction by instruction
 //! through each instruction's L0 (what its L1 is built from), recording
-//! the registers and flags each one writes ([`Instructions`]).
+//! the registers and flags each one writes ([`Instructions`]), and where
+//! asked ([`Options::path`](super::Options::path)) its path: every
+//! register on each arrival at an instruction of the function, and the
+//! stores between ([`Arrived`]).
 //!
 //! Calls are detected by the ABI: an instruction that transfers control
 //! having pushed the address after it (x86-64) or put it in the link
@@ -49,16 +52,40 @@ pub struct Instructions {
     /// The processor profile's values at the sites the run reached
     /// (none without a profile), by instruction, in order.
     pub choices: Choices,
+    /// Each arrival at an instruction of the function (not of the callees
+    /// stepped into), in order, if asked ([`Options::path`]).
+    ///
+    /// [`Options::path`]: super::Options::path
+    pub path: Vec<Arrived>,
+}
+
+/// An arrival of a run at an instruction of the function
+/// ([`Instructions::path`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrived {
+    /// The instruction's address.
+    pub address: u64,
+    /// Every register's value on arrival (before it runs), in register
+    /// order.
+    pub registers: Vec<Value>,
+    /// The stores made since the arrival before (by its instruction, the
+    /// callees it stepped into and a stub's copy), in order: address and
+    /// value.
+    pub stores: Vec<(u64, Value)>,
+    /// Whether the instruction called (a callee stepped into, or a stub):
+    /// the arrival after is at its return.
+    pub called: bool,
 }
 
 /// The machine of one instruction: the run's registers and memory, and
 /// the registers the instruction wrote; and the instruction's address,
-/// for its sites' values.
+/// for its sites' values; the stores, where the path is kept.
 struct Step<'m, 'a> {
     registers: &'m mut [Value],
     memory: &'m mut Memory<'a>,
     written: Vec<(RegisterId, Value)>,
     address: u64,
+    stores: Option<&'m mut Vec<(u64, Value)>>,
 }
 
 impl Machine for Step<'_, '_> {
@@ -84,7 +111,11 @@ impl Machine for Step<'_, '_> {
     }
 
     fn store(&mut self, address: u64, value: Value) -> Result<(), Fault> {
-        self.memory.store(address, value)
+        self.memory.store(address, value)?;
+        if let Some(stores) = &mut self.stores {
+            stores.push((address, value));
+        }
+        Ok(())
     }
 
     fn intrinsic(
@@ -110,6 +141,10 @@ struct Runner<'c, 'd, 'a> {
     frames: Vec<u64>,
     traces: BTreeMap<u64, Trace<Vec<(RegisterId, Value)>>>,
     steps: u64,
+    /// The path so far, if kept.
+    path: Option<Vec<Arrived>>,
+    /// The stores since the last arrival, if the path is kept.
+    stores: Vec<(u64, Value)>,
 }
 
 /// Runs the function at `entry` from `state` under `context`.
@@ -121,6 +156,8 @@ pub(super) fn run(context: &Context<'_, '_>, entry: u64, state: &Entry<'_>) -> I
         frames: Vec::new(),
         traces: BTreeMap::new(),
         steps: 0,
+        path: context.options.path.then(Vec::new),
+        stores: Vec::new(),
     };
     let mut pc = entry;
     let stop = loop {
@@ -136,6 +173,7 @@ pub(super) fn run(context: &Context<'_, '_>, entry: u64, state: &Entry<'_>) -> I
         steps: runner.steps,
         registers: runner.registers,
         choices: runner.memory.take_choices(),
+        path: runner.path.unwrap_or_default(),
     }
 }
 
@@ -179,15 +217,25 @@ impl Runner<'_, '_, '_> {
             }
         }
         let stack = self.known(context.setup.stack_pointer);
+        let top = self.frames.is_empty();
+        if top && let Some(path) = &mut self.path {
+            path.push(Arrived {
+                address: pc,
+                registers: self.registers.clone(),
+                stores: core::mem::take(&mut self.stores),
+                called: false,
+            });
+        }
         let mut machine = Step {
             registers: &mut self.registers,
             memory: &mut self.memory,
             written: Vec::new(),
             address: pc,
+            stores: self.path.is_some().then_some(&mut self.stores),
         };
         let outcome = interpret::run(&semantics, &mut machine);
         let mut written = machine.written;
-        if self.frames.is_empty() {
+        if top {
             written.sort_unstable_by_key(|&(id, _)| id.0);
             self.traces
                 .entry(pc)
@@ -197,6 +245,9 @@ impl Runner<'_, '_, '_> {
         match outcome {
             Outcome::Next => Ok(lifted.next),
             Outcome::Transfer(target) if self.called(stack, lifted.next) => {
+                if top && let Some(arrived) = self.path.as_mut().and_then(|path| path.last_mut()) {
+                    arrived.called = true;
+                }
                 self.enter(target, true)
             }
             Outcome::Transfer(target) => Ok(target),
@@ -317,7 +368,14 @@ impl Runner<'_, '_, '_> {
         let context = self.context;
         let needed = stub.arguments().map_or(0, |k| k + 1);
         let arguments: Vec<Value> = (0..needed).map(|k| self.argument(k)).collect();
-        stub.copy(&mut self.memory, &arguments)
+        let mut logged = Step {
+            registers: &mut [],
+            memory: &mut self.memory,
+            written: Vec::new(),
+            address: 0,
+            stores: self.path.is_some().then_some(&mut self.stores),
+        };
+        stub.copy(&mut logged, &arguments)
             .map_err(|fault| Stop::Fault {
                 address: fault.address,
                 write: fault.write,

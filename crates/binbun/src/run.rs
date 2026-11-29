@@ -55,7 +55,7 @@ use crate::cfg::{Destination, Exit, FunctionId};
 use crate::decompile::{Decompiled, Options as Decompiling, View};
 use crate::profile::{Profile, fits};
 use crate::target::{Abi, convention, setup};
-pub use machine::Instructions;
+pub use machine::{Arrived, Instructions};
 pub use memory::{FaultKind, Fill, Memory};
 pub use state::{Entry, ExampleState};
 
@@ -76,6 +76,10 @@ pub struct Options {
     pub writes: usize,
     /// Whether the machine code runs too.
     pub instructions: bool,
+    /// Whether the machine code's run keeps its path
+    /// ([`Instructions::path`]): every register's value on each arrival
+    /// at an instruction of the function, and the stores between.
+    pub path: bool,
     /// The processor run on, if one: its profile's values at the sites
     /// (with one, the machine code runs whatever
     /// [`instructions`](Self::instructions) says: L2 takes its values
@@ -93,6 +97,7 @@ impl Default for Options {
             cap: 64,
             writes: 4096,
             instructions: true,
+            path: false,
             profile: None,
         }
     }

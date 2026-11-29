@@ -3,11 +3,12 @@
 //! pointer on arrival at each machine instruction.
 //!
 //! - [`Recording`]: built with [`build_recorded`], a function carries a
-//!   log of the writes to the registers asked for (the stack pointer and
-//!   the frame pointer), each machine instruction's arrival (its block,
-//!   the instruction counter, how much of the log came before it), and the
-//!   value each of those registers has at the start of a block where the
-//!   builder made it a parameter. The builder never reads a variable to
+//!   log of the writes to every register (with their bits: a write of a
+//!   part is followed by one of the whole, the part combined with the
+//!   rest), each machine instruction's arrival (its block, the
+//!   instruction counter, how much of the log came before it), and the
+//!   value each register has at the start of a block where the builder
+//!   made it a parameter. The builder never reads a variable to
 //!   record (a read makes parameters and would number the values
 //!   differently): the function is the one [`build`] builds, the
 //!   recording beside it. [`Function::replace_values`] keeps its values
@@ -27,6 +28,10 @@
 //!   slot ran on every path to it and the slot is not below the stack
 //!   pointer.
 //!
+//! - [`registers`]: every register's value on arrival at each machine
+//!   instruction: its last write in the instruction's block before it,
+//!   else the block's state on entry (as for the stack pointer).
+//!
 //! [`build`]: crate::build::build
 //! [`build_recorded`]: crate::build::build_recorded
 
@@ -40,19 +45,18 @@ use crate::graph;
 use crate::ir::{BlockId, Function, InstId, Op, Terminator, Value};
 use crate::stack::Stack;
 
-/// What the builder recorded of some registers ([the module](self)).
+/// What the builder recorded of the registers ([the module](self)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recording {
-    /// The registers recorded, with their widths.
-    pub registers: Vec<(RegisterId, u16)>,
+    /// Each register's width, by register (0 for one that is no bits).
+    pub widths: Vec<u16>,
     /// Each machine instruction as the builder reached it, in the order
     /// built.
     pub arrivals: Vec<Arrival>,
-    /// The writes to the registers recorded, in the order made.
+    /// The writes to the registers, in the order made.
     pub writes: Vec<Write>,
-    /// The value of a register recorded at the start of each block where
-    /// the builder made it a parameter (the parameter, or what replaced
-    /// it).
+    /// The value of a register at the start of each block where the
+    /// builder made it a parameter (the parameter, or what replaced it).
     pub entries: Vec<Entry>,
 }
 
@@ -105,26 +109,21 @@ pub struct Entry {
 }
 
 impl Recording {
-    /// The recording for `registers` (with their widths), nothing yet.
-    pub fn new(registers: Vec<(RegisterId, u16)>) -> Self {
+    /// The recording of registers of `widths` (by register), nothing yet.
+    pub fn new(widths: Vec<u16>) -> Self {
         Self {
-            registers,
+            widths,
             ..Self::default()
         }
-    }
-
-    /// Whether `register` is recorded.
-    pub fn records(&self, register: RegisterId) -> bool {
-        self.registers.iter().any(|&(r, _)| r == register)
     }
 
     /// Whether `write` writes all of its register.
     pub fn whole(&self, write: &Write) -> bool {
         write.offset == 0
             && self
-                .registers
-                .iter()
-                .any(|&(register, width)| register == write.register && width == write.width)
+                .widths
+                .get(usize::from(write.register.0))
+                .is_some_and(|&width| width == write.width)
     }
 
     /// Replaces each value it names by `f` of it.
@@ -298,6 +297,56 @@ pub fn stack_pointer(
     Some(rows)
 }
 
+/// Every register's value on arrival at each machine instruction of
+/// `function` ([the module](self)): `visit` of each arrival, in the order
+/// built, with the values by register (`None` where not known): the
+/// register's last write of all of it in the arrival's block before it,
+/// else its block's state on entry (the entry block's parameter, the
+/// recording's entry, else the predecessors' common value at their end).
+/// `false` if `function` carries no recording.
+pub fn registers(function: &Function, mut visit: impl FnMut(&Arrival, &[Option<Value>])) -> bool {
+    let Some(recording) = function.recording.as_deref() else {
+        return false;
+    };
+    let predecessors = graph::predecessors(function);
+    let all: Vec<RegisterId> = (0..recording.widths.len())
+        .filter_map(|index| u16::try_from(index).ok())
+        .map(RegisterId)
+        .collect();
+    let entries = block_entries(function, recording, &predecessors, &all);
+    let on_entry = |block: BlockId| -> Vec<Option<Value>> {
+        entries.get(block.0 as usize).map_or_else(
+            || vec![None; all.len()],
+            |row| row.iter().map(|known| known.value()).collect(),
+        )
+    };
+    // Each block's values so far, made on its first write or arrival.
+    let mut states: BTreeMap<BlockId, Vec<Option<Value>>> = BTreeMap::new();
+    let mut written = recording.writes.iter();
+    let mut made = 0;
+    for arrival in &recording.arrivals {
+        while made < arrival.writes {
+            let Some(write) = written.next() else {
+                break;
+            };
+            made += 1;
+            if recording.whole(write) {
+                let values = states
+                    .entry(write.block)
+                    .or_insert_with(|| on_entry(write.block));
+                if let Some(slot) = values.get_mut(usize::from(write.register.0)) {
+                    *slot = Some(write.value);
+                }
+            }
+        }
+        let values = states
+            .entry(arrival.block)
+            .or_insert_with(|| on_entry(arrival.block));
+        visit(arrival, values);
+    }
+    true
+}
+
 /// Whether edge `edge` of `pred` is an invoke's exception edge.
 fn unwinds(function: &Function, pred: BlockId, edge: usize) -> bool {
     edge == 1
@@ -321,8 +370,20 @@ fn block_entries(
     let mut entries = vec![vec![Known::Unset; registers.len()]; count];
     let mut fixed = vec![vec![false; registers.len()]; count];
     let mut last: Vec<Vec<Option<Value>>> = vec![vec![None; registers.len()]; count];
+    // Each register's position in `registers`, by register.
+    let mut positions: Vec<Option<usize>> = Vec::new();
+    for (index, register) in registers.iter().enumerate() {
+        let at = usize::from(register.0);
+        if positions.len() <= at {
+            positions.resize(at + 1, None);
+        }
+        if let Some(slot) = positions.get_mut(at) {
+            *slot = Some(index);
+        }
+    }
+    let position = |register: RegisterId| positions.get(usize::from(register.0)).copied().flatten();
     for write in &recording.writes {
-        let Some(index) = registers.iter().position(|&r| r == write.register) else {
+        let Some(index) = position(write.register) else {
             continue;
         };
         if recording.whole(write)
@@ -351,7 +412,7 @@ fn block_entries(
         }
     }
     for entry in &recording.entries {
-        if let Some(index) = registers.iter().position(|&r| r == entry.register) {
+        if let Some(index) = position(entry.register) {
             fix(entry.block.0 as usize, index, entry.value);
         }
     }

@@ -15,9 +15,9 @@
 //!   does not tell apart ([`AssumeFloatResults`](float::AssumeFloatResults)).
 //! - [`graph`]: predecessors and dominators.
 //! - [`jump`]: the targets of computed jumps through tables.
-//! - [`locations`]: what the builder records, on demand, of the stack
-//!   pointer and the frame pointer, and the stack pointer on arrival at
-//!   each machine instruction.
+//! - [`locations`]: what the builder records, on demand, of the
+//!   registers; the stack pointer and every register's value on arrival
+//!   at each machine instruction.
 //! - [`stack`]: stack slots, and what loads from them read; checks that a
 //!   stack address is canonical made jumps
 //!   ([`AssumeCanonical`](stack::AssumeCanonical)).
