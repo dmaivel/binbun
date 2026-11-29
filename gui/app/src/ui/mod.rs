@@ -21,6 +21,7 @@ pub mod popover;
 pub mod scale;
 pub mod section_header;
 pub mod status;
+pub mod stepper;
 pub mod switch;
 pub mod tag;
 pub mod tooltip;

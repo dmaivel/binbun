@@ -231,16 +231,9 @@ impl Workspace {
         self.toggle_own_menu("agent-launch", at, items, window, cx);
     }
 
-    /// Customize…: the settings opened at their Agents group (the search
-    /// cleared, so it shows).
+    /// Customize…: the settings opened at their Agents page.
     pub fn customize_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(search) = self.settings_search.clone() {
-            search.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        let id = self.layout.focused();
-        self.open_tab(id, TabKind::Settings, window, cx);
-        self.settings_jump = Some((AGENTS, false));
-        cx.notify();
+        self.open_settings_page(AGENTS, window, cx);
     }
 
     /// The built-in agent `name`'s command set to `command` (its own again

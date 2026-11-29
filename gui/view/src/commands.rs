@@ -383,7 +383,8 @@ pub enum Command {
     /// Downloads the offered debug information, and from now on without
     /// asking (the setting).
     AlwaysDownloadSymbols,
-    /// Shows every command and its keys (the palette).
+    /// Shows every command and its keys, to change them: the settings'
+    /// Key Bindings page.
     KeyMap,
     /// The cursor one line up.
     MoveUp,
@@ -534,6 +535,13 @@ impl Submenu {
             | Self::IrStages => Menu::View,
             Self::Processor => Menu::Analysis,
         }
+    }
+
+    /// The submenu `command` is in, if any.
+    pub fn of(command: Command) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|sub| sub.commands().contains(&command))
     }
 
     /// Its commands (of its menu; in the registry's order there).
@@ -2852,14 +2860,23 @@ pub fn key_label(bindings: &[Binding], command: Command) -> Option<String> {
 /// `⇧⌘P`, `ctrl-m` `⌃M`.
 fn label_of(bindings: &[Binding], command: Command, mac: bool) -> Option<String> {
     let binding = bindings.iter().find(|binding| binding.command == command)?;
-    Some(
-        binding
-            .keys
-            .split(' ')
-            .map(|stroke| stroke_label(stroke, mac))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(keys_label_of(&binding.keys, mac))
+}
+
+/// `keys` (GPUI's keystrokes) as this platform's key labels write them:
+/// each stroke of a sequence, in order (as [`key_label`] does).
+pub fn stroke_labels(keys: &str) -> Vec<String> {
+    strokes_of(keys, cfg!(target_os = "macos"))
+}
+
+fn strokes_of(keys: &str, mac: bool) -> Vec<String> {
+    keys.split(' ')
+        .map(|stroke| stroke_label(stroke, mac))
+        .collect()
+}
+
+fn keys_label_of(keys: &str, mac: bool) -> String {
+    strokes_of(keys, mac).join(" ")
 }
 
 /// One keystroke as a key label writes it (`ctrl-p` → `Ctrl-P`; on macOS

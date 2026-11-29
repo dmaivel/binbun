@@ -1,35 +1,45 @@
-//! The settings pane (Ctrl+, or the palette), as dense as the chrome:
-//! a narrow list of the groups on the left that jumps to each, and on the
-//! right one search row over the settings in a column of bounded width,
-//! each a row of the tree's height with its name left and its control
-//! right: a small switch, a compact segmented choice, a small number box
-//! (typed in, or stepped by the arrows and the wheel), a font dropdown
-//! listing the bundled and installed families (monospace ones for code),
-//! each in its own font, a program's field, a relay's segments (binbun,
-//! n0, Custom) with a URL field for Custom. Enter or leaving a box or a
-//! field sets what was typed in it. Search filters
-//! both sides. A change applies at once and is
-//! written to the settings file. No captions: a setting's name says it;
-//! its one sentence is a tooltip. The Symbols group ends with the symbol
-//! cache's path and size, quiet. The Agents group ends with each agent's
-//! command as a field (a built-in's own as its placeholder; the user's
-//! own with × to remove it) and a row adding one: a name and a command.
+//! The settings pane (Ctrl+, or the palette): at the left its pages (a
+//! group of settings each, then Key Bindings) as a flat tree under the
+//! search; at the right the page chosen: its headline, then its settings
+//! in sections, a gap between rows, each a setting's row with its description
+//! under its name and its control at the right: a switch, a segmented
+//! choice, a stepper (typed in, or stepped by − and +, the arrows and the
+//! wheel), a font's dropdown listing the bundled and installed families
+//! (monospace ones for code), each in its own font, a theme's dropdown
+//! (Select Theme), a program's field, a relay's segments (binbun, n0,
+//! Custom) with a URL field for Custom. Enter or leaving a field sets
+//! what was typed in it. A change applies at once and is written to the
+//! settings file. The search filters both sides: the pages with something
+//! matching it (and how many), and the page's rows. The Symbols page ends
+//! with the symbol cache's path and size, quiet. The Agents page ends with
+//! each agent's command as a field (a built-in's own as its placeholder;
+//! the user's own with × to remove it) and a row adding one: a name and a
+//! command.
+//!
+//! The Key Bindings page lists the commands by menu: each its menu's path
+//! and where its keys work, its keys as keycaps, the commands bound to the
+//! same keys where both work, a pencil recording new keys (Enter saves
+//! them, Escape cancels) and, once changed, a reset to its defaults.
+//! `[keys]` in the settings file keeps what changed, and stays the truth.
 
 use std::rc::Rc;
 
 use binbun_gui_view::agents;
+use binbun_gui_view::commands::{Menu, by_id, stroke_labels};
+use binbun_gui_view::key_bindings::{self, Press, Recording, Row};
 use binbun_gui_view::layout::PaneId;
-use binbun_gui_view::settings::{CollabRelay, CustomAgent, Info, Kind, SETTINGS, Setting, matches};
+use binbun_gui_view::settings::{
+    CollabRelay, CustomAgent, Info, KEY_BINDINGS, Kind, PAGES, SETTINGS, Setting, matches,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, DismissEvent, ElementId, Entity, Focusable, KeyDownEvent, MouseButton,
-    ScrollEvent, Window, anchored, deferred, div, font, px,
+    AnyElement, ClickEvent, Context, DismissEvent, Div, Entity, Focusable, FontWeight,
+    KeyDownEvent, Keystroke, MouseButton, OperatingSystem, ScrollEvent, SharedString, Subscription,
+    Window, anchored, deferred, div, font, px,
 };
 
 use crate::fonts::{BUNDLED_CODE, BUNDLED_UI};
@@ -38,36 +48,34 @@ use crate::popup;
 use crate::scrolling::{Area, wheel};
 use crate::sidebar::tabular;
 use crate::theme::{hsla, solid};
-use crate::workspace::{ICON, PickerKind, ROW_PAD, Workspace};
+use crate::ui::scale::{
+    HEADER_ABOVE, HEADER_BELOW, HEADLINE, HEADLINE_LINE, ICON, ICON_BUTTON, ICON_SMALL, RADIUS,
+    ROW_GAP, ROW_OUTSIDE, SETTING_ROW, space,
+};
+use crate::ui::status::Status;
+use crate::ui::switch::switch;
+use crate::workspace::{PickerKind, TabKind, Workspace};
 
-/// A setting's row (logical): the tree's 22 and a little.
-const ROW: f32 = 26.0;
-/// A group heading's row, a little space above it included.
-const HEADING: f32 = 30.0;
-/// The space above the first group.
-const TOP: f32 = 6.0;
 /// The settings column's widest.
 const COLUMN: f32 = 640.0;
-/// The group list's width.
-const NAV: f32 = 168.0;
-/// A control's height.
-const CONTROL: f32 = 20.0;
-/// A number box's width.
-const NUMBER: f32 = 56.0;
+/// The page list's width.
+const NAV: f32 = 200.0;
+/// A dropdown's width: a font's, a theme's, the agent's.
+const DROPDOWN: f32 = 200.0;
+/// A program's field's width.
+const PROGRAM: f32 = 260.0;
 /// The relay's segments: the setting's value each sets (Custom: the URL
 /// typed beside it).
 const RELAYS: &[&str] = &["binbun", "n0", "Custom"];
 /// The relay's URL field's width.
 const RELAY_URL: f32 = 240.0;
-/// The group the symbol cache's line ends (its path and size).
+/// The page the symbol cache's line ends (its path and size).
 const SYMBOLS: &str = "Symbols";
-/// The group the agents' rows end (each agent's command, and adding one).
+/// The page the agents' rows end (each agent's command, and adding one).
 pub const AGENTS: &str = "Agents";
 /// An agent's command field's width, and the name field adding one.
-const AGENT_COMMAND: f32 = 260.0;
-const AGENT_NAME: f32 = 160.0;
-/// The slot right of an agent's command: × for the user's own; Add.
-const AGENT_END: f32 = 36.0;
+const AGENT_COMMAND: f32 = 240.0;
+const AGENT_NAME: f32 = 140.0;
 /// The fields adding an agent.
 const ADD_NAME: &str = "agent-add:name";
 const ADD_COMMAND: &str = "agent-add:command";
@@ -76,6 +84,23 @@ const ADD_COMMAND: &str = "agent-add:command";
 /// `true` for Enter), and says what it then shows.
 type FieldSet =
     Rc<dyn Fn(&mut Workspace, &str, bool, &mut Window, &mut Context<Workspace>) -> String>;
+
+/// Keys being recorded on the Key Bindings page, in pane `pane`: the
+/// window's keystrokes are taken while that pane has the keys.
+pub struct KeyRecording {
+    pane: PaneId,
+    recording: Recording,
+    _keys: Subscription,
+}
+
+/// The operating system keystrokes are written for.
+const OS: OperatingSystem = if cfg!(target_os = "macos") {
+    OperatingSystem::Mac
+} else if cfg!(target_os = "windows") {
+    OperatingSystem::Windows
+} else {
+    OperatingSystem::Linux
+};
 
 /// `n` on the nearest of `step`'s multiples.
 fn on_step(n: f64, step: f64) -> f64 {
@@ -89,6 +114,26 @@ fn shown(n: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// A page's icon in the list.
+fn page_icon(page: &str) -> IconName {
+    match page {
+        "Font" => IconName::Type,
+        "Window" => IconName::AppWindow,
+        "Listing" => IconName::List,
+        "C" => IconName::CodeXml,
+        "Scrolling" => IconName::Mouse,
+        "Peek" => IconName::Eye,
+        SYMBOLS => IconName::BookOpenText,
+        "Signatures" => IconName::Signature,
+        "Updates" => IconName::CircleArrowUp,
+        "Collaboration" => IconName::Users,
+        "Python" => IconName::SquareTerminal,
+        AGENTS => IconName::Bot,
+        KEY_BINDINGS => IconName::Keyboard,
+        _ => IconName::Settings,
+    }
+}
+
 impl Workspace {
     /// The settings pane's search field (made the first time).
     pub fn settings_search(
@@ -99,13 +144,10 @@ impl Workspace {
         if let Some(search) = &self.settings_search {
             return search.clone();
         }
-        let search = cx.new(|cx| InputState::new(window, cx));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         cx.subscribe_in(&search, window, |this, _, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
-                let panes: Vec<PaneId> = this.panes.keys().copied().collect();
-                for id in panes {
-                    this.reset_area(Area::Settings(id));
-                }
+                this.reset_settings_scroll();
             }
             cx.notify();
         })
@@ -114,31 +156,61 @@ impl Workspace {
         search
     }
 
-    /// The groups the search leaves, in order, each with the pixels its
-    /// heading starts at in the settings column, and where the last ends
-    /// (logical); the Agents group has `agent_rows` rows of its own.
-    fn settings_groups(query: &str, agent_rows: usize) -> (Vec<(&'static str, f32)>, f32) {
-        let own = |group: &str| match group {
-            SYMBOLS => ROW,
-            AGENTS => ROW * f32::from(u16::try_from(agent_rows).unwrap_or(u16::MAX)),
-            _ => 0.0,
-        };
-        let mut groups: Vec<(&'static str, f32)> = Vec::new();
-        let mut y = TOP;
-        for info in SETTINGS.iter().filter(|i| matches(i, query)) {
-            if groups.last().is_none_or(|(g, _)| *g != info.group) {
-                if let Some((g, _)) = groups.last() {
-                    y += own(g);
-                }
-                groups.push((info.group, y));
-                y += HEADING;
-            }
-            y += ROW;
+    /// Every settings pane scrolled to its top (another page, another
+    /// search).
+    fn reset_settings_scroll(&mut self) {
+        let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+        for id in panes {
+            self.reset_area(Area::Settings(id));
         }
-        if let Some((g, _)) = groups.last() {
-            y += own(g);
+    }
+
+    /// The settings opened at `page` (Customize… in the robot's menu, Key
+    /// Map), the search cleared so that it shows whole.
+    pub fn open_settings_page(
+        &mut self,
+        page: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(search) = self.settings_search.clone() {
+            search.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        (groups, y)
+        self.show_settings_page(page);
+        let id = self.layout.focused();
+        self.open_tab(id, TabKind::Settings, window, cx);
+        cx.notify();
+    }
+
+    /// The settings pane shows `page`, from its top; keys being recorded
+    /// on another are not.
+    fn show_settings_page(&mut self, page: &'static str) {
+        if self.settings_page != page {
+            self.settings_page = page;
+            self.key_recording = None;
+            self.reset_settings_scroll();
+        }
+    }
+
+    /// The pages the search `query` leaves, each with how many of its
+    /// settings (or commands: `keys`) match.
+    fn settings_pages(query: &str, keys: &[Row]) -> Vec<(&'static str, usize)> {
+        PAGES
+            .iter()
+            .filter_map(|&page| {
+                let found = if page == KEY_BINDINGS {
+                    keys.iter()
+                        .filter(|row| key_bindings::matches(row, query))
+                        .count()
+                } else {
+                    SETTINGS
+                        .iter()
+                        .filter(|i| i.group == page && matches(i, query))
+                        .count()
+                };
+                (query.is_empty() || found > 0).then_some((page, found))
+            })
+            .collect()
     }
 
     /// Pane `id`'s settings.
@@ -148,85 +220,46 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let ui = self.ui();
         let theme = self.theme;
         let search = self.settings_search(window, cx);
-        let query = search.read(cx).value().to_string();
+        let query = search.read(cx).value().trim().to_owned();
         let focus = self.panes.get(&id).map(|s| s.focus.clone());
-        let agent_rows = agents::launchables(&self.settings).len() + 1;
-        let (groups, end) = Self::settings_groups(&query, agent_rows);
-        let scale = self.settings.ui_scale;
-        let (at, viewport) = self.areas.get(&Area::Settings(id)).map_or((0.0, 0.0), |a| {
-            (a.scroll.pixels() / scale, a.viewport.get() / scale)
-        });
-        self.jump_to_group(id, &groups, viewport > 0.0, window);
-        // Room under the last group for its heading to scroll to the top,
-        // as a click on any group's name scrolls its heading there.
-        let last = groups.last().map_or(end, |&(_, top)| top);
-        let bottom = (viewport - (end - last)).max(ROW);
-        let current = groups
+        let keys = if query.is_empty() && self.settings_page != KEY_BINDINGS {
+            Vec::new()
+        } else {
+            key_bindings::rows(&self.settings.keys)
+        };
+        let pages = Self::settings_pages(&query, &keys);
+        let page = pages
             .iter()
-            .rev()
-            .find(|(_, top)| *top <= at + 1.0)
-            .or(groups.first())
-            .map(|(g, _)| *g);
-        let mut column = div()
+            .map(|&(page, _)| page)
+            .find(|&page| page == self.settings_page)
+            .or_else(|| pages.first().map(|&(page, _)| page));
+        let nav = self.settings_nav(id, &search, &query, &pages, page, window, cx);
+        let column = div()
             .flex()
             .flex_col()
             .w_full()
             .max_w(self.z(COLUMN))
-            .pt(self.z(TOP))
-            .pb(self.z(bottom));
-        let mut group = "";
-        for info in SETTINGS.iter().filter(|i| matches(i, &query)) {
-            if info.group != group {
-                if group == SYMBOLS {
-                    column = column.child(self.symbol_cache_row(ROW, window, cx));
-                }
-                if group == AGENTS {
-                    column = column.children(self.agent_setting_rows(window, cx));
-                }
-                group = info.group;
-                column = column.child(
-                    div()
-                        .h(self.z(HEADING))
-                        .pt(self.z(HEADING - ROW + 4.0))
-                        .px(self.z(8.0))
-                        .flex()
-                        .items_center()
-                        .text_color(hsla(theme.text_muted))
-                        .child(group),
-                );
+            .pt(self.z(space::S16))
+            .pb(self.z(space::S24));
+        let column = match page {
+            Some(page) => {
+                let rows = if page == KEY_BINDINGS {
+                    self.key_binding_rows(id, &keys, &query, cx)
+                } else {
+                    self.settings_rows(page, &query, window, cx)
+                };
+                column.child(self.page_headline(page)).children(rows)
             }
-            column = column.child(self.setting_row(info, window, cx));
-        }
-        if group == SYMBOLS {
-            column = column.child(self.symbol_cache_row(ROW, window, cx));
-        }
-        if group == AGENTS {
-            column = column.children(self.agent_setting_rows(window, cx));
-        }
+            None => column.child(ui.empty_state(IconName::Search, "No settings match.", None)),
+        };
         let content = self
             .scroll_area(Area::Settings(id), ("settings-rows", id.0), column, cx)
             .flex_1()
             .min_h_0()
-            .px(self.z(12.0));
-        let nav = self.settings_nav(id, &groups, current, cx);
-        let search_row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(self.z(6.0))
-            .h(self.z(self.ui_line() + ROW_PAD + 4.0))
-            .px(self.z(12.0))
-            .border_b_1()
-            .border_color(hsla(theme.border_variant))
-            .child(icon(IconName::Search, self.z(ICON), hsla(theme.text_muted)))
-            .child(
-                div()
-                    .flex_1()
-                    .max_w(self.z(COLUMN))
-                    .child(Input::new(&search).appearance(false).small()),
-            );
+            .px(self.z(space::S16));
         div()
             .id(("settings", id.0))
             .size_full()
@@ -243,77 +276,156 @@ impl Workspace {
                     .flex_col()
                     .bg(hsla(theme.editor))
                     .rounded_br(self.island_corner())
-                    .child(search_row)
                     .child(content),
             )
             .into_any_element()
     }
 
-    /// Customize… ([`Workspace::settings_jump`]): its group's heading at
-    /// the top of pane `id`'s settings, once laid out: the frame after one
-    /// drawn with the viewport known (`viewport_known`), whose room under
-    /// the last group lets the heading reach the top.
-    fn jump_to_group(
-        &mut self,
-        id: PaneId,
-        groups: &[(&'static str, f32)],
-        viewport_known: bool,
-        window: &mut Window,
-    ) {
-        let Some((jump, primed)) = self.settings_jump else {
-            return;
-        };
-        let Some(&(_, top)) = groups.iter().find(|(g, _)| *g == jump) else {
-            self.settings_jump = None;
-            return;
-        };
-        if primed {
-            self.scroll_area_to(Area::Settings(id), top * self.settings.ui_scale);
-            self.settings_jump = None;
-        } else if viewport_known {
-            self.settings_jump = Some((jump, true));
-        }
-        window.request_animation_frame();
+    /// A page's headline, alone: no line under a title saying what the
+    /// page is for; its rows' descriptions say what needs saying.
+    fn page_headline(&self, page: &'static str) -> Div {
+        div()
+            .px(self.z(space::S8))
+            .pb(self.z(space::S4))
+            .text_size(self.z(HEADLINE))
+            .line_height(self.z(HEADLINE_LINE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(page)
     }
 
-    /// The group list: a click scrolls its group's heading to the top.
+    /// A section's rows, a 4 px gap between each: never a separator line,
+    /// never flush.
+    fn page_rows(&self, rows: Vec<AnyElement>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.z(ROW_GAP))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// A section's header on a page, `count` after its title if any.
+    fn page_section(&self, title: &'static str, count: Option<usize>) -> AnyElement {
+        let header = self.ui().section_header(title);
+        let header = match count {
+            Some(n) => header.count(n),
+            None => header,
+        };
+        div()
+            .px(self.z(space::S8))
+            .pt(self.z(HEADER_ABOVE))
+            .pb(self.z(HEADER_BELOW))
+            .child(header.build())
+            .into_any_element()
+    }
+
+    /// The page list under the search: a click shows its page.
+    #[expect(clippy::too_many_arguments, reason = "a render step's inputs")]
     fn settings_nav(
         &mut self,
         id: PaneId,
-        groups: &[(&'static str, f32)],
+        search: &Entity<InputState>,
+        query: &str,
+        pages: &[(&'static str, usize)],
         current: Option<&'static str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let ui = self.ui();
         let theme = self.theme;
-        let row_h = self.row(self.ui_line() + ROW_PAD);
-        let rows = groups.iter().map(|&(group, top)| {
-            let on = current == Some(group);
-            div()
-                .id(group)
-                .h(px(row_h))
-                .px(self.z(12.0))
-                .flex()
-                .items_center()
-                .text_color(hsla(if on { theme.text } else { theme.text_muted }))
-                .when(on, |d| d.bg(hsla(theme.element_selected)))
-                .hover(|s| s.bg(hsla(theme.element_hover)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let y = top * this.settings.ui_scale;
-                    this.scroll_area_to(Area::Settings(id), y);
-                    cx.notify();
-                }))
-                .child(group)
+        let typing = search.read(cx).focus_handle(cx).is_focused(window);
+        let found: usize = pages.iter().map(|&(_, n)| n).sum();
+        let field = ui
+            .filter_field("", "")
+            .input(Input::new(search).appearance(false).small())
+            .caret(typing)
+            .end((!query.is_empty()).then(|| found.to_string()))
+            .build();
+        let rows = pages.iter().map(|&(name, n)| {
+            let on = current == Some(name);
+            let row = ui
+                .tree_row(name, 0)
+                .flat()
+                .icon(icon(
+                    page_icon(name),
+                    self.z(ICON),
+                    hsla(if on { theme.text } else { theme.text_muted }),
+                ))
+                .name(name)
+                .selected(on);
+            let row = if query.is_empty() {
+                row
+            } else {
+                row.end(n.to_string())
+            };
+            row.build().on_click(cx.listener(move |this, _, _, cx| {
+                this.show_settings_page(name);
+                cx.notify();
+            }))
         });
-        let list = div().flex().flex_col().pt(self.z(6.0)).children(rows);
-        self.scroll_area(Area::SettingsNav(id), ("settings-nav", id.0), list, cx)
+        let list = div()
+            .flex()
+            .flex_col()
+            .p(self.z(ROW_OUTSIDE))
+            .children(rows);
+        div()
             .w(self.z(NAV))
             .flex_none()
             .h_full()
+            .flex()
+            .flex_col()
             .border_r_1()
             .border_color(hsla(theme.border_variant))
             .bg(hsla(theme.panel))
             .rounded_bl(self.island_corner())
+            .child(field)
+            .child(
+                self.scroll_area(Area::SettingsNav(id), ("settings-nav", id.0), list, cx)
+                    .flex_1()
+                    .min_h_0(),
+            )
             .into_any_element()
+    }
+
+    /// Page `page`'s settings the search `query` leaves, by section, then
+    /// its own rows (the symbol cache's, the agents').
+    fn settings_rows(
+        &mut self,
+        page: &'static str,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        let mut section = None;
+        for info in SETTINGS
+            .iter()
+            .filter(|i| i.group == page && matches(i, query))
+        {
+            if section != Some(info.section) {
+                if !rows.is_empty() {
+                    out.push(self.page_rows(std::mem::take(&mut rows)));
+                }
+                if !info.section.is_empty() {
+                    out.push(self.page_section(info.section, None));
+                }
+                section = Some(info.section);
+            }
+            rows.push(self.setting_row(info, window, cx));
+        }
+        if page == SYMBOLS {
+            rows.push(self.symbol_cache_row(SETTING_ROW, window, cx));
+        }
+        if !rows.is_empty() {
+            out.push(self.page_rows(rows));
+        }
+        if page == AGENTS {
+            out.push(self.page_section("Commands", None));
+            let agents = self.agent_setting_rows(window, cx);
+            out.push(self.page_rows(agents));
+        }
+        out
     }
 
     fn setting_row(
@@ -322,16 +434,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme;
         let key = info.key;
-        let tooltip = info.tooltip;
         let control: AnyElement = match info.kind {
             Kind::Toggle => {
                 let on = matches!(self.settings.get(key), Some(Setting::Bool(true)));
                 let this = cx.entity().downgrade();
-                Switch::new(key)
-                    .checked(on)
-                    .small()
+                switch(key, on)
                     .on_click(move |checked, window, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.set_setting(key, &Setting::Bool(*checked), window, cx);
@@ -347,28 +455,263 @@ impl Workspace {
             Kind::Relay => self.relay_choice(key, window, cx),
             Kind::Agent => self.agent_choice(cx),
         };
-        div()
-            .id(key)
+        self.ui()
+            .setting_row(key, info.name, Some(info.tooltip.into()), control)
+            .into_any_element()
+    }
+
+    /// The Key Bindings page's rows the search `query` leaves, by menu:
+    /// a section each, then the commands no menu holds.
+    fn key_binding_rows(
+        &self,
+        pane: PaneId,
+        keys: &[Row],
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let shown: Vec<&Row> = keys
+            .iter()
+            .filter(|row| key_bindings::matches(row, query))
+            .collect();
+        let mut rows = Vec::new();
+        for menu in Menu::ALL.map(Some).into_iter().chain([None]) {
+            let section: Vec<&Row> = shown
+                .iter()
+                .copied()
+                .filter(|row| row.info.menu == menu)
+                .collect();
+            if section.is_empty() {
+                continue;
+            }
+            let title = menu.map_or("No menu", Menu::title);
+            rows.push(self.page_section(title, Some(section.len())));
+            let section = section
+                .into_iter()
+                .map(|row| self.key_binding_row(pane, row, cx))
+                .collect();
+            rows.push(self.page_rows(section));
+        }
+        rows
+    }
+
+    /// A command's row: its title over its menu's path and where its keys
+    /// work; at the right the commands bound to the same keys, its keys,
+    /// its reset (once changed) and its pencil. While its keys are
+    /// recorded: those pressed, and Save and Cancel.
+    fn key_binding_row(&self, pane: PaneId, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let ui = self.ui();
+        let theme = self.theme;
+        let info = row.info;
+        let id = info.id;
+        let recording = self
+            .key_recording
+            .as_ref()
+            .filter(|r| r.recording.id == id)
+            .map(|r| &r.recording);
+        let code: SharedString = self.settings.code_font.clone().into();
+        let keycaps = |keys: &str| {
+            div().flex().items_center().gap(self.z(space::S2)).children(
+                stroke_labels(keys)
+                    .into_iter()
+                    .map(|stroke| ui.keycap(stroke, code.clone())),
+            )
+        };
+        let keys = match recording {
+            Some(r) if r.strokes.is_empty() => ui.key_label("Press keys…"),
+            Some(r) => keycaps(&r.strokes.join(" ")),
+            None => div()
+                .flex()
+                .items_center()
+                .gap(self.z(space::S6))
+                .children(row.keys.iter().map(|keys| keycaps(keys))),
+        };
+        let conflict = (recording.is_none() && !row.conflicts.is_empty()).then(|| {
+            let names: Vec<&str> = row
+                .conflicts
+                .iter()
+                .map(|c| c.title.trim_end_matches('…'))
+                .collect();
+            ui.status_label(
+                Status::Conflict,
+                ICON_SMALL,
+                &format!("Also {}", names.join(", ")),
+            )
+            .whitespace_nowrap()
+        });
+        let actions = self.key_binding_actions(pane, row, recording, cx);
+        let description: SharedString = if recording.is_some() {
+            "Press the keys, then Enter to save them; Escape cancels.".into()
+        } else {
+            key_bindings::description(info).into()
+        };
+        // Controls side by side: 6 apart, the buttons among them.
+        let control = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(self.z(16.0))
-            .h(self.z(ROW))
-            .px(self.z(8.0))
-            .rounded(self.z(4.0))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
-            .child(
-                div()
-                    .id(("name", key.len()))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(info.name)
-                    .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx)),
-            )
-            .child(div().flex_none().child(control))
+            .gap(self.z(space::S6))
+            .children(conflict)
+            .child(keys)
+            .children(actions);
+        ui.setting_row(id, info.title, Some(description), control)
+            .when(recording.is_some(), |d| d.bg(hsla(theme.element_selected)))
             .into_any_element()
+    }
+
+    /// A command row's buttons: its reset (an empty slot until its keys
+    /// changed) and its pencil; while its keys are `recording`, Save (once
+    /// a stroke is pressed) and Cancel.
+    fn key_binding_actions(
+        &self,
+        pane: PaneId,
+        row: &Row,
+        recording: Option<&Recording>,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let ui = self.ui();
+        let id = row.info.id;
+        match recording {
+            Some(r) => {
+                let save = r.strokes.join(" ");
+                [
+                    ui.icon_button("save", IconName::Check)
+                        .enabled(!save.is_empty())
+                        .build()
+                        .tooltip(ui.tooltip("Save Keys", Some("Enter".to_owned())))
+                        .when(!save.is_empty(), |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                this.key_recording = None;
+                                this.set_command_keys(id, Some(vec![save.clone()]), window, cx);
+                            }))
+                        })
+                        .into_any_element(),
+                    ui.icon_button("cancel", IconName::X)
+                        .build()
+                        .tooltip(ui.tooltip("Cancel", Some("Esc".to_owned())))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.key_recording = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ]
+            }
+            None => [
+                if row.changed {
+                    ui.icon_button("reset", IconName::RotateCcw)
+                        .build()
+                        .tooltip(ui.tooltip("Reset to Default", None))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_command_keys(id, None, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    div().size(self.z(ICON_BUTTON)).into_any_element()
+                },
+                ui.icon_button("record", IconName::Pencil)
+                    .build()
+                    .tooltip(ui.tooltip("Record Keys", None))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.record_keys(pane, id, window, cx);
+                    }))
+                    .into_any_element(),
+            ],
+        }
+    }
+
+    /// Records keys for command `id` in pane `pane`: the pane takes the
+    /// keys (out of the search), and the window's keystrokes go to the
+    /// recording rather than to what they are bound to, while it has them.
+    fn record_keys(
+        &mut self,
+        pane: PaneId,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(focus) = self.panes.get(&pane).map(|p| p.focus.clone()) {
+            window.focus(&focus, cx);
+        }
+        let this = cx.weak_entity();
+        let handle = window.window_handle();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            let taken = this
+                .update(cx, |this, cx| {
+                    this.recorded_key(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if taken {
+                cx.stop_propagation();
+            }
+        });
+        self.key_recording = Some(KeyRecording {
+            pane,
+            recording: Recording::new(id),
+            _keys: keys,
+        });
+        cx.notify();
+    }
+
+    /// `keystroke` while keys are recorded: whether the recording took it.
+    /// Its pane no longer having the keys ends the recording, the
+    /// keystroke left to what has them.
+    fn recorded_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.key_recording.as_ref().map(|r| r.pane) else {
+            return false;
+        };
+        if !self
+            .panes
+            .get(&pane)
+            .is_some_and(|p| p.focus.is_focused(window))
+        {
+            self.key_recording = None;
+            cx.notify();
+            return false;
+        }
+        if keystroke.is_modifier_key() {
+            return true;
+        }
+        let Some(recording) = self.key_recording.as_mut().map(|r| &mut r.recording) else {
+            return false;
+        };
+        let id = recording.id;
+        match recording.press(&keystroke.unparse(OS)) {
+            Press::Cancel => self.key_recording = None,
+            Press::Save(keys) => {
+                self.key_recording = None;
+                self.set_command_keys(id, Some(vec![keys]), window, cx);
+            }
+            Press::Recorded => {}
+        }
+        cx.notify();
+        true
+    }
+
+    /// Command `id`'s keys made `keys` (`None`: its defaults), written to
+    /// the settings file's `[keys]` and bound.
+    fn set_command_keys(
+        &mut self,
+        id: &str,
+        keys: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = by_id(id) else {
+            return;
+        };
+        let mut next = self.settings.clone();
+        match keys {
+            Some(keys) => key_bindings::bind(&mut self.settings_file, &mut next.keys, info, keys),
+            None => key_bindings::reset(&mut self.settings_file, &mut next.keys, id),
+        }
+        self.save_settings_file();
+        self.apply_settings(next, window, cx);
     }
 
     /// Setting `key`'s field (made the first time) and whether it has the
@@ -448,16 +791,17 @@ impl Workspace {
             this.setting_value(key)
         };
         let (input, focused) = self.setting_field(key, now, "", set, window, cx);
-        self.text_field(&input, focused, 260.0)
+        self.text_field(&input, focused, PROGRAM)
     }
 
-    /// A field of `width` (logical) holding `input`.
+    /// A field of `width` (logical) holding `input`: the editor's fill,
+    /// the control's edge, the focus ring while it has the keys.
     fn text_field(&self, input: &Entity<InputState>, focused: bool, width: f32) -> AnyElement {
         let theme = self.theme;
         div()
             .w(self.z(width))
-            .h(self.z(CONTROL))
-            .px(self.z(4.0))
+            .h(self.z(ICON_BUTTON))
+            .px(self.z(space::S4))
             .flex()
             .items_center()
             .border_1()
@@ -466,60 +810,31 @@ impl Workspace {
             } else {
                 theme.border_control
             }))
-            .rounded(self.z(4.0))
+            .rounded(self.z(RADIUS))
             .bg(hsla(solid(theme.editor)))
             .child(Input::new(input).appearance(false).small())
             .into_any_element()
     }
 
-    /// The robot's agent (`agents.default`) as a button: its name, or
+    /// The robot's agent (`agents.default`) as a dropdown: its name, or
     /// Choose…; a click opens the agent picker.
     fn agent_choice(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
         let now = &self.settings.agent;
-        let (label, color) = if now.is_empty() {
-            ("Choose…".to_owned(), theme.text_muted)
-        } else {
-            (now.clone(), theme.text)
-        };
-        div()
-            .id("agent")
-            .pl(self.z(8.0))
-            .pr(self.z(4.0))
-            .h(self.z(CONTROL))
-            .w(self.z(200.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(self.z(4.0))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .rounded(self.z(4.0))
-            .bg(hsla(solid(theme.editor)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+        let none = now.is_empty();
+        let label = if none { "Choose…" } else { now.as_str() };
+        self.ui()
+            .dropdown_field("agent", label, false)
+            .w(self.z(DROPDOWN))
+            .when(none, |d| d.text_color(hsla(self.theme.text_muted)))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.choose_agent(false, window, cx);
             }))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(hsla(color))
-                    .child(label),
-            )
-            .child(icon(
-                IconName::ChevronDown,
-                self.z(ICON - 2.0),
-                hsla(theme.text_muted),
-            ))
             .into_any_element()
     }
 
-    /// The Agents group's own rows: each agent's command as a field (a
+    /// The Agents page's own rows: each agent's command as a field (a
     /// built-in's own as its placeholder; changed, it is kept in
-    /// `[agents.commands]`), "not found" beside a name whose program the
+    /// `[agents.commands]`), "not found" under a name whose program the
     /// user's shell doesn't find, × beside the user's own; then a row
     /// adding one.
     fn agent_setting_rows(
@@ -527,7 +842,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = self.theme;
+        let ui = self.ui();
         let mut rows = Vec::new();
         for (k, choice) in self.agent_choices(true, cx).into_iter().enumerate() {
             let name = choice.name.clone();
@@ -579,54 +894,56 @@ impl Workspace {
             let (input, focused) =
                 self.agent_field(format!("agent:{name}"), now, placeholder, set, window, cx);
             let field = self.text_field(&input, focused, AGENT_COMMAND);
-            let left = div()
-                .flex()
-                .items_center()
-                .gap(self.z(6.0))
-                .child(name.clone())
-                .when(choice.found == Some(false), |d| {
-                    d.child(div().text_color(hsla(theme.text_muted)).child("not found"))
-                })
-                .into_any_element();
-            let end = choice.custom.then(|| {
-                div()
-                    .id(("agent-remove", k))
-                    .size(self.z(CONTROL))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(self.z(4.0))
-                    .hover(|s| s.bg(hsla(theme.element_hover)))
-                    .tooltip(|window, cx| Tooltip::new("Remove").build(window, cx))
+            let end = if choice.custom {
+                let named = name.clone();
+                ui.icon_button(("agent-remove", k), IconName::X)
+                    .build()
+                    .tooltip(ui.tooltip("Remove", None))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let custom = this
                             .settings
                             .custom_agents
                             .iter()
-                            .filter(|a| a.name != name)
+                            .filter(|a| a.name != named)
                             .cloned()
                             .collect();
                         this.set_custom_agents(custom, window, cx);
-                        this.agent_inputs.remove(&format!("agent:{name}"));
+                        this.agent_inputs.remove(&format!("agent:{named}"));
                     }))
-                    .child(icon(
-                        IconName::X,
-                        self.z(ICON - 2.0),
-                        hsla(theme.text_muted),
-                    ))
                     .into_any_element()
-            });
-            rows.push(self.agent_row(("agent-row", k), left, field, end));
+            } else {
+                div().size(self.z(ICON_BUTTON)).into_any_element()
+            };
+            let found = (choice.found == Some(false)).then(|| "Not found by your shell".into());
+            rows.push(
+                ui.setting_row(
+                    ("agent-row", k),
+                    name,
+                    found,
+                    self.agent_control([field, end]),
+                )
+                .into_any_element(),
+            );
         }
         rows.push(self.agent_add_row(window, cx));
         rows
+    }
+
+    /// An agent row's control: its fields and its button, apart by the
+    /// controls' gap.
+    fn agent_control<const N: usize>(&self, parts: [AnyElement; N]) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(self.z(space::S6))
+            .children(parts)
     }
 
     /// The row adding an agent: its name and command as fields, and Add
     /// (Enter in the command field too; in the name field it moves to the
     /// command's while that is empty).
     fn agent_add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
+        let ui = self.ui();
         let on_name: FieldSet = Rc::new(|this, _, enter, window, cx| {
             if enter {
                 if this.agent_text(ADD_COMMAND, cx).is_empty() {
@@ -667,66 +984,21 @@ impl Workspace {
             window,
             cx,
         );
-        let left = self.text_field(&name, name_focused, AGENT_NAME);
-        let field = self.text_field(&command, command_focused, AGENT_COMMAND);
-        let add = div()
-            .id("agent-add")
-            .h(self.z(CONTROL))
-            .px(self.z(6.0))
-            .flex()
-            .items_center()
-            .rounded(self.z(4.0))
-            .text_color(hsla(theme.text))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+        let name = self.text_field(&name, name_focused, AGENT_NAME);
+        let command = self.text_field(&command, command_focused, AGENT_COMMAND);
+        let add = ui
+            .icon_button("agent-add", IconName::Plus)
+            .build()
+            .tooltip(ui.tooltip("Add Agent", Some("Enter".to_owned())))
             .on_click(cx.listener(|this, _, window, cx| this.add_agent(window, cx)))
-            .child("Add")
             .into_any_element();
-        self.agent_row("agent-add-row", left, field, Some(add))
-    }
-
-    /// An agent's row: `left` (its name), and right its command's `field`
-    /// and `end` (×, Add) in a slot of their own.
-    fn agent_row(
-        &self,
-        id: impl Into<ElementId>,
-        left: AnyElement,
-        field: AnyElement,
-        end: Option<AnyElement>,
-    ) -> AnyElement {
-        let theme = self.theme;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(self.z(16.0))
-            .h(self.z(ROW))
-            .px(self.z(8.0))
-            .rounded(self.z(4.0))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(left),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(self.z(4.0))
-                    .child(field)
-                    .child(
-                        div()
-                            .w(self.z(AGENT_END))
-                            .flex()
-                            .justify_center()
-                            .children(end),
-                    ),
-            )
-            .into_any_element()
+        ui.setting_row(
+            "agent-add-row",
+            "New agent",
+            None,
+            self.agent_control([name, command, add]),
+        )
+        .into_any_element()
     }
 
     /// An agent's field `key` (made the first time) and whether it has the
@@ -900,13 +1172,13 @@ impl Workspace {
         div()
             .flex()
             .items_center()
-            .gap(self.z(6.0))
+            .gap(self.z(space::S6))
             .child(segments)
             .children(field)
             .into_any_element()
     }
 
-    /// A choice as compact segments.
+    /// A choice as a segmented control.
     fn segmented(
         &self,
         key: &'static str,
@@ -924,7 +1196,7 @@ impl Workspace {
         )
     }
 
-    /// `names` as compact segments, those `chosen` says highlighted; a
+    /// `names` as a segmented control, the one `chosen` says chosen; a
     /// click on one runs `click` with its name.
     fn segments(
         &self,
@@ -933,37 +1205,20 @@ impl Workspace {
         click: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme;
-        div()
-            .flex()
-            .h(self.z(CONTROL))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .rounded(self.z(4.0))
-            .overflow_hidden()
-            .children(names.iter().map(|&name| {
-                let on = chosen(name);
-                let click = click.clone();
-                div()
-                    .id(name)
-                    .px(self.z(8.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .when(on, |d| d.bg(hsla(theme.element_selected)))
-                    .text_color(hsla(if on { theme.text } else { theme.text_muted }))
-                    .hover(|s| s.bg(hsla(theme.element_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        click(this, name, window, cx);
-                    }))
-                    .child(name)
-            }))
-            .into_any_element()
+        let ui = self.ui();
+        ui.segmented(names.iter().map(|&name| {
+            let click = click.clone();
+            ui.segment(name, name, None, chosen(name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    click(this, name, window, cx);
+                }))
+        }))
+        .into_any_element()
     }
 
-    /// A number as a small box: typed in (a number off its steps goes to
-    /// the nearest; one out of its bounds to the bound), stepped by Up and
-    /// Down while it has the focus and by the wheel over it.
+    /// A number as a stepper: typed in (a number off its steps goes to the
+    /// nearest; one out of its bounds to the bound), stepped by − and +,
+    /// by Up and Down while it has the focus, and by the wheel over it.
     fn number_box(
         &mut self,
         key: &'static str,
@@ -971,7 +1226,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme;
         let value = match self.settings.get(key) {
             Some(Setting::Number(n)) => n,
             _ => min,
@@ -1009,21 +1263,25 @@ impl Workspace {
                 this.set_setting(key, &Setting::Number(to), window, cx);
                 this.show_in_field(key, shown(to), window, cx);
             };
-        div()
-            .id("number")
-            .w(self.z(NUMBER))
-            .h(self.z(CONTROL))
-            .px(self.z(4.0))
-            .flex()
-            .items_center()
-            .border_1()
-            .border_color(hsla(if focused {
-                theme.border_focused
-            } else {
-                theme.border
-            }))
-            .rounded(self.z(4.0))
-            .bg(hsla(solid(theme.editor)))
+        let down = (value > min).then(|| {
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                step_to(this, to(-1.0), window, cx);
+            })
+        });
+        let up = (value < max).then(|| {
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                step_to(this, to(1.0), window, cx);
+            })
+        });
+        self.ui()
+            .stepper(
+                "number",
+                Input::new(&input).appearance(false).small().text_right(),
+            )
+            .focused(focused)
+            .on_down(down)
+            .on_up(up)
+            .build()
             .font_features(tabular())
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
                 let up = match wheel(e) {
@@ -1046,40 +1304,28 @@ impl Workspace {
                 step_to(this, to(by), window, cx);
                 cx.stop_propagation();
             }))
-            .child(Input::new(&input).appearance(false).small().text_right())
             .into_any_element()
     }
 
-    /// A font setting's dropdown and, when open, its list.
+    /// A font setting's dropdown, the family in its own font, and when
+    /// open its list.
     fn font_picker(
         &self,
         key: &'static str,
         monospace: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme;
         let now = self.setting_value(key);
         let open = self
             .font_menu
             .as_ref()
             .filter(|(k, _, _)| *k == key)
             .map(|(_, p, _)| p.clone());
-        div()
-            .id("font")
+        self.ui()
+            .dropdown_field("font", &now, open.is_some())
             .relative()
-            .pl(self.z(8.0))
-            .pr(self.z(4.0))
-            .h(self.z(CONTROL))
-            .w(self.z(200.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(self.z(4.0))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .rounded(self.z(4.0))
-            .bg(hsla(solid(theme.editor)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+            .w(self.z(DROPDOWN))
+            .font_family(now.clone())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1098,66 +1344,26 @@ impl Workspace {
                     }
                 }),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font(font(now.clone()))
-                    .child(now),
-            )
-            .child(icon(
-                IconName::ChevronDown,
-                self.z(ICON - 2.0),
-                hsla(theme.text_muted),
-            ))
             .when_some(open, |d, popup| {
                 d.child(deferred(
                     anchored()
                         .snap_to_window_with_margin(px(popup::MARGIN))
-                        .child(div().occlude().mt(self.z(CONTROL + 2.0)).child(popup)),
+                        .child(div().occlude().mt(self.z(ICON_BUTTON + 2.0)).child(popup)),
                 ))
             })
             .into_any_element()
     }
 
-    /// A theme setting's button: the theme's name; a click opens Select
+    /// A theme setting's dropdown: the theme's name; a click opens Select
     /// Theme.
     fn theme_choice(&self, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
         let now = self.setting_value(key);
-        div()
-            .id("theme")
-            .pl(self.z(8.0))
-            .pr(self.z(4.0))
-            .h(self.z(CONTROL))
-            .w(self.z(200.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(self.z(4.0))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .rounded(self.z(4.0))
-            .bg(hsla(solid(theme.editor)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+        self.ui()
+            .dropdown_field("theme", &now, false)
+            .w(self.z(DROPDOWN))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_picker(PickerKind::Theme, window, cx);
             }))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(now),
-            )
-            .child(icon(
-                IconName::ChevronDown,
-                self.z(ICON - 2.0),
-                hsla(theme.text_muted),
-            ))
             .into_any_element()
     }
 

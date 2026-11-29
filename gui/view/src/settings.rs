@@ -680,6 +680,9 @@ pub struct Info {
     pub key: &'static str,
     /// The group heading in the pane (`Font`).
     pub group: &'static str,
+    /// The section of its group's page it is in (`Code`); empty, the
+    /// page's first rows, under no section's header.
+    pub section: &'static str,
     /// The display name (`Code font`).
     pub name: &'static str,
     /// One plain sentence saying what it does.
@@ -725,12 +728,34 @@ const WHOLE: &[&str] = &[
     "peek.delay_ms",
 ];
 
-/// Every setting in display order, grouped: Font, Window, Listing, C,
-/// Scrolling, Peek, Symbols, Signatures, Updates, Collaboration, Python.
+/// The settings pane's pages, in order: a group of [`SETTINGS`] each,
+/// then the key bindings.
+pub const PAGES: &[&str] = &[
+    "Font",
+    "Window",
+    "Listing",
+    "C",
+    "Scrolling",
+    "Peek",
+    "Symbols",
+    "Signatures",
+    "Updates",
+    "Collaboration",
+    "Python",
+    "Agents",
+    KEY_BINDINGS,
+];
+
+/// The page of the key bindings (the commands', not settings).
+pub const KEY_BINDINGS: &str = "Key Bindings";
+
+/// Every setting in display order, grouped as [`PAGES`] (but the key
+/// bindings), each group's sections together.
 pub const SETTINGS: &[Info] = &[
     Info {
         key: "font.code",
         group: "Font",
+        section: "Code",
         name: "Code font",
         tooltip: "The monospace font of the listing and the C pane.",
         kind: Kind::Font { monospace: true },
@@ -738,6 +763,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "font.code_size",
         group: "Font",
+        section: "Code",
         name: "Code font size",
         tooltip: "The size of the code font, in pixels.",
         kind: Kind::Number {
@@ -747,8 +773,17 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
+        key: "font.ligatures",
+        group: "Font",
+        section: "Code",
+        name: "Ligatures",
+        tooltip: "Draws character pairs such as -> and != as ligatures in the code font.",
+        kind: Kind::Toggle,
+    },
+    Info {
         key: "font.ui",
         group: "Font",
+        section: "Interface",
         name: "Interface font",
         tooltip: "The font of menus, tabs, panels and dialogs.",
         kind: Kind::Font { monospace: false },
@@ -756,6 +791,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "font.ui_size",
         group: "Font",
+        section: "Interface",
         name: "Interface font size",
         tooltip: "The size of the interface font, in pixels.",
         kind: Kind::Number {
@@ -765,15 +801,33 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
-        key: "font.ligatures",
-        group: "Font",
-        name: "Ligatures",
-        tooltip: "Draws character pairs such as -> and != as ligatures in the code font.",
-        kind: Kind::Toggle,
+        key: "window.theme",
+        group: "Window",
+        section: "Theme",
+        name: "Theme",
+        tooltip: "Dark, light, or the system's preference: which of the two themes below is used.",
+        kind: Kind::Choice(THEMES),
+    },
+    Info {
+        key: "window.dark_theme",
+        group: "Window",
+        section: "Theme",
+        name: "Dark theme",
+        tooltip: "The theme of a dark window: a bundled theme or a .css file in the themes folder beside the settings.",
+        kind: Kind::Theme { dark: true },
+    },
+    Info {
+        key: "window.light_theme",
+        group: "Window",
+        section: "Theme",
+        name: "Light theme",
+        tooltip: "The theme of a light window: a bundled theme or a .css file in the themes folder beside the settings.",
+        kind: Kind::Theme { dark: false },
     },
     Info {
         key: "window.scale",
         group: "Window",
+        section: "Layout",
         name: "Zoom",
         tooltip: "Scales the whole window.",
         kind: Kind::Number {
@@ -783,36 +837,25 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
-        key: "window.theme",
-        group: "Window",
-        name: "Theme",
-        tooltip: "Dark, light, or the system's preference: which of the two themes below is used.",
-        kind: Kind::Choice(THEMES),
-    },
-    Info {
-        key: "window.dark_theme",
-        group: "Window",
-        name: "Dark theme",
-        tooltip: "The theme of a dark window: a bundled theme or a .css file in the themes folder beside the settings.",
-        kind: Kind::Theme { dark: true },
-    },
-    Info {
-        key: "window.light_theme",
-        group: "Window",
-        name: "Light theme",
-        tooltip: "The theme of a light window: a bundled theme or a .css file in the themes folder beside the settings.",
-        kind: Kind::Theme { dark: false },
-    },
-    Info {
         key: "window.islands",
         group: "Window",
+        section: "Layout",
         name: "Islands",
         tooltip: "Draws panes as separate islands; off draws flat panes.",
         kind: Kind::Toggle,
     },
     Info {
+        key: "window.feature_map",
+        group: "Window",
+        section: "Layout",
+        name: "Feature map",
+        tooltip: "Where the strip standing for the whole image is: along the top of the panes, at their right, or off.",
+        kind: Kind::Choice(FEATURE_MAPS),
+    },
+    Info {
         key: "window.background",
         group: "Window",
+        section: "Backdrop",
         name: "Background",
         tooltip: "What shows behind the window: as the theme says, nothing (opaque), the desktop (transparent, blurred), or Windows 11's Mica. Blur and Mica fall back where the platform lacks them.",
         kind: Kind::Choice(BACKDROPS),
@@ -820,6 +863,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "window.opacity",
         group: "Window",
+        section: "Backdrop",
         name: "Opacity",
         tooltip: "How opaque the window's surfaces are when the background is not opaque; text and code stay opaque.",
         kind: Kind::Number {
@@ -831,20 +875,23 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "window.drop",
         group: "Window",
+        section: "Files",
         name: "Dropped file",
         tooltip: "Whether a file dropped on a window with a binary open replaces it or opens in a new window.",
         kind: Kind::Choice(DROPS),
     },
     Info {
-        key: "window.feature_map",
-        group: "Window",
-        name: "Feature map",
-        tooltip: "Where the strip standing for the whole image is: along the top of the panes, at their right, or off.",
-        kind: Kind::Choice(FEATURE_MAPS),
+        key: "listing.default_view",
+        group: "Listing",
+        section: "",
+        name: "Default view",
+        tooltip: "The view new listing panes open in: the last one used, text, or graph.",
+        kind: Kind::Choice(LISTING_VIEWS),
     },
     Info {
         key: "listing.line_height",
         group: "Listing",
+        section: "Lines",
         name: "Line height",
         tooltip: "The height of a listing line, in pixels.",
         kind: Kind::Number {
@@ -856,6 +903,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "listing.opcode_bytes",
         group: "Listing",
+        section: "Lines",
         name: "Opcode bytes",
         tooltip: "How many instruction bytes to show before each instruction; 0 hides them.",
         kind: Kind::Number {
@@ -865,29 +913,9 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
-        key: "listing.numbers",
-        group: "Listing",
-        name: "Number style",
-        tooltip: "Writes numbers as 88h (masm) or as 0x88 (c).",
-        kind: Kind::Choice(NUMBER_STYLES),
-    },
-    Info {
-        key: "listing.symbolic",
-        group: "Listing",
-        name: "Symbolic operands",
-        tooltip: "Shows names in operands; off shows raw addresses.",
-        kind: Kind::Toggle,
-    },
-    Info {
-        key: "listing.variables",
-        group: "Listing",
-        name: "Variables in stack operands",
-        tooltip: "Names a stack operand by the C variable its own access is, as in [rsp+18h {len}]; off shows the frame's names.",
-        kind: Kind::Toggle,
-    },
-    Info {
         key: "listing.xrefs",
         group: "Listing",
+        section: "Lines",
         name: "Cross-references",
         tooltip: "How many cross-references to show beside each line; 0 hides them.",
         kind: Kind::Number {
@@ -897,15 +925,9 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
-        key: "listing.default_view",
-        group: "Listing",
-        name: "Default view",
-        tooltip: "The view new listing panes open in: the last one used, text, or graph.",
-        kind: Kind::Choice(LISTING_VIEWS),
-    },
-    Info {
         key: "listing.arrow_lanes",
         group: "Listing",
+        section: "Lines",
         name: "Arrow lanes",
         tooltip: "How many lanes the branch-arrow gutter has; a jump past them is a labelled stub at each end.",
         kind: Kind::Number {
@@ -915,8 +937,41 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
+        key: "listing.numbers",
+        group: "Listing",
+        section: "Operands",
+        name: "Number style",
+        tooltip: "Writes numbers as 88h (masm) or as 0x88 (c).",
+        kind: Kind::Choice(NUMBER_STYLES),
+    },
+    Info {
+        key: "listing.symbolic",
+        group: "Listing",
+        section: "Operands",
+        name: "Symbolic operands",
+        tooltip: "Shows names in operands; off shows raw addresses.",
+        kind: Kind::Toggle,
+    },
+    Info {
+        key: "listing.variables",
+        group: "Listing",
+        section: "Operands",
+        name: "Variables in stack operands",
+        tooltip: "Names a stack operand by the C variable its own access is, as in [rsp+18h {len}]; off shows the frame's names.",
+        kind: Kind::Toggle,
+    },
+    Info {
+        key: "c.view",
+        group: "C",
+        section: "",
+        name: "Default view",
+        tooltip: "The view the C pane opens in: reading or exact.",
+        kind: Kind::Choice(C_VIEWS),
+    },
+    Info {
         key: "c.line_height",
         group: "C",
+        section: "Lines",
         name: "Line height",
         tooltip: "The height of a C line, in pixels.",
         kind: Kind::Number {
@@ -926,15 +981,17 @@ pub const SETTINGS: &[Info] = &[
         },
     },
     Info {
-        key: "c.view",
+        key: "c.spacing",
         group: "C",
-        name: "Default view",
-        tooltip: "The view the C pane opens in: reading or exact.",
-        kind: Kind::Choice(C_VIEWS),
+        section: "Lines",
+        name: "Spacing",
+        tooltip: "Whether empty lines part a block's statements: paragraphs (after declarations, after an if, a loop or a switch that another statement follows, and before a label) or compact (none).",
+        kind: Kind::Choice(SPACINGS),
     },
     Info {
         key: "c.types",
         group: "C",
+        section: "Names and types",
         name: "Integer types",
         tooltip: "How the C spells integer types: fixed-width (int32_t, uint8_t) or plain, as C programmers write them for the binary's platform (int, unsigned char, long; long long on Windows).",
         kind: Kind::Choice(C_TYPES),
@@ -942,6 +999,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "c.declarations",
         group: "C",
+        section: "Names and types",
         name: "Declarations",
         tooltip: "Where locals are declared: scoped (in the innermost block using each, at its first assignment, a loop counter in its for) or top (all at the top of the function).",
         kind: Kind::Choice(DECLARATIONS),
@@ -949,20 +1007,15 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "c.names",
         group: "C",
+        section: "Names and types",
         name: "Variable names",
         tooltip: "How variables with no name of their own are named: numbered (parameters a1, a2, locals v7) or registers, by where the machine code kept them (parameters arg1, a local by its register: rax, or rax_1, rax_2 where several were; a stack variable by its offset: var_58).",
         kind: Kind::Choice(NAMES),
     },
     Info {
-        key: "c.spacing",
-        group: "C",
-        name: "Spacing",
-        tooltip: "Whether empty lines part a block's statements: paragraphs (after declarations, after an if, a loop or a switch that another statement follows, and before a label) or compact (none).",
-        kind: Kind::Choice(SPACINGS),
-    },
-    Info {
         key: "c.auto_verify",
         group: "C",
+        section: "Checks",
         name: "Verify automatically",
         tooltip: "Checks the shown function against its machine code once the cursor rests.",
         kind: Kind::Toggle,
@@ -970,6 +1023,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "scrolling.smooth",
         group: "Scrolling",
+        section: "",
         name: "Smooth scrolling",
         tooltip: "Animates scrolling instead of jumping.",
         kind: Kind::Toggle,
@@ -977,6 +1031,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "scrolling.smooth_ms",
         group: "Scrolling",
+        section: "",
         name: "Smooth scrolling time",
         tooltip: "How long a smooth scroll lasts, in milliseconds.",
         kind: Kind::Number {
@@ -988,6 +1043,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "peek.delay_ms",
         group: "Peek",
+        section: "",
         name: "Peek delay",
         tooltip: "How long the pointer rests on a name before its peek opens, in milliseconds.",
         kind: Kind::Number {
@@ -999,6 +1055,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "symbols.download",
         group: "Symbols",
+        section: "",
         name: "Download debug information",
         tooltip: "Whether debug information is fetched from symbol servers: ask, always, or never. A request tells the server which binary is open.",
         kind: Kind::Choice(DOWNLOADS),
@@ -1006,6 +1063,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "signatures.apply",
         group: "Signatures",
+        section: "",
         name: "Name library functions",
         tooltip: "Names a binary's library functions from the signature packs installed when it opens: by their code, then by their behaviour in the background.",
         kind: Kind::Toggle,
@@ -1013,6 +1071,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "signatures.sweep",
         group: "Signatures",
+        section: "",
         name: "Search unreached code",
         tooltip: "Looks for the packs' functions in code nothing calls too, and makes those found functions.",
         kind: Kind::Toggle,
@@ -1020,6 +1079,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "updates.check",
         group: "Updates",
+        section: "",
         name: "Check for updates",
         tooltip: "Whether binbun checks binbun.org for a newer version at launch and hourly: ask, always, or never. The request sends nothing but binbun's version.",
         kind: Kind::Choice(DOWNLOADS),
@@ -1027,6 +1087,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "collab.relay",
         group: "Collaboration",
+        section: "",
         name: "Relay",
         tooltip: "The relay that forwards a shared session's encrypted traffic when peers have no direct path: binbun's (us-east.relay.binbun.org), n0's public relays, or another at its URL.",
         kind: Kind::Relay,
@@ -1034,6 +1095,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "python.interpreter",
         group: "Python",
+        section: "",
         name: "Interpreter",
         tooltip: "The Python the console runs, a path or a name on PATH: Python 3.11 or newer with binbun installed (pip install binbun).",
         kind: Kind::Program,
@@ -1041,6 +1103,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "agents.default",
         group: "Agents",
+        section: "",
         name: "Agent",
         tooltip: "The coding agent the robot in the status bar starts: the one started last, or chosen here.",
         kind: Kind::Agent,
@@ -1048,6 +1111,7 @@ pub const SETTINGS: &[Info] = &[
     Info {
         key: "agents.hide_missing",
         group: "Agents",
+        section: "",
         name: "Hide agents not found",
         tooltip: "Leaves the agents whose program your shell doesn't find out of the robot's menu and the agent picker.",
         kind: Kind::Toggle,
@@ -1278,11 +1342,16 @@ pub fn info(key: &str) -> Option<&'static Info> {
 /// its group, name and key. A substring therefore always matches; an empty
 /// query matches everything.
 pub fn matches(info: &Info, query: &str) -> bool {
-    let mut haystack = info
-        .group
-        .chars()
-        .chain(info.name.chars())
-        .chain(info.key.chars())
+    found_in([info.group, info.name, info.key], query)
+}
+
+/// Whether every character of `query`, ignoring case and whitespace,
+/// appears in order in `texts` read one after the other: the settings
+/// pane's search, of a setting ([`matches`]) or a command's keys.
+pub fn found_in<'a>(texts: impl IntoIterator<Item = &'a str>, query: &str) -> bool {
+    let mut haystack = texts
+        .into_iter()
+        .flat_map(str::chars)
         .flat_map(char::to_lowercase);
     query
         .chars()
@@ -2371,6 +2440,29 @@ bad = 3
         assert!(matches(code, "FONT.CODE"));
         assert!(matches(code, "cdfnt"));
         assert!(!matches(code, "theme"));
+    }
+
+    /// Every setting is on one of the pane's pages, and a page's settings
+    /// and each of its sections are together: the pane draws a page's
+    /// rows in registry order, a section's header where its rows start.
+    #[test]
+    fn settings_are_on_pages_in_whole_sections() {
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        for info in SETTINGS {
+            assert!(PAGES.contains(&info.group), "{} has no page", info.key);
+            let at = (info.group, info.section);
+            if seen.last() != Some(&at) {
+                assert!(!seen.contains(&at), "{} parts its section", info.key);
+                assert!(
+                    seen.last().is_none_or(|last| last.0 == info.group)
+                        || !seen.iter().any(|s| s.0 == info.group),
+                    "{} parts its group",
+                    info.key
+                );
+                seen.push(at);
+            }
+        }
+        assert!(!SETTINGS.iter().any(|i| i.group == KEY_BINDINGS));
     }
 
     #[test]

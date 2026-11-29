@@ -353,23 +353,6 @@ impl Workspace {
         }
     }
 
-    /// `area` scrolled at once so its content's pixel `top` is at the top
-    /// (as far as the content goes).
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a panel's pixels"
-    )]
-    pub fn scroll_area_to(&mut self, area: Area, top: f32) {
-        let Some(a) = self.areas.get_mut(&area) else {
-            return;
-        };
-        let (total, visible) = a.sizes();
-        a.scroll.smooth.stop();
-        a.scroll.anchor.line = (top.max(0.0).round() as u64).min(total.saturating_sub(visible));
-        a.scroll.anchor.offset = 0.0;
-    }
-
     /// One frame of every surface's wheel scrolling; asks for the next
     /// frame while one still moves.
     pub fn step_smooth(&mut self, window: &mut Window) {

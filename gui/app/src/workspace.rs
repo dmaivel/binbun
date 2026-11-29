@@ -32,8 +32,8 @@ use binbun_gui_view::selection::{Lines, Text, TextPos};
 use binbun_gui_view::session::project::{self, Project};
 use binbun_gui_view::session::{Event, Session, StringItem};
 use binbun_gui_view::settings::{
-    self, CView, FeatureMap, File, ListingView, Numbers, Setting, Settings, Theme as ThemeSetting,
-    Watch,
+    self, CView, FeatureMap, File, KEY_BINDINGS, ListingView, Numbers, PAGES, Setting, Settings,
+    Theme as ThemeSetting, Watch,
 };
 use binbun_gui_view::slices::{self, Chosen, Slice};
 use binbun_gui_view::structedit::StructTarget;
@@ -73,6 +73,7 @@ use crate::scrolling::{Area, AreaScroll};
 use crate::search_view::SearchUi;
 use crate::selection::{BOTTOM, TOP, indentation};
 use crate::serving::{self, Told, WindowUi};
+use crate::settings_pane::KeyRecording;
 use crate::sidebar::WIDTH as SIDEBAR_WIDTH;
 use crate::start_page::StartFacts;
 use crate::struct_editor::{InlineStruct, StructEditor};
@@ -630,10 +631,10 @@ pub struct Workspace {
     /// The settings pane's fields made for each agent (its command) and
     /// for adding one, by their own keys, each with what it last showed.
     pub agent_inputs: HashMap<String, (Entity<InputState>, Subscription, String)>,
-    /// The settings group the settings pane scrolls to once it is laid
-    /// out (Customize… in the robot's menu), and whether a frame was
-    /// drawn with its viewport known.
-    pub settings_jump: Option<(&'static str, bool)>,
+    /// The settings pane's page (a group's name, or Key Bindings).
+    pub settings_page: &'static str,
+    /// The keys being recorded on the Key Bindings page, if any.
+    pub key_recording: Option<KeyRecording>,
     /// Custom is chosen for the relay in the settings pane, its URL not
     /// yet set.
     pub relay_custom: bool,
@@ -859,7 +860,8 @@ impl Workspace {
             areas: HashMap::new(),
             setting_inputs: HashMap::new(),
             agent_inputs: HashMap::new(),
-            settings_jump: None,
+            settings_page: PAGES.first().copied().unwrap_or(KEY_BINDINGS),
+            key_recording: None,
             relay_custom: false,
             relay_refused: None,
             char_width: None,
@@ -2765,7 +2767,8 @@ impl Workspace {
             Command::ToggleLigatures => self.toggle_setting("font.ligatures", window, cx),
             Command::ToggleIslands => self.toggle_setting("window.islands", window, cx),
             Command::Settings => self.open_tab(id, TabKind::Settings, window, cx),
-            Command::Palette | Command::KeyMap => self.open_picker(PickerKind::Palette, window, cx),
+            Command::KeyMap => self.open_settings_page(KEY_BINDINGS, window, cx),
+            Command::Palette => self.open_picker(PickerKind::Palette, window, cx),
             Command::GoAnywhere => self.open_picker(PickerKind::GoTo, window, cx),
             Command::Back => self.back(cx),
             Command::Forward => self.forward(cx),

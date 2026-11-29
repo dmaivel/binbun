@@ -8,6 +8,9 @@
 //! The chevron's slot is a click target of its own ([`TreeRow::on_toggle`]):
 //! it opens or closes the parent and nothing else, the row's own click
 //! (selecting, opening the item) not run.
+//!
+//! A list of one level (the settings' pages) has no disclosures: its rows
+//! are flat ([`TreeRow::flat`]), with no slot for one.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
@@ -46,6 +49,7 @@ pub struct TreeRow {
     selected: bool,
     focused: bool,
     toggle: Option<Toggle>,
+    flat: bool,
 }
 
 impl std::fmt::Debug for TreeRow {
@@ -73,6 +77,7 @@ impl Ui {
             selected: false,
             focused: false,
             toggle: None,
+            flat: false,
         }
     }
 }
@@ -128,6 +133,12 @@ impl TreeRow {
         self
     }
 
+    /// In a list of one level: no disclosure's slot.
+    pub const fn flat(mut self) -> Self {
+        self.flat = true;
+        self
+    }
+
     /// What a click on its chevron runs (a parent's): it alone, the row's
     /// click not.
     pub fn on_toggle(
@@ -152,6 +163,7 @@ impl TreeRow {
             selected,
             focused,
             toggle,
+            flat,
         } = self;
         let theme = ui.theme;
         let inset = ROW_INSIDE - 1.0;
@@ -168,12 +180,6 @@ impl TreeRow {
                     theme.border_variant
                 }))
         });
-        let chevron = match disclosure {
-            Disclosure::Leaf => None,
-            Disclosure::Closed => Some(IconName::ChevronRight),
-            Disclosure::Open => Some(IconName::ChevronDown),
-        };
-        let toggle = toggle.filter(|_| chevron.is_some());
         #[expect(clippy::cast_precision_loss, reason = "a tree's depth")]
         let indent = INDENT * depth as f32;
         div()
@@ -195,23 +201,7 @@ impl TreeRow {
             .when(selected, |d| d.bg(hsla(theme.element_selected)))
             .when(!selected, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
             .children(guides)
-            .child(
-                div()
-                    .id("disclosure")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(ui.z(INDENT))
-                    .h_full()
-                    .children(chevron.map(|c| icon(c, ui.z(ICON_SMALL), hsla(theme.text_muted))))
-                    .when_some(toggle, |d, toggle| {
-                        d.cursor_pointer().on_click(move |e, window, cx| {
-                            cx.stop_propagation();
-                            toggle(e, window, cx);
-                        })
-                    }),
-            )
+            .when(!flat, |d| d.child(disclosure_slot(ui, disclosure, toggle)))
             .child(
                 div()
                     .flex()
@@ -238,4 +228,30 @@ impl TreeRow {
                     })),
             )
     }
+}
+
+/// A row's disclosure: its chevron (none for a leaf) in a slot of its
+/// own, a click target opening or closing the parent (`toggle`).
+fn disclosure_slot(ui: Ui, disclosure: Disclosure, toggle: Option<Toggle>) -> Stateful<Div> {
+    let chevron = match disclosure {
+        Disclosure::Leaf => None,
+        Disclosure::Closed => Some(IconName::ChevronRight),
+        Disclosure::Open => Some(IconName::ChevronDown),
+    };
+    let toggle = toggle.filter(|_| chevron.is_some());
+    div()
+        .id("disclosure")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(ui.z(INDENT))
+        .h_full()
+        .children(chevron.map(|c| icon(c, ui.z(ICON_SMALL), hsla(ui.theme.text_muted))))
+        .when_some(toggle, |d, toggle| {
+            d.cursor_pointer().on_click(move |e, window, cx| {
+                cx.stop_propagation();
+                toggle(e, window, cx);
+            })
+        })
 }

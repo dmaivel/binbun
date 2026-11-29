@@ -49,6 +49,9 @@ pub mod space {
 pub const INSET: f32 = space::S10;
 /// A row's distance from its list's edges.
 pub const ROW_OUTSIDE: f32 = space::S4;
+/// Between two rows of a list of described rows (settings, key bindings):
+/// a gap, never a line, never flush.
+pub const ROW_GAP: f32 = space::S4;
 /// A row's inset.
 pub const ROW_INSIDE: f32 = space::S6;
 /// An icon to its text.

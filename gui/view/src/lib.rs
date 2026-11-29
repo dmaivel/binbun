@@ -118,6 +118,7 @@ pub mod hex_types;
 pub mod history;
 pub mod inspect;
 pub mod ir;
+pub mod key_bindings;
 pub mod layout;
 pub mod layout_file;
 pub mod map;
