@@ -46,6 +46,8 @@ impl Workspace {
             TabKind::Xrefs { of, len } => Some(SavedTab::Xrefs { of: *of, len: *len }),
             TabKind::Folder(key) => Some(SavedTab::Folder(key.clone())),
             TabKind::Console => Some(SavedTab::Console),
+            // A program's terminal goes with its run.
+            TabKind::Terminal(id) if self.is_program_terminal(*id) => None,
             TabKind::Terminal(_) => Some(SavedTab::Terminal),
             TabKind::Settings | TabKind::Struct(_) | TabKind::Found(_) => None,
         });

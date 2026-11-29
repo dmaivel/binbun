@@ -22,6 +22,12 @@
 //! config file takes it), or never again for it
 //! (`binbun_paths::Place::QuietAgents`). One that announced a failure is
 //! said with its reason.
+//!
+//! A program's terminal ([`Workspace::open_program_terminal`]) shows a
+//! program its caller (the debugger) runs on the terminal's
+//! pseudo-terminal: titled by the program, it stays after the program
+//! ended, saying how, with Restart; closing it while the program runs
+//! asks whether to terminate it.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +43,8 @@ use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::scroll::Wheel;
 use binbun_gui_view::terminal::{
-    Button, Colors, Exit, Frame, Input, Launch, Mods, Pointer, Run, Shape, Size, State, Terminal,
+    Button, Colors, Exit, Frame, Input, Launch, Mods, Pointer, Program, Run, Shape, Size, State,
+    Terminal,
 };
 use binbun_paths::Place;
 use gpui_kit::assets::IconName;
@@ -55,6 +62,8 @@ use crate::panes::measured;
 use crate::scrolling::wheel;
 use crate::serving;
 use crate::theme::{hsla, solid};
+use crate::ui::button::Kind as ButtonKind;
+use crate::ui::scale::{CONTROL_INSET, space};
 use crate::workspace::{ICON_BUTTON, TabKind, Workspace};
 
 /// How long after a coding agent starts in a terminal its harness has to
@@ -70,6 +79,9 @@ const WATCH_EVERY: Duration = Duration::from_millis(100);
 /// How much earlier than its agent was seen a server may have started (a
 /// harness starts its servers before it says what it is) and be its.
 const SERVER_BEFORE: u64 = 10_000;
+/// The width of the question asked when a terminal's tab closes while a
+/// program runs in it.
+const QUESTION_WIDTH: f32 = 320.0;
 
 /// The window's terminals, by number.
 #[derive(Default)]
@@ -81,8 +93,11 @@ pub struct TerminalsUi {
     /// not the console.
     pub last: Option<u32>,
     /// The terminal whose tab closed while a program runs in it: whether
-    /// to end it, asked.
+    /// to end it, asked from its tab (brought back until answered).
     pub question: Option<u32>,
+    /// The asked terminal's tab's close button, as last drawn: where the
+    /// question hangs from.
+    pub asked_at: Rc<Cell<Bounds<Pixels>>>,
     /// Wakes the window when a terminal shows something new.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     poll: Option<Task<()>>,
@@ -138,6 +153,39 @@ impl TerminalsUi {
     }
 }
 
+/// What the person asks of the program in a program's terminal
+/// ([`Workspace::open_program_terminal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramRequest {
+    /// Restart, once it ended: run the same configuration again, on the
+    /// slave [`Workspace::rerun_program_terminal`] gives.
+    Restart,
+    /// Its tab closed while it ran (the person asked): end it.
+    Terminate,
+    /// Its tab closed after it ended.
+    Closed,
+}
+
+/// A program's terminal as its caller holds it.
+#[derive(Debug)]
+pub struct ProgramTerminal {
+    /// The terminal ([`TabKind::Terminal`]).
+    pub id: u32,
+    /// The first run's side: the slave for the program's stdin, stdout
+    /// and stderr, and where its end is said.
+    pub program: Program,
+    /// What the person asks of the program, in turn; closed when the
+    /// window goes (the program must end with it).
+    pub requests: async_channel::Receiver<ProgramRequest>,
+}
+
+/// A program's terminal as the window has it: the program's name, and
+/// where the person's requests go.
+struct ProgramUi {
+    name: String,
+    requests: async_channel::Sender<ProgramRequest>,
+}
+
 /// A terminal as the window has it.
 struct TerminalUi {
     /// Started when first drawn (its size known).
@@ -163,6 +211,50 @@ struct TerminalUi {
     /// The agent the robot started in it, and how (started again by
     /// Restart, and by Set Up and Restart).
     launched: Option<Launched>,
+    /// The program its caller runs in it.
+    program: Option<ProgramUi>,
+}
+
+impl TerminalUi {
+    /// The name of its agent or program.
+    fn name(&self) -> Option<&str> {
+        match (&self.launched, &self.program) {
+            (Some(launched), _) => Some(&launched.name),
+            (None, Some(program)) => Some(&program.name),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether its program runs (started, and not said to have ended).
+    fn running(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| t.frame().exited.is_none())
+    }
+
+    /// What its foot says: why its program did not start, or how it
+    /// `exited` (a program's: its exit line).
+    fn note(&self, exited: Option<Exit>) -> Option<String> {
+        let what = self.name().unwrap_or("The shell");
+        let program = self.program.is_some();
+        match (&self.error, exited) {
+            (Some(error), _) => Some(error.clone()),
+            (None, Some(Exit::Code(code))) if program => {
+                Some(format!("{what} exited with code {code}."))
+            }
+            (None, Some(Exit::Signal(Some(signal)))) if program => {
+                Some(format!("{what} was killed by {signal}."))
+            }
+            (None, Some(Exit::Signal(None))) if program => Some(format!("{what} was killed.")),
+            (None, Some(Exit::Code(code))) => Some(format!(
+                "{what} ended with exit code {code}: a key closes the tab."
+            )),
+            (None, Some(Exit::Signal(_))) => {
+                Some(format!("{what} was killed: a key closes the tab."))
+            }
+            (None, None) => None,
+        }
+    }
 }
 
 /// An agent the robot started in a terminal.
@@ -291,42 +383,41 @@ impl Workspace {
     /// Terminal `id` takes the focus (its keys taken from then on).
     pub fn focus_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         // Ctrl+Backtick's terminal: not one of the robot's agents, which
-        // have the robot.
-        if self
-            .terminals
-            .list
-            .get(&id)
-            .is_none_or(|ui| ui.launched.is_none())
-        {
-            self.terminals.last = Some(id);
-        } else {
-            self.terminals.last_agent = Some(id);
+        // have the robot, nor a program's.
+        match self.terminals.list.get(&id) {
+            Some(ui) if ui.launched.is_some() => self.terminals.last_agent = Some(id),
+            Some(ui) if ui.program.is_some() => {}
+            _ => self.terminals.last = Some(id),
         }
         self.ensure_terminal_keys(window, cx);
         let focus = self.terminal_ui(id, cx).focus.clone();
         window.focus(&focus, cx);
     }
 
-    /// Terminal `id`'s title: the program's, else its number's.
+    /// Terminal `id`'s title: the one its program set, else its agent's or
+    /// program's name, else its number's.
     pub fn terminal_title(&self, id: u32) -> String {
-        let title = self
-            .terminals
-            .list
-            .get(&id)
+        let ui = self.terminals.list.get(&id);
+        let title = ui
             .and_then(|ui| ui.terminal.as_ref())
             .map(|t| t.frame().title.trim().to_owned())
             .unwrap_or_default();
-        let launched = self
-            .terminals
-            .list
-            .get(&id)
-            .and_then(|ui| ui.launched.as_ref());
-        match (title.is_empty(), launched, id) {
+        let name = ui.and_then(TerminalUi::name);
+        match (title.is_empty(), name, id) {
             (false, _, _) => title,
-            (true, Some(launched), _) => launched.name.clone(),
+            (true, Some(name), _) => name.to_owned(),
             (true, None, 1) => "Terminal".to_owned(),
             (true, None, _) => format!("Terminal {id}"),
         }
+    }
+
+    /// Whether terminal `id` is a program's
+    /// ([`Workspace::open_program_terminal`]).
+    pub fn is_program_terminal(&self, id: u32) -> bool {
+        self.terminals
+            .list
+            .get(&id)
+            .is_some_and(|ui| ui.program.is_some())
     }
 
     fn terminal_ui(&mut self, id: u32, cx: &mut Context<Self>) -> &mut TerminalUi {
@@ -343,6 +434,7 @@ impl Workspace {
             colors: None,
             agent: None,
             launched: None,
+            program: None,
         })
     }
 
@@ -409,32 +501,102 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A program's terminal, opened where a terminal opens (beside the
+    /// console and terminals, else under the code) and focused, titled
+    /// `name`: a pseudo-terminal whose program the caller starts (the
+    /// debugger, its slave the program's stdin, stdout and stderr) and
+    /// says the end of. The person's Restart and closing the tab come as
+    /// [`ProgramRequest`]s.
+    ///
+    /// # Errors
+    ///
+    /// The pseudo-terminal cannot be made.
+    pub fn open_program_terminal(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<ProgramTerminal, String> {
+        // Its size until it is drawn (it is resized then).
+        let (cw, ch) = self.terminal_cell();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a cell's pixels"
+        )]
+        let size = Size {
+            cols: 80,
+            rows: 24,
+            cell_width: cw.round().max(1.0) as u32,
+            cell_height: ch.round().max(1.0) as u32,
+        };
+        let colors = self.terminal_colors();
+        let wake = self.terminal_wake(window, cx);
+        let (terminal, program) = Terminal::attach(size, colors, wake)?;
+        let (tell, requests) = async_channel::unbounded();
+        let id = self.terminals.fresh();
+        let ui = self.terminal_ui(id, cx);
+        ui.terminal = Some(terminal);
+        ui.colors = Some(colors);
+        ui.program = Some(ProgramUi {
+            name: name.to_owned(),
+            requests: tell,
+        });
+        let pane = self.open_below(TabKind::Terminal(id), false, cx);
+        self.focus_pane(pane, window, cx);
+        cx.notify();
+        Ok(ProgramTerminal {
+            id,
+            program,
+            requests,
+        })
+    }
+
+    /// The program of terminal `id` runs again: the terminal cleared but
+    /// `line` (naming the run), on a new pseudo-terminal; the new run's
+    /// side.
+    ///
+    /// # Errors
+    ///
+    /// Terminal `id` is not a program's (or has closed), or the
+    /// pseudo-terminal cannot be made.
+    pub fn rerun_program_terminal(&mut self, id: u32, line: &str) -> Result<Program, String> {
+        let terminal = self
+            .terminals
+            .list
+            .get_mut(&id)
+            .filter(|ui| ui.program.is_some())
+            .and_then(|ui| ui.terminal.as_mut())
+            .ok_or_else(|| "the program's terminal has closed".to_owned())?;
+        terminal.rerun(line)
+    }
+
     /// Terminal `id`'s agent started again (its program ended with an
-    /// error, or set up for binbun since).
+    /// error, or set up for binbun since); a program's caller asked to.
     fn restart_terminal(&mut self, id: u32) {
         if let Some(ui) = self.terminals.list.get_mut(&id) {
+            if let Some(program) = &ui.program {
+                let _ = program.requests.try_send(ProgramRequest::Restart);
+                return;
+            }
             ui.terminal = None;
             ui.error = None;
             ui.agent = None;
         }
     }
 
-    /// Restart, in an ended agent's note.
+    /// Restart, in an ended agent's or program's note.
     fn restart_button(&self, id: u32, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        div()
-            .id(("terminal-restart", id))
+        self.ui()
+            .button(("terminal-restart", id), ButtonKind::Secondary)
+            .label("Restart")
+            .build()
             .flex_none()
-            .px(self.z(8.0))
-            .rounded(self.z(4.0))
-            .text_color(hsla(theme.text))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.restart_terminal(id);
                 this.focus_terminal(id, window, cx);
                 cx.notify();
             }))
-            .child("Restart")
             .into_any_element()
     }
 
@@ -524,9 +686,12 @@ impl Workspace {
             .list
             .iter()
             .filter(|(_, ui)| {
-                ui.terminal
-                    .as_ref()
-                    .is_some_and(|t| t.frame().exited == Some(Exit::Code(0)))
+                // A program's stays, its end said.
+                ui.program.is_none()
+                    && ui
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|t| t.frame().exited == Some(Exit::Code(0)))
             })
             .map(|(&id, _)| id)
             .collect();
@@ -537,9 +702,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Ends terminal `id`'s program; its tabs closed.
+    /// Ends terminal `id`'s program (a program's caller told); its tabs
+    /// closed.
     fn end_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminals.list.remove(&id);
+        self.forget_terminal(id);
         if self.terminals.last == Some(id) {
             self.terminals.last = None;
         }
@@ -551,8 +717,25 @@ impl Workspace {
         }
     }
 
+    /// Terminal `id` gone: the program it started ended, a program's
+    /// caller told to end its own (or that its tab closed after it ended).
+    fn forget_terminal(&mut self, id: u32) {
+        let Some(ui) = self.terminals.list.remove(&id) else {
+            return;
+        };
+        if let Some(program) = &ui.program {
+            let request = if ui.running() {
+                ProgramRequest::Terminate
+            } else {
+                ProgramRequest::Closed
+            };
+            let _ = program.requests.try_send(request);
+        }
+    }
+
     /// Ends the terminals whose tabs closed (but those hidden); one where a
-    /// program the shell started runs is asked about first.
+    /// program the shell started runs, or a program's that runs, is asked
+    /// about first.
     pub fn forget_terminals(&mut self) {
         let gone: Vec<u32> = self
             .terminals
@@ -565,16 +748,15 @@ impl Workspace {
             if self.terminals.question == Some(id) {
                 continue;
             }
-            let busy = self
-                .terminals
-                .list
-                .get(&id)
-                .and_then(|ui| ui.terminal.as_ref())
-                .is_some_and(|t| t.frame().exited.is_none() && t.busy());
+            let busy = self.terminals.list.get(&id).is_some_and(|ui| {
+                ui.running()
+                    && (ui.program.is_some() || ui.terminal.as_ref().is_some_and(Terminal::busy))
+            });
             if !busy {
-                self.terminals.list.remove(&id);
+                self.forget_terminal(id);
             } else if self.terminals.question.is_none() {
                 self.terminals.question = Some(id);
+                self.terminals.asked_at.set(Bounds::default());
             }
         }
         if self
@@ -652,7 +834,10 @@ impl Workspace {
             return false;
         }
         if terminal.frame().exited.is_some() {
-            self.end_terminal(id, window, cx);
+            // A program's stays, for Restart.
+            if ui.program.is_none() {
+                self.end_terminal(id, window, cx);
+            }
             return true;
         }
         terminal.input(Input::Key {
@@ -747,21 +932,12 @@ impl Workspace {
         let background = frame
             .as_ref()
             .map_or_else(|| hsla(solid(theme.editor)), |f| rgb(f.background));
-        let what = ui
-            .launched
-            .as_ref()
-            .map_or_else(|| "The shell".to_owned(), |l| l.name.clone());
-        let note = match (&ui.error, frame.as_ref().and_then(|f| f.exited)) {
-            (Some(error), _) => Some(error.clone()),
-            (None, Some(Exit::Code(code))) => Some(format!(
-                "{what} ended with exit code {code}: a key closes the tab."
-            )),
-            (None, Some(Exit::Signal)) => Some(format!("{what} was killed: a key closes the tab.")),
-            (None, None) => None,
-        };
-        // An agent ended (or did not start) can be started again.
-        let restart =
-            (note.is_some() && ui.launched.is_some()).then(|| self.restart_button(id, cx));
+        let program = ui.program.is_some();
+        let note = ui.note(frame.as_ref().and_then(|f| f.exited));
+        // An agent or a program ended (or did not start) can be started
+        // again.
+        let restart = (note.is_some() && (ui.launched.is_some() || program))
+            .then(|| self.restart_button(id, cx));
         let weak = cx.weak_entity();
         let grid = canvas(
             |_, _, _| {},
@@ -819,8 +995,10 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(self.z(8.0))
-                    .py(self.z(4.0))
+                    // A bar for its button: 6 around it, past its top line.
+                    .min_h(self.z(ICON_BUTTON + 2.0 * CONTROL_INSET) + px(1.0))
+                    .pl(self.z(space::S8))
+                    .pr(self.z(CONTROL_INSET))
                     .bg(hsla(solid(theme.panel)))
                     .border_t_1()
                     .border_color(hsla(theme.border_variant))
@@ -1074,68 +1252,94 @@ impl Workspace {
         self.toggle_menu_beside("console-toggle", Beside::OverStatusBar, items, window, cx);
     }
 
-    /// The question asked when a terminal's tab closed while a program
-    /// runs in it: end it, or keep it (its tab back).
-    pub fn render_terminal_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.terminals.question?;
-        let theme = self.theme;
-        let button = |name: &'static str, label: &'static str, default: bool| {
-            div()
-                .id(name)
-                .flex()
-                .items_center()
-                .h(self.z(ICON_BUTTON))
-                .px(self.z(10.0))
-                .rounded(self.z(4.0))
-                .text_color(hsla(theme.text))
-                .when(default, |d| d.bg(hsla(theme.element_selected)))
-                .hover(|s| s.bg(hsla(theme.element_hover)))
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .child(label)
+    /// The asked terminal's tab, brought back while the question is open
+    /// (the question hangs from it), whatever closed it.
+    pub fn show_asked_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.terminals.question else {
+            return;
         };
+        let kind = TabKind::Terminal(id);
+        if !self.place_of(&kind).is_some_and(|(_, _, shown)| shown) {
+            self.show_shell(kind, false, window, cx);
+        }
+    }
+
+    /// The question asked when a terminal's tab closed while a program
+    /// runs in it, a popover from the tab's close button: end it (a
+    /// program's: its caller told to terminate it), or keep it running
+    /// (a press elsewhere, Escape). None until the tab is drawn.
+    pub fn render_terminal_question(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = self.terminals.question?;
+        let at = self.terminals.asked_at.get();
+        if at.size.width <= px(0.0) {
+            return None;
+        }
+        let ui = self.ui();
+        let program = self
+            .terminals
+            .list
+            .get(&id)
+            .and_then(|ui| ui.program.as_ref())
+            .map(|program| program.name.clone());
+        let (question, end) = match program {
+            Some(name) => (format!("Terminate {name}?"), "Terminate"),
+            None => (
+                format!("End the program running in {}?", self.terminal_title(id)),
+                "End It",
+            ),
+        };
+        let button = |id: &'static str, label: &'static str, kind: ButtonKind| {
+            ui.button(id, kind).label(label).keeps_focus().build()
+        };
+        // Under the close button, its left edge a popover's inset left of
+        // the button's, kept in the window.
+        let width = self.z(QUESTION_WIDTH);
+        let inset = self.z(space::S10);
+        let right = window.viewport_size().width - self.z(space::S8);
+        let left = (at.origin.x - inset)
+            .min(right - width)
+            .max(self.z(space::S8));
+        let top = at.origin.y + at.size.height + self.z(space::S4);
         Some(
-            div()
+            ui.popover()
                 .id("end-terminal")
                 .track_focus(&self.overlay_focus)
-                .p(self.z(12.0))
-                .flex()
-                .flex_col()
-                .gap(self.z(4.0))
-                .child(format!(
-                    "A program is running in {}. End it?",
-                    self.terminal_title(id)
-                ))
+                .absolute()
+                .left(left)
+                .top(top)
+                .w(width)
+                .p(inset)
+                .gap(inset)
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.dismiss_overlays(window, cx);
+                }))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(question))
                 .child(
                     div()
-                        .text_color(hsla(theme.text_muted))
-                        .child("Kept, it comes back in a tab."),
-                )
-                .child(
-                    div()
-                        .pt(self.z(8.0))
                         .flex()
                         .justify_end()
-                        .gap(self.z(6.0))
+                        .gap(self.z(space::S6))
                         .child(
-                            button("terminal-keep", "Keep It", false).on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| {
+                            button("terminal-keep", "Keep Running", ButtonKind::Secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_overlays(window, cx);
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         )
-                        .child(button("terminal-end", "End It", true).on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
+                        .child(button("terminal-end", end, ButtonKind::Primary).on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.terminals.question = None;
                                 this.end_terminal(id, window, cx);
                                 this.forget_terminals();
                                 this.close_overlays(window, cx);
                                 cx.notify();
-                            },
-                        ))),
+                            }),
+                        )),
                 )
                 .into_any_element(),
         )
@@ -1505,6 +1709,112 @@ impl Workspace {
             self.error = Some(error);
         }
     }
+}
+
+#[cfg(all(debug_assertions, unix))]
+impl Workspace {
+    /// Debug builds: once the binary is analysed, a program's terminal
+    /// running `BINBUN_RIG_PROGRAM` (a shell command), spawned here on its
+    /// slave, standing in for the debugger in the UI rig: Restart runs it
+    /// again, closing it while it runs ends it.
+    pub fn rig_program_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.stage < binbun_gui_view::Stage::Warmed {
+            return;
+        }
+        let Ok(command) = std::env::var("BINBUN_RIG_PROGRAM") else {
+            return;
+        };
+        if OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let name = command
+            .split_whitespace()
+            .next()
+            .and_then(|program| Path::new(program).file_name())
+            .map_or_else(|| command.clone(), |n| n.to_string_lossy().into_owned());
+        let tab = match self.open_program_terminal(&name, window, cx) {
+            Ok(tab) => tab,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let mut pid = rig_spawn(&command, &tab.program);
+        let (id, requests) = (tab.id, tab.requests);
+        cx.spawn_in(window, async move |this, cx| {
+            let mut runs = 1;
+            while let Ok(request) = requests.recv().await {
+                match request {
+                    ProgramRequest::Restart => {
+                        runs += 1;
+                        let line = format!("Run {runs} of {name}");
+                        let rerun = this.update(cx, |this, cx| {
+                            cx.notify();
+                            this.rerun_program_terminal(id, &line)
+                        });
+                        if let Ok(Ok(program)) = rerun {
+                            pid = rig_spawn(&command, &program);
+                        }
+                    }
+                    ProgramRequest::Terminate => {
+                        if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                        }
+                        break;
+                    }
+                    ProgramRequest::Closed => break,
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+/// `command` run by `sh` on `program`'s slave (opened by the child, which
+/// leads no session: never anyone's controlling terminal), its end said
+/// to the terminal: the rig's stand-in for the debugger. Its pid.
+#[cfg(all(debug_assertions, unix))]
+fn rig_spawn(command: &str, program: &Program) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+
+    use rustix::process::Signal;
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec <>\"$0\" >&0 2>&0; {command}"))
+        .arg(program.slave())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = i32::try_from(child.id()).ok();
+    let program = program.clone();
+    std::thread::spawn(move || {
+        let Ok(status) = child.wait() else {
+            return;
+        };
+        let names = [
+            (Signal::SEGV, "SIGSEGV"),
+            (Signal::ABORT, "SIGABRT"),
+            (Signal::KILL, "SIGKILL"),
+            (Signal::TERM, "SIGTERM"),
+            (Signal::INT, "SIGINT"),
+        ];
+        program.ended(match (status.code(), status.signal()) {
+            (Some(code), _) => Exit::Code(u32::try_from(code).unwrap_or_default()),
+            (None, signal) => Exit::Signal(
+                names
+                    .iter()
+                    .find(|(s, _)| Some(s.as_raw()) == signal)
+                    .map(|&(_, name)| name),
+            ),
+        });
+    });
+    pid
 }
 
 /// `frame` painted in `bounds`: each run's background, selection and

@@ -1021,8 +1021,8 @@ impl Workspace {
         if let Some(content) = self.render_clear_question(cx) {
             return Some(self.modal_frame(420.0, content, cx));
         }
-        if let Some(content) = self.render_terminal_question(cx) {
-            return Some(self.modal_frame(420.0, content, cx));
+        if let Some(question) = self.render_terminal_question(window, cx) {
+            return Some(question);
         }
         if let Some(content) = self.render_files_and_folders(cx) {
             return Some(self.modal_frame(560.0, content, cx));

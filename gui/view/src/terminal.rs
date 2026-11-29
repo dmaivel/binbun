@@ -8,11 +8,17 @@
 //! to what it asks the terminal (its size, its attributes, colours) come
 //! from libghostty-vt.
 //!
+//! A terminal can also show a program it does not start
+//! ([`Terminal::attach`]): it makes the pseudo-terminal, its caller (the
+//! debugger, under gdbserver) makes the slave the program's stdin, stdout
+//! and stderr and says when the program ended; a new run of it
+//! ([`Terminal::rerun`]) gets a new pseudo-terminal in the same terminal.
+//!
 //! The names of keys and their codes, and which modes change what a key
 //! or the wheel sends, follow gpui-cn's terminal (Apache-2.0).
 
 use std::io::{Read as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -27,7 +33,9 @@ use ghostty_vt::style::{RgbColor, Underline};
 use ghostty_vt::terminal::{
     Event, Mode, Options, Point, PointCoordinate, ScrollViewport, Terminal as Vt,
 };
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{
+    ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system,
+};
 
 /// The most scrollback a terminal keeps, in bytes (Ghostty's default).
 const SCROLLBACK: usize = 10_000_000;
@@ -37,6 +45,11 @@ const HOLD: Duration = Duration::from_secs(1);
 /// The most output read before a frame is published, so a flood of it
 /// still shows as it goes.
 const BATCH: usize = 1 << 20;
+
+/// What reads a pseudo-terminal's master.
+type Reader = Box<dyn std::io::Read + Send>;
+/// What writes it.
+type Writer = Box<dyn Write + Send>;
 
 /// What a terminal runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -360,8 +373,9 @@ pub enum State {
 pub enum Exit {
     /// It exited with this code.
     Code(u32),
-    /// A signal ended it.
-    Signal,
+    /// A signal ended it: its name (`SIGSEGV`) where known (a program the
+    /// terminal started does not say which).
+    Signal(Option<&'static str>),
 }
 
 impl Frame {
@@ -406,27 +420,72 @@ impl Frame {
 
 /// What the threads of a terminal send its engine.
 enum Message {
-    /// The program wrote.
-    Output(Vec<u8>),
-    /// The program ended.
-    Exited(Exit),
+    /// The program of this run wrote.
+    Output(u64, Vec<u8>),
+    /// The program of this run ended.
+    Exited(u64, Exit),
     /// The GUI's.
     Input(Input),
     /// The new size.
     Resize(Size),
     /// The selection's text is wanted.
     Copy(Sender<Option<String>>),
+    /// A new run, on a new pseudo-terminal written through `writer`: the
+    /// screen and the scrollback cleared, `line` shown first.
+    Rerun {
+        run: u64,
+        writer: Writer,
+        line: String,
+    },
 }
 
 /// A terminal: the program on its pseudo-terminal, the latest [`Frame`].
-/// Dropping it ends the program.
+/// Dropping it ends the program it started; one it did not start (its
+/// caller's, [`Terminal::attach`]) loses its terminal.
 pub struct Terminal {
     to_engine: Sender<Message>,
     frame: Arc<Mutex<Arc<Frame>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Ends the program it started; none for its caller's.
+    killer: Option<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     pid: Option<u32>,
+    /// Over its caller's program: the slave and the run.
+    attached: Option<Attached>,
     size: Mutex<Size>,
+}
+
+/// A terminal over its caller's program: the slave of the run's
+/// pseudo-terminal, held so that its master reads until the next run (a
+/// master no one holds the slave of hangs up), and which run it is.
+struct Attached {
+    slave: Box<dyn SlavePty + Send>,
+    run: u64,
+}
+
+/// The caller's side of one run of its program in a terminal
+/// ([`Terminal::attach`], [`Terminal::rerun`]): the slave it makes the
+/// program's stdin, stdout and stderr, and where it says how the program
+/// ended (the terminal never waits on it). Held, it keeps the terminal's
+/// engine (not its tab) alive.
+#[derive(Clone, Debug)]
+pub struct Program {
+    slave: PathBuf,
+    run: u64,
+    to_engine: Sender<Message>,
+}
+
+impl Program {
+    /// The slave's path (`/dev/pts/N`), for the program's stdin, stdout
+    /// and stderr.
+    pub fn slave(&self) -> &Path {
+        &self.slave
+    }
+
+    /// The program ended so: the terminal shows it, unless it shows a
+    /// later run by now.
+    pub fn ended(&self, exit: Exit) {
+        let _ = self.to_engine.send(Message::Exited(self.run, exit));
+    }
 }
 
 impl std::fmt::Debug for Terminal {
@@ -450,9 +509,7 @@ impl Terminal {
         colors: Colors,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        let pair = native_pty_system()
-            .openpty(size.pty())
-            .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
+        let pair = open_pty(size)?;
         let mut command = match launch.command.split_first() {
             Some((program, args)) => {
                 let mut command = CommandBuilder::new(program);
@@ -482,34 +539,103 @@ impl Terminal {
             .spawn_command(command)
             .map_err(|e| format!("cannot start the program: {e}"))?;
         drop(pair.slave);
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("cannot read the pseudo-terminal: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("cannot write the pseudo-terminal: {e}"))?;
-        let pid = child.process_id();
-        let killer = child.clone_killer();
-        let frame = Arc::new(Mutex::new(Arc::new(Frame::empty(size, colors))));
-        let (to_engine, messages) = mpsc::channel();
-        let output = to_engine.clone();
-        thread::Builder::new()
-            .name("terminal output".to_owned())
-            .spawn(move || read_output(reader, &output))
-            .map_err(|e| e.to_string())?;
-        let exit = to_engine.clone();
+        let mut terminal = Self::over(pair.master, size, colors, wake)?;
+        terminal.pid = child.process_id();
+        terminal.killer = Some(Mutex::new(child.clone_killer()));
+        let exit = terminal.to_engine.clone();
         thread::Builder::new()
             .name("terminal program".to_owned())
             .spawn(move || {
                 let ended = match child.wait() {
                     Ok(status) if status.signal().is_none() => Exit::Code(status.exit_code()),
-                    Ok(_) | Err(_) => Exit::Signal,
+                    Ok(_) | Err(_) => Exit::Signal(None),
                 };
-                let _ = exit.send(Message::Exited(ended));
+                let _ = exit.send(Message::Exited(0, ended));
             })
             .map_err(|e| e.to_string())?;
+        Ok(terminal)
+    }
+
+    /// A terminal of `size` over a new pseudo-terminal whose program its
+    /// caller starts and keeps its own child (the debugger, under
+    /// gdbserver), in `colors`; `wake` as [`Terminal::start`]'s. The
+    /// [`Program`] has the slave for the program's stdin, stdout and
+    /// stderr, and takes its end: the terminal waits on nothing.
+    ///
+    /// # Errors
+    ///
+    /// The pseudo-terminal cannot be made (or has no path: Windows').
+    pub fn attach(
+        size: Size,
+        colors: Colors,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(Self, Program), String> {
+        let pair = open_pty(size)?;
+        let slave = slave_path(&*pair.master)?;
+        let mut terminal = Self::over(pair.master, size, colors, wake)?;
+        terminal.attached = Some(Attached {
+            slave: pair.slave,
+            run: 0,
+        });
+        let program = Program {
+            slave,
+            run: 0,
+            to_engine: terminal.to_engine.clone(),
+        };
+        Ok((terminal, program))
+    }
+
+    /// Its caller's program runs again ([`Terminal::attach`]): a new
+    /// pseudo-terminal at its size (nothing the last run left in the old
+    /// one, its modes or what it had not read, reaches the new run), the
+    /// screen and the scrollback cleared, `line` (naming the run) shown
+    /// first, the end shown no more. What the last run's [`Program`] says
+    /// from now on is not shown.
+    ///
+    /// # Errors
+    ///
+    /// It runs a program it started, or the pseudo-terminal cannot be
+    /// made.
+    pub fn rerun(&mut self, line: &str) -> Result<Program, String> {
+        let size = self.size();
+        let Some(attached) = &mut self.attached else {
+            return Err("this terminal runs a program of its own".to_owned());
+        };
+        let pair = open_pty(size)?;
+        let slave = slave_path(&*pair.master)?;
+        let (reader, writer) = ends(&*pair.master)?;
+        let run = attached.run + 1;
+        read_output_on(reader, run, self.to_engine.clone())?;
+        let _ = self.to_engine.send(Message::Rerun {
+            run,
+            writer,
+            line: line.to_owned(),
+        });
+        attached.run = run;
+        attached.slave = pair.slave;
+        *self
+            .master
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = pair.master;
+        Ok(Program {
+            slave,
+            run,
+            to_engine: self.to_engine.clone(),
+        })
+    }
+
+    /// A terminal of `size` over `master`: its output read (run 0) and its
+    /// engine started.
+    fn over(
+        master: Box<dyn MasterPty + Send>,
+        size: Size,
+        colors: Colors,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        let (reader, writer) = ends(&*master)?;
+        let frame = Arc::new(Mutex::new(Arc::new(Frame::empty(size, colors))));
+        let (to_engine, messages) = mpsc::channel();
+        read_output_on(reader, 0, to_engine.clone())?;
         let published = Arc::clone(&frame);
         thread::Builder::new()
             .name("terminal".to_owned())
@@ -518,9 +644,10 @@ impl Terminal {
         Ok(Self {
             to_engine,
             frame,
-            master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
-            pid,
+            master: Mutex::new(master),
+            killer: None,
+            pid: None,
+            attached: None,
             size: Mutex::new(size),
         })
     }
@@ -588,16 +715,57 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self
-            .killer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .kill();
+        if let Some(killer) = &self.killer {
+            let _ = killer.lock().unwrap_or_else(PoisonError::into_inner).kill();
+        }
     }
 }
 
-/// Sends what the program writes to the engine, until it ends.
-fn read_output(mut reader: Box<dyn std::io::Read + Send>, to: &Sender<Message>) {
+/// A new pseudo-terminal of `size`.
+fn open_pty(size: Size) -> Result<PtyPair, String> {
+    native_pty_system()
+        .openpty(size.pty())
+        .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))
+}
+
+/// The path of `master`'s slave.
+fn slave_path(master: &dyn MasterPty) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        master
+            .tty_name()
+            .ok_or_else(|| "the pseudo-terminal has no path".to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = master;
+        Err("a program's terminal needs a Unix pseudo-terminal".to_owned())
+    }
+}
+
+/// What reads `master` and what writes it.
+fn ends(master: &dyn MasterPty) -> Result<(Reader, Writer), String> {
+    let reader = master
+        .try_clone_reader()
+        .map_err(|e| format!("cannot read the pseudo-terminal: {e}"))?;
+    let writer = master
+        .take_writer()
+        .map_err(|e| format!("cannot write the pseudo-terminal: {e}"))?;
+    Ok((reader, writer))
+}
+
+/// Reads run `run`'s output on a thread of its own ([`read_output`]).
+fn read_output_on(reader: Reader, run: u64, to: Sender<Message>) -> Result<(), String> {
+    thread::Builder::new()
+        .name("terminal output".to_owned())
+        .spawn(move || read_output(reader, run, &to))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Sends what run `run`'s program writes to the engine, until it ends (no
+/// one holds the slave) or the engine does.
+fn read_output(mut reader: Reader, run: u64, to: &Sender<Message>) {
     let mut buffer = vec![0; 1 << 16];
     loop {
         match reader.read(&mut buffer) {
@@ -606,7 +774,7 @@ fn read_output(mut reader: Box<dyn std::io::Read + Send>, to: &Sender<Message>) 
                 let Some(read) = buffer.get(..n) else {
                     return;
                 };
-                if to.send(Message::Output(read.to_vec())).is_err() {
+                if to.send(Message::Output(run, read.to_vec())).is_err() {
                     return;
                 }
             }
@@ -619,7 +787,7 @@ fn read_output(mut reader: Box<dyn std::io::Read + Send>, to: &Sender<Message>) 
 /// with it).
 fn run(
     messages: &Receiver<Message>,
-    mut writer: Box<dyn Write + Send>,
+    mut writer: Writer,
     size: Size,
     colors: Colors,
     published: &Mutex<Arc<Frame>>,
@@ -629,11 +797,11 @@ fn run(
         return;
     };
     while let Ok(first) = messages.recv() {
-        let mut read = engine.take(first, &mut *writer);
+        let mut read = engine.take(first, &mut writer);
         while read < BATCH
             && let Ok(next) = messages.try_recv()
         {
-            read += engine.take(next, &mut *writer);
+            read += engine.take(next, &mut writer);
         }
         if engine.held() {
             continue;
@@ -664,6 +832,8 @@ struct Engine {
     title: String,
     bells: u64,
     exited: Option<Exit>,
+    /// The run shown: another's output and end are not.
+    run: u64,
     /// The program status reports in the output.
     reports: Reports,
     /// The program's status: the last report of its first record.
@@ -702,6 +872,7 @@ impl Engine {
             title: String::new(),
             bells: 0,
             exited: None,
+            run: 0,
             reports: Reports::default(),
             status: None,
             probes: 0,
@@ -732,11 +903,29 @@ impl Engine {
         self.changed = true;
     }
 
+    /// Run `run` starts: the terminal as new (its modes, screen and
+    /// scrollback), `line` naming the run on its first row, in bold.
+    fn rerun(&mut self, run: u64, line: &str) {
+        self.run = run;
+        self.vt.reset();
+        self.set_colors(self.colors);
+        self.anchor = None;
+        self.held.clear();
+        self.hold = None;
+        self.title.clear();
+        self.exited = None;
+        self.reports = Reports::default();
+        self.status = None;
+        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+        self.vt
+            .vt_write(format!("\x1b[1m{line}\x1b[0m\r\n").as_bytes());
+    }
+
     /// Takes `message`: output run, input encoded and written to the
-    /// program. How much output it was.
-    fn take(&mut self, message: Message, writer: &mut dyn Write) -> usize {
+    /// program, a new run's writer taken. How much output it was.
+    fn take(&mut self, message: Message, writer: &mut Writer) -> usize {
         match message {
-            Message::Output(bytes) => {
+            Message::Output(run, bytes) if run == self.run => {
                 // Answered ahead of what follows it, as libghostty would
                 // (a program asks, then asks for the device attributes:
                 // their answer first means no).
@@ -757,9 +946,19 @@ impl Engine {
                 self.changed = true;
                 bytes.len()
             }
-            Message::Exited(ended) => {
+            Message::Exited(run, ended) if run == self.run => {
                 self.exited = Some(ended);
                 self.changed = true;
+                0
+            }
+            Message::Output(..) | Message::Exited(..) => 0,
+            Message::Rerun {
+                run,
+                writer: new,
+                line,
+            } => {
+                *writer = new;
+                self.rerun(run, &line);
                 0
             }
             Message::Resize(size) => {
@@ -1659,5 +1858,132 @@ mod tests {
             assert!(Instant::now() < end, "never busy");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn attach() -> (Terminal, Program) {
+        Terminal::attach(SIZE, COLORS, Arc::new(|| {})).unwrap()
+    }
+
+    /// What stands in for the debugger: `script` run by `sh` on
+    /// `program`'s slave (opened by the child, which leads no session, so
+    /// never anyone's controlling terminal), its end said to the terminal
+    /// as the debugger would.
+    fn run_on(program: &Program, script: &str) {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exec <>\"$0\" >&0 2>&0; {script}"))
+            .arg(program.slave())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let program = program.clone();
+        thread::spawn(move || {
+            use std::os::unix::process::ExitStatusExt as _;
+            let status = child.wait().unwrap();
+            program.ended(match (status.code(), status.signal()) {
+                (Some(code), _) => Exit::Code(u32::try_from(code).unwrap()),
+                (None, Some(15)) => Exit::Signal(Some("SIGTERM")),
+                (None, _) => Exit::Signal(None),
+            });
+        });
+    }
+
+    fn ctrl(name: &str) -> Input {
+        Input::Key {
+            key: name.to_owned(),
+            text: None,
+            mods: Mods {
+                control: true,
+                ..Mods::default()
+            },
+            repeat: false,
+        }
+    }
+
+    fn typed(t: &Terminal, line: &str) {
+        for c in line.chars() {
+            t.input(key(&c.to_string()));
+        }
+        t.input(key("enter"));
+    }
+
+    /// A program its caller starts on the terminal's slave: its stdout a
+    /// terminal (so its C library flushes each line), a typed line reaching
+    /// it and its answer shown while it runs, Ctrl-D ending its input, its
+    /// end as the caller says it.
+    #[test]
+    fn a_callers_program_takes_lines_and_their_end() {
+        let (t, program) = attach();
+        run_on(
+            &program,
+            r#"[ -t 1 ] && echo tty; while read -r l; do echo "got $l"; done; echo eof; exit 3"#,
+        );
+        until(&t, |f| f.text().iter().any(|l| l == "tty"));
+        typed(&t, "hi");
+        let frame = until(&t, |f| f.text().iter().any(|l| l == "got hi"));
+        assert_eq!(frame.exited, None);
+        typed(&t, "yo");
+        until(&t, |f| f.text().iter().any(|l| l == "got yo"));
+        t.input(ctrl("d"));
+        let frame = until(&t, |f| f.exited.is_some());
+        assert_eq!(frame.exited, Some(Exit::Code(3)));
+        assert!(
+            frame.text().iter().any(|l| l == "eof"),
+            "{:?}",
+            frame.text()
+        );
+    }
+
+    /// Ctrl-C is the byte 0x03 to the program (here one that reads it
+    /// raw); a resize reaches the slave.
+    #[test]
+    fn a_callers_program_gets_ctrl_c_and_its_size() {
+        let (t, program) = attach();
+        run_on(
+            &program,
+            "stty size; stty -isig -icanon -echo min 1; echo ready; od -An -tx1 -N1; stty size",
+        );
+        until(&t, |f| {
+            let text = f.text();
+            text.iter().any(|l| l == "10 40") && text.iter().any(|l| l == "ready")
+        });
+        t.resize(Size {
+            cols: 30,
+            rows: 8,
+            ..SIZE
+        });
+        t.input(ctrl("c"));
+        let frame = until(&t, |f| f.exited.is_some());
+        let text = frame.text();
+        assert!(text.iter().any(|l| l.trim() == "03"), "{text:?}");
+        assert!(text.iter().any(|l| l == "8 30"), "{text:?}");
+    }
+
+    /// A run again: a new slave, the screen cleared but the line naming
+    /// the run, the last end gone; the last run's end said late is not
+    /// shown, the new run's is.
+    #[test]
+    fn a_callers_program_runs_again_in_the_same_terminal() {
+        let (mut t, first) = attach();
+        run_on(&first, "echo first; exit 3");
+        until(&t, |f| f.exited == Some(Exit::Code(3)));
+        let second = t.rerun("Run 2: test").unwrap();
+        assert_ne!(second.slave(), first.slave());
+        let frame = until(&t, |f| f.exited.is_none());
+        assert_eq!(
+            frame.text().first().map(String::as_str),
+            Some("Run 2: test")
+        );
+        assert!(frame.rows[0][0].bold);
+        assert!(!frame.text().iter().any(|l| l == "first"));
+        first.ended(Exit::Code(9));
+        run_on(&second, "echo second; read -r l; kill -TERM $$");
+        let frame = until(&t, |f| f.text().iter().any(|l| l == "second"));
+        assert_eq!(frame.exited, None);
+        assert_eq!(frame.text()[1], "second");
+        typed(&t, "");
+        until(&t, |f| f.exited == Some(Exit::Signal(Some("SIGTERM"))));
     }
 }

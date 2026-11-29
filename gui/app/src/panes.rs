@@ -712,6 +712,15 @@ impl Workspace {
             };
             let group: ElementId = ("tab-group", index).into();
             let group_name = format!("tab-{}-{index}", id.0);
+            // The question about ending its program hangs from its close
+            // button.
+            let asked =
+                matches!(tab.content, TabKind::Terminal(t) if self.terminals.question == Some(t))
+                    .then(|| {
+                        measured(Rc::clone(&self.terminals.asked_at))
+                            .absolute()
+                            .size_full()
+                    });
             tabs = tabs.child(
                 div()
                     .id(group)
@@ -787,6 +796,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(("close", index))
+                            .relative()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -804,7 +814,8 @@ impl Workspace {
                                 this.focus_pane(to, window, cx);
                                 this.ensure_documents();
                             }))
-                            .child(icon(IconName::X, self.z(12.0), hsla(theme.text_muted))),
+                            .child(icon(IconName::X, self.z(12.0), hsla(theme.text_muted)))
+                            .children(asked),
                     ),
             );
         }
@@ -1482,6 +1493,10 @@ impl Render for Workspace {
         self.collab_publish();
         self.char_width(window);
         self.facts_tick(window, cx);
+        #[cfg(all(debug_assertions, unix))]
+        self.rig_program_terminal(window, cx);
+        // A terminal asked about keeps its tab until answered.
+        self.show_asked_terminal(window, cx);
         // The overlay's focus never outlives it (a card closed by the
         // pointer, or by following an xref): the focused pane takes it back.
         if !self.about
