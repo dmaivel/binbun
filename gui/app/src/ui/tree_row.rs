@@ -1,0 +1,212 @@
+//! A tree's row (the sidebar's map, a folder, the settings' sections):
+//! one line (22), indented by its depth, its disclosure (a chevron in its
+//! own slot, kept empty for a leaf so names line up), its icon, its name
+//! (ellipsized first) and a right column (a count, an address) in the
+//! placeholder's colour. Indent guides run down under each open parent's
+//! chevron, the selected row's own ancestor's darker.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Div, ElementId, Stateful, div, px};
+
+use super::Ui;
+use super::scale::{ICON, ICON_GAP, ICON_SMALL, INDENT, RADIUS, ROW, ROW_INSIDE, SMALL};
+use crate::icons::icon;
+use crate::theme::hsla;
+
+/// A tree row's disclosure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disclosure {
+    /// A leaf: the slot kept empty.
+    Leaf,
+    /// A parent folded.
+    Closed,
+    /// A parent open.
+    Open,
+}
+
+/// A tree row being built ([`Ui::tree_row`]).
+#[must_use = "a row is drawn by `build`"]
+pub struct TreeRow {
+    ui: Ui,
+    id: ElementId,
+    depth: usize,
+    disclosure: Disclosure,
+    icon: Option<AnyElement>,
+    name: Option<AnyElement>,
+    end: Option<AnyElement>,
+    guide: Option<usize>,
+    selected: bool,
+    focused: bool,
+}
+
+impl std::fmt::Debug for TreeRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeRow")
+            .field("id", &self.id)
+            .field("depth", &self.depth)
+            .field("disclosure", &self.disclosure)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ui {
+    /// A tree row at `depth` (0: the root's children).
+    pub fn tree_row(self, id: impl Into<ElementId>, depth: usize) -> TreeRow {
+        TreeRow {
+            ui: self,
+            id: id.into(),
+            depth,
+            disclosure: Disclosure::Leaf,
+            icon: None,
+            name: None,
+            end: None,
+            guide: None,
+            selected: false,
+            focused: false,
+        }
+    }
+}
+
+/// The x (logical, from the row's inset) of level `level`'s guide: under
+/// that level's chevron.
+#[expect(clippy::cast_precision_loss, reason = "a tree's depth")]
+fn guide_x(level: usize) -> f32 {
+    INDENT.mul_add(level as f32, INDENT / 2.0)
+}
+
+impl TreeRow {
+    /// Its disclosure.
+    pub const fn disclosure(mut self, disclosure: Disclosure) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
+
+    /// Its icon (`ICON`).
+    pub fn icon(mut self, icon: impl IntoElement) -> Self {
+        self.icon = Some(icon.into_any_element());
+        self
+    }
+
+    /// Its name.
+    pub fn name(mut self, name: impl IntoElement) -> Self {
+        self.name = Some(name.into_any_element());
+        self
+    }
+
+    /// Its right column: a count, an address (its caller's font).
+    pub fn end(mut self, end: impl IntoElement) -> Self {
+        self.end = Some(end.into_any_element());
+        self
+    }
+
+    /// The level of the selected row's ancestor whose guide runs through
+    /// this row, drawn darker.
+    pub const fn guide(mut self, level: Option<usize>) -> Self {
+        self.guide = level;
+        self
+    }
+
+    /// Selected: the selected fill.
+    pub const fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// Its tree has the keys: a selected row's focus ring.
+    pub const fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    /// The row, for its caller's click and menu.
+    pub fn build(self) -> Stateful<Div> {
+        let Self {
+            ui,
+            id,
+            depth,
+            disclosure,
+            icon: glyph,
+            name,
+            end,
+            guide,
+            selected,
+            focused,
+        } = self;
+        let theme = ui.theme;
+        let inset = ROW_INSIDE - 1.0;
+        let guides = (0..depth).map(|level| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(ui.z(inset + guide_x(level)))
+                .w(px(1.0))
+                .bg(hsla(if guide == Some(level) {
+                    theme.border
+                } else {
+                    theme.border_variant
+                }))
+        });
+        let chevron = match disclosure {
+            Disclosure::Leaf => None,
+            Disclosure::Closed => Some(IconName::ChevronRight),
+            Disclosure::Open => Some(IconName::ChevronDown),
+        };
+        #[expect(clippy::cast_precision_loss, reason = "a tree's depth")]
+        let indent = INDENT * depth as f32;
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(ui.z(ROW))
+            .pl(ui.z(inset + indent))
+            .pr(ui.z(inset))
+            .rounded(ui.z(RADIUS))
+            .border_1()
+            .border_color(hsla(if selected && focused {
+                theme.border_focused
+            } else {
+                0
+            }))
+            .when(selected, |d| d.bg(hsla(theme.element_selected)))
+            .when(!selected, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
+            .children(guides)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(ui.z(INDENT))
+                    .children(chevron.map(|c| icon(c, ui.z(ICON_SMALL), hsla(theme.text_muted)))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(ui.z(ICON_GAP))
+                    .children(glyph.map(|g| div().flex().flex_none().size(ui.z(ICON)).child(g)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .children(name),
+                    )
+                    .children(end.map(|end| {
+                        div()
+                            .flex_none()
+                            .text_size(ui.z(SMALL))
+                            .text_color(hsla(theme.text_placeholder))
+                            .child(end)
+                    })),
+            )
+    }
+}

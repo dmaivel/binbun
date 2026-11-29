@@ -38,11 +38,10 @@ use binbun_session::HistoryEntry;
 use binbun_session::journal::{ChangeId, Key, PublicKey};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, FontWeight, MouseButton,
-    MouseDownEvent, SharedString, Stateful, Window, div,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
+    SharedString, Stateful, Window, div,
 };
 
 use crate::context_menu::OwnItem;
@@ -51,21 +50,12 @@ use crate::findings_view::{FindingsUi, Side};
 use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::theme::{hsla, with_alpha};
-use crate::workspace::{ICON, ICON_BUTTON, Workspace};
-
-/// The size of the panel's secondary text: a row's second line, a day's
-/// title, a section's.
-pub(crate) const META: f32 = 11.5;
-
-/// The size of a small avatar on a row's second line.
-pub(crate) const FACE: f32 = 14.0;
-
-/// The height of the panel's small controls (segments, menus, buttons).
-pub(crate) const CONTROL: f32 = 20.0;
-
-/// How far a row's second line and its open part are indented: under its
-/// title, past its icon.
-const INDENT: f32 = ICON + 6.0;
+use crate::ui::button::Kind;
+use crate::ui::scale::{
+    CODE_CARD, ICON, ICON_SMALL, INSET, ROW_OUTSIDE, SMALL, UNDER_TITLE, face, space,
+};
+use crate::ui::status::Status;
+use crate::workspace::Workspace;
 
 /// A function's C before a change against after it, as far as made.
 #[derive(Clone, Debug)]
@@ -160,30 +150,15 @@ impl Workspace {
     /// A C pane's History button: the review of its function's changes.
     pub fn review_button(&self, id: PaneId, cx: &mut Context<Self>) -> Option<AnyElement> {
         let entry = self.document(self.layout.active(id)?)?.entry;
-        let theme = self.theme;
+        let ui = self.ui();
         Some(
-            div()
-                .id(("review-function", id.0))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(self.z(ICON_BUTTON))
-                .rounded(self.z(4.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(hsla(theme.element_hover)))
-                .tooltip(|window, cx| {
-                    Tooltip::new("History: this function's changes").build(window, cx)
-                })
+            ui.icon_button(("review-function", id.0), IconName::FileClock)
+                .build()
+                .tooltip(ui.tooltip("History: this function's changes", None))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.review_function(entry);
                     cx.notify();
                 }))
-                .child(icon(
-                    IconName::FileClock,
-                    self.z(ICON),
-                    hsla(theme.text_muted),
-                ))
                 .into_any_element(),
         )
     }
@@ -324,8 +299,8 @@ impl Workspace {
     pub(crate) fn review_error(&self) -> Option<Div> {
         self.threads.error.clone().map(|e| {
             div()
-                .px(self.z(10.0))
-                .py(self.z(6.0))
+                .px(self.z(INSET))
+                .py(self.z(space::S6))
                 .text_color(hsla(self.theme.error))
                 .child(e)
         })
@@ -338,114 +313,11 @@ impl Workspace {
             .flex()
             .flex_none()
             .flex_col()
-            .gap(self.z(6.0))
-            .px(self.z(10.0))
-            .py(self.z(8.0))
+            .gap(self.z(space::S6))
+            .px(self.z(INSET))
+            .py(self.z(space::S8))
             .border_b_1()
             .border_color(hsla(self.theme.border_variant))
-    }
-
-    /// One segment of a [`Workspace::segment_bar`]: `label`, then `count`
-    /// muted, lit when `on`.
-    pub(crate) fn segment(
-        &self,
-        id: impl Into<ElementId>,
-        label: &str,
-        count: Option<usize>,
-        on: bool,
-    ) -> Stateful<Div> {
-        let theme = self.theme;
-        div()
-            .id(id)
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(self.z(4.0))
-            .h_full()
-            .px(self.z(8.0))
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .text_color(hsla(if on { theme.text } else { theme.text_muted }))
-            .when(on, |d| d.bg(hsla(theme.element_selected)))
-            .when(!on, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
-            .child(label.to_owned())
-            .children(count.map(|n| {
-                div()
-                    .text_size(self.z(META))
-                    .text_color(hsla(theme.text_muted))
-                    .child(n.to_string())
-            }))
-    }
-
-    /// Segments joined in one hairline frame, as the settings' choices
-    /// are.
-    pub(crate) fn segment_bar(&self, segments: impl IntoIterator<Item = Stateful<Div>>) -> Div {
-        div()
-            .flex()
-            .flex_none()
-            .h(self.z(CONTROL))
-            .rounded(self.z(4.0))
-            .border_1()
-            .border_color(hsla(self.theme.border))
-            .overflow_hidden()
-            .children(segments)
-    }
-
-    /// A small button of the panel: `glyph` and `label` muted, lit (the
-    /// text color on the selected background) when `on`; off (the
-    /// placeholder color, no pointer) unless `enabled`.
-    pub(crate) fn quiet_button(
-        &self,
-        id: impl Into<ElementId>,
-        glyph: IconName,
-        label: &str,
-        on: bool,
-        enabled: bool,
-    ) -> Stateful<Div> {
-        let theme = self.theme;
-        let color = if !enabled {
-            theme.text_placeholder
-        } else if on {
-            theme.text
-        } else {
-            theme.text_muted
-        };
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(self.z(4.0))
-            .h(self.z(CONTROL))
-            .px(self.z(6.0))
-            .rounded(self.z(4.0))
-            .whitespace_nowrap()
-            .text_color(hsla(color))
-            .when(on && enabled, |d| d.bg(hsla(theme.element_selected)))
-            .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(hsla(theme.element_hover)).text_color(hsla(theme.text)))
-            })
-            .child(icon(glyph, self.z(13.0), hsla(color)))
-            .when(!label.is_empty(), |d| d.child(label.to_owned()))
-    }
-
-    /// A muted `•` between the parts of a row's second line.
-    pub(crate) fn meta_dot(&self) -> Div {
-        div()
-            .flex_none()
-            .text_color(hsla(self.theme.text_placeholder))
-            .child("\u{2022}")
-    }
-
-    /// A small title over a part of a list, an open change or a finding.
-    pub(crate) fn review_section(&self, title: &str) -> Div {
-        div()
-            .text_size(self.z(META))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(self.theme.text_muted))
-            .child(title.to_owned())
     }
 
     /// A filter's button: `label` and a chevron, opening a menu of
@@ -472,9 +344,9 @@ impl Workspace {
         self.dock_menu(id, label, choices, cx)
     }
 
-    /// A menu's button of the dock: `label` and a chevron, borderless,
-    /// opening a menu of `choices` (each one's title, whether it is the one
-    /// set, what it runs).
+    /// A dropdown of the dock: `label` and a chevron, opening a menu of
+    /// `choices` (each one's title, whether it is the one set, what it
+    /// runs), lit while it is open.
     pub(crate) fn dock_menu(
         &self,
         id: &'static str,
@@ -482,19 +354,8 @@ impl Workspace {
         choices: Vec<(String, bool, MenuRun)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let theme = self.theme;
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(self.z(2.0))
-            .h(self.z(CONTROL))
-            .px(self.z(6.0))
-            .rounded(self.z(4.0))
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+        self.ui()
+            .dropdown(id, label, self.menu_opened_by(id))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -515,12 +376,6 @@ impl Workspace {
                     this.toggle_own_menu(id, e.position, items, window, cx);
                 }),
             )
-            .child(label.to_owned())
-            .child(icon(
-                IconName::ChevronDown,
-                self.z(12.0),
-                hsla(theme.text_muted),
-            ))
     }
 
     // ---- drawing: the changes ----
@@ -545,15 +400,15 @@ impl Workspace {
         let header = self.review_header(&listed, cx);
         let (zone, now) = self.talk_clock();
         let empty = listed.rows.is_empty();
-        let mut list = div().flex().flex_col().px(self.z(4.0)).pb(self.z(8.0));
+        let ui = self.ui();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .px(self.z(ROW_OUTSIDE))
+            .pb(self.z(space::S8));
         let mut r = 0;
         for day in review::days(listed.rows, now, &zone) {
-            list = list.child(
-                self.review_section(&day.title)
-                    .px(self.z(6.0))
-                    .pt(self.z(12.0))
-                    .pb(self.z(4.0)),
-            );
+            list = list.child(ui.section_header(day.title).in_list().build());
             for row in &day.rows {
                 list = list.child(self.review_row(r, row, cx));
                 r += 1;
@@ -561,15 +416,11 @@ impl Workspace {
         }
         if empty {
             let filtered = self.review.filters != Filters::default();
-            list = list.child(
-                self.quiet(if filtered {
-                    "No changes match the filters"
-                } else {
-                    "No changes yet"
-                })
-                .px(self.z(6.0))
-                .py(self.z(12.0)),
-            );
+            list = list.child(if filtered {
+                ui.empty_state(IconName::Search, "No changes match the filters", None)
+            } else {
+                ui.empty_state(IconName::FileClock, "No changes yet", None)
+            });
         }
         div()
             .id("review")
@@ -594,6 +445,7 @@ impl Workspace {
     /// of edit, the function's chip; Mark Shown Reviewed.
     fn review_header(&self, listed: &Listed, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
+        let ui = self.ui();
         let filters = &self.review.filters;
         let with = |change: &dyn Fn(&mut Filters)| {
             let mut f = filters.clone();
@@ -631,7 +483,7 @@ impl Workspace {
             .collect();
         let unreviewed = filters.unreviewed;
         let switch = |id: &'static str, label: &str, count: usize, to: bool| {
-            self.segment(id, label, Some(count), unreviewed == to)
+            ui.segment(id, label, Some(count), unreviewed == to)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.review.filters.unreviewed = to;
                     cx.notify();
@@ -641,18 +493,14 @@ impl Workspace {
         let any = !shown.is_empty();
         // Beside the function's chip only its icon: the row stays one line.
         let compact = filters.function.is_some();
-        let mark = self
-            .quiet_button(
-                "review-mark-shown",
-                IconName::CheckCheck,
-                if compact { "" } else { "Mark shown reviewed" },
-                false,
-                any,
-            )
+        let mark = ui
+            .button("review-mark-shown", Kind::Ghost)
+            .icon(IconName::CheckCheck)
+            .label(if compact { "" } else { "Mark shown reviewed" })
+            .enabled(any)
+            .build()
             .ml_auto()
-            .tooltip(|window, cx| {
-                Tooltip::new("Mark every change shown reviewed by you").build(window, cx)
-            })
+            .tooltip(ui.tooltip("Mark every change shown reviewed by you", None))
             .when(any, |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.mark_changes(&shown, true);
@@ -661,7 +509,7 @@ impl Workspace {
             });
         self.review_filter_bar()
             .child(
-                self.segment_bar([
+                ui.segmented([
                     switch("review-all", "All", listed.all, false),
                     switch("review-unreviewed", "Not reviewed", listed.unreviewed, true),
                 ])
@@ -672,7 +520,7 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(self.z(2.0))
+                    .gap(self.z(space::S2))
                     .text_color(hsla(theme.text))
                     .child(self.review_menu("review-author", &author, authors, cx))
                     .child(self.review_menu("review-kind", filters.kind.title(), kinds, cx))
@@ -684,40 +532,19 @@ impl Workspace {
     /// The function filter's chip (none while it is unset): its name, a
     /// click removes it.
     fn review_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let theme = self.theme;
+        let ui = self.ui();
         let entry = self.review.filters.function?;
         Some(
-            div()
-                .id("review-function-chip")
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(self.z(4.0))
-                .h(self.z(CONTROL))
-                .px(self.z(6.0))
-                .rounded(self.z(4.0))
-                .bg(hsla(theme.element_selected))
-                .min_w_0()
-                .cursor_pointer()
-                .tooltip(|window, cx| Tooltip::new("Every function").build(window, cx))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.review.filters.function = None;
-                    cx.notify();
-                }))
-                .child(icon(
-                    IconName::SquareFunction,
-                    self.z(13.0),
-                    hsla(theme.text_muted),
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(self.place_name(entry)),
-                )
-                .child(icon(IconName::X, self.z(12.0), hsla(theme.text_muted))),
+            ui.chip(
+                "review-function-chip",
+                IconName::SquareFunction,
+                self.place_name(entry),
+            )
+            .tooltip(ui.tooltip("Every function", None))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.review.filters.function = None;
+                cx.notify();
+            })),
         )
     }
 
@@ -726,10 +553,9 @@ impl Workspace {
     /// actions at its right while pointed at or open; open, its edits and
     /// functions under it.
     fn review_row(&self, r: usize, row: &Row, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
+        let ui = self.ui();
         let id = row.entry.id;
         let open = self.review.open.contains(&id);
-        let group = SharedString::from(format!("review-row-{r}"));
         let line = history_line(&row.entry, &|key| self.talk_name(key), &|key| {
             self.is_agent(key)
         });
@@ -742,138 +568,84 @@ impl Workspace {
         let only = self.review.facts.get(&id).and_then(|f| f.only.as_ref());
         let title = review::title(&row.entry.label, &line.what, only, &names);
         let glyph = row.glyph;
-        let actions = self.review_actions(r, row, cx);
-        // Pointed at, the actions cover the title's end (painted over the
-        // row's own background); open, they take their place beside it. A
-        // pointer only shows or hides them: it cannot lay the row out anew.
-        let actions = if open {
-            actions
-        } else {
-            div()
-                .absolute()
-                .right_0()
-                .top(self.z(-1.0))
-                .invisible()
-                .group_hover(group.clone(), Styled::visible)
-                .rounded(self.z(4.0))
-                .bg(hsla(theme.panel))
-                .child(
-                    actions
-                        .pl(self.z(6.0))
-                        .rounded(self.z(4.0))
-                        .bg(hsla(theme.element_hover)),
-                )
-        };
-        let head = div()
-            .relative()
-            .flex()
-            .items_center()
-            .gap(self.z(6.0))
-            .child(
-                div()
-                    .id(("review-glyph", r))
-                    .flex_none()
-                    .tooltip(move |window, cx| Tooltip::new(glyph.title()).build(window, cx))
-                    .child(icon(
-                        glyph_icon(glyph),
-                        self.z(ICON),
-                        hsla(theme.text_muted),
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .when(row.undone(), |d| d.text_color(hsla(theme.text_muted)))
-                    .child(title),
-            )
-            .child(actions);
-        let summary = div()
-            .id(("review-row", r))
-            .flex()
-            .flex_col()
-            .gap(self.z(2.0))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.review.open.remove(&id) {
-                    this.review.open.insert(id);
-                }
-                cx.notify();
-            }))
-            .child(head)
-            .child(self.review_meta(r, row, &line.who));
-        div()
-            .group(group)
-            .flex()
-            .flex_col()
-            .px(self.z(6.0))
-            .py(self.z(4.0))
-            .rounded(self.z(4.0))
-            .when(open, |d| d.bg(hsla(theme.element_hover)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
-            .child(summary)
-            .when(open, |d| d.child(self.review_open(r, row, cx)))
+        let leading = div()
+            .id(("review-glyph", r))
+            .tooltip(ui.tooltip(glyph.title(), None))
+            .child(icon(
+                glyph_icon(glyph),
+                self.z(ICON),
+                hsla(self.theme.text_muted),
+            ));
+        ui.list_row(("review-row", r))
+            .leading(leading)
+            .title(title)
+            .muted(row.undone())
+            .meta(self.review_meta(r, row, &line.who))
+            .actions(self.review_actions(r, row, cx))
+            .open(open)
+            .when(open, |row_| row_.body(self.review_open(r, row, cx)))
+            .build_with(|summary| {
+                summary.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if !this.review.open.remove(&id) {
+                            this.review.open.insert(id);
+                        }
+                        cx.notify();
+                    },
+                ))
+            })
     }
 
     /// Row `r`'s actions: Revert (of the edits checked, if any) while it
     /// can be reverted, and Mark Reviewed (lit once reviewed: a click
     /// unmarks). A click on one does not open or close the row.
     fn review_actions(&self, r: usize, row: &Row, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
         let id = row.entry.id;
         let chosen = self.review.chosen.get(&id).map_or(0, BTreeSet::len);
         let reviewed = row.reviewed;
         let revert = row.revertible.then(|| {
-            self.quiet_button(
-                ("review-revert", r),
-                IconName::Undo2,
-                if chosen > 0 {
+            let tip = if chosen > 0 {
+                format!(
+                    "Revert the {chosen} {} checked",
+                    if chosen == 1 { "edit" } else { "edits" }
+                )
+            } else {
+                "Revert this change".to_owned()
+            };
+            ui.button(("review-revert", r), Kind::Ghost)
+                .icon(IconName::Undo2)
+                .label(if chosen > 0 {
                     "Revert chosen"
                 } else {
                     "Revert"
-                },
-                false,
-                true,
-            )
-            .tooltip(move |window, cx| {
-                Tooltip::new(if chosen > 0 {
-                    format!(
-                        "Revert the {chosen} {} checked",
-                        if chosen == 1 { "edit" } else { "edits" }
-                    )
-                } else {
-                    "Revert this change".to_owned()
                 })
-                .build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.revert_change(id);
-                cx.notify();
-            }))
+                .build()
+                .tooltip(ui.tooltip(tip, None))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.revert_change(id);
+                    cx.notify();
+                }))
         });
-        let mark = self
-            .quiet_button(
-                ("review-mark", r),
-                IconName::Check,
+        let mark = ui
+            .button(("review-mark", r), Kind::Ghost)
+            .icon(IconName::Check)
+            .label(if reviewed {
+                "Reviewed"
+            } else {
+                "Mark reviewed"
+            })
+            .selected(reviewed)
+            .build()
+            .tooltip(ui.tooltip(
                 if reviewed {
-                    "Reviewed"
-                } else {
-                    "Mark reviewed"
-                },
-                reviewed,
-                true,
-            )
-            .tooltip(move |window, cx| {
-                Tooltip::new(if reviewed {
                     "Reviewed by you: a click unmarks it"
                 } else {
                     "Mark it reviewed by you"
-                })
-                .build(window, cx)
-            })
+                },
+                None,
+            ))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.mark_changes(&[id], !reviewed);
@@ -883,7 +655,7 @@ impl Workspace {
             .flex()
             .flex_none()
             .items_center()
-            .gap(self.z(2.0))
+            .gap(self.z(space::S2))
             .children(revert)
             .child(mark)
     }
@@ -892,25 +664,18 @@ impl Workspace {
     /// when, how many edits, its undos and redos; who reviewed it at its
     /// right.
     fn review_meta(&self, r: usize, row: &Row, who: &str) -> Div {
-        let theme = self.theme;
+        let ui = self.ui();
         let author = row.entry.author;
         let face = self.face(author, &self.talk_name(author));
         let edits = row.entry.program;
         let folds = self.review_folds(r, row);
         div()
-            .flex()
             .flex_wrap()
-            .items_center()
-            .gap_x(self.z(4.0))
-            .gap_y(self.z(2.0))
-            .pl(self.z(INDENT))
-            .text_size(self.z(META))
-            .text_color(hsla(theme.text_muted))
-            .child(self.avatar_circle(&face, FACE))
+            .child(ui.avatar(&face, face::META))
             .child(who.to_owned())
-            .child(self.meta_dot())
+            .child(ui.meta_dot())
             .child(self.review_time(("review-time", r), &row.entry))
-            .child(self.meta_dot())
+            .child(ui.meta_dot())
             .child(format!(
                 "{edits} {}",
                 if edits == 1 { "edit" } else { "edits" }
@@ -918,44 +683,44 @@ impl Workspace {
             .children(
                 folds
                     .into_iter()
-                    .flat_map(|fold| [self.meta_dot().into_any_element(), fold.into_any_element()]),
+                    .flat_map(|fold| [ui.meta_dot().into_any_element(), fold.into_any_element()]),
             )
             .children(self.review_marks(r, row))
     }
 
     /// Who reviewed row `r`'s change, at the right of its second line:
-    /// this person's check, the others' small avatars; none if nobody did.
+    /// this person's check, the others' facepile; none if nobody did.
     fn review_marks(&self, r: usize, row: &Row) -> Option<Stateful<Div>> {
         if !row.reviewed && row.others.is_empty() {
             return None;
         }
+        let ui = self.ui();
         let mut names: Vec<String> = Vec::new();
         if row.reviewed {
             names.push("you".to_owned());
         }
         names.extend(row.others.iter().map(|&key| self.talk_name(key)));
         let tip = format!("Reviewed by {}", names.join(", "));
-        let faces = row.others.iter().map(|&key| {
-            let face = self.face(key, &self.talk_name(key));
-            self.avatar_circle(&face, FACE - 2.0)
-        });
+        let faces: Vec<_> = row
+            .others
+            .iter()
+            .map(|&key| self.face(key, &self.talk_name(key)))
+            .collect();
         Some(
             div()
                 .id(("review-marks", r))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(self.z(2.0))
+                .gap(self.z(space::S2))
                 .ml_auto()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(ui.tooltip(tip, None))
                 .when(row.reviewed, |d| {
-                    d.child(icon(
-                        IconName::CircleCheck,
-                        self.z(13.0),
-                        hsla(self.theme.agreed),
-                    ))
+                    d.child(ui.status_icon(Status::Agreed, ICON_SMALL))
                 })
-                .children(faces),
+                .when(!faces.is_empty(), |d| {
+                    d.child(ui.facepile(&faces, face::META, self.theme.panel))
+                }),
         )
     }
 
@@ -963,6 +728,7 @@ impl Workspace {
     /// by Ann 19:08`, its full time in the tooltip.
     fn review_folds(&self, r: usize, row: &Row) -> Vec<Stateful<Div>> {
         let theme = self.theme;
+        let ui = self.ui();
         let (zone, now) = self.talk_clock();
         let made = row.entry.time.millis();
         row.folds
@@ -977,15 +743,15 @@ impl Workspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(self.z(3.0))
-                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    .gap(self.z(space::S2))
+                    .tooltip(ui.tooltip(full, None))
                     .child(icon(
                         if fold.redo {
                             IconName::Redo2
                         } else {
                             IconName::Undo2
                         },
-                        self.z(11.0),
+                        self.z(ICON_SMALL),
                         hsla(theme.text_muted),
                     ))
                     .child(format!(
@@ -1006,7 +772,7 @@ impl Workspace {
         div()
             .id(id)
             .flex_none()
-            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            .tooltip(self.ui().tooltip(full, None))
             .child(review::clock(time, &zone))
     }
 
@@ -1039,10 +805,10 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap(self.z(8.0))
-            .pl(self.z(INDENT))
-            .pt(self.z(8.0))
-            .pb(self.z(2.0))
+            .gap(self.z(space::S8))
+            .pl(self.z(UNDER_TITLE))
+            .pt(self.z(space::S8))
+            .pb(self.z(space::S6))
             .children(kept.map(|n| {
                 div().text_color(hsla(theme.error)).child(format!(
                     "{n} {} kept: changed since",
@@ -1072,6 +838,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.theme;
+        let ui = self.ui();
         let chosen = self.review.chosen.get(&id);
         let rows = group.rows.iter().map(|row| {
             let n = row.n;
@@ -1080,30 +847,18 @@ impl Workspace {
             div()
                 .flex()
                 .items_start()
-                .gap(self.z(6.0))
+                .gap(self.z(space::S6))
                 .when(revertible, |d| {
                     d.child(
-                        div()
-                            .id(("review-chosen", r * 10_000 + n))
-                            .flex_none()
-                            .pt(self.z(2.0))
-                            .cursor_pointer()
+                        ui.checkbox(("review-chosen", r * 10_000 + n), on)
+                            .pt(self.z(space::S2))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let chosen = this.review.chosen.entry(id).or_default();
                                 if !chosen.remove(&n) {
                                     chosen.insert(n);
                                 }
                                 cx.notify();
-                            }))
-                            .child(icon(
-                                if on {
-                                    IconName::SquareCheck
-                                } else {
-                                    IconName::Square
-                                },
-                                self.z(13.0),
-                                hsla(if on { theme.accent } else { theme.text_muted }),
-                            )),
+                            })),
                     )
                 })
                 .child(
@@ -1111,13 +866,13 @@ impl Workspace {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_x(self.z(6.0))
+                        .gap_x(self.z(space::S6))
                         .flex_1()
                         .min_w_0()
                         .child(
                             div()
                                 .id(("review-what", r * 10_000 + n))
-                                .text_size(self.z(META))
+                                .text_size(self.z(SMALL))
                                 .text_color(hsla(theme.text_muted))
                                 .when(address.is_some(), |d| {
                                     d.cursor_pointer()
@@ -1137,22 +892,20 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap(self.z(4.0))
-            .when(titled, |d| d.child(self.review_section(group.kind.title())))
+            .gap(self.z(space::S4))
+            .when(titled, |d| {
+                d.child(ui.section_header(group.kind.title()).build())
+            })
             .children(rows)
             .when(more > 0, |d| {
                 d.child(
-                    div()
-                        .id(("review-more", r))
-                        .pl(self.z(if revertible { 19.0 } else { 0.0 }))
-                        .text_size(self.z(META))
-                        .text_color(hsla(theme.accent))
-                        .cursor_pointer()
+                    ui.link(("review-more", r), format!("and {more} more"))
+                        .when(revertible, |d| d.pl(self.z(UNDER_TITLE)))
+                        .text_size(self.z(SMALL))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.review.every_name.insert(id);
                             cx.notify();
-                        }))
-                        .child(format!("and {more} more")),
+                        })),
                 )
             })
     }
@@ -1164,7 +917,7 @@ impl Workspace {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(self.z(6.0))
+            .gap_x(self.z(space::S6))
             .min_w_0()
             .font_family(self.settings.code_font.clone())
             .when_some(before, |d, before| {
@@ -1193,21 +946,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.theme;
+        let ui = self.ui();
         let rows = functions.iter().enumerate().map(|(k, &entry)| {
             let shown = self.review.before_shown.contains(&(id, entry));
             let at = r * 1000 + k;
             div()
                 .flex()
                 .flex_col()
-                .gap(self.z(4.0))
+                .gap(self.z(space::S4))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(self.z(6.0))
+                        .gap(self.z(space::S6))
                         .child(icon(
                             IconName::SquareFunction,
-                            self.z(13.0),
+                            self.z(ICON),
                             hsla(theme.text_muted),
                         ))
                         .child(
@@ -1220,45 +974,43 @@ impl Workspace {
                                 .text_ellipsis()
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(hsla(theme.accent)))
-                                .tooltip(|window, cx| Tooltip::new("Go there").build(window, cx))
+                                .tooltip(ui.tooltip("Go there", None))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.talk_go(Goes::Address(entry), cx);
                                 }))
                                 .child(self.place_name(entry)),
                         )
                         .child(
-                            self.quiet_button(
-                                ("review-before", at),
-                                IconName::Diff,
-                                "C before",
-                                shown,
-                                true,
-                            )
-                            .tooltip(|window, cx| {
-                                Tooltip::new(
-                                    "The C before and after this change: its own edits, \
-                                     not what came later",
-                                )
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
+                            ui.button(("review-before", at), Kind::Ghost)
+                                .icon(IconName::Diff)
+                                .label("C before")
+                                .selected(shown)
+                                .build()
+                                .tooltip(ui.tooltip(
+                                    "The C before and after this change: its own edits, not \
+                                     what came later",
+                                    None,
+                                ))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.toggle_before(id, entry, cx);
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         ),
                 )
                 .when(shown, |d| {
                     d.child(self.review_before(at, self.review.before.get(&(id, entry))))
                 })
         });
-        div().flex().flex_col().gap(self.z(4.0)).children(rows)
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.z(space::S4))
+            .children(rows)
     }
 
     /// A function's C before a change against after it: a spinner while it
     /// is made, why it could not be, or its lines (removed and added, the
-    /// words changed marked) in a hairline box.
+    /// words changed marked) in a card.
     fn review_before(&self, at: usize, before: Option<&Before>) -> AnyElement {
         let theme = self.theme;
         let lines = match before {
@@ -1266,10 +1018,10 @@ impl Workspace {
                 return div()
                     .flex()
                     .items_center()
-                    .gap(self.z(6.0))
+                    .gap(self.z(space::S6))
                     .child(icon(
                         IconName::LoaderCircle,
-                        self.z(12.0),
+                        self.z(ICON_SMALL),
                         hsla(theme.text_muted),
                     ))
                     .child(self.quiet("Making the C before and after\u{2026}"))
@@ -1282,7 +1034,7 @@ impl Workspace {
                          definitions, corrections change the decompilation): their rows \
                          say what changed.",
                     )
-                    .text_size(self.z(META))
+                    .text_size(self.z(SMALL))
                     .into_any_element();
             }
             Some(Before::Failed(why)) => {
@@ -1296,18 +1048,13 @@ impl Workspace {
             }
             Some(Before::Diff(lines)) => lines,
         };
-        div()
+        self.ui()
+            .card()
             .id(("review-diff", at))
-            .flex()
-            .flex_col()
-            .py(self.z(4.0))
-            .rounded(self.z(6.0))
-            .border_1()
-            .border_color(hsla(theme.border))
-            .bg(hsla(theme.editor))
+            .py(self.z(space::S4))
             .overflow_x_scroll()
             .font_family(self.settings.code_font.clone())
-            .text_size(self.z(12.0))
+            .text_size(self.z(CODE_CARD))
             .text_color(hsla(theme.editor_foreground))
             .children(lines.iter().map(|line| self.diff_line(line)))
             .into_any_element()
@@ -1322,12 +1069,12 @@ impl Workspace {
                 .flex()
                 .flex_none()
                 .whitespace_nowrap()
-                .px(self.z(8.0))
+                .px(self.z(space::S8))
                 .when_some(color, |d, c| d.bg(hsla(theme.wash(c))))
                 .child(
                     div()
                         .flex_none()
-                        .w(self.z(14.0))
+                        .w(self.z(ICON))
                         .text_color(hsla(color.unwrap_or(theme.text_muted)))
                         .child(mark.to_owned()),
                 )

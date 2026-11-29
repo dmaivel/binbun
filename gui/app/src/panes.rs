@@ -22,7 +22,6 @@ use binbun_gui_view::session::{Session, analysis_label};
 use binbun_gui_view::{Stage, View};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Bounds, Canvas, ClickEvent, Context, Div, DragMoveEvent, ElementId,
@@ -553,32 +552,8 @@ impl Workspace {
         title: impl Into<SharedString>,
         command: Command,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        self.keyed_tooltip(title, commands::key_label(&self.keymap, command))
-    }
-
-    /// A tooltip saying `title` and, muted at its right, `key`.
-    pub fn keyed_tooltip(
-        &self,
-        title: impl Into<SharedString>,
-        key: Option<String>,
-    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        let title = title.into();
-        let muted = hsla(self.theme.text_muted);
-        move |window, cx| {
-            let (title, key) = (title.clone(), key.clone());
-            Tooltip::element(move |_, _| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(title.clone())
-                    .children(
-                        key.clone()
-                            .map(|key| div().flex_none().text_xs().text_color(muted).child(key)),
-                    )
-            })
-            .build(window, cx)
-        }
+        self.ui()
+            .tooltip(title, commands::key_label(&self.keymap, command))
     }
 
     /// A tab's label: a pane's tab of code is named after its view (where
@@ -1621,6 +1596,7 @@ impl Render for Workspace {
         let state_form = self.render_state_form(cx);
         let stub_menu = self.render_stub_menu(cx);
         let context_menu = self.render_context_menu();
+        let gallery = self.render_gallery(cx);
         let feature_tip = self.render_feature_tip();
         let type_field = self.render_type_field();
         let c_type = self.render_c_type();
@@ -1709,6 +1685,7 @@ impl Render for Workspace {
             .children(state_menu)
             .children(state_form)
             .children(stub_menu)
+            .children(gallery)
             .children(context_menu)
             .children(feature_tip)
             .children(type_field)

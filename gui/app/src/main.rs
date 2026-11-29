@@ -88,6 +88,7 @@ mod theme;
 mod threads_view;
 mod titlebar;
 mod type_field;
+mod ui;
 mod unified_rows;
 mod unified_view;
 mod window_tabs;

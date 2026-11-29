@@ -50,7 +50,7 @@ impl Workspace {
                 .map(|s| s.focus.clone())
         };
         let keymap = Rc::new(self.keymap.clone());
-        let muted = hsla(self.theme.text_muted);
+        let ui = self.ui();
         let popup = PopupMenu::build(window, cx, move |mut m, window, cx| {
             if let Some(focus) = focus {
                 m = m.action_context(focus);
@@ -61,7 +61,7 @@ impl Workspace {
                     Some(undo) if c == Command::Undo => undo.clone().into(),
                     _ => SharedString::from(commands::title(c, &facts)),
                 };
-                popup::command_item(title, c, &keymap, muted)
+                popup::command_item(title, c, &keymap, ui)
                     .disabled(!state.enabled)
                     .checked(state.checked.unwrap_or(false))
             });

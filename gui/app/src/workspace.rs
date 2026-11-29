@@ -81,6 +81,7 @@ use crate::terminal_view::TerminalsUi;
 use crate::theme::{self, Theme, Themes};
 use crate::threads_view::ThreadsUi;
 use crate::type_field::CTypeField;
+use crate::ui::gallery::Gallery;
 use crate::unified_view::UnifiedUi;
 use crate::window_tabs::WindowTabs;
 
@@ -657,6 +658,8 @@ pub struct Workspace {
     pub start_facts: HashMap<(PathBuf, Option<String>), StartFacts>,
     /// The About card is open.
     pub about: bool,
+    /// The components' gallery over the window (`BINBUN_UI_GALLERY`).
+    pub gallery: Option<Gallery>,
     /// What an overlay opened by a key or a menu takes the focus with (the
     /// About card, a peek card opened by its key).
     pub overlay_focus: FocusHandle,
@@ -870,6 +873,7 @@ impl Workspace {
             start_selected: 0,
             start_facts: HashMap::new(),
             about: false,
+            gallery: Gallery::from_env(window, cx),
             overlay_focus: cx.focus_handle(),
             clocks: Clocks::default(),
             facts: FactsUi::default(),

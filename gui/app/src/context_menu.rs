@@ -19,7 +19,7 @@ use binbun_gui_view::layout::Axis;
 use binbun_gui_view::listing::{Overlay, Role};
 use binbun_gui_view::map::Kind;
 use binbun_gui_view::number::{Radix, Written, parse, same};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Icon, Side};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -29,7 +29,6 @@ use gpui_kit::{
 
 use crate::overlays::enum_label;
 use crate::popup::{self, ItemOf, MARGIN};
-use crate::theme::hsla;
 use crate::workspace::{PickerKind, TabKind, Workspace};
 
 /// An open context menu.
@@ -60,6 +59,8 @@ pub struct OwnItem {
     /// Its icon's asset path (an agent's mark), at its left; a menu with
     /// icons shows its checks at the right.
     pub icon: Option<SharedString>,
+    /// Whether it destroys (in the error's colour).
+    pub danger: bool,
     /// What it runs.
     pub run: Run,
 }
@@ -76,6 +77,7 @@ impl OwnItem {
             checked: false,
             key: None,
             icon: None,
+            danger: false,
             run: Rc::new(run),
         }
     }
@@ -333,13 +335,13 @@ impl Workspace {
             .get(&self.layout.focused())
             .map(|s| s.focus.clone());
         let keymap = Rc::new(self.keymap.clone());
-        let muted = hsla(self.theme.text_muted);
+        let ui = self.ui();
         let popup = PopupMenu::build(window, cx, move |mut m, window, cx| {
             if let Some(focus) = focus {
                 m = m.action_context(focus);
             }
             let item: ItemOf = Rc::new(move |c| {
-                popup::command_item(context::title(surface, c, &facts), c, &keymap, muted)
+                popup::command_item(context::title(surface, c, &facts), c, &keymap, ui)
                     .disabled(!commands::state(c, &facts).enabled)
             });
             let entries = context::menu(surface, target, selected);
@@ -375,6 +377,11 @@ impl Workspace {
         }
     }
 
+    /// Whether the menu open is the one the control `opener` opened.
+    pub fn menu_opened_by(&self, opener: &str) -> bool {
+        self.context_menu.as_ref().and_then(|m| m.opener.as_deref()) == Some(opener)
+    }
+
     /// The context menu gone (dismissed, or its opener pressed again): its
     /// subject with it, and the focus back to the focused pane if it was
     /// the menu's (`kept`) and nothing the menu ran took it.
@@ -405,7 +412,7 @@ impl Workspace {
     ) {
         self.close_peek();
         let this = cx.entity().downgrade();
-        let muted = hsla(self.theme.text_muted);
+        let ui = self.ui();
         let icons = items.iter().any(|item| item.icon.is_some());
         let popup = PopupMenu::build(window, cx, move |mut m, _, _| {
             if icons {
@@ -414,28 +421,7 @@ impl Workspace {
             for item in &items {
                 let run = Rc::clone(&item.run);
                 let this = this.clone();
-                let entry = match item.key.clone() {
-                    Some(key) => {
-                        let label = item.label.clone();
-                        PopupMenuItem::element(move |_, _| {
-                            div()
-                                .flex()
-                                .w_full()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .child(label.clone())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(key.clone()),
-                                )
-                        })
-                    }
-                    None => PopupMenuItem::new(item.label.clone()),
-                };
+                let entry = ui.menu_item(item.label.clone(), item.key.clone(), item.danger);
                 let entry = match &item.icon {
                     Some(path) => entry.icon(Icon::default().path(path.clone())),
                     None => entry,

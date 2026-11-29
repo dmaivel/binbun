@@ -40,13 +40,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use binbun_gui_view::agents::{self, Face};
 use binbun_gui_view::cdoc::CDocument;
 use binbun_gui_view::chat;
 use binbun_gui_view::collab::{
-    AVATAR_INK, Avatar, ChatGroup, ChatItem, ChatText, Colours, Cursor, Person, Place, Role,
-    Selection, Trust, Whereabouts, fingerprint, group_chat, initials_size, link_text, local_clock,
-    local_full, spread_ticks, stack,
+    Avatar, ChatGroup, ChatItem, ChatText, Colours, Cursor, Person, Place, Role, Selection, Trust,
+    Whereabouts, fingerprint, group_chat, link_text, local_clock, local_full, spread_ticks, stack,
 };
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::feature_map::Across;
@@ -59,27 +57,27 @@ use binbun_gui_view::talk::{Dot, Participant, mention_ranges};
 use binbun_gui_view::{Node, View};
 use binbun_session::journal::{EngineVersion, Key, PublicKey};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{TextSelection, Textarea};
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::input::{Input, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Font,
-    FontWeight, HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollAnchor, SharedString, Stateful, StyledText, TextRenderingMode, TextRun, UnderlineStyle,
-    Window, canvas, div, font, img, point, px, rgba, svg,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FontWeight,
+    HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, canvas, div, px,
 };
 use jiff::tz::TimeZone;
 
-use super::{CHAT, ChatJump, CollabUi, Popover, Tab, avatar_color, unix_ms};
+use super::{CHAT, ChatJump, CollabUi, Popover, Tab, unix_ms};
 use crate::collab_net::Net;
 use crate::context_menu::OwnItem;
-use crate::fonts::{AVATAR_FAMILY, avatar_ink};
 use crate::icons::icon;
 use crate::listing_view::SCROLLBAR;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::theme::{hsla, solid, with_alpha};
+use crate::ui::avatar;
+use crate::ui::scale::face;
 use crate::workspace::{ICON, ICON_BUTTON, TITLE_PAD, Workspace};
 
 /// How long the status bar says a peer's change or a follow.
@@ -151,77 +149,6 @@ enum Site {
     },
 }
 
-/// The ink on every avatar ([`AVATAR_INK`]).
-fn ink() -> Hsla {
-    rgba((AVATAR_INK << 8) | 0xff).into()
-}
-
-/// Paints `initials` (or the stack's `+N`) in `color` centred on the
-/// avatar circle `bounds`, Gmail's way: across by their ink (the outlines' bounds, not the
-/// advance), down by their capitals (the baseline half the capitals'
-/// height below the centre, so descenders such as Q's tail hang below);
-/// sized by [`initials_size`] so both land on pixel edges. Antialiased in
-/// grey: the LCD antialiasing of the rest of the text fringes them in
-/// colour on the circle (GPUI's mode is the application's, read as each
-/// glyph is painted, so it is switched around these alone).
-fn paint_initials(
-    initials: &str,
-    color: Hsla,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let text_system = Rc::clone(window.text_system());
-    let face = Font {
-        weight: FontWeight::MEDIUM,
-        ..font(AVATAR_FAMILY)
-    };
-    let font_id = text_system.resolve_font(&face);
-    let scale = window.scale_factor();
-    let (size, cap) = initials_size(
-        f32::from(bounds.size.height) * scale,
-        f32::from(text_system.cap_height(font_id, px(1.0))),
-        initials.chars().count(),
-    );
-    let size = px(size / scale);
-    let run = TextRun {
-        len: initials.len(),
-        font: face,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = text_system.shape_line(initials.to_owned().into(), size, &[run], None);
-    // The ink's left and right edges from the pen's start.
-    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
-    for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
-        let letter = initials.get(glyph.index..).and_then(|s| s.chars().next());
-        if let Some((l, r)) = letter.and_then(avatar_ink) {
-            let x = f32::from(glyph.position.x);
-            left = left.min(l.mul_add(f32::from(size), x));
-            right = right.max(r.mul_add(f32::from(size), x));
-        }
-    }
-    if left > right {
-        (left, right) = (0.0, f32::from(line.width));
-    }
-    let centre = bounds.center();
-    let pen = point(
-        centre.x - px(f32::midpoint(left, right)),
-        centre.y + px(cap / scale / 2.0),
-    );
-    let mode = cx.text_rendering_mode();
-    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
-    for run in &line.runs {
-        for glyph in &run.glyphs {
-            // A glyph the atlas cannot take is left out, as GPUI's text does.
-            let _ = window.paint_glyph(pen + glyph.position, run.font_id, glyph.id, size, color);
-        }
-    }
-    cx.set_text_rendering_mode(mode);
-}
-
 /// The column, in characters, of token `index` on a listing line of
 /// `tokens` (of a gap between tokens, where the token after it starts);
 /// with none, of the line's first token after its address (the mnemonic,
@@ -285,7 +212,7 @@ impl RemoteCaret {
         let avatar = person.avatar(colours);
         Self {
             column,
-            color: avatar_color(&avatar, dark),
+            color: avatar::color(&avatar, dark),
             avatar,
             name: person.name.clone(),
         }
@@ -337,7 +264,7 @@ pub fn selection_wash(color: Hsla, (left, width): (f32, Option<f32>), row_h: f32
 /// The colour of `avatar`'s selection on a dark theme or a light one: a
 /// faint wash of theirs.
 fn others_selection(avatar: &Avatar, dark: bool) -> Hsla {
-    avatar_color(avatar, dark).opacity(0.10)
+    avatar::color(avatar, dark).opacity(0.10)
 }
 
 /// What `person`'s card says under their name, and the version below it
@@ -561,64 +488,11 @@ impl Workspace {
         }));
     }
 
-    // ---- avatars ----
-
-    /// The avatar of `avatar`, `size` logical pixels across: a filled
-    /// circle in its colour, its initials centred ([`paint_initials`]).
-    /// An agent's has its face in place of the initials, as large: its
-    /// harness's mark in the initials' ink (its single-colour form drawn
-    /// as a mask: rasterized at the device's scale, crisp), or in its own
-    /// colours where every one reads on the circle; else the Bot glyph in
-    /// the ink.
-    pub(crate) fn avatar_circle(&self, avatar: &Avatar, size: f32) -> Div {
-        let dark = self.theme.dark;
-        let circle = div()
-            .size(self.z(size))
-            .flex_none()
-            .rounded_full()
-            .bg(avatar_color(avatar, dark));
-        match avatar.agent {
-            Some(Face::Mark(mark)) => {
-                let drawn = agents::drawn(&mark, avatar.slot, dark);
-                // The file is framed square on its ink (`icons.rs`): drawn
-                // the circle's size, on the circle's device pixels, its ink
-                // is centred on it.
-                let face = match drawn.tint {
-                    Some(rgb) => svg()
-                        .path(drawn.file)
-                        .size_full()
-                        .text_color(Hsla::from(rgba((rgb << 8) | 0xff)))
-                        .into_any_element(),
-                    None => img(drawn.file).size_full().into_any_element(),
-                };
-                return circle.child(face);
-            }
-            Some(Face::Bot) => {
-                return circle.flex().items_center().justify_center().child(icon(
-                    IconName::Bot,
-                    self.z(size * 0.6),
-                    ink(),
-                ));
-            }
-            None => {}
-        }
-        let initials = avatar.initials.clone();
-        let color = ink();
-        circle.child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, (), window, cx| {
-                    paint_initials(&initials, color, bounds, window, cx);
-                },
-            )
-            .size_full(),
-        )
-    }
-
     /// The title bar's right side: the others' avatars, stacked newest
     /// last, then the session's button (Share, or the chat once in one).
     pub fn collab_titlebar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme;
+        let ui = self.ui();
         let leader = self.collab.follow.leader();
         let (shown, hidden) = stack(&self.collab.order, leader);
         let people: Vec<&Person> = shown
@@ -688,7 +562,7 @@ impl Workspace {
                         };
                         cx.notify();
                     }))
-                    .child(self.avatar_circle(&person.avatar(&self.collab.colours), 20.0))
+                    .child(ui.avatar(&person.avatar(&self.collab.colours), face::ROW))
                     .into_any_element()
             })
             .collect();
@@ -820,12 +694,17 @@ impl Workspace {
 
     /// The card of the avatar clicked: who, their role and binbun; Follow,
     /// and for the owner their role controls.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the person's card: who, where, their role, follow and remove"
+    )]
     pub fn render_avatar_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Popover::Person(key)) = self.collab.popover else {
             return None;
         };
         let person = self.collab.people.iter().find(|p| p.key == key)?;
         let theme = self.theme;
+        let ui = self.ui();
         let owner = self.collab.net.as_ref().and_then(Net::role) == Some(Role::Owner);
         let following = self.collab.follow.leader() == Some(key);
         let cursor = person.cursor;
@@ -883,7 +762,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(self.z(8.0))
-                        .child(self.avatar_circle(&person.avatar(&self.collab.colours), 32.0))
+                        .child(ui.avatar(&person.avatar(&self.collab.colours), face::CARD))
                         .child(
                             div()
                                 .flex()
@@ -930,7 +809,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(self.z(8.0))
-            .child(self.avatar_circle(avatar, 20.0))
+            .child(self.ui().avatar(avatar, face::ROW))
             .child(div().text_color(hsla(self.theme.text)).child(name))
             .when(you, |d| d.child(self.muted("you")))
             .child(div().flex_1())
@@ -1189,7 +1068,7 @@ impl Workspace {
                         canvas(
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
-                                paint_initials(&more, color, bounds, window, cx);
+                                avatar::paint_initials(&more, color, bounds, window, cx);
                             },
                         )
                         .size_full(),
@@ -1347,7 +1226,7 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(self.z(4.0))
-                    .child(self.avatar_circle(&caret.avatar, size))
+                    .child(self.ui().avatar(&caret.avatar, size))
                     .child(
                         div()
                             .text_color(hsla(self.theme.text_muted))
@@ -1397,7 +1276,7 @@ impl Workspace {
                     person.name,
                     self.whereabouts(&cursor).text()
                 );
-                let color = avatar_color(&person.avatar(&self.collab.colours), self.theme.dark);
+                let color = avatar::color(&person.avatar(&self.collab.colours), self.theme.dark);
                 let mark = div().id(("person-tick", i)).absolute();
                 let mark = match style {
                     TickStyle::Bar => {
@@ -1877,7 +1756,7 @@ impl Workspace {
                         div()
                             .flex()
                             .gap(self.z(8.0))
-                            .child(self.avatar_circle(&face, 22.0))
+                            .child(self.ui().avatar(&face, 22.0))
                             .child(
                                 div()
                                     .flex()
@@ -2060,7 +1939,7 @@ impl Workspace {
         self.open_own_menu(position, items, window, cx);
     }
 
-    /// The chat's message box ([`Self::composer`]) with Insert Location and
+    /// The chat's message box ([`crate::ui::Ui::composer`]) with Insert Location and
     /// Send.
     fn render_composer(&self, input: &Entity<TextareaState>, cx: &mut Context<Self>) -> Div {
         let completion = self
@@ -2071,7 +1950,11 @@ impl Workspace {
         let typed = !input.read(cx).value().trim().is_empty();
         let locate = commands::state(Command::InsertLocation, &self.facts()).enabled;
         let insert = self
-            .composer_button("chat-insert-location", IconName::MapPin, locate, false)
+            .ui()
+            .icon_button("chat-insert-location", IconName::MapPin)
+            .enabled(locate)
+            .keeps_focus()
+            .build()
             .tooltip(self.key_tooltip("Insert Location", Command::InsertLocation))
             .when(locate, |d| {
                 d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2079,78 +1962,21 @@ impl Workspace {
                 }))
             });
         let send = self
-            .composer_button("chat-send", IconName::SendHorizontal, typed, typed)
-            .tooltip(self.keyed_tooltip("Send", Some("Enter".to_owned())))
+            .ui()
+            .icon_button("chat-send", IconName::SendHorizontal)
+            .enabled(typed)
+            .lit(typed)
+            .keeps_focus()
+            .build()
+            .tooltip(self.ui().tooltip("Send", Some("Enter".to_owned())))
             .when(typed, |d| {
                 d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.send_chat(window, cx);
                 }))
             });
-        self.composer(input, completion, [insert, send])
+        self.ui()
+            .composer(input, completion, [insert, send])
             .key_context("Chat")
-    }
-
-    /// A panel's message box (the chat's, a thread's reply): flat, the
-    /// whole area under a thin top border filled with a raised colour,
-    /// `buttons` (small icons) at the right of the text's last line, the
-    /// `@` `completion` over it; the placeholder its only text.
-    pub(crate) fn composer(
-        &self,
-        input: &Entity<TextareaState>,
-        completion: Option<Div>,
-        buttons: impl IntoIterator<Item = Stateful<Div>>,
-    ) -> Div {
-        let theme = self.theme;
-        let field = div().flex_1().min_w_0().child(Textarea::new(input));
-        div()
-            .flex_none()
-            .border_t_1()
-            .border_color(hsla(theme.border))
-            .bg(hsla(solid(theme.editor)))
-            .px(self.z(10.0))
-            .py(self.z(6.0))
-            .children(completion)
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(self.z(2.0))
-                    .child(field.pb(self.z(2.0)))
-                    .children(buttons),
-            )
-    }
-
-    /// A small icon button of the message box: `glyph` muted, in the
-    /// accent when `lit`, faint when not `enabled`.
-    pub(crate) fn composer_button(
-        &self,
-        id: &'static str,
-        glyph: IconName,
-        enabled: bool,
-        lit: bool,
-    ) -> Stateful<Div> {
-        let theme = self.theme;
-        let color = if !enabled {
-            theme.text_placeholder
-        } else if lit {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(self.z(22.0))
-            .rounded(self.z(4.0))
-            .when(enabled, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .child(icon(glyph, self.z(14.0), hsla(color)))
     }
 }
 

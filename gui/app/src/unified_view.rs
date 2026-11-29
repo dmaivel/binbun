@@ -1533,7 +1533,7 @@ impl Workspace {
                 .rounded(self.z(4.0))
                 .when(on, |d| d.bg(hsla(theme.element_selected)))
                 .hover(|s| s.bg(hsla(theme.element_hover)))
-                .tooltip(self.keyed_tooltip(label, None))
+                .tooltip(self.ui().tooltip(label, None))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();

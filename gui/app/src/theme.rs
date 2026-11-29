@@ -25,7 +25,7 @@
 //!
 //! Colours are `0xRRGGBBAA`.
 
-mod derive;
+pub(crate) mod derive;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -589,7 +589,7 @@ pub(crate) fn over(fg: u32, bg: u32) -> u32 {
 }
 
 /// WCAG 2's contrast ratio of `fg` (composited) on `bg`.
-fn contrast(fg: u32, bg: u32) -> f64 {
+pub(crate) fn contrast(fg: u32, bg: u32) -> f64 {
     let (a, b) = (luminance(over(fg, bg)), luminance(bg));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

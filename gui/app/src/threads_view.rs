@@ -59,13 +59,17 @@ use gpui_kit::{
 };
 use jiff::tz::TimeZone;
 
-use crate::collab::avatar_color;
 use crate::context_menu::OwnItem;
 use crate::icons::icon;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::start_page::unix_now;
 use crate::theme::hsla;
+use crate::ui::avatar;
+use crate::ui::button::Kind;
+use crate::ui::scale::face;
+use crate::ui::status::Status;
+use crate::ui::tag::Tone;
 use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace};
 
 /// The right dock's width while the threads or the review are in it.
@@ -752,60 +756,6 @@ impl Workspace {
             .child(text.into())
     }
 
-    /// A small button of the panel : `strong`, the
-    /// primary (the accent's fill); else a secondary (the control's edge);
-    /// off (a faint edge, the placeholder's text, no pointer) unless
-    /// `enabled`.
-    pub(crate) fn talk_button(
-        &self,
-        id: impl Into<ElementId>,
-        label: &str,
-        strong: bool,
-        enabled: bool,
-    ) -> Stateful<Div> {
-        let theme = self.theme;
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(self.z(ICON_BUTTON))
-            .px(self.z(8.0))
-            .rounded(self.z(4.0))
-            .border_1()
-            .map(|d| match (enabled, strong) {
-                (false, _) => d
-                    .border_color(hsla(theme.border_variant))
-                    .text_color(hsla(theme.text_placeholder)),
-                (true, true) => d
-                    .bg(hsla(theme.accent))
-                    .border_color(hsla(theme.accent))
-                    .text_color(hsla(theme.on_accent))
-                    .hover(|s| s.opacity(0.85))
-                    .cursor_pointer(),
-                (true, false) => d
-                    .border_color(hsla(theme.border_control))
-                    .text_color(hsla(theme.text))
-                    .hover(|s| s.bg(hsla(theme.element_hover)))
-                    .cursor_pointer(),
-            })
-            .child(label.to_owned())
-    }
-
-    /// A small tag (`agent`, `detached`, `stale`, `moved`) in `color`.
-    pub(crate) fn tag(&self, text: &str, color: u32) -> Div {
-        div()
-            .flex_none()
-            .px(self.z(4.0))
-            .rounded(self.z(3.0))
-            .border_1()
-            .border_color(hsla(color))
-            .text_color(hsla(color))
-            .text_size(self.z(11.0))
-            .line_height(self.z(15.0))
-            .child(text.to_owned())
-    }
-
     /// The user's time zone, and now in Unix milliseconds.
     pub(crate) fn talk_clock(&self) -> (TimeZone, u64) {
         let zone = self.collab.zone.clone().unwrap_or_else(TimeZone::system);
@@ -837,7 +787,7 @@ impl Workspace {
                     .items_center()
                     .gap(self.z(3.0))
                     .child(icon(IconName::Bot, self.z(12.0), hsla(theme.text_muted)))
-                    .child(self.tag(agent, theme.text_muted))
+                    .child(self.ui().tag(agent.to_owned(), Tone::Neutral))
             }))
             .child(
                 div()
@@ -847,7 +797,7 @@ impl Workspace {
                     .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                     .child(local_clock(time, now, &zone)),
             );
-        (self.avatar_circle(&face, 22.0).flex_none(), header)
+        (self.ui().avatar(&face, 22.0).flex_none(), header)
     }
 
     /// A panel's toolbar over its content (its tab has its title).
@@ -919,14 +869,20 @@ impl Workspace {
         let input = typing.then(|| {
             let typed = !reply.read(cx).value().trim().is_empty();
             let send = self
-                .composer_button("reply-send", IconName::SendHorizontal, typed, typed)
-                .tooltip(self.keyed_tooltip("Send", Some("Enter".to_owned())))
+                .ui()
+                .icon_button("reply-send", IconName::SendHorizontal)
+                .enabled(typed)
+                .lit(typed)
+                .keeps_focus()
+                .build()
+                .tooltip(self.ui().tooltip("Send", Some("Enter".to_owned())))
                 .when(typed, |d| {
                     d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.send_reply(window, cx);
                     }))
                 });
-            self.composer(reply, completion, [send])
+            self.ui()
+                .composer(reply, completion, [send])
                 .when(self.right_dock.lowest(Panel::Threads), |d| {
                     d.rounded_b(self.island_corner())
                 })
@@ -977,9 +933,13 @@ impl Workspace {
                     .when(i == completion.selected, |d| {
                         d.bg(hsla(theme.element_selected))
                     })
-                    .child(self.avatar_circle(&face, 16.0))
+                    .child(self.ui().avatar(&face, face::POST))
                     .child(who.name.clone())
-                    .children(who.agent.as_deref().map(|a| self.tag(a, theme.text_muted)))
+                    .children(
+                        who.agent
+                            .as_deref()
+                            .map(|a| self.ui().tag(a.to_owned(), Tone::Neutral)),
+                    )
             }))
     }
 
@@ -1128,7 +1088,7 @@ impl Workspace {
                 this.open_card(id);
                 cx.notify();
             }))
-            .child(self.avatar_circle(&face, 20.0).flex_none())
+            .child(self.ui().avatar(&face, face::ROW).flex_none())
             .child(
                 div()
                     .flex()
@@ -1208,10 +1168,10 @@ impl Workspace {
                             .child(anchor.text.clone()),
                     )
                     .when(anchor.detached, |d| {
-                        d.child(self.tag("detached", theme.text_muted))
+                        d.child(self.ui().tag("detached", Tone::Neutral))
                     })
                     .when(thread.resolved, |d| {
-                        d.child(self.tag("resolved", theme.text_placeholder))
+                        d.child(self.ui().tag("resolved", Tone::Faint))
                     })
                     .child(self.quiet(count.to_string())),
             )
@@ -1285,26 +1245,24 @@ impl Workspace {
                     }),
             )
             .when(anchor.detached, |d| {
-                d.child(self.tag("detached", theme.text_muted))
+                d.child(self.ui().tag("detached", Tone::Neutral))
             })
             .child(
-                self.talk_button(
-                    "thread-resolve",
-                    if resolved { "Reopen" } else { "Resolve" },
-                    false,
-                    true,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(Err(why)) = this
-                        .session
-                        .as_ref()
-                        .map(|s| s.resolve_thread(id, !resolved))
-                    {
-                        this.threads.error = Some(why);
-                    }
-                    this.refresh_talk();
-                    cx.notify();
-                })),
+                self.ui()
+                    .button("thread-resolve", Kind::Secondary)
+                    .label(if resolved { "Reopen" } else { "Resolve" })
+                    .build()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(Err(why)) = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.resolve_thread(id, !resolved))
+                        {
+                            this.threads.error = Some(why);
+                        }
+                        this.refresh_talk();
+                        cx.notify();
+                    })),
             );
         div()
             .flex()
@@ -1393,8 +1351,8 @@ impl Workspace {
                         .gap(self.z(4.0))
                         .when(line.edited, |d| d.child(self.quiet("(edited)")))
                         .when(line.evidence > 0, |d| {
-                            d.child(self.tag(
-                                &format!(
+                            d.child(self.ui().tag(
+                                format!(
                                     "{} {}",
                                     line.evidence,
                                     if line.evidence == 1 {
@@ -1403,7 +1361,7 @@ impl Workspace {
                                         "items of evidence"
                                     }
                                 ),
-                                theme.text_muted,
+                                Tone::Neutral,
                             ))
                         })
                 });
@@ -1561,7 +1519,9 @@ impl Workspace {
                                     }))
                                     .child(self.quiet(row.what.clone()))
                                     .when(row.moved, |d| {
-                                        d.child(self.tag("moved since", theme.warning))
+                                        d.child(
+                                            self.ui().tag("moved since", Tone::Of(Status::Warning)),
+                                        )
                                     }),
                             )
                             .child(
@@ -1609,7 +1569,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(self.z(6.0))
-                        .child(self.review_section("Evidence"))
+                        .child(self.ui().section_header("Evidence").build())
                         .when(asking, |d| {
                             d.child(icon(
                                 IconName::LoaderCircle,
@@ -1652,7 +1612,9 @@ impl Workspace {
                                 }
                             }))
                             .child(div().flex_1().min_w_0().child(row.what.clone()))
-                            .when(stale, |d| d.child(self.tag("stale", theme.warning))),
+                            .when(stale, |d| {
+                                d.child(self.ui().tag("stale", Tone::Of(Status::Warning)))
+                            }),
                     )
                     .children(row.quote.clone().map(|q| {
                         self.code_quote(&q)
@@ -1702,7 +1664,11 @@ impl Workspace {
         };
         let accept = tip(
             accept_why,
-            self.talk_button("card-accept", "Accept Selected", true, accept_why.is_none()),
+            self.ui()
+                .button("card-accept", Kind::Primary)
+                .label("Accept Selected")
+                .enabled(accept_why.is_none())
+                .build(),
         )
         .when(accept_why.is_none(), |d| {
             d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1722,7 +1688,11 @@ impl Workspace {
         let asking = self.threads.reason.clone();
         let dismiss = tip(
             dismiss_why,
-            self.talk_button("card-dismiss", "Dismiss", false, dismiss_why.is_none()),
+            self.ui()
+                .button("card-dismiss", Kind::Secondary)
+                .label("Dismiss")
+                .enabled(dismiss_why.is_none())
+                .build(),
         )
         .when(dismiss_why.is_none(), |d| {
             d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1912,7 +1882,7 @@ impl Workspace {
     /// The colour of `key`'s avatar on this theme.
     pub fn person_color(&self, key: PublicKey) -> Hsla {
         let name = self.talk_name(key);
-        avatar_color(&self.collab.colours.avatar(key, &name), self.theme.dark)
+        avatar::color(&self.collab.colours.avatar(key, &name), self.theme.dark)
     }
 
     /// The colour of `key`'s avatar on this theme, as `0xRRGGBBAA`.

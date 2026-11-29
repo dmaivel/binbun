@@ -62,8 +62,8 @@ use binbun_gui_view::chat::{self, Places};
 use binbun_gui_view::collab::{
     Analysis, Approvals, Avatar, CardRefused, ChatItem, ChatLine, Colours, Cursor, Fetching,
     Follow, Known, Offered, Person, Place, Role, Trust, admits_unasked, analysis_banner,
-    avatar_rgb, card_refused, card_text, change_text, conflict_text, fetch_text, fingerprint,
-    key_text, link_text, remove_chat, shown_name, size_text, stop_text, trust_text, value_text,
+    card_refused, card_text, change_text, conflict_text, fetch_text, fingerprint, key_text,
+    link_text, remove_chat, shown_name, size_text, stop_text, trust_text, value_text,
 };
 use binbun_gui_view::commands::Command;
 use binbun_gui_view::layout::PaneId;
@@ -88,8 +88,8 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    FontWeight, Hsla, MouseButton, Pixels, ScrollAnchor, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Window, black, canvas, div, fill, point, px, rgba, size, white,
+    FontWeight, MouseButton, Pixels, ScrollAnchor, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, Window, black, canvas, div, fill, point, px, size, white,
 };
 use jiff::tz::TimeZone;
 
@@ -582,11 +582,6 @@ fn unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
-}
-
-/// `avatar`'s colour on a dark theme or a light one.
-pub(crate) fn avatar_color(avatar: &Avatar, dark: bool) -> Hsla {
-    rgba((avatar_rgb(avatar.slot, dark) << 8) | 0xff).into()
 }
 
 /// `n` as a float (a QR code's modules: a few hundred at most).
@@ -2674,7 +2669,7 @@ impl Workspace {
                             .flex_none()
                             .rounded_full()
                             .when(red, |d| d.border_2().border_color(hsla(theme.error)))
-                            .child(self.avatar_circle(&face, 36.0)),
+                            .child(self.ui().avatar(&face, 36.0)),
                     )
                     .child(
                         div()

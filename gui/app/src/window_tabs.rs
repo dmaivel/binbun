@@ -542,7 +542,7 @@ impl Workspace {
             .size(self.z(22.0))
             .rounded(self.z(4.0))
             .hover(|s| s.bg(hsla(theme.element_hover)))
-            .tooltip(self.keyed_tooltip("New Tab", None))
+            .tooltip(self.ui().tooltip("New Tab", None))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 let at = this.shared.or_else(|| this.current_address());
                 if let Some(at) = at {

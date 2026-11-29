@@ -1,0 +1,322 @@
+//! Buttons, by family: what each kind is for, how it
+//! looks at rest (an edge or a fill: a control looks like one before the
+//! pointer reaches it), and disabled (a faint edge or none, the
+//! placeholder's text, no hover, no pointer).
+//!
+//! - [`Kind::Primary`]: the one action a dialog or form is for.
+//! - [`Kind::Secondary`]: every other action in dialogs, forms and cards.
+//! - [`Kind::Ghost`]: toolbars, rows and headers, an icon (and a label)
+//!   with no edge where the row or bar is the hit area; lit while what it
+//!   toggles is on ([`Button::selected`]).
+//! - [`Kind::Danger`]: what destroys, never heavier than a secondary.
+//! - Choices ([`Ui::segmented`]): exclusive choices joined in one edge.
+//! - Links ([`Ui::link`]): navigation in text.
+//! - Dropdowns ([`Ui::dropdown`]): a label and a chevron opening a menu.
+//!   Among a filter bar's controls, borderless; as a form's value (a
+//!   font, a theme), framed as a field ([`Ui::dropdown_field`]).
+
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
+use gpui_kit::{Div, ElementId, MouseButton, SharedString, Stateful, div};
+
+use super::Ui;
+use super::scale::{CONTROL, ICON, ICON_BUTTON, ICON_SMALL, RADIUS, SMALL, space};
+use crate::icons::icon;
+use crate::theme::{hsla, solid, with_alpha};
+
+/// A button's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The accent's fill, its label on it.
+    Primary,
+    /// The control's edge, a text label.
+    Secondary,
+    /// No edge: an icon (and a label) in the muted text.
+    Ghost,
+    /// The error's edge and label.
+    Danger,
+}
+
+/// The alpha of a danger button's hovered fill: the error's tint.
+const DANGER_HOVER: u8 = 0x24;
+
+/// How strongly a primary button shows under the pointer.
+const PRIMARY_HOVER: f32 = 0.85;
+
+/// A button being built ([`Ui::button`]).
+#[derive(Debug)]
+#[must_use = "a button is drawn by `build`"]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a button's independent states, not a state machine"
+)]
+pub struct Button {
+    ui: Ui,
+    id: ElementId,
+    kind: Kind,
+    icon: Option<IconName>,
+    label: Option<SharedString>,
+    selected: bool,
+    lit: bool,
+    enabled: bool,
+    keeps_focus: bool,
+}
+
+impl Ui {
+    /// A button of `kind`; [`Button::build`] draws it.
+    pub fn button(self, id: impl Into<ElementId>, kind: Kind) -> Button {
+        Button {
+            ui: self,
+            id: id.into(),
+            kind,
+            icon: None,
+            label: None,
+            selected: false,
+            lit: false,
+            enabled: true,
+            keeps_focus: false,
+        }
+    }
+
+    /// A ghost button of `glyph` alone, the icon button's square.
+    pub fn icon_button(self, id: impl Into<ElementId>, glyph: IconName) -> Button {
+        self.button(id, Kind::Ghost).icon(glyph)
+    }
+
+    /// One choice of a [`Ui::segmented`] control: `label`, then `count` in
+    /// the placeholder's colour; the chosen one (`on`) in the selected
+    /// fill and the text, the others muted.
+    pub fn segment(
+        self,
+        id: impl Into<ElementId>,
+        label: &str,
+        count: Option<usize>,
+        on: bool,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id(id)
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(self.z(space::S4))
+            .h_full()
+            .px(self.z(space::S8))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_color(hsla(if on { theme.text } else { theme.text_muted }))
+            .when(on, |d| d.bg(hsla(theme.element_selected)))
+            .when(!on, |d| d.hover(|s| s.bg(hsla(theme.element_hover))))
+            .child(label.to_owned())
+            .children(count.map(|n| {
+                div()
+                    .text_size(self.z(SMALL))
+                    .text_color(hsla(theme.text_placeholder))
+                    .child(n.to_string())
+            }))
+    }
+
+    /// Exclusive choices ([`Ui::segment`]) joined in one control edge.
+    pub fn segmented(self, segments: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .h(self.z(CONTROL))
+            .rounded(self.z(RADIUS))
+            .border_1()
+            .border_color(hsla(self.theme.border_control))
+            .overflow_hidden()
+            .children(segments)
+    }
+
+    /// `text` as a link: the accent's text, underlined under the pointer.
+    pub fn link(self, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .text_color(hsla(self.theme.text_accent))
+            .cursor_pointer()
+            .hover(Styled::underline)
+            .child(text.into())
+    }
+
+    /// A dropdown: `label` and a chevron, lit while its menu is `open`.
+    pub fn dropdown(self, id: impl Into<ElementId>, label: &str, open: bool) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(self.z(space::S2))
+            .h(self.z(CONTROL))
+            .px(self.z(space::S6))
+            .rounded(self.z(RADIUS))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(open, |d| d.bg(hsla(theme.element_selected)))
+            .hover(|s| s.bg(hsla(theme.element_hover)))
+            .child(label.to_owned())
+            .child(icon(
+                IconName::ChevronDown,
+                self.z(ICON_SMALL),
+                hsla(theme.text_muted),
+            ))
+    }
+
+    /// A dropdown framed as a form's field: the editor's fill, the
+    /// control's edge (the focus ring's while its menu is `open`), its
+    /// value and the chevron at the field's ends.
+    pub fn dropdown_field(
+        self,
+        id: impl Into<ElementId>,
+        value: &str,
+        open: bool,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(self.z(space::S6))
+            .h(self.z(ICON_BUTTON))
+            .px(self.z(space::S6))
+            .rounded(self.z(RADIUS))
+            .border_1()
+            .border_color(hsla(if open {
+                theme.border_focused
+            } else {
+                theme.border_control
+            }))
+            .bg(hsla(solid(theme.editor)))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(value.to_owned()),
+            )
+            .child(icon(
+                IconName::ChevronDown,
+                self.z(ICON_SMALL),
+                hsla(theme.text_muted),
+            ))
+    }
+}
+
+impl Button {
+    /// Its icon, before its label.
+    pub const fn icon(mut self, glyph: IconName) -> Self {
+        self.icon = Some(glyph);
+        self
+    }
+
+    /// Its label (none: an icon button).
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.label = (!label.is_empty()).then_some(label);
+        self
+    }
+
+    /// A ghost button lit: what it toggles is on (the text on the
+    /// selected fill).
+    pub const fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// A ghost button's icon in the accent: it is ready to act (a message
+    /// typed, its send).
+    pub const fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
+
+    /// Off unless `enabled`: a faint edge or none, the placeholder's text,
+    /// no hover, no pointer.
+    pub const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// A press leaves the focus where it is (a field's own buttons).
+    pub const fn keeps_focus(mut self) -> Self {
+        self.keeps_focus = true;
+        self
+    }
+
+    /// The button, for its caller's click and tooltip.
+    pub fn build(self) -> Stateful<Div> {
+        let Self {
+            ui,
+            id,
+            kind,
+            icon: glyph,
+            label,
+            selected,
+            lit,
+            enabled,
+            keeps_focus,
+        } = self;
+        let theme = ui.theme;
+        let text = match (enabled, kind) {
+            (false, _) => theme.text_placeholder,
+            (true, Kind::Primary) => theme.on_accent,
+            (true, Kind::Secondary) => theme.text,
+            (true, Kind::Danger) => theme.error,
+            (true, Kind::Ghost) if selected => theme.text,
+            (true, Kind::Ghost) => theme.text_muted,
+        };
+        let glyph_color = if enabled && lit { theme.accent } else { text };
+        let square = kind == Kind::Ghost && label.is_none();
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(ui.z(space::S4))
+            .rounded(ui.z(RADIUS))
+            .whitespace_nowrap()
+            .text_color(hsla(text))
+            .map(|d| match kind {
+                Kind::Ghost if square => d.size(ui.z(ICON_BUTTON)),
+                Kind::Ghost => d.h(ui.z(CONTROL)).px(ui.z(space::S6)),
+                Kind::Primary | Kind::Secondary | Kind::Danger => {
+                    d.h(ui.z(ICON_BUTTON)).px(ui.z(space::S8)).border_1()
+                }
+            })
+            .map(|d| match (enabled, kind) {
+                (false, Kind::Ghost) => d,
+                (false, Kind::Primary | Kind::Secondary | Kind::Danger) => {
+                    d.border_color(hsla(theme.border_variant))
+                }
+                (true, Kind::Primary) => d
+                    .bg(hsla(theme.accent))
+                    .border_color(hsla(theme.accent))
+                    .hover(|s| s.opacity(PRIMARY_HOVER)),
+                (true, Kind::Secondary) => d
+                    .border_color(hsla(theme.border_control))
+                    .hover(|s| s.bg(hsla(theme.element_hover))),
+                (true, Kind::Danger) => d
+                    .border_color(hsla(theme.error))
+                    .hover(|s| s.bg(hsla(with_alpha(theme.error, DANGER_HOVER)))),
+                (true, Kind::Ghost) => d
+                    .when(selected, |d| d.bg(hsla(theme.element_selected)))
+                    .hover(|s| s.bg(hsla(theme.element_hover)).text_color(hsla(theme.text))),
+            })
+            .when(enabled, Styled::cursor_pointer)
+            .when(keeps_focus, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+            })
+            .children(glyph.map(|g| icon(g, ui.z(ICON), hsla(glyph_color))))
+            .children(label)
+    }
+}

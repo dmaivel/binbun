@@ -11,10 +11,10 @@ use std::rc::Rc;
 
 use binbun_gui_view::commands::{self, Binding, Command, Entry};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::prelude::*;
-use gpui_kit::{Context, Hsla, Pixels, SharedString, Window, div, px};
+use gpui_kit::{Context, Pixels, SharedString, Window, px};
 
 use crate::actions::action;
+use crate::ui::Ui;
 
 /// The gap a menu keeps from the window's edges (logical).
 pub const MARGIN: f32 = 8.0;
@@ -33,30 +33,16 @@ const SUBMENU_WIDTH: f32 = 200.0;
 /// Makes a command's item.
 pub type ItemOf = Rc<dyn Fn(Command) -> PopupMenuItem>;
 
-/// Command `command`'s item, titled `title`, its keys under `keymap`
-/// whole at its right in `muted`; it runs the command's action.
+/// Command `command`'s item ([`Ui::menu_item`]), titled `title`, its keys
+/// under `keymap` whole at its right; it runs the command's action.
 pub fn command_item(
     title: impl Into<SharedString>,
     command: Command,
     keymap: &[Binding],
-    muted: Hsla,
+    ui: Ui,
 ) -> PopupMenuItem {
-    let title = title.into();
-    let key = commands::key_label(keymap, command);
-    PopupMenuItem::element(move |_, _| {
-        div()
-            .flex()
-            .w_full()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .child(title.clone())
-            .children(
-                key.clone()
-                    .map(|key| div().flex_none().text_xs().text_color(muted).child(key)),
-            )
-    })
-    .action(action(command))
+    ui.menu_item(title, commands::key_label(keymap, command), false)
+        .action(action(command))
 }
 
 /// The height a menu's items have below `top` (the window's y of the
