@@ -10,7 +10,8 @@
 //! - [`Kind::Ghost`]: toolbars, rows and headers, an icon (and a label)
 //!   with no edge where the row or bar is the hit area; lit while what it
 //!   toggles is on ([`Button::selected`]).
-//! - [`Kind::Danger`]: what destroys, never heavier than a secondary.
+//! - [`Kind::Danger`]: what destroys: a solid red fill and white text, as
+//!   macOS's and Windows' destructive buttons.
 //! - Choices ([`Ui::segmented`]): exclusive choices joined in one edge.
 //! - Links ([`Ui::link`]): navigation in text.
 //! - Dropdowns ([`Ui::dropdown`]): a label and a chevron opening a menu.
@@ -24,7 +25,7 @@ use gpui_kit::{Div, ElementId, MouseButton, SharedString, Stateful, div};
 use super::Ui;
 use super::scale::{CONTROL, ICON, ICON_BUTTON, ICON_SMALL, RADIUS, SMALL, space};
 use crate::icons::icon;
-use crate::theme::{hsla, solid, with_alpha};
+use crate::theme::{ON_DANGER, hsla, solid};
 
 /// A button's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +36,10 @@ pub enum Kind {
     Secondary,
     /// No edge: an icon (and a label) in the muted text.
     Ghost,
-    /// The error's edge and label.
+    /// The danger's red fill ([`crate::theme::Theme::danger`]), white text
+    /// and icon ([`ON_DANGER`]).
     Danger,
 }
-
-/// The alpha of a danger button's hovered fill: the error's tint.
-const DANGER_HOVER: u8 = 0x24;
 
 /// How strongly a primary button shows under the pointer.
 const PRIMARY_HOVER: f32 = 0.85;
@@ -307,7 +306,7 @@ impl Button {
             (false, _) => theme.text_placeholder,
             (true, Kind::Primary) => theme.on_accent,
             (true, Kind::Secondary) => theme.text,
-            (true, Kind::Danger) => theme.error,
+            (true, Kind::Danger) => ON_DANGER,
             (true, Kind::Ghost) if selected => theme.text,
             (true, Kind::Ghost) => theme.text_muted,
         };
@@ -346,8 +345,12 @@ impl Button {
                     .border_color(hsla(theme.border_control))
                     .hover(|s| s.bg(hsla(theme.element_hover))),
                 (true, Kind::Danger) => d
-                    .border_color(hsla(theme.error))
-                    .hover(|s| s.bg(hsla(with_alpha(theme.error, DANGER_HOVER)))),
+                    .bg(hsla(theme.danger))
+                    .border_color(hsla(theme.danger))
+                    .hover(|s| {
+                        s.bg(hsla(theme.danger_hover))
+                            .border_color(hsla(theme.danger_hover))
+                    }),
                 (true, Kind::Ghost) => d
                     .when(selected, |d| d.bg(hsla(theme.element_selected)))
                     .hover(|s| s.bg(hsla(theme.element_hover)).text_color(hsla(theme.text))),

@@ -506,7 +506,9 @@ fn sheet(name: &str) -> Sheet {
 /// lighter red by a
 /// deuteranope); added and removed follow green and red. One Light: the
 /// same, and its links (2.92:1), its amber, and its greens and reds, all
-/// below 4.5:1 (its green 2.30:1) on its surfaces.
+/// below 4.5:1 (its green 2.30:1) on its surfaces. Both: the danger fill
+/// (their red, which white does not read on: 3.30:1 and 3.75:1)
+/// darkened.
 const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--border-focused"),
     ("One Dark", "--element-hover"),
@@ -516,6 +518,7 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--info"),
     ("One Dark", "--created"),
     ("One Dark", "--deleted"),
+    ("One Dark", "--danger"),
     ("One Light", "--border-focused"),
     ("One Light", "--element-hover"),
     ("One Light", "--text-placeholder"),
@@ -531,6 +534,7 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Light", "--deleted"),
     ("One Light", "--modified"),
     ("One Light", "--conflict"),
+    ("One Light", "--danger"),
 ];
 
 /// Every bundled theme, as the window draws it.
@@ -848,19 +852,109 @@ fn the_checks_keep_what_passes_and_settle() {
     // A colour that passes is drawn as the theme sets it.
     let mut passing = default_theme(true).clone();
     passing.error = 0xffa0_a0ff;
+    passing.danger = 0xb020_20ff;
     derive::adjust(&mut passing);
     assert_eq!(passing.error, 0xffa0_a0ff);
+    assert_eq!(passing.danger, 0xb020_20ff);
     // A meaning of the wrong hue takes the meaning's own colour; one too
     // faint is moved along its lightness, its hue kept.
     let mut wrong = default_theme(true).clone();
     wrong.success = 0x4488_ffff;
     wrong.error = 0x6020_20ff;
+    wrong.danger = 0xffa0_a0ff;
     derive::adjust(&mut wrong);
     assert!(derive::Meaning::Green.holds(wrong.success));
     assert!(contrast(wrong.error, solid(wrong.background)) >= derive::TEXT);
     let (before, _) = derive::hue(0x6020_20ff);
     let (after, _) = derive::hue(wrong.error);
     assert!((before - after).abs() < 3.0, "{before} {after}");
+    // A danger fill too pale for white is darkened, its hue kept.
+    assert!(contrast(ON_DANGER, wrong.danger) >= derive::TEXT);
+    let (before, _) = derive::hue(0xffa0_a0ff);
+    let (after, _) = derive::hue(wrong.danger);
+    assert!((before - after).abs() < 3.0, "{before} {after}");
+}
+
+#[test]
+fn a_danger_button_is_a_red_fill_white_reads_on_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        if solid(t.danger) != t.danger {
+            fail("--danger is translucent".to_owned());
+        }
+        if !derive::Meaning::Red.holds(t.danger) {
+            let (h, chroma) = derive::hue(t.danger);
+            fail(format!(
+                "--danger is not red: hue {h:.0}, chroma {chroma:.0}"
+            ));
+        }
+        // White reads on it, at rest and under the pointer.
+        for (what, fill) in [("--danger", t.danger), ("its hover", t.danger_hover)] {
+            let ratio = contrast(ON_DANGER, fill);
+            if ratio < derive::TEXT {
+                fail(format!("white on {what}: {ratio:.2}"));
+            }
+        }
+        // It stands apart from every surface a button sits on.
+        for &(ground, g) in &surfaces(t)[..3] {
+            let apart = derive::delta(t.danger, g);
+            if apart < derive::WASH_STEP {
+                fail(format!("--danger on {ground}: ΔE00 {apart:.2}"));
+            }
+        }
+        // Hovered, a step darker.
+        let step = derive::delta(t.danger_hover, t.danger);
+        if step < derive::SURFACE_STEP || lab(t.danger_hover)[0] >= lab(t.danger)[0] {
+            fail(format!("the hover is not a step darker: ΔE00 {step:.2}"));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_tags_text_reads_on_its_wash_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        // Every tone a tag takes (`ui::tag`): the statuses' colours, the
+        // muted text (a plain state, closed) and the placeholder's (a
+        // state that asks nothing, secondary text), each its wash under
+        // its ink, an ink of its hue.
+        let tags = &t.tags;
+        for (tone, c, ink, least) in [
+            ("--info", t.info, tags.info, derive::TEXT),
+            ("--success", t.success, tags.success, derive::TEXT),
+            ("--agreed", t.agreed, tags.agreed, derive::TEXT),
+            ("--error", t.error, tags.error, derive::TEXT),
+            ("--warning", t.warning, tags.warning, derive::TEXT),
+            ("--conflict", t.conflict, tags.conflict, derive::TEXT),
+            ("--text-muted", t.text_muted, tags.muted, derive::TEXT),
+            (
+                "--text-placeholder",
+                t.text_placeholder,
+                tags.faint,
+                derive::NON_TEXT,
+            ),
+        ] {
+            let (hue, chroma) = derive::hue(solid(c));
+            let (ink_hue, _) = derive::hue(solid(ink));
+            let turned = (hue - ink_hue + 180.0).rem_euclid(360.0) - 180.0;
+            if chroma >= derive::MEANING_CHROMA && turned.abs() > 5.0 {
+                found.push(format!("{name} {tone}'s ink turned {turned:.0}°"));
+            }
+            for (ground, g) in surfaces(t) {
+                let wash = over(tag_wash(c), g);
+                let apart = derive::delta(wash, g);
+                let ratio = contrast(ink, wash);
+                if apart < derive::SURFACE_STEP || ratio < least {
+                    found.push(format!(
+                        "{name} {tone}'s tag on the {ground}: ΔE00 {apart:.2}, text {ratio:.2}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }
 
 impl Scratch {

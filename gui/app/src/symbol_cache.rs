@@ -8,11 +8,12 @@ use binbun_gui_view::commands::Command;
 use binbun_gui_view::symbol_cache;
 use binbun_paths::size_text;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, MouseButton, Task, Window, div};
+use gpui_kit::{AnyElement, ClickEvent, Context, Task, Window, div};
 
 use crate::sidebar::tabular;
 use crate::theme::hsla;
-use crate::workspace::{ICON_BUTTON, Workspace};
+use crate::ui::button::Kind;
+use crate::workspace::Workspace;
 
 /// The cache's state in the window.
 #[derive(Default)]
@@ -156,22 +157,9 @@ impl Workspace {
     pub fn render_clear_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let size = self.symbol_cache.question?;
         let theme = self.theme;
-        let button = |id: &'static str, label: &'static str, default: bool| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .h(self.z(ICON_BUTTON))
-                .px(self.z(10.0))
-                .rounded(self.z(4.0))
-                .text_color(hsla(theme.text))
-                .when(default, |d| d.bg(hsla(theme.element_selected)))
-                .hover(|s| s.bg(hsla(theme.element_hover)))
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .child(label)
+        let ui = self.ui();
+        let button = |id: &'static str, label: &'static str, kind: Kind| {
+            ui.button(id, kind).label(label).keeps_focus().build()
         };
         Some(
             div()
@@ -196,19 +184,17 @@ impl Workspace {
                         .flex()
                         .justify_end()
                         .gap(self.z(6.0))
-                        .child(
-                            button("clear-cancel", "Cancel", false).on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| {
-                                    this.close_overlays(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(button("clear-confirm", "Clear", true).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
+                        .child(button("clear-cancel", "Cancel", Kind::Secondary).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_overlays(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button("clear-confirm", "Clear", Kind::Danger).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.clear_symbol_cache(window, cx);
-                            },
-                        ))),
+                            }),
+                        )),
                 )
                 .into_any_element(),
         )

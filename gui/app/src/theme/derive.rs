@@ -13,7 +13,7 @@
 //! Adjusting is idempotent: a theme that passes is left as it is, so the
 //! default theme a user's theme falls back on is adjusted once.
 
-use super::{Theme, contrast, over, solid, with_alpha};
+use super::{ON_DANGER, Tags, Theme, contrast, over, solid, tag_wash, with_alpha};
 
 /// The least WCAG 2 contrast of text on its surface (success criterion
 /// 1.4.3).
@@ -58,6 +58,10 @@ pub const MEANING_CHROMA: f64 = 25.0;
 /// The faintest wash of an added, removed or changed line ([`Theme::wash`]):
 /// the IR view's tint before themes were checked.
 pub const WASH_ALPHA: u8 = 0x1c;
+/// The alpha of a tag's wash ([`super::tag_wash`]): a soft tint of its
+/// meaning's colour, a surface step off every surface a tag sits on. Its
+/// text, the meaning's colour, is made to read on it ([`Theme::tags`]).
+pub const TAG_ALPHA: u8 = 0x1f;
 
 /// A colour that means one thing in every theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +188,11 @@ pub(super) fn adjust(theme: &mut Theme) {
         (*green, *red) = told_apart(*green, *red, dark);
     }
 
+    // What destroys: a red fill white reads on, apart from the surfaces;
+    // a step darker under the pointer.
+    t.danger = danger(t.danger, &surfaces, dark);
+    t.danger_hover = darker(t.danger, SURFACE_STEP);
+
     // Washes that carry a meaning: seen on the code, and not taken for
     // one another.
     t.selection = wash_apart(t.selection, editor, &[], dark);
@@ -210,6 +219,23 @@ pub(super) fn adjust(theme: &mut Theme) {
     muted.extend(on_fills);
     t.text_muted = readable(t.text_muted, &muted, dark);
     t.text_placeholder = readable(t.text_placeholder, &every(NON_TEXT), dark);
+
+    // Tags: each tone's colour as text on its own wash over every surface
+    // a tag sits on (the status bar's included), moved there if it is not.
+    let ink = |c: u32, least: f64| {
+        let washes = [editor, panel, elevated, background].map(|g| (over(tag_wash(c), g), least));
+        readable(c, &washes, dark)
+    };
+    t.tags = Tags {
+        info: ink(t.info, TEXT),
+        success: ink(t.success, TEXT),
+        agreed: ink(t.agreed, TEXT),
+        error: ink(t.error, TEXT),
+        warning: ink(t.warning, TEXT),
+        conflict: ink(t.conflict, TEXT),
+        muted: ink(t.text_muted, TEXT),
+        faint: ink(t.text_placeholder, NON_TEXT),
+    };
 
     // The accent: a fill and a mark on every surface a control sits on,
     // text where it is a link or a mention, and what is written on it.
@@ -318,6 +344,51 @@ fn meant(c: u32, meaning: Meaning, needs: &[(u32, f64)], dark: bool) -> u32 {
         meaning.fixed(dark)
     };
     readable(own, needs, dark)
+}
+
+/// The fill of a danger button from `c` (a theme's `--danger`, else its
+/// error): opaque, of the red meaning (else the red's own), kept if
+/// [`ON_DANGER`] reads on it at [`TEXT`] and it is [`WASH_STEP`] off each
+/// of `surfaces`; else moved darker (its hue kept) until both hold, or
+/// failing that until the text reads.
+fn danger(c: u32, surfaces: &[u32], dark: bool) -> u32 {
+    let own = if Meaning::Red.holds(solid(c)) {
+        solid(c)
+    } else {
+        Meaning::Red.fixed(dark)
+    };
+    let reads = |f: u32| contrast(ON_DANGER, f) >= TEXT;
+    let stands = |f: u32| surfaces.iter().all(|&g| delta(f, g) >= WASH_STEP);
+    if reads(own) && stands(own) {
+        return own;
+    }
+    let [l, ..] = lab(own);
+    let darker = || {
+        let mut target = l;
+        std::iter::from_fn(move || {
+            target -= STEP;
+            (target >= 0.0).then(|| with_lightness(own, target))
+        })
+    };
+    darker()
+        .find(|&f| reads(f) && stands(f))
+        .or_else(|| darker().find(|&f| reads(f)))
+        .unwrap_or(0x0000_00ff)
+}
+
+/// `c` (opaque) moved darker along L\*, its hue kept, until it is `least`
+/// (CIEDE2000) off `c`.
+fn darker(c: u32, least: f64) -> u32 {
+    let [l, ..] = lab(c);
+    let mut target = l;
+    while target - STEP >= 0.0 {
+        target -= STEP;
+        let moved = with_lightness(c, target);
+        if delta(moved, c) >= least {
+            return moved;
+        }
+    }
+    with_lightness(c, 0.0)
 }
 
 /// `green` and `red` told apart, by everyone and by a deuteranope: moved

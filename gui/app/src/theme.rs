@@ -60,6 +60,52 @@ pub fn solid(c: u32) -> u32 {
     c | 0xff
 }
 
+/// The text and icon of a danger button, on [`Theme::danger`]: white, as
+/// on macOS's and Windows' destructive buttons.
+pub const ON_DANGER: u32 = 0xffff_ffff;
+
+/// A tag's wash of `c` (its tone's colour): `c` at
+/// [`derive::TAG_ALPHA`], under its ink ([`Theme::tags`]).
+pub fn tag_wash(c: u32) -> u32 {
+    with_alpha(c, derive::TAG_ALPHA)
+}
+
+/// A tag's text in each tone (`ui::tag`): the tone's colour, moved only
+/// as far as it needs to read on its own wash ([`tag_wash`]) over every
+/// surface a tag sits on (computed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tags {
+    /// Information, open: `--info`'s.
+    pub info: u32,
+    /// Done, confirmed: `--success`'s.
+    pub success: u32,
+    /// A check that agreed: `--agreed`'s.
+    pub agreed: u32,
+    /// Rejected, refused: `--error`'s.
+    pub error: u32,
+    /// Stale, view-only: `--warning`'s.
+    pub warning: u32,
+    /// Conflicting edits: `--conflict`'s.
+    pub conflict: u32,
+    /// A plain state, closed: `--text-muted`'s.
+    pub muted: u32,
+    /// A state that asks nothing: `--text-placeholder`'s, secondary text.
+    pub faint: u32,
+}
+
+impl Tags {
+    const EMPTY: Self = Self {
+        info: 0,
+        success: 0,
+        agreed: 0,
+        error: 0,
+        warning: 0,
+        conflict: 0,
+        muted: 0,
+        faint: 0,
+    };
+}
+
 /// Defines [`Theme`], one `u32` field per role, and [`ROLES`], each
 /// role's property.
 macro_rules! theme {
@@ -88,6 +134,11 @@ macro_rules! theme {
             /// ([`Theme::wash`]): computed, the least that shows on the
             /// editor and the panel.
             pub wash_alpha: u8,
+            /// A danger button's fill under the pointer: [`Theme::danger`]
+            /// a surface step darker (computed).
+            pub danger_hover: u32,
+            /// A tag's text in each tone.
+            pub tags: Tags,
             $($(#[$doc])* pub $field: u32,)*
         }
 
@@ -103,6 +154,8 @@ macro_rules! theme {
                 auto_name_alpha: AUTO_NAME_ALPHA,
                 cast_alpha: CAST_ALPHA,
                 wash_alpha: derive::WASH_ALPHA,
+                danger_hover: 0,
+                tags: Tags::EMPTY,
                 $($field: 0,)*
             };
 
@@ -330,6 +383,10 @@ theme! {
     /// least alpha that sets it a surface step off it). Translucent, so it
     /// sits on any surface.
     element: "--element",
+    /// A danger button's fill: what destroys (else `--error`, made dark
+    /// enough that [`ON_DANGER`] reads on it and set apart from the
+    /// surfaces). Opaque.
+    danger: "--danger",
 }
 
 impl Theme {
@@ -746,6 +803,7 @@ const PARENTS: &[(&str, &str)] = &[
     ("--modified", "--warning"),
     ("--conflict", "--warning"),
     ("--border-control", "--border"),
+    ("--danger", "--error"),
 ];
 
 /// `n` (a checked fraction, 0 to 1) as an `f32`.

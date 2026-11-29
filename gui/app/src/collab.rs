@@ -2378,29 +2378,38 @@ impl Workspace {
     }
 
     /// Stop sharing and Copy ticket (the session's popover); Stop asks
-    /// first while others are linked (they would be disconnected).
+    /// first while others are linked (they would be disconnected), then is
+    /// a danger button.
     pub(crate) fn stop_row(&self, ticket: &str, cx: &mut Context<Self>) -> Div {
         let asking = matches!(
             self.collab.popover,
             Some(Popover::Session { stopping: true })
         );
-        let stop = |primary: bool| {
-            self.collab_button("collab-stop", "Stop sharing".to_owned(), primary)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let linked: Vec<String> =
-                        this.collab.people.iter().map(|p| p.name.clone()).collect();
-                    let asked = matches!(
-                        this.collab.popover,
-                        Some(Popover::Session { stopping: true })
-                    );
-                    if asked || stop_text(&linked).is_none() {
-                        this.leave_session(None, cx);
-                        this.close_overlays(window, cx);
-                    } else {
-                        this.collab.popover = Some(Popover::Session { stopping: true });
-                        cx.notify();
-                    }
-                }))
+        let stop = |danger: bool| {
+            let button = if danger {
+                self.ui()
+                    .button("collab-stop", Kind::Danger)
+                    .label("Stop sharing")
+                    .keeps_focus()
+                    .build()
+            } else {
+                self.collab_button("collab-stop", "Stop sharing".to_owned(), false)
+            };
+            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let linked: Vec<String> =
+                    this.collab.people.iter().map(|p| p.name.clone()).collect();
+                let asked = matches!(
+                    this.collab.popover,
+                    Some(Popover::Session { stopping: true })
+                );
+                if asked || stop_text(&linked).is_none() {
+                    this.leave_session(None, cx);
+                    this.close_overlays(window, cx);
+                } else {
+                    this.collab.popover = Some(Popover::Session { stopping: true });
+                    cx.notify();
+                }
+            }))
         };
         let row = div().flex().justify_end().gap(self.z(6.0));
         let linked: Vec<String> = self.collab.people.iter().map(|p| p.name.clone()).collect();

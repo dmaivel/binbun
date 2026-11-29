@@ -514,6 +514,8 @@ impl Workspace {
             .gap(ui.z(space::S6))
             .child(ui.tag("detached", Tone::Neutral))
             .child(ui.tag("resolved", Tone::Faint))
+            .child(ui.tag("Suggested", Tone::Of(Status::Open)))
+            .child(ui.tag("confirmed", Tone::Of(Status::Success)))
             .child(ui.tag("stale", Tone::Of(Status::Warning)))
             .child(ui.tag("refused", Tone::Of(Status::Error)));
         let sizes = div()
