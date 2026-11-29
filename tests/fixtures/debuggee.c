@@ -9,9 +9,13 @@
  * that does not return. With `values`, the request's first line parsed
  * into a struct in its caller's frame and read through a pointer, its
  * codes weighed one call each (the debugger's typed values); with
- * `reuse`, one stack slot holding two values one after the other. Built
+ * `reuse`, one stack slot holding two values one after the other; with
+ * `heap`, three blocks of known sizes allocated (one through the wrapper
+ * xmalloc, freed through xfree), written, one freed and looked at before
+ * and after (the debugger's allocation tracking). Built
  * at -O2, and at -O0 with debug information (every local in a slot). */
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,6 +171,50 @@ __asm__(
     "    ret\n"
     ".size reuses_slot, .-reuses_slot\n");
 
+/* The heap chain: 24 bytes by xmalloc (malloc's wrapper: its result and
+ * its size passed through), 100 by calloc (25 ints), 4000 by malloc, each
+ * written; the calloc'd block shown to heap_seen (a stop with the block in
+ * its first argument) before and after its free; the first freed by
+ * xfree (free's wrapper). */
+static volatile int frees;
+
+__attribute__((noipa)) void *xmalloc(size_t size) {
+    void *block = malloc(size);
+    if (!block)
+        abort();
+    return block;
+}
+
+__attribute__((noipa)) void xfree(void *block) {
+    free(block);
+    frees++;
+}
+
+__attribute__((noipa)) void heap_seen(const void *block) {
+    __asm__ volatile("" ::"r"(block) : "memory");
+}
+
+__attribute__((noipa)) long heap_blocks(void) {
+    char *name = xmalloc(24);
+    int *squares = calloc(25, sizeof *squares);
+    char *page = malloc(4000);
+    if (!name || !squares || !page)
+        return -1;
+    strcpy(name, "binbun heap");
+    for (int i = 0; i < 25; i++)
+        squares[i] = i * i;
+    memset(page, 'x', 4000);
+    heap_seen(squares);
+    long sum = squares[24] + name[0] + page[3999];
+    uintptr_t kept = (uintptr_t)squares;
+    free(squares);
+    heap_seen((const void *)kept);
+    printf("heap %s %ld\n", name, sum);
+    xfree(name);
+    free(page);
+    return sum;
+}
+
 int main(int argc, char **argv) {
     size_t n = 0;
     ssize_t got;
@@ -193,6 +241,8 @@ int main(int argc, char **argv) {
         printf("values %ld\n", describe_request(buffer, n));
     if (argc > 1 && strcmp(argv[1], "reuse") == 0)
         printf("reuse %ld\n", reuses_slot((long)n));
+    if (argc > 1 && strcmp(argv[1], "heap") == 0)
+        heap_blocks();
     printf("header %zu of %zu\n", header, n);
     return 3;
 }

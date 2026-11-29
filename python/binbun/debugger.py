@@ -92,6 +92,25 @@ debug register, a :class:`Write` each with the values and the writing
 instruction and C line where they can be told. Each ends at its limit,
 the program's end, a stop of another kind, or its timeout (the program
 interrupted), the target stopped there.
+
+**Helpers** (pwndbg's and gef's) read the stopped program and answer in
+records (``str()`` for reading, ``to_dict()``, ``rows()`` for lists):
+``t.vmmap()`` its mappings (:class:`MemoryMap`); ``t.xinfo(address)``
+what an address is (:class:`AddressInfo`: mapping, function and C line,
+library symbol, stack frame and variable, allocation);
+``t.telescope()`` the words at the stack pointer and their pointer
+chains (:class:`Telescope`); :func:`checksec` and ``t.checksec()`` the
+binary's hardening (:class:`Checksec`); ``t.triage()`` a fault's facts
+(:class:`Triage`); ``t.track_allocations()``, then ``t.allocations``
+and ``t.allocation_of(address)``, the blocks the program's allocators
+made since (:data:`ALLOCATORS`: the malloc family, ``operator new``,
+jemalloc, tcmalloc, mimalloc; the program's own wrappers with ``db=``)
+with where they were made and freed (:class:`Allocation`);
+:func:`allocators_in` the allocators a binary imports or defines (on
+every platform: Windows' heap API and macOS's malloc zones too) and
+:func:`wrappers_in` the program's own wrappers. A parser of the heap
+itself (glibc's bins, Windows' NT and segment heaps, libmalloc, musl),
+for blocks made before tracing began, is a later slice.
 """
 
 from __future__ import annotations
@@ -107,7 +126,15 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from binbun import _native
+from binbun import _helpers, _native
+from binbun._allocators import (
+    ALLOCATORS,
+    Allocator,
+    FoundAllocator,
+    Wrapper,
+    allocators_in,
+    wrappers_in,
+)
 from binbun._native import CLine, _address
 from binbun._errors import (
     BinbunError,
@@ -115,9 +142,23 @@ from binbun._errors import (
     MemoryAccessError,
     NotLiveError,
     StaleHandleError,
+    StateError,
     TargetExitedError,
     TargetRunningError,
     UnsupportedError,
+)
+from binbun._helpers import (
+    AddressInfo,
+    Allocation,
+    Allocations,
+    Checksec,
+    MemoryMap,
+    Region,
+    SecurityFact,
+    Telescope,
+    TelescopeWord,
+    Triage,
+    checksec,
 )
 from binbun.ir import RegisterPlace, StackPlace, Type
 
@@ -126,32 +167,49 @@ if TYPE_CHECKING:
     from binbun.ir import L2, Locations, Variable
 
 __all__ = [
+    "ALLOCATORS",
     "ARGUMENTS",
+    "AddressInfo",
+    "Allocation",
+    "Allocations",
+    "Allocator",
     "Breakpoint",
     "BreakpointStop",
     "Breakpoints",
     "CallNode",
     "CallTrace",
+    "Checksec",
     "EntryStop",
     "ExitStop",
+    "FoundAllocator",
     "Frame",
     "Hit",
     "InterruptStop",
     "Memory",
+    "MemoryMap",
     "Module",
     "Output",
+    "Region",
     "Registers",
+    "SecurityFact",
     "SignalStop",
     "Signals",
     "Stdin",
     "StepStop",
     "Stop",
     "Target",
+    "Telescope",
+    "TelescopeWord",
     "Thread",
+    "Triage",
     "Value",
+    "Wrapper",
     "Write",
+    "allocators_in",
+    "checksec",
     "connect",
     "launch",
+    "wrappers_in",
 ]
 
 OUTPUT_LIMIT: int = 1 << 20
@@ -211,7 +269,7 @@ def launch(
         timeout=float(timeout),
         output_limit=OUTPUT_LIMIT,
     )
-    target = Target(native, db=db, timeout=float(timeout))
+    target = Target(native, db=db, timeout=float(timeout), aslr=aslr)
     if input is not None:
         native.stdin_write(bytes(input))
         native.stdin_close()
@@ -269,7 +327,7 @@ def connect(
         static_entry=None if db is None else db.start_ip,
         timeout=float(timeout),
     )
-    return Target(native, db=db, timeout=float(timeout))
+    return Target(native, db=db, timeout=float(timeout), aslr=None)
 
 
 def _hex(value: int | None) -> str:
@@ -1345,16 +1403,21 @@ class Target:
     stdin: Stdin
     """Its stdin (with ``input=None``)."""
 
-    def __init__(self, native: _Target, *, db: Database | None, timeout: float) -> None:
+    def __init__(self, native: _Target, *, db: Database | None, timeout: float, aslr: bool | None) -> None:
         self._native = native
         self._timeout = timeout
         self.db = db
+        self._aslr = aslr
         self._bounds = None if db is None else (db.minimum_ea, db.maximum_ea)
         self._stop: Stop | None = None
         self._waiting = 0
         self._condition = False
         self._output: Output | None = None
         self._l2s: dict[tuple[int, int, int], L2] = {}
+        self._tracker: _helpers._Tracker | None = None
+        self._symbol_tables: dict[str, _native._Symbols | None] = {}
+        self._names_index: tuple[tuple[int, int], list[tuple[int, str]]] | None = None
+        self._entry_address: int | None = None
         self.breakpoints = Breakpoints(self)
         self.registers = Registers(self)
         self.memory = Memory(self)
@@ -1771,7 +1834,7 @@ class Target:
         raw = self._native.wait(self._timeout)
         if raw is None:
             raise DebuggerError(f"the program did not stop within {self._timeout} s of the interrupt")
-        return self._take(raw)
+        return self._take(self._seen(raw) or raw)
 
     def kill(self) -> None:
         """Kills the program (interrupting it first if it runs)."""
@@ -1794,7 +1857,161 @@ class Target:
         data = self._native.finish()
         self._output = Output(*data) if data is not None else Output(b"", b"", 0, 0)
         self.breakpoints._ended()
+        if self._tracker is not None:
+            self._tracker.ended()
         return self._output
+
+    # --- Helpers -------------------------------------------------------
+
+    def vmmap(self) -> MemoryMap:
+        """The program's mappings at this stop (pwndbg's ``vmmap``), each
+        of its kind (``image``, ``library``, ``heap``, ``stack``,
+        ``vdso``...): ``/proc/<pid>/maps`` read through the stub's host
+        I/O (``vFile``). Raises :class:`~binbun.UnsupportedError` saying
+        why when the stub cannot give them (a stub connected to without
+        host I/O or the process id)."""
+        return _helpers.vmmap(self)
+
+    def xinfo(self, address: int) -> AddressInfo:
+        """What the live ``address`` is (pwndbg's ``xinfo``): its mapping
+        and offset in its file; in the main image with ``db=``, its static
+        address, the database's function (and C line) or named data item
+        and offset, and section; in a library, the nearest symbol of its
+        file (read here); in a thread's stack, the frame holding it and,
+        with ``db=``, the variable there; in the heap with allocations
+        tracked, the allocation holding it. An :class:`AddressInfo`."""
+        return _helpers.xinfo(self, address)
+
+    def telescope(self, address: int | None = None, count: int = 8) -> Telescope:
+        """``count`` words from the live ``address`` (the stopped
+        thread's stack pointer by default), each with its chain of
+        dereferences (while the value is a readable address, at most
+        four, a cycle stopping it), each pointer described in short by
+        :meth:`xinfo` (``main+0x2a``, ``[heap] alloc 0x5555...``, a
+        string's text, code's instruction), and the offsets from the start
+        and the stack pointer (pwndbg's ``telescope``)."""
+        return _helpers.telescope(self, address, count)
+
+    def checksec(self) -> Checksec:
+        """The program's hardening (:func:`checksec` of its file: the
+        database's, else the main image's) and the run's: ``aslr``
+        (whether its addresses are randomized: its personality and the
+        system's setting, read through the stub) and the main image's
+        ``slide``."""
+        return _helpers.run_checksec(self)
+
+    def triage(self) -> Triage:
+        """The facts of the signal the program stopped on (a
+        ``Stop.Signal``; any other stop raises
+        :class:`~binbun.StateError`): the signal and its code, the fault
+        address (gdbserver's siginfo, else computed from the faulting
+        instruction), the instruction, its C line (``db=``), the access
+        and operand decoded from it, what the address is (:meth:`xinfo`:
+        the null page, unmapped, the guard gap below a stack, a live or
+        freed allocation when tracked, read-only memory), the frames and
+        the registers the instruction uses, and a sentence of them. No
+        verdict is drawn."""
+        return _helpers.triage(self)
+
+    def track_allocations(
+        self,
+        enabled: bool = True,
+        *,
+        depth: int = 4,
+        wrappers: bool = True,
+        timeout: float | None = 10.0,
+    ) -> None:
+        """Starts (or with ``False``, stops) tracing the program's
+        allocations: breakpoints binbun owns, not in ``t.breakpoints``, on
+        every allocator of :data:`ALLOCATORS` the program's modules define
+        (the malloc family in whatever libc is loaded, jemalloc, tcmalloc
+        and mimalloc, C++'s ``operator new`` and ``delete``: by each
+        library's exported symbols at its live base, the main image's
+        symbols, and with ``db=`` the database's functions so named: a
+        static or stripped program's own ``malloc``), and on the return
+        address of each call seen. Each call's arguments, its result and
+        the ``depth`` frames calling it are recorded as the program runs
+        (:attr:`allocations`, :meth:`allocation_of`), its stops there
+        resumed at once. A call an allocator makes of another (``operator
+        new``'s ``malloc``) is not seen apart. With ``db=`` and
+        ``wrappers``, the program's own wrappers the engine finds
+        (:func:`wrappers_in`: ``xmalloc``, ``xfree``) are each
+        allocation's site: the call of the wrapper, the allocator inside
+        still the one traced. Each call costs stops (two for an
+        allocation, one for a free) and an unwinding: about 0.6 ms a call
+        under a local gdbserver, so a program allocating much runs much
+        slower.
+
+        Call it stopped, before running on. At the first stop (in the
+        dynamic linker, libc not loaded yet) it first runs the program to
+        its entry point, where the libraries are (``timeout`` seconds; the
+        target left there, a ``Stop.Step``). Libraries loaded later
+        (``dlopen``) are not searched. Raises
+        :class:`~binbun.UnsupportedError` naming what was looked for and
+        where when no allocator is found. ``False`` removes the
+        breakpoints and keeps what was recorded; so does the program's
+        end."""
+        self._resuming("track_allocations()")
+        self._stopped()
+        if depth < 1:
+            raise ValueError(f"depth must be >= 1, not {depth}")
+        if self._tracker is not None and self._tracker.active:
+            self._tracker.stop()
+        if not enabled:
+            return
+        tracker = _helpers._Tracker(self, depth, _deadline(timeout), wrappers)
+        tracker.start()
+        self._tracker = tracker
+
+    @property
+    def allocations(self) -> Allocations:
+        """Every allocation seen since :meth:`track_allocations`, live
+        and freed. Raises :class:`~binbun.StateError` if they were never
+        tracked."""
+        return self._tracked().snapshot()
+
+    def allocation_of(self, address: int) -> Allocation | None:
+        """The traced allocation holding the live ``address`` (its start,
+        size, state and call site): a live one, else the last freed one;
+        ``None`` if none traced holds it. It knows only the allocations
+        made after :meth:`track_allocations` started: a block made before
+        is ``None`` too. Raises :class:`~binbun.StateError` if allocations
+        were never tracked."""
+        return self._tracked().allocation_of(int(address))
+
+    def _tracked(self) -> _helpers._Tracker:
+        if self._tracker is None:
+            raise StateError(
+                "allocations are not tracked: call t.track_allocations() before the program allocates"
+            )
+        return self._tracker
+
+    def _seen(self, raw: Any) -> Any:
+        """The native stop ``raw`` as allocation tracking leaves it:
+        ``None`` when it is a stop at tracking's breakpoints alone."""
+        if self._tracker is None:
+            return raw
+        return self._tracker.see(raw)
+
+    def _entry(self) -> int | None:
+        """The main image's live entry (``AT_ENTRY``), read once."""
+        if self._entry_address is None:
+            self._entry_address = self._native.entry()
+        return self._entry_address
+
+    def _program_path(self) -> str | None:
+        """The program's file here: the database's, else the main
+        image's (the module, else the mapping holding the entry)."""
+        if self.db is not None:
+            return self.db.path
+        main = self._native.modules()[0]
+        if main is not None:
+            return main[0]
+        try:
+            images = self.vmmap().of_kind("image")
+        except UnsupportedError:
+            return None
+        return images[0].path if images else None
 
     # --- Internals -----------------------------------------------------
 
@@ -1872,7 +2089,15 @@ class Target:
         left = None if deadline is None else max(0.1, deadline - time.monotonic())
         self._waiting += 1
         try:
-            raw = self._native.wait(left)
+            while True:
+                raw = self._native.wait(left)
+                seen = None if raw is None else self._seen(raw)
+                if raw is None or seen is not None:
+                    raw = seen
+                    break
+                # A stop at allocation tracking's breakpoints alone.
+                self._native.cont()
+                left = None if deadline is None else max(0.1, deadline - time.monotonic())
         except KeyboardInterrupt:
             self._take(self._halt())
             raise
@@ -2036,6 +2261,10 @@ class Target:
                     return None
                 raw = self._halt()
                 return raw, self._take(raw)
+            raw = self._seen(raw)
+            if raw is None:
+                self._resume()
+                continue
             stop = self._condition_of(self._take(raw))
             if stop is None:
                 self._resume()
@@ -2092,6 +2321,8 @@ class Target:
             stop = ExitStop(signal=a, **common)
         if isinstance(stop, ExitStop):
             self.breakpoints._ended()
+            if self._tracker is not None:
+                self._tracker.ended()
         self._stop = stop
         return stop
 

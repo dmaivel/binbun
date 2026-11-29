@@ -25,7 +25,9 @@
 #                        pops its argument with `pops`, a call that does not
 #                        return with `fail`, a request read through a pointer
 #                        and weighed a call per code with `values`, one
-#                        stack slot reused for two values with `reuse`)
+#                        stack slot reused for two values with `reuse`,
+#                        three heap blocks of known sizes, one freed, with
+#                        `heap`)
 #   debuggee-O0-x86_64.elf  GCC, -O0 -g, PIE: the same, every local in a
 #                        stack slot, named and typed by its debug information
 #                        (the debugger's typed values, the variables' rows)
@@ -47,6 +49,25 @@
 #                          PIE: a base class with virtual methods, two
 #                          derived classes, virtual calls through a base
 #                          pointer (C++ classes from RTTI and vtables)
+#
+# and from newdelete.cpp:
+#
+#   newdelete-x86_64.elf  G++, -O2, PIE: operator new and new[], a sized
+#                         delete and delete[] (the debugger's allocation
+#                         tracking of libstdc++'s allocators)
+#
+# and from allocators-win.cpp and allocators-mac.c, imports alone (the
+# debugger's table of allocators resolved against a PE and a Mach-O),
+# linked against import libraries and a libSystem stub made here:
+#
+#   allocators-msvc-x86_64.exe  clang-cl and lld-link, /O2, no CRT:
+#                         HeapAlloc, HeapReAlloc, HeapFree (KERNEL32),
+#                         RtlAllocateHeap, RtlReAllocateHeap, RtlFreeHeap
+#                         (ntdll), malloc, calloc, realloc, free,
+#                         _aligned_malloc, _aligned_free and MSVC's operator
+#                         new, new[], sized delete and delete[] (msvcrt)
+#   allocators-x86_64.macho  Clang and ld64.lld, -O2, macOS 11: the malloc
+#                         family and malloc_zone_* (libSystem)
 #
 # and from rodata.c:
 #
@@ -461,6 +482,38 @@ gcc -O2 -g0 -o x87-x86_64.elf x87.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o aggregates-x86_64.exe aggregates-win.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o saves-x86_64.exe saves-win.c
 x86_64-w64-mingw32-gcc -nostdlib -Wl,-e,main -o chained-x86_64.exe chained.s
+g++ -O2 -g0 -o newdelete-x86_64.elf newdelete.cpp
+scratch=$(mktemp -d)
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetProcessHeap\nHeapAlloc\nHeapReAlloc\nHeapFree\nExitProcess\n' \
+    >"$scratch/kernel32.def"
+printf 'LIBRARY ntdll.dll\nEXPORTS\nRtlAllocateHeap\nRtlReAllocateHeap\nRtlFreeHeap\n' >"$scratch/ntdll.def"
+printf 'LIBRARY msvcrt.dll\nEXPORTS\nmalloc\ncalloc\nrealloc\nfree\n_aligned_malloc\n_aligned_free\n%s\n%s\n%s\n%s\n' \
+    '??2@YAPEAX_K@Z' '??_U@YAPEAX_K@Z' '??3@YAXPEAX_K@Z' '??_V@YAXPEAX@Z' >"$scratch/msvcrt.def"
+for library in kernel32 ntdll msvcrt; do
+    llvm-dlltool -m i386:x86-64 -d "$scratch/$library.def" -l "$scratch/$library.lib"
+done
+clang-cl /nologo /O2 /GS- /Brepro /c /Fo"$scratch/allocators-win.obj" allocators-win.cpp
+lld-link /nologo /nodefaultlib /entry:mainCRTStartup /subsystem:console /Brepro \
+    /out:allocators-msvc-x86_64.exe "$scratch/allocators-win.obj" \
+    "$scratch/kernel32.lib" "$scratch/ntdll.lib" "$scratch/msvcrt.lib"
+cat >"$scratch/libSystem.tbd" <<'EOF'
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1311
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _malloc, _calloc, _realloc, _free, _posix_memalign, _valloc,
+                       _malloc_default_zone, _malloc_zone_malloc, _malloc_zone_calloc,
+                       _malloc_zone_realloc, _malloc_zone_memalign, _malloc_zone_free,
+                       dyld_stub_binder ]
+...
+EOF
+clang -target x86_64-apple-macos11 -O2 -c -o "$scratch/allocators-mac.o" allocators-mac.c
+ld64.lld -arch x86_64 -platform_version macos 11.0 11.0 -o allocators-x86_64.macho \
+    "$scratch/allocators-mac.o" "$scratch/libSystem.tbd"
+rm -r "$scratch"
 debug() {
     "$@" "$map" -o debug.elf
     objcopy --only-keep-debug debug.elf "$out"

@@ -104,7 +104,9 @@ Where the C does not answer a question (which object a store reaches, what bound
 wrote), read the function's L2 as records: doc.l2 (binbun.ir; api(\"L2\")). \
 To confirm a claim by running the program, use the debugger (binbun.debugger.launch with db= and input=; \
 api(\"debugger\")): prefer its batches (trace_calls, run_to, who_writes) to single steps, and give every \
-wait a timeout. Only the user's own build runs here: a program that is not runs only in a VM (connect to the \
+wait a timeout; for a crash, t.triage() gives its facts and t.allocation_of(address) the heap block \
+holding an address (t.track_allocations() on from the start). Only the user's own build runs here: a \
+program that is not runs only in a VM (connect to the \
 VM's debugger stub with binbun.debugger.connect(\"localhost:PORT\", db=db); never launch it here). \
 You are a participant in the user's binbun session: your cursor follows the addresses your code touches. \
 Rules: (1) each python call's writes (names, types, comments, prototypes) are made in binbun as one \

@@ -2309,6 +2309,12 @@ The program has ended (or the target was finished): there is nothing left to rea
 
 gdbserver went away without saying the program ended.
 
+### StateError {#binbun.StateError}
+
+`class StateError(DebuggerError)`
+
+The program is not in the state a request needs: `t.triage()` at a stop that is no signal's, `t.allocation_of` with allocations not tracked. The message says which.
+
 ### UnsupportedError {#binbun.UnsupportedError}
 
 `class UnsupportedError(DebuggerError)`
@@ -5430,6 +5436,8 @@ binbun's debugger: a program run under gdbserver, in this process.
 
 **Batches** run many steps or hits in one call, with a timeout each, and return frozen records: `t.trace_calls(depth=, limit=)` steps until the current function returns and gives its calls as a tree (`CallTrace`: each call's arguments, return value and instructions); `t.run_to(where, collect=f, hits=)` stops at `where` again and again, a `Hit` each with `f(t)`; `t.who_writes(address, size)` watches up to 8 aligned bytes with a debug register, a `Write` each with the values and the writing instruction and C line where they can be told. Each ends at its limit, the program's end, a stop of another kind, or its timeout (the program interrupted), the target stopped there.
 
+**Helpers** (pwndbg's and gef's) read the stopped program and answer in records (`str()` for reading, `to_dict()`, `rows()` for lists): `t.vmmap()` its mappings (`MemoryMap`); `t.xinfo(address)` what an address is (`AddressInfo`: mapping, function and C line, library symbol, stack frame and variable, allocation); `t.telescope()` the words at the stack pointer and their pointer chains (`Telescope`); `checksec` and `t.checksec()` the binary's hardening (`Checksec`); `t.triage()` a fault's facts (`Triage`); `t.track_allocations()`, then `t.allocations` and `t.allocation_of(address)`, the blocks the program's allocators made since (`ALLOCATORS`: the malloc family, `operator new`, jemalloc, tcmalloc, mimalloc; the program's own wrappers with `db=`) with where they were made and freed (`Allocation`); `allocators_in` the allocators a binary imports or defines (on every platform: Windows' heap API and macOS's malloc zones too) and `wrappers_in` the program's own wrappers. A parser of the heap itself (glibc's bins, Windows' NT and segment heaps, libmalloc, musl), for blocks made before tracing began, is a later slice.
+
 ### Module functions {#binbun.debugger-functions}
 
 `connect(address: str | os.PathLike[str], *, db: Database | None = None, allow_remote: bool = False, timeout: float = 30.0) -> Target`
@@ -5450,10 +5458,31 @@ binbun's debugger: a program run under gdbserver, in this process.
 
     Raises `binbun.LaunchError` if gdbserver or the program does not start (all killed), `binbun.UnsupportedError` off Linux; Ctrl-C kills what was started and raises `KeyboardInterrupt`.
 
+`allocators_in(db: Database) -> list[FoundAllocator]`
+: The allocators of `ALLOCATORS` the binary of `db` imports (by name, from the library it names) and those among its own functions (by symbol, else name: a static program's `malloc`, named by its symbols or a signature; import thunks and PLT entries left out), in address order.
+
+`checksec(binary: Database | str | os.PathLike[str]) -> Checksec`
+: The hardening of a binary as its file says it, no process run: a `Checksec` of facts, each with where it was read. `binary` is a database (its file, `db.path`) or a path. Raises `binbun.UnsupportedError` naming what is not read yet (a Mach-O file), `OSError` if the file does not read.
+
+`wrappers_in(db: Database, *, limit: int = 256) -> list[Wrapper]`
+: The program's own allocator wrappers the engine finds: of the functions calling an allocator (up to `limit` of them, each decompiled the first time), those whose L2 passes a parameter to the allocator's size and returns its result (`xmalloc`), or passes a parameter to a freeing allocator (`xfree`). A wrapper of a wrapper is not followed.
+
 ### Module constants and types {#binbun.debugger-constants}
 
 `ARGUMENTS: tuple[str, ...]`
 : The registers of the first six integer arguments (the SysV ABI's).
+
+`ALLOCATORS: tuple[Allocator, ...]`
+: Every allocator known (see the module's documentation).
+
+`_POINTING = ('rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'rip')`
+:
+
+`_SI_CODES = {0: 'SI_USER', 128: 'SI_KERNEL', -1: 'SI_QUEUE', -2: 'SI_TIMER', -3: 'SI_MESGQ', -4: 'SI_ASYNCIO', -5: 'SI_SIGIO', -6: 'SI_TKILL'}`
+:
+
+`_WIDTHS = {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte', 16: 'xmmword', 32: 'ymmword', 64: 'zmmword'}`
+:
 
 ### Breakpoint {#binbun.debugger.Breakpoint}
 
@@ -5877,7 +5906,7 @@ Why the program stopped, where and when: one of the kinds below, matched as `cas
 
 A program under gdbserver (`launch`), or a stub's (`connect`). A context manager: at the end of the `with` the program and gdbserver launched are killed, a program connected to is detached from.
 
-`Target(native: _Target, *, db: Database | None, timeout: float)`
+`Target(native: _Target, *, db: Database | None, timeout: float, aslr: bool | None)`
 :
 
 `db: Database | None`
@@ -5966,6 +5995,32 @@ A program under gdbserver (`launch`), or a stub's (`connect`). A context manager
 
 `finish() -> Output`
 : Ends it all: the program launched killed if still there, gdbserver ended, both reaped; a program connected to detached from (our breakpoints removed), left to run. What the program wrote. Again: the same output.
+
+`vmmap() -> MemoryMap`
+: The program's mappings at this stop (pwndbg's `vmmap`), each of its kind (`image`, `library`, `heap`, `stack`, `vdso`...): `/proc/<pid>/maps` read through the stub's host I/O (`vFile`). Raises `binbun.UnsupportedError` saying why when the stub cannot give them (a stub connected to without host I/O or the process id).
+
+`xinfo(address: int) -> AddressInfo`
+: What the live `address` is (pwndbg's `xinfo`): its mapping and offset in its file; in the main image with `db=`, its static address, the database's function (and C line) or named data item and offset, and section; in a library, the nearest symbol of its file (read here); in a thread's stack, the frame holding it and, with `db=`, the variable there; in the heap with allocations tracked, the allocation holding it. An `AddressInfo`.
+
+`telescope(address: int | None = None, count: int = 8) -> Telescope`
+: `count` words from the live `address` (the stopped thread's stack pointer by default), each with its chain of dereferences (while the value is a readable address, at most four, a cycle stopping it), each pointer described in short by `xinfo` (`main+0x2a`, `[heap] alloc 0x5555...`, a string's text, code's instruction), and the offsets from the start and the stack pointer (pwndbg's `telescope`).
+
+`checksec() -> Checksec`
+: The program's hardening (`checksec` of its file: the database's, else the main image's) and the run's: `aslr` (whether its addresses are randomized: its personality and the system's setting, read through the stub) and the main image's `slide`.
+
+`triage() -> Triage`
+: The facts of the signal the program stopped on (a `Stop.Signal`; any other stop raises `binbun.StateError`): the signal and its code, the fault address (gdbserver's siginfo, else computed from the faulting instruction), the instruction, its C line (`db=`), the access and operand decoded from it, what the address is (`xinfo`: the null page, unmapped, the guard gap below a stack, a live or freed allocation when tracked, read-only memory), the frames and the registers the instruction uses, and a sentence of them. No verdict is drawn.
+
+`track_allocations(enabled: bool = True, *, depth: int = 4, wrappers: bool = True, timeout: float | None = 10.0) -> None`
+: Starts (or with `False`, stops) tracing the program's allocations: breakpoints binbun owns, not in `t.breakpoints`, on every allocator of `ALLOCATORS` the program's modules define (the malloc family in whatever libc is loaded, jemalloc, tcmalloc and mimalloc, C++'s `operator new` and `delete`: by each library's exported symbols at its live base, the main image's symbols, and with `db=` the database's functions so named: a static or stripped program's own `malloc`), and on the return address of each call seen. Each call's arguments, its result and the `depth` frames calling it are recorded as the program runs (`allocations`, `allocation_of`), its stops there resumed at once. A call an allocator makes of another (`operator new`'s `malloc`) is not seen apart. With `db=` and `wrappers`, the program's own wrappers the engine finds (`wrappers_in`: `xmalloc`, `xfree`) are each allocation's site: the call of the wrapper, the allocator inside still the one traced. Each call costs stops (two for an allocation, one for a free) and an unwinding: about 0.6 ms a call under a local gdbserver, so a program allocating much runs much slower.
+
+    Call it stopped, before running on. At the first stop (in the dynamic linker, libc not loaded yet) it first runs the program to its entry point, where the libraries are (`timeout` seconds; the target left there, a `Stop.Step`). Libraries loaded later (`dlopen`) are not searched. Raises `binbun.UnsupportedError` naming what was looked for and where when no allocator is found. `False` removes the breakpoints and keeps what was recorded; so does the program's end.
+
+`allocations: Allocations`
+: Every allocation seen since `track_allocations`, live and freed. Raises `binbun.StateError` if they were never tracked.
+
+`allocation_of(address: int) -> Allocation | None`
+: The traced allocation holding the live `address` (its start, size, state and call site): a live one, else the last freed one; `None` if none traced holds it. It knows only the allocations made after `track_allocations` started: a block made before is `None` too. Raises `binbun.StateError` if allocations were never tracked.
 
 ### Thread {#binbun.debugger.Thread}
 
@@ -6091,3 +6146,554 @@ A write `Target.who_writes` saw: its `index` (from 0), the `thread` that wrote, 
 
 `to_dict() -> dict[str, Any]`
 : The record as plain data (the function as its entry, the line as its function, number and text).
+
+### AddressInfo {#binbun.debugger.AddressInfo}
+
+What a live `address` is (`t.xinfo(address)`), as far as the program, its files and the database say:
+
+- `mapping` holding it (`None`: unmapped, or the mappings unknown) and `kind` (the mapping's, else `unmapped`); `offset`, its offset in the mapped file.
+- In the main image with `db=`: its `static` address, the `function` holding it and `function_offset`, its C `line` when it is code; else the database's `name` at or below it in its `section` and `name_offset`.
+- In another file (a library, or the image without `db=`): the nearest `symbol` at or below it in that file (exported, or from its `.symtab`), `symbol_offset`, and whether the symbol's size holds it (`in_symbol`).
+- In a thread's stack: the `frame` whose range (its stack pointer up to its canonical frame address) holds it and, with `db=`, the frame's `variable` there and `variable_offset`.
+- In the heap with allocations tracked: the `allocation` holding it, live or freed.
+- `notes`: facts about it (the null page, the guard gap below a stack, no access, read-only).
+
+`str()` lists them; `short()` is one phrase (`main+0x2a`); `to_dict()` plain data.
+
+`address: int`
+:
+
+`mapping: Region | None`
+:
+
+`kind: str`
+:
+
+`offset: int | None`
+:
+
+`static: int | None`
+:
+
+`function: Function | None`
+:
+
+`function_offset: int | None`
+:
+
+`line: CLine | None`
+:
+
+`section: str | None`
+:
+
+`name: str | None`
+:
+
+`name_offset: int | None`
+:
+
+`symbol: str | None`
+:
+
+`symbol_offset: int | None`
+:
+
+`in_symbol: bool | None`
+:
+
+`frame: Frame | None`
+:
+
+`variable: str | None`
+:
+
+`variable_offset: int | None`
+:
+
+`allocation: Allocation | None`
+:
+
+`notes: tuple[str, ...]`
+:
+
+`short() -> str`
+: One phrase: the function or symbol and offset, the allocation, the frame and variable, the name, or the mapping's kind.
+
+`describe() -> str`
+: A phrase of facts for a sentence: what it is and where.
+
+`to_dict() -> dict[str, Any]`
+: Plain data (the mapping as a dict, the function as its entry, the line as its function, number and text, the frame as its index, the allocation as a dict).
+
+`__str__() -> str`
+:
+
+### Allocation {#binbun.debugger.Allocation}
+
+A block `Target.track_allocations` saw made: its `index` (in the order made), live `address` and `size` (as asked: `calloc`'s product), the `allocator` that made it (an `Allocator`; `function` its symbol) and its `arguments`, the `thread`, `allocated_at` (the frames calling the allocator, innermost first), the program's `wrapper` it was made through (`xmalloc`), if any, and `site`, the frame that asked for it (the wrapper's caller, else the allocator's); once freed, `freed_by` (the freeing allocator's symbol, `free`, `_ZdlPvm`, `realloc`; `unseen` when another block was made at its address without a free seen), `freed_at`, `freed_wrapper` and `freed_site` likewise. `state` is `live` or `freed`.
+
+`index: int`
+:
+
+`address: int`
+:
+
+`size: int`
+:
+
+`allocator: Allocator`
+:
+
+`arguments: tuple[int, ...]`
+:
+
+`thread: int | None`
+:
+
+`allocated_at: tuple[Frame, ...]`
+:
+
+`wrapper: str | None`
+:
+
+`freed_by: str | None`
+:
+
+`freed_at: tuple[Frame, ...] | None`
+:
+
+`freed_wrapper: str | None`
+:
+
+`function: str`
+: The allocator's symbol (`malloc`, `_Znwm`).
+
+`live: bool`
+: Whether it is not freed.
+
+`state: Literal['live', 'freed']`
+: `live` or `freed`.
+
+`end: int`
+: The address after its last byte.
+
+`site: Frame | None`
+: The frame that asked for it (at its return address): the wrapper's caller, else the allocator's.
+
+`freed_site: Frame | None`
+: The frame that freed it, if freed where seen (the wrapper's caller, else the freeing allocator's).
+
+`__contains__(address: object) -> bool`
+:
+
+`row() -> tuple[Any, ...]`
+: Its row: `Allocations.COLUMNS`' values (frames as their places).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data (frames as their dicts).
+
+`__str__() -> str`
+:
+
+### Allocations {#binbun.debugger.Allocations}
+
+Every allocation `Target.track_allocations` saw (`t.allocations`), in the order made: `live` and `freed` the ones of each kind, `calls` how many allocator calls it saw, `unknown_frees` the frees of blocks it did not see made, `traced` where each allocator traced was found (its symbol, and the module or `database`), and `wrappers` the program's own wrappers found. `rows()` the table.
+
+`COLUMNS: ClassVar[tuple[str, ...]]`
+: The columns of `rows` (frames as their places: `heap_blocks+0x26`).
+
+`allocations: tuple[Allocation, ...]`
+:
+
+`calls: int`
+:
+
+`unknown_frees: int`
+:
+
+`traced: tuple[tuple[str, str], ...]`
+:
+
+`wrappers: tuple[str, ...]`
+:
+
+`live: list[Allocation]`
+: Those not freed.
+
+`freed: list[Allocation]`
+: Those freed.
+
+`rows() -> list[tuple[Any, ...]]`
+: The allocations as plain tuples (`COLUMNS`).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__iter__() -> Iterator[Allocation]`
+:
+
+`__len__() -> int`
+:
+
+`__getitem__(index: int) -> Allocation`
+:
+
+`__str__() -> str`
+:
+
+### Allocator {#binbun.debugger.Allocator}
+
+An allocator of `ALLOCATORS`: its symbol `name` (as the binary has it: `malloc`, `_Znwm`, `??2@YAPEAX_K@Z`), how it reads (`shown`: `operator new(size_t)`), its `family` (`libc`, `c++`, `msvc c++`, `jemalloc`, `tcmalloc`, `mimalloc`, `windows heap`, `macos zone`), its `role` (`allocate`, `free`, `reallocate`), and its arguments by position from 0: `size` (those whose product is the size asked), `pointer` (the block freed or moved), `alignment`, `out` (where the block's address is written, the result then 0 on success; `None`: the result is the block).
+
+`name: str`
+:
+
+`shown: str`
+:
+
+`family: str`
+:
+
+`role: Literal['allocate', 'free', 'reallocate']`
+:
+
+`size: tuple[int, ...]`
+:
+
+`pointer: int | None`
+:
+
+`alignment: int | None`
+:
+
+`out: int | None`
+:
+
+`arity: int`
+: How many of its arguments it reads.
+
+`size_of(arguments: tuple[int, ...]) -> int`
+: The size its `arguments` ask for.
+
+### Checksec {#binbun.debugger.Checksec}
+
+What a binary's file says of its hardening (`checksec`, `t.checksec()`), a `SecurityFact` each, with where it was read. An ELF file: `nx` (`PT_GNU_STACK`), `pie` (`ET_DYN` with an entry), `relro` (`none`, `partial`, `full`), `canary` (`__stack_chk_fail`), `fortify` (the `*_chk` functions), `rpath`, `runpath`, `stripped` (no `.symtab`), `ibt` and `shstk` (CET, in the GNU property note). A PE file: `nx`, `aslr`, `high_entropy_va`, `cfg`, `safeseh`. A run's (`t.checksec()`): `aslr` (the process's), `slide`. `c["relro"]` is a value; `str()` the table; `rows()`.
+
+`COLUMNS: ClassVar[tuple[str, ...]]`
+: The columns of `rows`.
+
+`path: str`
+:
+
+`facts: tuple[SecurityFact, ...]`
+:
+
+`__getitem__(name: str) -> bool | int | str | tuple[str, ...] | None`
+:
+
+`__contains__(name: object) -> bool`
+:
+
+`rows() -> list[tuple[Any, ...]]`
+: The facts as plain tuples (`COLUMNS`).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__iter__() -> Iterator[SecurityFact]`
+:
+
+`__len__() -> int`
+:
+
+`__str__() -> str`
+:
+
+### FoundAllocator {#binbun.debugger.FoundAllocator}
+
+An allocator `allocators_in` found in a binary: the `allocator`, `how` (`import`: the binary imports it from `module`; `function`: one of the database's functions, `function`, by its symbol or name) and its static `address` (the import's slot, the function's entry).
+
+`allocator: Allocator`
+:
+
+`how: Literal['import', 'function']`
+:
+
+`address: int`
+:
+
+`module: str | None`
+:
+
+`function: Function | None`
+:
+
+### MemoryMap {#binbun.debugger.MemoryMap}
+
+The program's mappings at a stop (`t.vmmap()`), by address, from `/proc/<pid>/maps` read through the stub's host I/O. `str()` is the table; `rows()` its rows; `at(address)` the mapping holding an address.
+
+`COLUMNS: ClassVar[tuple[str, ...]]`
+: The columns of `rows`.
+
+`mappings: tuple[Region, ...]`
+:
+
+`at(address: int) -> Region | None`
+: The mapping holding `address`, if one does.
+
+`of_kind(kind: str) -> list[Region]`
+: The mappings of `kind` (`heap`, `stack`, `library`...).
+
+`rows() -> list[tuple[Any, ...]]`
+: The mappings as plain tuples (`COLUMNS`).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__iter__() -> Iterator[Region]`
+:
+
+`__len__() -> int`
+:
+
+`__getitem__(index: int) -> Region`
+:
+
+`__str__() -> str`
+:
+
+### Region {#binbun.debugger.Region}
+
+A mapping of the program's address space (`t.vmmap()`): live `start` and `end` (the address after its last), `perms` (`r-x`), its `offset` in the file mapped, the `path` (or what the kernel names it: `[heap]`, `[stack]`, `[vdso]`; `None` for anonymous memory), and its `kind`: `image` (the program's file), `library` (a shared object), `file` (another file mapped), `heap`, `stack`, `vdso` (the vDSO and vsyscall pages), `vvar` (the kernel's data for the vDSO), `anonymous`.
+
+`start: int`
+:
+
+`end: int`
+:
+
+`perms: str`
+:
+
+`offset: int`
+:
+
+`path: str | None`
+:
+
+`kind: Literal['image', 'library', 'file', 'heap', 'stack', 'vdso', 'vvar', 'anonymous']`
+:
+
+`size: int`
+: Its size in bytes.
+
+`readable: bool`
+: Whether it can be read.
+
+`writable: bool`
+: Whether it can be written.
+
+`executable: bool`
+: Whether its code can run.
+
+`__contains__(address: object) -> bool`
+:
+
+`row() -> tuple[Any, ...]`
+: Its row: `MemoryMap.COLUMNS`' values.
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__str__() -> str`
+:
+
+### SecurityFact {#binbun.debugger.SecurityFact}
+
+A hardening fact (`checksec`): its `name` (`nx`, `relro`...), its `value` (a bool; a word as `"partial"`; the `*_chk` names; an int; `None`: absent, not applicable, or not known) and where it was read (`source`).
+
+`name: str`
+:
+
+`value: bool | int | str | tuple[str, ...] | None`
+:
+
+`source: str`
+:
+
+`row() -> tuple[Any, ...]`
+: Its row: `Checksec.COLUMNS`' values.
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__str__() -> str`
+:
+
+### Telescope {#binbun.debugger.Telescope}
+
+What `Target.telescope` read: the `start`, the stack pointer `sp` (the stopped thread's), and the `words`. `str()` is pwndbg's view, a line a word (`index:offset`, the offset from the stack pointer, the registers there, the chain); `rows()` the table.
+
+`COLUMNS: ClassVar[tuple[str, ...]]`
+: The columns of `rows`.
+
+`start: int`
+:
+
+`sp: int | None`
+:
+
+`words: tuple[TelescopeWord, ...]`
+:
+
+`rows() -> list[tuple[Any, ...]]`
+: The words as plain tuples (`COLUMNS`).
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__iter__() -> Iterator[TelescopeWord]`
+:
+
+`__len__() -> int`
+:
+
+`__getitem__(index: int) -> TelescopeWord`
+:
+
+`__str__() -> str`
+:
+
+### TelescopeWord {#binbun.debugger.TelescopeWord}
+
+A word `Target.telescope` read: its `index`, its live `address`, its `offset` from the start and `sp_offset` from the stack pointer, the `registers` pointing at it, its `value` (`None`: it does not read), and the `chain` of values its dereferences read (the value first; each next one read at the one before, while that is a readable address, at most four, a cycle stopping it: `cycle`), each pointer's `notes` (`xinfo` in short; a string's text; code's instruction).
+
+`index: int`
+:
+
+`address: int`
+:
+
+`offset: int`
+:
+
+`sp_offset: int | None`
+:
+
+`registers: tuple[str, ...]`
+:
+
+`value: int | None`
+:
+
+`chain: tuple[int, ...]`
+:
+
+`notes: tuple[str, ...]`
+:
+
+`cycle: bool`
+:
+
+`row() -> tuple[Any, ...]`
+: Its row: `Telescope.COLUMNS`' values.
+
+`to_dict() -> dict[str, Any]`
+: The record as plain data.
+
+`__str__() -> str`
+:
+
+### Triage {#binbun.debugger.Triage}
+
+What `Target.triage` read at a signal's stop, facts only:
+
+- the `signal`, its `code` (`si_code`) and `code_name` (`SEGV_MAPERR`);
+- the `fault_address` and where it was read (`fault_from`: `siginfo`, gdbserver's `qXfer:siginfo:read`; `instruction`, computed from the faulting instruction's operand and the registers);
+- the faulting instruction: `live_address`, `address` (static), its `instruction` text, the `function` and C `line` holding it (with `db=`);
+- the `access` (`read`, `write`, `read-write`, `execute`), the memory `operand` and its `size`, as decoded;
+- `target`: what the fault address is (an `AddressInfo`);
+- the `frames`, and the `registers` the instruction uses;
+- `summary`: one sentence of those facts.
+
+`str()` is the summary and the facts; `to_dict()` plain data.
+
+`stop: SignalStop`
+:
+
+`signal: str`
+:
+
+`code: int | None`
+:
+
+`code_name: str | None`
+:
+
+`fault_address: int | None`
+:
+
+`fault_from: Literal['siginfo', 'instruction'] | None`
+:
+
+`live_address: int`
+:
+
+`address: int | None`
+:
+
+`instruction: str | None`
+:
+
+`function: Function | None`
+:
+
+`line: CLine | None`
+:
+
+`access: Literal['read', 'write', 'read-write', 'execute'] | None`
+:
+
+`operand: str | None`
+:
+
+`size: int | None`
+:
+
+`target: AddressInfo | None`
+:
+
+`frames: tuple[Frame, ...]`
+:
+
+`registers: Mapping[str, int]`
+:
+
+`summary: str`
+:
+
+`to_dict() -> dict[str, Any]`
+: Plain data: the stop as its dict, the function as its entry, the line as its function, number and text, the target as its dict, the frames as theirs.
+
+`__str__() -> str`
+:
+
+### Wrapper {#binbun.debugger.Wrapper}
+
+A function of the program the engine finds wrapping an allocator (`wrappers_in`): `function` calls `allocator` and passes its own parameters through, `size` (an allocating wrapper's size parameters, by position, its result the allocator's) or `pointer` (a freeing wrapper's parameter freed). A traced allocation made through it is reported at the wrapper's call (`site`), the underlying allocator still the one traced.
+
+`function: Function`
+:
+
+`allocator: Allocator`
+:
+
+`size: tuple[int, ...]`
+:
+
+`pointer: int | None`
+:
+
+`role: Literal['allocate', 'free', 'reallocate']`
+: The allocator's role.

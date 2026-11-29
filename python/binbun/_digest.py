@@ -140,13 +140,18 @@ every wait a timeout; prefer batches to single steps.
           data = t.memory.read(t.registers["rdi"], 64)
           back = t.step_out(timeout=10)
       case Stop.Signal(signal="SIGSEGV") as crash:  # crash.fault_address
+          print(t.triage())                     # Triage: .summary .access .fault_address .line .target (facts, no verdict)
           frames = t.frames()                   # Frame: .function .address .return_address .registers
-          req = frames[0]["req"]                # a Value (frame.variables()): int(req.len), req.codes[2], req.deref(), str(req), .place
+          req = frames[0]["req"]                # a Value (frame.variables()): int(req["len"]), req["codes"][2], req.deref(), str(req), .place
       case Stop.Exit(code=code):
           print(code, t.output.stdout)
   trace = t.trace_calls(depth=1, timeout=10)   # CallTrace: .calls (CallNode: .name .arguments .returned) .rows() .ended
   hits = t.run_to(f, collect=lambda t: t.registers["rdi"], timeout=10)  # Hit: .stop .value
   writes = t.who_writes(ea, 4, timeout=10)     # Write: .writer .instruction .line .attribution
+  t.track_allocations()                         # first; then t.allocation_of(live) -> Allocation: .size .site .freed_site .live
+  t.xinfo(live)                                 # AddressInfo: .function .line .symbol .frame .variable .allocation
+  t.vmmap(); t.telescope(count=8)               # the mappings; the stack's words and their pointer chains
+  debugger.checksec(db)                         # Checksec: nx pie relro canary ...; t.checksec() adds aslr, slide
   t.finish()                                    # the program killed, gdbserver ended
 A stop's .address is static (None outside the binary), .live_address the \
 running one; t.to_live(ea) .to_static(live). A finding cites a stop as text \
@@ -394,6 +399,10 @@ NAMES = (
     "Target.registers",
     "Target.step_out",
     "Target.frames",
+    "Frame.variables",
+    "debugger.Value",
+    "debugger.Value.place",
+    "debugger.Value.deref",
     "Frame",
     "Frame.function",
     "Frame.address",
@@ -419,6 +428,49 @@ NAMES = (
     "debugger.Write.instruction",
     "debugger.Write.line",
     "debugger.Write.attribution",
+    "L2.locations",
+    "Locations",
+    "Locations.rows",
+    "Locations.at",
+    "Locations.stack_pointer",
+    "Locations.accesses",
+    "Location",
+    "Location.variable",
+    "Location.start",
+    "Location.end",
+    "Location.place",
+    "Location.parts",
+    "Function.variables_at",
+    "Target.triage",
+    "Triage",
+    "Triage.summary",
+    "Triage.access",
+    "Triage.fault_address",
+    "Triage.line",
+    "Triage.target",
+    "Target.track_allocations",
+    "Target.allocations",
+    "Target.allocation_of",
+    "Allocation",
+    "Allocation.size",
+    "Allocation.site",
+    "Allocation.freed_site",
+    "Allocation.live",
+    "Target.xinfo",
+    "AddressInfo",
+    "AddressInfo.function",
+    "AddressInfo.line",
+    "AddressInfo.symbol",
+    "AddressInfo.frame",
+    "AddressInfo.variable",
+    "AddressInfo.allocation",
+    "Target.vmmap",
+    "MemoryMap",
+    "Target.telescope",
+    "Telescope",
+    "debugger.checksec",
+    "Checksec",
+    "Target.checksec",
     "Target.finish",
     "Target.to_live",
     "Target.to_static",

@@ -258,28 +258,42 @@ impl Target {
         let Some(pid) = self.pid else {
             return Ok(None);
         };
-        let path = format!("/proc/{pid}/maps");
+        let text = self.read_target_file(&format!("/proc/{pid}/maps"), MAPS_LIMIT)?;
+        Ok(text.map(|text| parse_maps(&String::from_utf8_lossy(&text))))
+    }
+
+    /// The file at `path` on the stub's machine (`/proc/<pid>/personality`),
+    /// read whole through its host I/O (`vFile`); `None` if the stub has no
+    /// host I/O.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] if the stub cannot open or read the file;
+    /// [`Error::Protocol`] if it is longer than `limit` bytes;
+    /// [`Error::Running`], [`Error::Exited`]; else the connection's.
+    pub fn read_target_file(&mut self, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        self.stopped()?;
         let reply = self.exchange(&Request::File(FileRequest::Open {
-            path: path.clone().into_bytes(),
+            path: path.as_bytes().to_vec(),
             flags: 0,
             mode: 0,
         }))?;
         if reply.is_empty() {
             return Ok(None);
         }
-        let fd = file_result(&path, &reply)?;
-        let text = self.read_file(fd);
+        let fd = file_result(path, &reply)?;
+        let text = self.read_open(fd, path, limit);
         let closed = self
             .exchange(&Request::File(FileRequest::Close { fd }))
-            .and_then(|reply| file_result(&path, &reply));
+            .and_then(|reply| file_result(path, &reply));
         let text = text?;
         closed?;
-        Ok(Some(parse_maps(&String::from_utf8_lossy(&text))))
+        Ok(Some(text))
     }
 
-    /// The open file `fd` read to its end (`vFile:pread`), up to
-    /// [`MAPS_LIMIT`].
-    fn read_file(&mut self, fd: u64) -> Result<Vec<u8>> {
+    /// The open file `fd` (`path`) read to its end (`vFile:pread`), up to
+    /// `limit` bytes.
+    fn read_open(&mut self, fd: u64, path: &str, limit: usize) -> Result<Vec<u8>> {
         let count = (self.packet_limit().saturating_sub(64) / 2).max(1) as u64;
         let mut data = Vec::new();
         loop {
@@ -301,9 +315,9 @@ impl Target {
                 return Ok(data);
             }
             data.extend_from_slice(&part);
-            if data.len() > MAPS_LIMIT {
+            if data.len() > limit {
                 return Err(Error::Protocol(format!(
-                    "the mappings are longer than {MAPS_LIMIT} bytes"
+                    "{path} is longer than {limit} bytes"
                 )));
             }
         }

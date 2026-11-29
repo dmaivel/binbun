@@ -530,17 +530,17 @@ fn a_stack_operand_names_the_variable_its_own_access_is_unless_turned_off() {
     assert_eq!(
         on,
         [
-            ".text:148D                 push    rbp",
-            ".text:148E                 mov     rbp, rsp",
-            ".text:1491                 sub     rsp, 20h",
+            ".text:14CD                 push    rbp",
+            ".text:14CE                 mov     rbp, rsp",
+            ".text:14D1                 sub     rsp, 20h",
             // The parameters' spills: each slot every store to which
             // stores one parameter is that parameter's.
-            ".text:1495                 mov     [rbp-18h {req}], rdi",
-            ".text:1499                 mov     [rbp-1Ch {scale}], esi",
+            ".text:14D5                 mov     [rbp-18h {req}], rdi",
+            ".text:14D9                 mov     [rbp-1Ch {scale}], esi",
             // The locals' own stores: the displacement, and the variable.
-            ".text:149C                 mov     qword ptr [rbp-8 {total}], 0",
-            ".text:14A4                 mov     dword ptr [rbp-0Ch {i}], 0",
-            ".text:14AB                 jmp     short loc_14D4",
+            ".text:14DC                 mov     qword ptr [rbp-8 {total}], 0",
+            ".text:14E4                 mov     dword ptr [rbp-0Ch {i}], 0",
+            ".text:14EB                 jmp     short loc_1514",
         ]
     );
     let off = Options {
@@ -552,8 +552,8 @@ fn a_stack_operand_names_the_variable_its_own_access_is_unless_turned_off() {
     assert_eq!(
         off[5..7],
         [
-            ".text:149C                 mov     [rbp+var_8], 0",
-            ".text:14A4                 mov     [rbp+var_C], 0",
+            ".text:14DC                 mov     [rbp+var_8], 0",
+            ".text:14E4                 mov     [rbp+var_C], 0",
         ]
     );
 }

@@ -81,8 +81,18 @@ impl Target {
     /// [`Error::Running`], [`Error::Exited`]; else the connection's.
     pub fn modules(&mut self) -> Result<Modules> {
         self.stopped()?;
-        let (list, linked) = if self.supports("qXfer:libraries-svr4:read") {
-            let xml = self.read_xfer("libraries-svr4", "", LIBRARIES_LIMIT)?;
+        let read = if self.supports("qXfer:libraries-svr4:read") {
+            match self.read_xfer("libraries-svr4", "", LIBRARIES_LIMIT) {
+                Ok(xml) => Some(Some(xml)),
+                // No dynamic linker's list to read (a static program):
+                // gdbserver answers with an error.
+                Err(Error::Protocol(_) | Error::Refused(_)) => Some(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let (list, linked) = if let Some(Some(xml)) = read {
             let xml = std::str::from_utf8(&xml)
                 .map_err(|_| Error::Protocol("the library list is not UTF-8".to_owned()))?;
             let list = Svr4Libraries::parse(xml)
@@ -93,6 +103,8 @@ impl Target {
                 Linked::NotYet
             };
             (Some(list), linked)
+        } else if read.is_some() {
+            (None, Linked::NotYet)
         } else {
             (None, Linked::Unknown)
         };

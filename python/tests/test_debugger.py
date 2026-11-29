@@ -20,10 +20,20 @@ register callees keep from its save slot, the call's ``None``). A
 frame's variables are read where they live: at ``-O0`` in their slots,
 at ``-O2`` in registers (the running sum in the one it accumulates in, a
 caller's in a register its callee keeps through the callee's save slot,
-and one in a register the call may change not live there, saying so)."""
+and one in a register the call may change not live there, saying so).
+The helpers: ``vmmap`` lists the image, the heap, the stack and libc;
+``xinfo`` names a function and its C line, a frame (and its variable at
+``-O0``), a libc symbol (at the address this process's own libc has it,
+less its base), a heap block; ``telescope`` shows the return address
+annotated with its caller; ``checksec`` reads the fixture's flags as
+``readelf`` shows them; ``triage`` of a write to 0x10 says its facts;
+``track_allocations`` gives the blocks of the ``heap`` mode with their
+sizes and the sites that made and freed them."""
 
 from __future__ import annotations
 
+import ctypes
+import os
 import shutil
 import struct
 import subprocess
@@ -41,6 +51,9 @@ from binbun.debugger import Stop
 ROOT = Path(__file__).resolve().parents[2]
 DEBUGGEE = ROOT / "tests" / "fixtures" / "debuggee-x86_64.elf"
 DEBUGGEE_O0 = ROOT / "tests" / "fixtures" / "debuggee-O0-x86_64.elf"
+FIXTURES = ROOT / "tests" / "fixtures"
+NEWDELETE = FIXTURES / "newdelete-x86_64.elf"
+STATIC = FIXTURES / "kept-x86_64.elf"
 INPUT = b"GET / HTTP/1.0\nHost: binbun\n\n"
 LONG = 20.0
 
@@ -356,6 +369,7 @@ def test_the_errors() -> None:
         "TargetRunningError",
         "TargetExitedError",
         "StubLostError",
+        "StateError",
         "UnsupportedError",
         "MemoryAccessError",
     ):
@@ -668,5 +682,295 @@ def test_variables_in_registers_are_read_where_they_live(tmp_path: Path) -> None
             assert not lost.live
             with pytest.raises(binbun.NotLiveError, match=r"values is in rdi at 0x[0-9a-f]+, which the call may change"):
                 int(lost)
+
+
+def test_vmmap_lists_the_image_the_heap_the_stack_and_libc(db: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE), "heap"], input=INPUT, db=db) as t:
+        assert len(t.run_to(function(db, "heap_seen"), hits=1, timeout=LONG)) == 1
+        regions = t.vmmap()
+        images = regions.of_kind("image")
+        assert images and all(os.path.realpath(r.path or "") == os.path.realpath(DEBUGGEE) for r in images)
+        main = regions.at(t.to_live(function(db, "main").entry) or 0)
+        assert main is not None and main.kind == "image" and main.perms == "r-x"
+        assert [r.perms for r in regions.of_kind("heap")] == ["rw-"]
+        assert [r.perms for r in regions.of_kind("stack")] == ["rw-"]
+        assert regions.at(t.registers["rsp"]) == regions.of_kind("stack")[0]
+        libc = [r for r in regions.of_kind("library") if os.path.basename(r.path or "").startswith("libc.so")]
+        assert {r.perms for r in libc} >= {"r--", "r-x", "rw-"}
+        # Nothing both writable and executable.
+        assert not [r for r in regions if r.writable and r.executable]
+        assert regions.rows()[0] == (images[0].start, images[0].end, "r--", 0, images[0].path, "image")
+        assert "[heap]" in str(regions)
+
+
+def libc_offset(name: str) -> int:
+    """Where this process's libc has ``name``, less its base: the same
+    file the fixture loads."""
+    address = ctypes.cast(getattr(ctypes.CDLL(None), name), ctypes.c_void_p).value
+    assert address is not None
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split()
+            if len(fields) == 6 and os.path.basename(fields[5]).startswith("libc.so") and int(fields[2], 16) == 0:
+                return address - int(fields[0].split("-")[0], 16)
+    raise AssertionError("libc is not mapped here")
+
+
+def test_xinfo_names_functions_lines_frames_and_libc_symbols(db: binbun.Database) -> None:
+    level_two = function(db, "level_two")
+    line = next(line for line in level_two.decompile().lines if line.addresses)
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        t.breakpoints.add(function(db, "level_three"))
+        assert isinstance(t.run(timeout=LONG), Stop.Breakpoint)
+        code = t.xinfo(t.to_live(line.addresses[0]) or 0)
+        assert code.function == level_two and code.function_offset == line.addresses[0] - level_two.entry
+        assert code.kind == "image" and code.section == ".text" and code.static == line.addresses[0]
+        assert code.line is not None and code.line.number == line.number
+        offset = line.addresses[0] - level_two.entry
+        assert code.short() == (f"level_two+{offset:#x}" if offset else "level_two")
+        # level_two's frame: from level_three's canonical frame address up.
+        frames = t.frames()
+        stack = t.xinfo(frames[0].cfa)
+        assert stack.kind == "stack" and stack.frame is not None and stack.frame.index == 1
+        assert stack.short().startswith("[stack] frame 1 (level_two)")
+        data = t.xinfo(t.to_live(db.names.get_ea("alarmed") or 0) or 0)
+        assert data.name == "alarmed" and data.name_offset == 0 and data.section == ".bss"
+        [libc] = [m for m in t.modules if os.path.basename(m.path).startswith("libc.so")]
+        symbol = t.xinfo(libc.base + libc_offset("malloc") + 3)
+        assert symbol.kind == "library" and symbol.symbol == "malloc" and symbol.symbol_offset == 3
+        assert symbol.in_symbol and symbol.short() == "malloc+0x3"
+        null = t.xinfo(0x10)
+        assert null.kind == "unmapped" and null.mapping is None and null.describe() == "unmapped, in the null page"
+        assert null.to_dict()["address"] == 0x10
+
+
+def test_xinfo_names_a_stack_slots_variable_at_O0(db_o0: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE_O0), "values"], input=INPUT, db=db_o0) as t:
+        weigh = t.breakpoints.add(function(db_o0, "weigh"))
+        for _ in range(3):
+            stop = t.run(timeout=LONG)
+            assert isinstance(stop, Stop.Breakpoint) and stop.hit(weigh)
+        total = t.frames()[1]["total"]
+        assert total.address is not None
+        info = t.xinfo(total.address + 2)
+        assert info.frame is not None and info.frame.index == 1
+        assert info.frame.function == function(db_o0, "count_request")
+        assert info.variable == "total" and info.variable_offset == 2
+        assert info.short() == "[stack] frame 1 (count_request) total+0x2"
+
+
+def test_telescope_shows_the_return_address_as_its_caller(db: binbun.Database) -> None:
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        t.breakpoints.add(function(db, "level_three"))
+        assert isinstance(t.run(timeout=LONG), Stop.Breakpoint)
+        caller = t.frames()[1]
+        scope = t.telescope(count=4)
+        assert len(scope) == 4 and scope.start == scope.sp == t.registers["rsp"]
+        top = scope[0]
+        assert top.value == caller.live_address and top.registers == ("rsp",)
+        assert top.offset == 0 and top.sp_offset == 0 and scope[1].sp_offset == 8
+        assert caller.address is not None
+        assert top.notes[0].startswith(f"level_two+{caller.address - function(db, 'level_two').entry:#x}: ")
+        assert "(level_two+0x" in str(scope).splitlines()[0]
+        # Elsewhere: a word of the data, the input's buffer through no chain.
+        buffer = t.to_live(db.names.get_ea("buffer") or 0) or 0
+        assert t.telescope(buffer, count=1)[0].value == int.from_bytes(INPUT[:8], "little")
+
+
+def test_checksec_reads_the_fixtures_flags_as_readelf_shows_them(db: binbun.Database) -> None:
+    # readelf -lWd --dyn-syms -n: GNU_STACK RW, GNU_RELRO without
+    # BIND_NOW, ET_DYN with FLAGS_1 PIE, __stack_chk_fail imported, no
+    # *_chk, no RPATH or RUNPATH, .symtab kept, no X86_FEATURE_1_AND.
+    found = debugger.checksec(db)
+    expected = {
+        "nx": True,
+        "pie": True,
+        "relro": "partial",
+        "canary": True,
+        "fortify": (),
+        "rpath": None,
+        "runpath": None,
+        "stripped": False,
+        "ibt": False,
+        "shstk": False,
+    }
+    assert {fact.name: fact.value for fact in found} == expected
+    sources = {fact.name: fact.source for fact in found}
+    assert "PT_GNU_STACK" in sources["nx"] and "PT_GNU_RELRO" in sources["relro"] and "DT_FLAGS_1 PIE" in sources["pie"]
+    assert debugger.checksec(DEBUGGEE).rows() == found.rows()
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db) as t:
+        run = t.checksec()
+        assert run["relro"] == "partial" and run["slide"] == t.slide
+        assert run["aslr"] is False and "ADDR_NO_RANDOMIZE" in run.facts[-2].source
+    with debugger.launch([str(DEBUGGEE)], input=INPUT, db=db, aslr=True) as t:
+        system = Path("/proc/sys/kernel/randomize_va_space").read_text().strip()
+        assert t.checksec()["aslr"] is (system != "0")
+
+
+def test_triage_of_a_write_to_0x10_says_its_facts(db: binbun.Database) -> None:
+    main = function(db, "main")
+    with debugger.launch([str(DEBUGGEE), "crash"], input=INPUT, db=db) as t:
+        with pytest.raises(binbun.StateError, match="not a fault"):
+            t.triage()
+        assert isinstance(t.run(timeout=LONG), Stop.Signal)
+        found = t.triage()
+        assert found.signal == "SIGSEGV" and found.code_name == "SEGV_MAPERR"
+        assert found.fault_address == 0x10 and found.fault_from == "siginfo"
+        assert found.access == "write" and found.size == 4 and found.operand is not None and "[0x10]" in found.operand
+        assert found.instruction == "mov dword ptr [0x10], 0x1"
+        assert found.function == main and found.address is not None and found.address == t.stop.address  # type: ignore[union-attr]
+        assert found.line is not None and found.line.function == main and "16" in found.line.text
+        assert found.target is not None and found.target.kind == "unmapped" and found.target.mapping is None
+        assert found.frames[0].function == main
+        assert "a 4-byte write of 0x10" in found.summary and "in the null page" in found.summary
+        assert found.to_dict()["line"]["number"] == found.line.number
+
+
+def test_track_allocations_gives_each_blocks_size_and_sites(db: binbun.Database) -> None:
+    heap_blocks = function(db, "heap_blocks")
+    seen = function(db, "heap_seen")
+    with debugger.launch([str(DEBUGGEE), "heap"], input=INPUT, db=db) as t:
+        with pytest.raises(binbun.StateError, match="not tracked"):
+            t.allocation_of(0x1000)
+        t.track_allocations()
+        # At the entry the dynamic linker had not loaded libc: run to the
+        # program's entry, where it had.
+        assert isinstance(t.stop, Stop.Step) and t.stop.address == db.start_ip
+        assert len(t.breakpoints) == 0
+        assert len(t.run_to(seen, hits=1, timeout=LONG)) == 1
+        squares = t.registers["rdi"]
+        block = t.allocation_of(squares + 8)
+        assert block is not None and block.address == squares and block.size == 100
+        assert block.function == "calloc" and block.arguments == (25, 4) and block.live
+        assert block.site is not None and block.site.function == heap_blocks
+        assert t.xinfo(squares + 8).allocation == block
+        assert t.xinfo(squares + 8).short() == f"[heap] alloc {squares:#x}+0x8, 100 bytes"
+        made = [a for a in t.allocations if a.site is not None and a.site.function == heap_blocks]
+        assert [(a.function, a.size) for a in made] == [("malloc", 24), ("calloc", 100), ("malloc", 4000)]
+        # xmalloc, the program's wrapper the engine finds: the block's site
+        # is its call, malloc inside it the allocator traced.
+        named = made[0]
+        assert named.wrapper == "xmalloc" and named.allocated_at[0].function == function(db, "xmalloc")
+        assert t.allocations.wrappers == ("xfree", "xmalloc")
+        assert ("malloc", "libc.so.6") in t.allocations.traced
+        assert t.allocation_of(squares + 100) != block
+        # After the free: the same block, freed, with the free's site.
+        assert len(t.run_to(seen, hits=1, timeout=LONG)) == 1
+        freed = t.allocation_of(squares + 8)
+        assert freed is not None and freed.index == block.index and not freed.live
+        assert freed.freed_by == "free" and freed.freed_site is not None and freed.freed_site.function == heap_blocks
+        made_at = block.site.address
+        assert made_at is not None and freed.freed_site.address is not None and freed.freed_site.address > made_at
+        assert "freed" in t.xinfo(squares).short()
+        assert t.allocations.rows()[block.index][:5] == (block.index, squares, 100, "freed", "calloc")
+        t.track_allocations(False)
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
+        assert b"heap binbun heap" in t.finish().stdout
+        # Freed through xfree after tracking stopped: not seen, kept live.
+        assert t.allocations[named.index].live
+
+
+def test_a_wrappers_free_is_its_callers(db: binbun.Database) -> None:
+    heap_blocks = function(db, "heap_blocks")
+    with debugger.launch([str(DEBUGGEE), "heap"], input=INPUT, db=db) as t:
+        t.track_allocations()
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 3
+        [named] = [a for a in t.allocations if a.wrapper == "xmalloc"]
+        assert named.size == 24 and named.state == "freed" and named.freed_by == "free"
+        assert named.freed_wrapper == "xfree" and named.freed_site is not None
+        assert named.freed_site.function == heap_blocks
+        assert named.freed_at is not None and named.freed_at[0].function == function(db, "xfree")
+
+
+@pytest.fixture(scope="module")
+def db_cpp() -> Iterator[binbun.Database]:
+    with binbun.open(NEWDELETE, project=False) as db:
+        yield db
+
+
+def test_track_allocations_sees_operator_new_and_delete(db_cpp: binbun.Database) -> None:
+    main = function(db_cpp, "main")
+    seen = next(f for f in db_cpp.functions if f.name.startswith("seen") or (f.symbol or "") == "_Z4seenPKv")
+    with debugger.launch([str(NEWDELETE)], input=b"", db=db_cpp) as t:
+        t.track_allocations()
+        traced = dict(t.allocations.traced)
+        assert os.path.basename(traced["_Znwm"]).startswith("libstdc++") and "_ZdlPvm" in traced
+        hits = t.run_to(seen, hits=2, timeout=LONG, collect=lambda t: t.registers["rdi"])
+        node, numbers = (hit.value for hit in hits)
+        made = t.allocation_of(node)
+        assert made is not None and made.address == node and made.size == 16
+        assert made.function == "_Znwm" and made.allocator.shown == "operator new(size_t)"
+        assert made.site is not None and made.site.function == main
+        array = t.allocation_of(numbers + 96)
+        assert array is not None and array.function == "_Znam" and array.size == 100
+        # operator new's own malloc is not seen apart.
+        assert [a.function for a in t.allocations if a.address in (node, numbers)] == ["_Znwm", "_Znam"]
+        end = t.run(timeout=LONG)
+        assert isinstance(end, Stop.Exit) and end.code == 0
+        deleted = t.allocations[made.index]
+        assert deleted.freed_by == "_ZdlPvm" and deleted.freed_site is not None and deleted.freed_site.function == main
+        assert t.allocations[array.index].freed_by == "_ZdaPv"
+
+
+def test_track_allocations_without_an_allocator_says_what_it_looked_for() -> None:
+    # A static program of a few instructions: no library, no allocator.
+    with debugger.launch([str(STATIC)]) as t:
+        with pytest.raises(binbun.UnsupportedError, match=r"no allocator found to trace: looked for the \d+ allocators") as found:
+            t.track_allocations()
+        assert "kept-x86_64.elf" in str(found.value) and "operator" not in str(found.value)
+        assert "libc, jemalloc" in str(found.value)
+
+
+def test_the_allocator_table_resolves_against_pe_and_mach_o_imports() -> None:
+    # allocators-msvc-x86_64.exe imports the process heap's and ntdll's
+    # allocators, the CRT's and MSVC's operator new and delete;
+    # allocators-x86_64.macho the malloc family and malloc zones.
+    with binbun.open(FIXTURES / "allocators-msvc-x86_64.exe", project=False) as db:
+        found = {item.allocator.name: item for item in debugger.allocators_in(db)}
+    assert set(found) == {
+        "HeapAlloc",
+        "HeapReAlloc",
+        "HeapFree",
+        "RtlAllocateHeap",
+        "RtlReAllocateHeap",
+        "RtlFreeHeap",
+        "malloc",
+        "calloc",
+        "realloc",
+        "free",
+        "_aligned_malloc",
+        "_aligned_free",
+        "??2@YAPEAX_K@Z",
+        "??_U@YAPEAX_K@Z",
+        "??3@YAXPEAX_K@Z",
+        "??_V@YAXPEAX@Z",
+    }
+    assert all(item.how == "import" for item in found.values())
+    assert found["HeapAlloc"].module == "KERNEL32.dll" and found["RtlFreeHeap"].module == "ntdll.dll"
+    realloc = found["HeapReAlloc"].allocator
+    assert (realloc.role, realloc.pointer, realloc.size) == ("reallocate", 2, (3,))
+    new = found["??2@YAPEAX_K@Z"].allocator
+    assert (new.family, new.shown, new.size) == ("msvc c++", "operator new(size_t)", (0,))
+    assert found["_aligned_malloc"].allocator.alignment == 1
+    with binbun.open(FIXTURES / "allocators-x86_64.macho", project=False) as db:
+        mac = {item.allocator.name: item.allocator for item in debugger.allocators_in(db)}
+    assert {name for name in mac if name.startswith("malloc_zone_")} == {
+        "malloc_zone_malloc",
+        "malloc_zone_calloc",
+        "malloc_zone_realloc",
+        "malloc_zone_memalign",
+        "malloc_zone_free",
+    }
+    assert {"malloc", "calloc", "realloc", "free", "posix_memalign", "valloc"} <= set(mac)
+    assert mac["malloc_zone_calloc"].size == (1, 2) and mac["posix_memalign"].out == 0
+
+
+def test_wrappers_in_finds_xmalloc_and_xfree(db: binbun.Database) -> None:
+    found = {wrapper.function.name: wrapper for wrapper in debugger.wrappers_in(db)}
+    assert set(found) == {"xmalloc", "xfree"}
+    assert found["xmalloc"].allocator.name == "malloc" and found["xmalloc"].size == (0,)
+    assert found["xfree"].allocator.name == "free" and found["xfree"].pointer == 0
 
 

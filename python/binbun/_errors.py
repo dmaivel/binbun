@@ -152,6 +152,12 @@ class StubLostError(DebuggerError):
     """gdbserver went away without saying the program ended."""
 
 
+class StateError(DebuggerError):
+    """The program is not in the state a request needs: ``t.triage()`` at
+    a stop that is no signal's, ``t.allocation_of`` with allocations not
+    tracked. The message says which."""
+
+
 class UnsupportedError(DebuggerError):
     """The stub (or this platform) lacks what was asked."""
 

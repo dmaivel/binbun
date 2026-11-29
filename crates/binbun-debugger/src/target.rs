@@ -873,14 +873,34 @@ impl Target {
         let Some(static_entry) = static_entry else {
             return Ok(None);
         };
+        Ok(self
+            .read_auxv()?
+            .and_then(|auxv| modules::slide(&auxv, static_entry)))
+    }
+
+    /// The live address of the main image's entry (`AT_ENTRY`), if the
+    /// stub gives the auxiliary vector: where the dynamic linker jumps once
+    /// it has loaded the libraries.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if the vector does not read;
+    /// [`Error::Running`], [`Error::Exited`]; else the connection's.
+    pub fn entry(&mut self) -> Result<Option<u64>> {
+        self.stopped()?;
+        Ok(self.read_auxv()?.and_then(|auxv| auxv.get(Auxv::ENTRY)))
+    }
+
+    /// The auxiliary vector, if the stub gives it.
+    fn read_auxv(&mut self) -> Result<Option<Auxv>> {
         if !self.supports("qXfer:auxv:read") {
             return Ok(None);
         }
         let auxv = self.read_xfer("auxv", "", AUXV_LIMIT)?;
         let width = self.layout.word_size();
-        let auxv = Auxv::parse(&auxv, width, false)
-            .map_err(|error| Error::Protocol(format!("auxv: {error}")))?;
-        Ok(modules::slide(&auxv, static_entry))
+        Auxv::parse(&auxv, width, false)
+            .map(Some)
+            .map_err(|error| Error::Protocol(format!("auxv: {error}")))
     }
 }
 

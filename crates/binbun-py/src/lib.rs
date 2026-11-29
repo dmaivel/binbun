@@ -140,7 +140,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(debugger::_exec, m)?)?;
         m.add_function(wrap_pyfunction!(debugger::_launch, m)?)?;
         m.add_function(wrap_pyfunction!(debugger::_connect, m)?)?;
+        m.add_function(wrap_pyfunction!(debugger::_symbols, m)?)?;
+        m.add_function(wrap_pyfunction!(debugger::_checksec, m)?)?;
         m.add_class::<debugger::NativeTarget>()?;
+        m.add_class::<debugger::Symbols>()?;
     }
     m.add_submodule(&x86::module(m.py())?)?;
     m.add_submodule(&aarch64::module(m.py())?)?;

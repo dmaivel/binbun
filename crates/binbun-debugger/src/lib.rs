@@ -25,6 +25,9 @@
 //!   modules' call frame information, else an analysis's stack pointer
 //!   and save slots, else the frame-pointer chain, each caller read at
 //!   its call with the registers recovered there.
+//! - **Files** ([`symbols`], [`checksec`]): a module's symbols, to name
+//!   an address in a library and find its functions by name; a binary's
+//!   hardening as its file says it.
 //!
 //! # What the stub offers, and what is used
 //!
@@ -55,10 +58,10 @@
 //! | `qXfer:siginfo:read` | yes | optional (D1): a fault's code and address |
 //! | `qXfer:siginfo:write` | yes | lacking |
 //! | `qXfer:threads:read` | yes | optional (D1): else `qfThreadInfo` |
-//! | `qXfer:auxv:read` | yes | optional (D1): the main image's slide |
+//! | `qXfer:auxv:read` | yes | optional (D1): the main image's slide; its entry (D5: allocation tracking runs there) |
 //! | `qXfer:libraries-svr4:read` | yes | optional (D1): the libraries |
 //! | `qXfer:memory-map:read` | no | lacking: `/proc/<pid>/maps` through `vFile` instead |
-//! | `vFile` (host I/O) | yes | optional (D1): the mappings |
+//! | `vFile` (host I/O) | yes | optional (D1): the mappings; `/proc` files of the stub's machine (D5: the process's personality) |
 //! | `qXfer:exec-file:read` | yes | optional (D3): the main image of a stub connected to without a file named; launched, it is `argv[0]` |
 //! | `D` (detach) | yes | D3: a stub connected to is detached from at the end |
 //! | `QDisableRandomization` | yes | lacking: gdbserver's `--no-disable-randomization` instead (D0) |
@@ -74,6 +77,7 @@ use std::fmt;
 use std::io;
 
 pub mod breakpoints;
+pub mod checksec;
 pub mod connection;
 pub mod frames;
 pub mod helper;
@@ -85,6 +89,7 @@ pub mod registers;
 pub mod remote;
 pub mod signals;
 pub mod stop;
+pub mod symbols;
 pub mod target;
 pub mod threads;
 

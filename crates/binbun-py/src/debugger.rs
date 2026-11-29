@@ -24,9 +24,12 @@
 //!   database (`db=`), its stack pointer tables and save slots
 //!   ([`DbOffsets`]) unwind the main image's frames the call frame
 //!   information does not. Each crosses with its recovered registers.
+//! - **Files** read here for the helpers (`binbun/_helpers.py`): a
+//!   module's symbols ([`_symbols`], to name a library's addresses and find
+//!   the allocators traced) and a binary's hardening ([`_checksec`]).
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -35,11 +38,13 @@ use std::time::{Duration, Instant};
 use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::Error;
 use binbun_debugger::breakpoints::{Access, BreakpointId, BreakpointKind};
+use binbun_debugger::checksec::{Value as FactValue, checksec};
 use binbun_debugger::frames::{Base, How, StackOffsets, dwarf_number};
 use binbun_debugger::helper::{self, Helper};
 use binbun_debugger::launch::{Launch, Output};
 use binbun_debugger::remote::{self, Address};
 use binbun_debugger::stop::{Stop, StopKind};
+use binbun_debugger::symbols::{Symbol, SymbolKind, SymbolTable};
 use binbun_debugger::target::{Interrupter, Options, Target};
 use binbun_disasm::{Arch, decode};
 use binbun_isa::Flow;
@@ -83,6 +88,18 @@ type ThreadData = (Option<u64>, Option<u64>, Option<String>, Option<u64>);
 
 /// A module as it crosses: path, base, dynamic section.
 type ModuleData = (String, u64, Option<u64>);
+
+/// A mapping as it crosses: start, end, permissions (`r-x`), offset in
+/// its file, path.
+type MappingData = (u64, u64, String, u64, Option<String>);
+
+/// A symbol as it crosses: name, address in its file, size, kind
+/// (`function`, `indirect`, `object`), exported.
+type SymbolData = (String, u64, u64, &'static str, bool);
+
+/// A hardening fact as it crosses: name, value (a bool, a str, a list of
+/// names, or `None`), where it was read.
+type FactData = (&'static str, Py<PyAny>, String);
 
 /// The modules as they cross: the main image, the libraries, whether they
 /// were listed.
@@ -509,6 +526,72 @@ impl NativeTarget {
         self.with(py, |target| target.remove_breakpoint(BreakpointId(id)))
     }
 
+    /// The ids of our instruction breakpoints at the live `address`, in
+    /// the order added (a stop there is said to be the first's).
+    fn breakpoints_at(&self, address: u64) -> Vec<u32> {
+        self.lock().as_ref().map_or_else(Vec::new, |target| {
+            target
+                .breakpoints()
+                .iter()
+                .filter(|breakpoint| {
+                    breakpoint.address == address
+                        && match breakpoint.kind {
+                            BreakpointKind::Software | BreakpointKind::Hardware => true,
+                            BreakpointKind::Watch { .. } => false,
+                        }
+                })
+                .map(|breakpoint| breakpoint.id.0)
+                .collect()
+        })
+    }
+
+    /// The program's mappings at the current stop (`/proc/<pid>/maps`
+    /// through the stub's host I/O); `None` if the stub cannot say.
+    fn mappings(&self, py: Python<'_>) -> PyResult<Option<Vec<MappingData>>> {
+        self.with(py, |target| {
+            Ok(target.mappings()?.map(|mappings| {
+                mappings
+                    .into_iter()
+                    .map(|mapping| {
+                        let flag = |on: bool, letter: char| if on { letter } else { '-' };
+                        let permissions = [
+                            flag(mapping.permissions.read, 'r'),
+                            flag(mapping.permissions.write, 'w'),
+                            flag(mapping.permissions.execute, 'x'),
+                        ]
+                        .iter()
+                        .collect();
+                        (
+                            mapping.start,
+                            mapping.end,
+                            permissions,
+                            mapping.offset,
+                            mapping.path,
+                        )
+                    })
+                    .collect()
+            }))
+        })
+    }
+
+    /// The file at `path` on the stub's machine, up to `limit` bytes, read
+    /// through its host I/O; `None` if the stub has none.
+    fn read_target_file(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        limit: usize,
+    ) -> PyResult<Option<Py<PyBytes>>> {
+        let data = self.with(py, |target| target.read_target_file(path, limit))?;
+        Ok(data.map(|data| PyBytes::new(py, &data).unbind()))
+    }
+
+    /// The live address of the main image's entry (`AT_ENTRY`), if the
+    /// stub gives the auxiliary vector.
+    fn entry(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        self.with(py, Target::entry)
+    }
+
     /// Up to `limit` frames of thread `thread` (the one that stopped if
     /// `None`), the innermost first; the main image's unwound by `db`'s
     /// stack pointer tables where its call frame information does not.
@@ -832,4 +915,87 @@ fn output_data(py: Python<'_>, output: &Output) -> OutputData {
         output.stdout_dropped,
         output.stderr_dropped,
     )
+}
+
+/// The symbols of a module's file, read with [`_symbols`]: its exported
+/// ones and its `.symtab`'s, at the file's addresses.
+#[pyclass(frozen, module = "binbun._native", name = "_Symbols")]
+#[derive(Debug)]
+pub(crate) struct Symbols {
+    table: SymbolTable,
+}
+
+#[pymethods]
+impl Symbols {
+    /// The symbol at the greatest address at or below `address` (the file's).
+    fn nearest(&self, address: u64) -> Option<SymbolData> {
+        self.table.nearest(address).map(symbol_data)
+    }
+
+    /// The exported symbol `name` a lookup binds to (its default version).
+    fn named(&self, name: &str) -> Option<SymbolData> {
+        self.table.named(name).map(symbol_data)
+    }
+
+    /// The symbol `name` the file defines, exported or in its `.symtab`.
+    fn defined(&self, name: &str) -> Option<SymbolData> {
+        self.table.defined(name).map(symbol_data)
+    }
+
+    fn __len__(&self) -> usize {
+        self.table.len()
+    }
+}
+
+fn symbol_data(symbol: &Symbol) -> SymbolData {
+    let kind = match symbol.kind {
+        SymbolKind::Function => "function",
+        SymbolKind::Indirect => "indirect",
+        SymbolKind::Object => "object",
+    };
+    (
+        symbol.name.clone(),
+        symbol.address,
+        symbol.size,
+        kind,
+        symbol.exported,
+    )
+}
+
+/// The symbols of the ELF file at `path`.
+///
+/// # Errors
+///
+/// `ValueError` saying why the file does not read or is no ELF file.
+#[pyfunction]
+pub(crate) fn _symbols(py: Python<'_>, path: &str) -> PyResult<Symbols> {
+    py.detach(|| SymbolTable::read(Path::new(path)))
+        .map(|table| Symbols { table })
+        .map_err(PyValueError::new_err)
+}
+
+/// The hardening facts of the binary at `path`, each with where it was
+/// read.
+///
+/// # Errors
+///
+/// `OSError` if the file does not read; binbun's `UnsupportedError`
+/// naming what is not read yet, or why the file does not parse.
+#[pyfunction]
+pub(crate) fn _checksec(py: Python<'_>, path: &str) -> PyResult<Vec<FactData>> {
+    let data = py.detach(|| std::fs::read(path))?;
+    let facts =
+        checksec(&data).map_err(|why| Raise::Unsupported.err(py, format!("{path}: {why}")))?;
+    facts
+        .into_iter()
+        .map(|fact| {
+            let value = match fact.value {
+                FactValue::Flag(flag) => flag.into_py_any(py)?,
+                FactValue::Text(text) => text.into_py_any(py)?,
+                FactValue::Names(names) => names.into_py_any(py)?,
+                FactValue::Absent => py.None(),
+            };
+            Ok((fact.name, value, fact.source))
+        })
+        .collect()
 }
