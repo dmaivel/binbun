@@ -511,7 +511,10 @@ fn sheet(name: &str) -> Sheet {
 /// darkened; what floats (their panel) lighter, off the panel and the
 /// chrome (One Light's between its panel and its near-white editor), and
 /// One Light's floating edge darker, seen where its shadow shades the
-/// panel.
+/// panel. One Light's stop line, its accent's blue a step off its
+/// selection and search matches, lies darker than its editor: its
+/// placeholder text a hair darker still, and its breakpoint (its red,
+/// 2.73:1 there) darker.
 const ONE_MOVED: &[(&str, &str)] = &[
     ("One Dark", "--border-focused"),
     ("One Dark", "--element-hover"),
@@ -541,6 +544,7 @@ const ONE_MOVED: &[(&str, &str)] = &[
     ("One Light", "--modified"),
     ("One Light", "--conflict"),
     ("One Light", "--danger"),
+    ("One Light", "--breakpoint"),
 ];
 
 /// Every bundled theme, as the window draws it.
@@ -932,6 +936,85 @@ fn meanings_hold_in_every_theme() {
                         "{role}'s wash on the {ground}: ΔE00 {apart:.2}, text {text:.2}"
                     ));
                 }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        let editor = solid(t.editor);
+        let line = over(t.debug_line, editor);
+        let frame = over(t.debug_frame_line, editor);
+        // The stop line: found on the code, never taken for one of the
+        // washes it replaces on its row; of the accent's hue (binbun's
+        // "current"), as no bundled theme sets it.
+        let washes = derive::code_washes(t, editor);
+        for (what, w) in [
+            "the editor",
+            "the selection",
+            "a search match",
+            "the current match",
+            "the provenance wash",
+            "the lit function",
+        ]
+        .into_iter()
+        .zip([editor].into_iter().chain(washes))
+        {
+            let apart = derive::delta(line, w);
+            if apart < derive::WASH_STEP {
+                fail(format!("--debug-line and {what}: ΔE00 {apart:.2}"));
+            }
+        }
+        let (accent, accent_chroma) = derive::hue(solid(t.accent));
+        let (hue, chroma) = derive::hue(line);
+        let turned = (hue - accent + 180.0).rem_euclid(360.0) - 180.0;
+        // Rounded to sRGB's bytes, a chroma a hair under the least.
+        if turned.abs() > 10.0 || chroma < derive::LINE_CHROMA.min(accent_chroma) - 1.0 {
+            fail(format!(
+                "--debug-line is not the accent's hue: turned {turned:.0}°, chroma {chroma:.0}"
+            ));
+        }
+        // A caller frame's: paler, a step off the editor and the stop line.
+        for (what, w) in [("the editor", editor), ("--debug-line", line)] {
+            let apart = derive::delta(frame, w);
+            if apart < derive::SURFACE_STEP {
+                fail(format!("--debug-frame-line and {what}: ΔE00 {apart:.2}"));
+            }
+        }
+        if derive::delta(frame, editor) >= derive::delta(line, editor) {
+            fail("--debug-frame-line is not paler than --debug-line".to_owned());
+        }
+        // The text on both reads; secondary text at 3:1.
+        for (ground, g) in [("--debug-line", line), ("--debug-frame-line", frame)] {
+            for (role, c, least) in [
+                ("--text", t.text, derive::TEXT),
+                ("--text-muted", t.text_muted, derive::NON_TEXT),
+                ("--text-placeholder", t.text_placeholder, derive::NON_TEXT),
+            ] {
+                let ratio = contrast(c, g);
+                if ratio < least {
+                    fail(format!("{role} on {ground}: {ratio:.2}"));
+                }
+            }
+        }
+        // A breakpoint: red, a mark beside the code (on the stop's row
+        // where it was hit, on a caller's) and in a panel.
+        if !derive::Meaning::Red.holds(solid(t.breakpoint)) {
+            let (h, chroma) = derive::hue(solid(t.breakpoint));
+            fail(format!(
+                "--breakpoint is not red: hue {h:.0}, chroma {chroma:.0}"
+            ));
+        }
+        let rows = [("--debug-line", line), ("--debug-frame-line", frame)];
+        for &(ground, g) in surfaces(t)[..2].iter().chain(&rows) {
+            let ratio = contrast(t.breakpoint, g);
+            if ratio < derive::NON_TEXT {
+                fail(format!("--breakpoint on {ground}: {ratio:.2}"));
             }
         }
     }

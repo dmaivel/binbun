@@ -8,6 +8,7 @@
 //! the way it would on any `div`.
 
 pub mod avatar;
+pub mod breakpoint;
 pub mod button;
 pub mod card;
 pub mod code_frame;

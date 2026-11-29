@@ -55,6 +55,12 @@ pub const PAIR_APART_DEUTAN: f64 = 8.0;
 /// The least chroma (CIE L\*a\*b\*) of a meaning's colour: below it, a
 /// grey.
 pub const MEANING_CHROMA: f64 = 25.0;
+/// The least chroma (CIE L\*a\*b\*) of the stop line a theme leaves out
+/// ([`Theme::debug_line`]), the accent's own if it has less: a wash whose
+/// hue, the accent's, is seen at a glance on any editor (a tinted one's
+/// own colour included), between One Dark's and One Light's selection
+/// (13) and their search matches (18 and 22), well below a meaning's.
+pub const LINE_CHROMA: f64 = 16.0;
 /// The faintest wash of an added, removed or changed line ([`Theme::wash`]):
 /// the IR view's tint before themes were checked.
 pub const WASH_ALPHA: u8 = 0x1c;
@@ -143,11 +149,17 @@ pub(super) fn computed(theme: &Theme, role: &str) -> Option<u32> {
             [theme.editor, theme.text],
         )),
         "--warning" => Some(Meaning::Amber.fixed(theme.dark)),
+        "--debug-line" => Some(stop_line(theme)),
+        "--debug-frame-line" => Some(paler(theme.debug_line, solid(theme.editor))),
         _ => None,
     }
 }
 
 /// `theme` brought to every check: see the module's documentation.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every check, in the order they build on"
+)]
 pub(super) fn adjust(theme: &mut Theme) {
     let dark = theme.dark;
     let t = theme;
@@ -215,10 +227,12 @@ pub(super) fn adjust(theme: &mut Theme) {
     let search = over(t.search_match, editor);
     t.active_match = wash_apart(t.active_match, editor, &[search], dark);
     t.wash_alpha = wash_alpha(t, &[editor, panel]);
+    // The debugger's rows among those washes, its breakpoints on them.
+    let debugging = debugger(t, editor, panel);
 
     // Text by tier, on every surface it is drawn on; the text on a
-    // selected row, on a control's resting fill and on an added, removed
-    // or changed line too.
+    // selected row, on a control's resting fill, on an added, removed or
+    // changed line and on the debugger's rows (secondary text at 3:1) too.
     let on_fills = surfaces.map(|g| (over(t.element, g), TEXT));
     let mut on_washes = every(TEXT).to_vec();
     on_washes.push((selected, TEXT));
@@ -228,11 +242,13 @@ pub(super) fn adjust(theme: &mut Theme) {
             on_washes.push((over(t.wash(c), g), TEXT));
         }
     }
+    on_washes.extend(debugging.map(|g| (g, TEXT)));
     t.text = readable(t.text, &on_washes, dark);
-    let mut muted = every(TEXT).to_vec();
-    muted.extend(on_fills);
+    let secondary = &debugging.map(|g| (g, NON_TEXT));
+    let muted = [every(TEXT).as_slice(), &on_fills, secondary].concat();
     t.text_muted = readable(t.text_muted, &muted, dark);
-    t.text_placeholder = readable(t.text_placeholder, &every(NON_TEXT), dark);
+    let placeholder = [every(NON_TEXT).as_slice(), secondary].concat();
+    t.text_placeholder = readable(t.text_placeholder, &placeholder, dark);
 
     // Tags: each tone's colour as text on its own wash over every surface
     // a tag sits on (the status bar's included), moved there if it is not.
@@ -277,6 +293,26 @@ pub(super) fn adjust(theme: &mut Theme) {
     // Focus: the ring alone shows it.
     let edges = surfaces.map(|g| (g, NON_TEXT));
     t.border_focused = readable(t.border_focused, &edges, dark);
+}
+
+/// The debugger's colours on `editor` and `panel`, and its rows as drawn
+/// (the stop line, a caller frame's): the stop's a wash found among the
+/// code's own (it replaces them on its row, and is never taken for them
+/// on others); a caller frame's paler, a step off it and off the editor;
+/// a breakpoint a red mark beside the code, on those rows too (the
+/// stop's, where it was hit, and a caller's) and in a panel.
+fn debugger(t: &mut Theme, editor: u32, panel: u32) -> [u32; 2] {
+    let dark = t.dark;
+    t.debug_line = wash_apart(t.debug_line, editor, &code_washes(t, editor), dark);
+    let line = over(t.debug_line, editor);
+    let frame = over(t.debug_frame_line, editor);
+    if delta(frame, editor) < SURFACE_STEP || delta(frame, line) < SURFACE_STEP {
+        t.debug_frame_line = paler(t.debug_line, editor);
+    }
+    let frame = over(t.debug_frame_line, editor);
+    let mark = [editor, panel, line, frame].map(|g| (g, NON_TEXT));
+    t.breakpoint = meant(t.breakpoint, Meaning::Red, &mark, dark);
+    [line, frame]
 }
 
 /// A control's states on `surfaces` (the editor, the panel, what floats),
@@ -617,6 +653,89 @@ fn wash_alpha(t: &Theme, grounds: &[u32]) -> u8 {
         .unwrap_or(u8::MAX)
 }
 
+/// The washes a code view draws on its rows (over `editor`), which the
+/// stop line replaces on its own row and must not be taken for on
+/// others: the selection, a search match, the current match, the
+/// listing's instructions behind the C's cursor line
+/// ([`Theme::provenance`]), the function under the cursor
+/// ([`Theme::lit`]).
+pub fn code_washes(t: &Theme, editor: u32) -> [u32; 5] {
+    [
+        t.selection,
+        t.search_match,
+        t.active_match,
+        t.provenance(),
+        t.lit(),
+    ]
+    .map(|w| over(w, editor))
+}
+
+/// The stop line of a theme that leaves it out: of the accent's hue, its
+/// chroma at least [`LINE_CHROMA`] (the accent's if less), a
+/// [`WASH_STEP`] off the editor and off every wash on the code
+/// ([`code_washes`]). The first such from the editor's lightness toward
+/// the text's (at the editor's own, the text reads on it as on the
+/// editor), its chroma the least that passes: the quietest band that is
+/// found. One the text, the muted and the placeholder text read on
+/// ([`TEXT`], [`NON_TEXT`]) as they are, where there is one; else the
+/// first, and they are brought to it ([`adjust`]). Opaque.
+fn stop_line(t: &Theme) -> u32 {
+    let editor = solid(t.editor);
+    let washes = code_washes(t, editor);
+    let (angle, chroma) = hue(solid(t.accent));
+    let least = chroma.min(LINE_CHROMA);
+    let found = |line: u32| {
+        delta(line, editor) >= WASH_STEP && washes.iter().all(|&w| delta(line, w) >= WASH_STEP)
+    };
+    let inks = [
+        (t.text, TEXT),
+        (t.text_muted, NON_TEXT),
+        (t.text_placeholder, NON_TEXT),
+    ];
+    let reads = |line: u32| {
+        inks.iter()
+            .all(|&(ink, floor)| contrast(ink, line) >= floor)
+    };
+    let step = if t.dark { STEP } else { -STEP };
+    // Each lightness from the editor's toward the text's, each chroma from
+    // the least up to sRGB's edge; while `reads_only`, only lightnesses the
+    // text reads on (it reads less the nearer the text's: none past the
+    // first that fails).
+    let first = |reads_only: bool| {
+        let mut lightness = lab(editor)[0].clamp(0.0, 100.0);
+        while (0.0..=100.0).contains(&lightness) {
+            let mut amount = least;
+            let mut candidate = lch(lightness, angle, amount);
+            if reads_only && candidate.is_some_and(|line| !reads(line)) {
+                return None;
+            }
+            while let Some(line) = candidate {
+                if found(line) {
+                    return Some(line);
+                }
+                amount += STEP;
+                candidate = lch(lightness, angle, amount);
+            }
+            lightness += step;
+        }
+        None
+    };
+    first(true)
+        .or_else(|| first(false))
+        .unwrap_or_else(|| solid(t.accent))
+}
+
+/// A caller frame's line from the stop `line`: its wash over `editor` at
+/// the least alpha that is a [`SURFACE_STEP`] off the editor and off the
+/// stop line (opaque).
+fn paler(line: u32, editor: u32) -> u32 {
+    let line = over(line, editor);
+    (0..=u8::MAX)
+        .map(|alpha| over(with_alpha(line, alpha), editor))
+        .find(|&f| delta(f, editor) >= SURFACE_STEP && delta(f, line) >= SURFACE_STEP)
+        .unwrap_or(line)
+}
+
 /// `c`'s alpha on `rgb`'s colour.
 fn keep_alpha(c: u32, rgb: u32) -> u32 {
     with_alpha(rgb, u8::try_from(c & 0xff).unwrap_or(u8::MAX))
@@ -730,6 +849,16 @@ pub(super) fn with_lightness(c: u32, l: f64) -> u32 {
 pub fn hue(c: u32) -> (f64, f64) {
     let [_, a, b] = lab(c);
     (b.atan2(a).to_degrees().rem_euclid(360.0), a.hypot(b))
+}
+
+/// The opaque colour of CIE LCh(ab) lightness `l`, hue `h` (degrees) and
+/// chroma `c`, if sRGB has it.
+fn lch(l: f64, h: f64, c: f64) -> Option<u32> {
+    let (sin, cos) = h.to_radians().sin_cos();
+    let rgb = from_lab([l, c * cos, c * sin]);
+    rgb.iter()
+        .all(|v| (-0.000_5..=1.000_5).contains(v))
+        .then(|| pack(rgb))
 }
 
 /// The CIEDE2000 difference of two colours (their alpha ignored).

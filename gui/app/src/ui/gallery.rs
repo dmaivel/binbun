@@ -17,6 +17,7 @@ use gpui_kit::{
     SharedString, Window, div, px,
 };
 
+use super::breakpoint::{self, Breakpoint};
 use super::button::Kind;
 use super::popover::Dismiss;
 use super::scale::{
@@ -29,7 +30,7 @@ use super::tooltip::Tip;
 use super::tree_row::Disclosure;
 use crate::context_menu::OwnItem;
 use crate::icons::icon;
-use crate::theme::hsla;
+use crate::theme::{hsla, over};
 use crate::workspace::Workspace;
 
 /// Whether the gallery shows (`BINBUN_UI_GALLERY` set).
@@ -37,6 +38,22 @@ static SHOWN: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BINBUN_UI_GALL
 
 /// A column's width (logical).
 const COLUMN: f32 = 440.0;
+
+/// A row of the debugging sample: its breakpoint, its wash, a note naming
+/// the wash.
+type Line = (Option<Breakpoint>, Option<u32>, &'static str);
+
+/// The debugging sample's code, a row each: address and instruction.
+const DEBUG_CODE: [(&str, &str); 8] = [
+    ("14E2", "mov  [rbp-1Ch], eax"),
+    ("14E5", "mov  eax, [rbp-1Ch]"),
+    ("14ED", "mov  rax, [rbp-18h]"),
+    ("14F1", "mov  edi, eax"),
+    ("1590", "call describe_request"),
+    ("14F6", "add  [rbp-1Ch], eax"),
+    ("14F9", "cmp  [rbp-14h], 2"),
+    ("14FD", "jle  loc_14C4"),
+];
 
 /// The menu's opener.
 const MENU: &str = "gallery-menu";
@@ -139,7 +156,11 @@ impl Workspace {
                                 .child(self.gallery_frame())
                                 .child(self.gallery_toggles()),
                         )
-                        .child(column().child(self.gallery_surfaces(gallery, cx))),
+                        .child(
+                            column()
+                                .child(self.gallery_surfaces(gallery, cx))
+                                .child(self.gallery_debugging()),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -654,6 +675,83 @@ impl Workspace {
             .child(slot("-18h  8  req    struct request * "))
             .child(slot("0     8  saved rbp               "));
         self.gallery_section("Frame layout", body)
+    }
+
+    /// The debugger on the code's rows: the stop line and a caller frame's
+    /// among the washes they must not be taken for, each with the muted
+    /// text (the address), the text (the code) and the placeholder's (a
+    /// comment naming the wash) on it; a breakpoint's glyph in every
+    /// state in the debug column.
+    fn gallery_debugging(&self) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let row_h = self.row(self.settings.listing_line_height);
+        let ink = |text: &str, color: u32| div().text_color(hsla(color)).child(text.to_owned());
+        let row = |((mark, wash, note), (address, code)): (Line, (&str, &str))| {
+            let ground = wash.map_or(theme.editor, |w| over(w, theme.editor));
+            div()
+                .h(px(row_h))
+                .flex()
+                .items_center()
+                .when_some(wash, |d, w| d.bg(hsla(w)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(ui.z(breakpoint::COLUMN))
+                        .children(mark.map(|m| ui.breakpoint(m, ground))),
+                )
+                .child(ink(&format!("{address}  "), theme.text_muted))
+                .child(ink(&format!("{code:<22}"), theme.text))
+                .child(ink(&format!("; {note}"), theme.text_placeholder))
+        };
+        let (stop, caller) = (Some(Breakpoint::Enabled), Some(Breakpoint::Conditional));
+        let lines: [Line; 8] = [
+            (None, None, "the editor"),
+            (None, Some(theme.provenance()), "provenance"),
+            (stop, Some(theme.debug_line), "--debug-line"),
+            (None, Some(theme.lit()), "the lit function"),
+            (caller, Some(theme.debug_frame_line), "--debug-frame-line"),
+            (None, Some(theme.selection), "selection"),
+            (None, Some(theme.search_match), "search match"),
+            (None, Some(theme.active_match), "current match"),
+        ];
+        let rows = div()
+            .flex()
+            .flex_col()
+            .py(ui.z(space::S6))
+            .rounded(ui.z(RADIUS))
+            .bg(hsla(theme.editor))
+            .font_family(self.settings.code_font.clone())
+            .text_size(px(self.code_size()))
+            .line_height(px(row_h))
+            .children(lines.into_iter().zip(DEBUG_CODE).map(row));
+        let glyphs = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(ui.z(space::S12))
+            .gap_y(ui.z(space::S4))
+            .p(ui.z(space::S6))
+            .rounded(ui.z(RADIUS))
+            .bg(hsla(theme.editor))
+            .text_size(ui.z(SMALL))
+            .text_color(hsla(theme.text_muted))
+            .children(Breakpoint::ALL.map(|state| {
+                div()
+                    .flex()
+                    .items_center()
+                    .child(ui.breakpoint(state, theme.editor))
+                    .child(format!("{state:?}"))
+            }));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(ui.z(space::S8))
+            .child(rows)
+            .child(glyphs);
+        self.gallery_section("Debugging", body)
     }
 
     /// Switches, checkboxes, radios and setting rows.

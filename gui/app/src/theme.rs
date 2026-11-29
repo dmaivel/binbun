@@ -394,6 +394,18 @@ theme! {
     /// enough that [`ON_DANGER`] reads on it and set apart from the
     /// surfaces). Opaque.
     danger: "--danger",
+    /// A breakpoint's mark (else `--error`): red, as in every debugger,
+    /// its shape keeping it apart from an error; a mark on the editor and
+    /// the panel ([`derive`]).
+    breakpoint: "--breakpoint",
+    /// The debugger's stop: the row of the pc in every code view, over
+    /// the row's other washes (else computed: of the accent's hue, binbun's
+    /// "current", a wash step off the editor and off every wash on the
+    /// code, as near the editor's lightness as that allows).
+    debug_line: "--debug-line",
+    /// A selected caller frame's row: the stop line paler (else computed:
+    /// the stop line's wash over the editor, a surface step off both).
+    debug_frame_line: "--debug-frame-line",
 }
 
 impl Theme {
@@ -812,6 +824,7 @@ const PARENTS: &[(&str, &str)] = &[
     ("--border-control", "--border"),
     ("--border-elevated", "--border"),
     ("--danger", "--error"),
+    ("--breakpoint", "--error"),
 ];
 
 /// `n` (a checked fraction, 0 to 1) as an `f32`.
