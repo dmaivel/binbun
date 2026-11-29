@@ -854,6 +854,7 @@ dependencies = [
  "binbun",
  "binbun-cli",
  "binbun-collab",
+ "binbun-debugger",
  "binbun-gui-view",
  "binbun-paths",
  "binbun-protocol",

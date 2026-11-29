@@ -17,7 +17,7 @@ use gpui_kit::{
     SharedString, Window, div, px,
 };
 
-use super::breakpoint::{self, Breakpoint};
+use super::breakpoint::{self, Arrow, Breakpoint};
 use super::button::Kind;
 use super::popover::Dismiss;
 use super::scale::{
@@ -39,8 +39,8 @@ static SHOWN: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BINBUN_UI_GALL
 /// A column's width (logical).
 const COLUMN: f32 = 440.0;
 
-/// A row of the debugging sample: its breakpoint, its wash, a note naming
-/// the wash.
+/// A row of the debugging sample: its breakpoint, its wash (the pc's
+/// arrow on the debugger's), a note naming the wash.
 type Line = (Option<Breakpoint>, Option<u32>, &'static str);
 
 /// The debugging sample's code, a row each: address and instruction.
@@ -689,6 +689,11 @@ impl Workspace {
         let ink = |text: &str, color: u32| div().text_color(hsla(color)).child(text.to_owned());
         let row = |((mark, wash, note), (address, code)): (Line, (&str, &str))| {
             let ground = wash.map_or(theme.editor, |w| over(w, theme.editor));
+            let arrow = match wash {
+                Some(w) if w == theme.debug_line => Some(Arrow::Stop),
+                Some(w) if w == theme.debug_frame_line => Some(Arrow::Caller),
+                _ => None,
+            };
             div()
                 .h(px(row_h))
                 .flex()
@@ -696,11 +701,11 @@ impl Workspace {
                 .when_some(wash, |d, w| d.bg(hsla(w)))
                 .child(
                     div()
-                        .flex()
+                        .relative()
                         .flex_none()
-                        .justify_center()
                         .w(ui.z(breakpoint::COLUMN))
-                        .children(mark.map(|m| ui.breakpoint(m, ground))),
+                        .h(px(row_h))
+                        .children(ui.debug_cell(arrow, mark, false, ground, row_h)),
                 )
                 .child(ink(&format!("{address}  "), theme.text_muted))
                 .child(ink(&format!("{code:<22}"), theme.text))

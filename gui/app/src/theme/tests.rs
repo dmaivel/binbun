@@ -971,6 +971,15 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
             }
         }
         let (accent, accent_chroma) = derive::hue(solid(t.accent));
+        // The Origin panel's wash, of the accent's hue as the stop line:
+        // found on the code, never taken for the stop line.
+        let origin = over(t.origin, editor);
+        for (what, w) in [("the editor", editor), ("--debug-line", line)] {
+            let apart = derive::delta(origin, w);
+            if apart < derive::WASH_STEP {
+                fail(format!("--origin and {what}: ΔE00 {apart:.2}"));
+            }
+        }
         let (hue, chroma) = derive::hue(line);
         let turned = (hue - accent + 180.0).rem_euclid(360.0) - 180.0;
         // Rounded to sRGB's bytes, a chroma a hair under the least.
@@ -1015,6 +1024,11 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
             let ratio = contrast(t.breakpoint, g);
             if ratio < derive::NON_TEXT {
                 fail(format!("--breakpoint on {ground}: {ratio:.2}"));
+            }
+            // The pc's arrow, the accent made a mark, on the same.
+            let ratio = contrast(t.pc_arrow, g);
+            if ratio < derive::NON_TEXT {
+                fail(format!("the pc's arrow on {ground}: {ratio:.2}"));
             }
         }
     }

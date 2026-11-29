@@ -9,8 +9,10 @@
 //! others' places in a session (their ticks across the band, edged in
 //! the panel's colour) and the cursor (an accent bar); in a lane beside
 //! the band on the panes' side, an arrow at each, in
-//! each person's colour and the cursor's in the accent. A click takes the
-//! focused pane's sync group there; hovering names what is there; its
+//! each person's colour and the cursor's in the accent. While debugging,
+//! the breakpoints (dots) and the pc (its arrow) over the band. A click
+//! takes the focused pane's sync group there; hovering names what is
+//! there; its
 //! context menu hides it or moves it.
 
 use std::cell::Cell;
@@ -502,6 +504,9 @@ impl Workspace {
         let (length, _, vertical) = self.feature_extent();
         let bands = self.feature_bands(&image, &overview);
         let marks = self.feature_marks(&image, &scale);
+        // The debugger's: breakpoints' dots, the pc's arrow.
+        let debugging =
+            self.feature_debug_marks(|a| scale.pixel(a, length), self.feature_across(), length);
         let total = scale.total();
         #[expect(
             clippy::cast_precision_loss,
@@ -544,6 +549,7 @@ impl Workspace {
                 .size_full(),
             )
             .children(ticks)
+            .children(debugging)
             .children(self.island_edge())
             .on_mouse_down(
                 MouseButton::Left,

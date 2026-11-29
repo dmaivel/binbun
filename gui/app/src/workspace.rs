@@ -16,6 +16,8 @@ use binbun_gui_view::calls::CallsPane;
 use binbun_gui_view::cdoc::{Anchor, CDocument, Field};
 use binbun_gui_view::commands::{self, Binding, Command, Facts, Processor};
 use binbun_gui_view::context::Target;
+use binbun_gui_view::debug::DebugView;
+use binbun_gui_view::debug_frames::FramesPanel;
 use binbun_gui_view::graph::{GraphPane, Graphs};
 use binbun_gui_view::hex::HexPane;
 use binbun_gui_view::history::{Location, Trails};
@@ -59,6 +61,7 @@ use crate::collab::{CollabUi, Tab};
 use crate::comment_field::CommentEdit;
 use crate::console_view::ConsoleUi;
 use crate::context_menu::{ContextMenu, Triggers};
+use crate::debugging::DebugUi;
 use crate::facts_view::FactsUi;
 use crate::feature_map_view::FeatureMapUi;
 use crate::files_and_folders::FilesAndFoldersUi;
@@ -667,6 +670,16 @@ pub struct Workspace {
     pub graphs: Graphs,
     /// Graphs show their overview.
     pub overview: bool,
+    /// The row under the pointer in a pane's debug column (its ghost
+    /// dot).
+    pub debug_hover: Option<(PaneId, u64)>,
+    /// The person's debugging session as the views show it.
+    pub debug: DebugView,
+    /// The debugger for the binary open, its dialogs and the program's
+    /// terminal.
+    pub debugging: DebugUi,
+    /// The Frames panel's library runs opened.
+    pub frames_panel: FramesPanel,
     /// The view last chosen for a listing pane: the graph.
     pub last_graph: bool,
     /// The hex view's byte space, overlays and inspector.
@@ -880,6 +893,10 @@ impl Workspace {
             ir: IrUi::default(),
             graphs: Graphs::default(),
             overview: true,
+            debug_hover: None,
+            debug: DebugView::default(),
+            debugging: DebugUi::default(),
+            frames_panel: FramesPanel::default(),
             last_graph: false,
             hex: HexUi::default(),
             unified: UnifiedUi::default(),
@@ -1237,6 +1254,7 @@ impl Workspace {
         self.threads = ThreadsUi::default();
         self.projects.closed();
         self.search = SearchUi::default();
+        self.drop_debugger();
         self.layout_ui.saved = None;
         self.session = None;
         self.wake = None;
@@ -1348,6 +1366,8 @@ impl Workspace {
                     }
                     if before < Stage::Analysed && stage >= Stage::Analysed {
                         self.refresh_talk();
+                        // Its saved breakpoints drawn from now.
+                        self.ensure_debugger(cx);
                     }
                 }
                 Event::Listing(listing) => self.set_listing(listing, cx),
@@ -1383,6 +1403,7 @@ impl Workspace {
                     self.on_reopened(&functions);
                     self.collab_reopened();
                     self.refresh_talk();
+                    self.debugger_reopened();
                 }
                 Event::History(entries) => {
                     self.collab_history(&entries);
@@ -2440,6 +2461,8 @@ impl Workspace {
             session_panel: self.panel_shown(Panel::Session(Tab::Chat)),
             threads_panel: self.panel_shown(Panel::Threads),
             review_panel: self.panel_shown(Panel::Review),
+            frames_panel: self.panel_shown(Panel::Frames),
+            debug: self.debug.allowed(),
             threadable: self.threadable(),
             view_only: self.edits_off().is_some(),
             share: self.share_open(),
@@ -2497,6 +2520,7 @@ impl Workspace {
             || self.search_command(command, window, cx)
             || self.collab_command(command, window, cx)
             || self.talk_command(command, window, cx)
+            || self.debug_command(command, window, cx)
         {
             cx.notify();
             return;
@@ -2595,7 +2619,21 @@ impl Workspace {
             | Command::SearchImmediate
             | Command::StopSearch
             | Command::Bookmark
-            | Command::Bookmarks => {}
+            | Command::Bookmarks
+            // Taken by `debug_command`.
+            | Command::DebugRun
+            | Command::DebugConnect
+            | Command::DebugContinue
+            | Command::DebugPause
+            | Command::StepInto
+            | Command::StepOver
+            | Command::StepOut
+            | Command::RunToCursor
+            | Command::ToggleBreakpoint
+            | Command::DebugRestart
+            | Command::DebugTerminate
+            | Command::DebugDetach
+            | Command::Frames => {}
             Command::SaveProject => {
                 self.apply_struct_tab(id, window, cx);
                 if let Some(Err(error)) = self.session.as_ref().map(Session::save) {

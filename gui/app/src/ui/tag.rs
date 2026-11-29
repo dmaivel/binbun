@@ -73,6 +73,28 @@ impl Ui {
             .child(text.into())
     }
 
+    /// A state as a tag in `tone` led by `glyph` (12, in the tag's ink),
+    /// `text` after it; the icon alone where `text` is none (a narrow
+    /// bar's: the debugger's state).
+    pub fn icon_tag(self, glyph: IconName, text: Option<SharedString>, tone: Tone) -> Div {
+        let (color, ink) = tone.colors(self.theme);
+        let padding = if text.is_some() { space::S6 } else { space::S4 };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(self.z(space::S4))
+            .px(self.z(padding))
+            .rounded_full()
+            .bg(hsla(tag_wash(color)))
+            .text_color(hsla(ink))
+            .text_size(self.z(TAG))
+            .line_height(self.z(SMALL_LINE))
+            .whitespace_nowrap()
+            .child(icon(glyph, self.z(ICON_SMALL), hsla(ink)))
+            .children(text)
+    }
+
     /// A chip's box: a small neutral button (the resting fill, the panes'
     /// edge, radius 4), lit (the selected fill) while `open`.
     fn chip_box(self, id: impl Into<ElementId>, open: bool) -> Stateful<Div> {

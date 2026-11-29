@@ -1,6 +1,8 @@
 //! A listing pane: the listing's lines drawn in rows,
-//! the mark column (a line's threads and findings, the cursor line's hint
-//! at its end) and the branch-arrow gutter, the function under the cursor
+//! the debug column (the pc's arrow, breakpoints; the stop's row and a
+//! caller frame's in their bands), the mark column (a line's threads and
+//! findings, the cursor line's hint at its end) and the branch-arrow
+//! gutter, the function under the cursor
 //! as a lit area
 //! (a lighter background and a 2 px edge band), the C statements' tints
 //! on their instructions' addresses, the links a hovered C token makes,
@@ -23,6 +25,7 @@ use std::sync::Arc;
 use binbun::Database;
 use binbun_gui_view::cdoc::CDocument;
 use binbun_gui_view::context::Surface;
+use binbun_gui_view::debug_marks::listing_row;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{Arrow, LineKind, Listing, Overlay, Role, Token};
 use binbun_gui_view::scroll::{Press, Scroller};
@@ -36,12 +39,14 @@ use gpui_kit::{
 
 use crate::arrows::{self, End, GAP, Geometry, Hit, LABEL_SCALE, LANE};
 use crate::collab::{TickStyle, caret_bar, caret_wash, selection_wash, token_column};
+use crate::debug_column::Elsewhere;
 use crate::highlight::Highlight;
 use crate::panes::measured;
 use crate::scrolling::{scrolled, wheel};
 use crate::search_view::{FindKind, marked};
 use crate::tabs::name_click;
-use crate::theme::{dim, hsla};
+use crate::theme::{dim, hsla, over, solid};
+use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::ui::code_mark::COLUMN;
 use crate::variables_view::RegisterAt;
 use crate::workspace::{Link, PULSE, TabKind, Workspace, f};
@@ -56,9 +61,9 @@ impl Workspace {
     }
 
     /// The listing text's left edge, before any sideways scroll: past the
-    /// mark column and the arrow gutter.
+    /// debug column, the mark column and the arrow gutter.
     pub fn listing_left(&self) -> f32 {
-        f32::from(self.z(COLUMN)) + self.gutter_width()
+        f32::from(self.z(DEBUG_COLUMN + COLUMN)) + self.gutter_width()
     }
 
     /// The C document linked to the listing panes: the first synced pane
@@ -185,7 +190,8 @@ impl Workspace {
         };
         // The text scrolled sideways, the cursor's token kept in view.
         let gutter = self.listing_left();
-        let column = f32::from(self.z(COLUMN));
+        // Past the debug column and the mark column.
+        let column = f32::from(self.z(DEBUG_COLUMN + COLUMN));
         let char_w = self.char_width.unwrap_or(8.0);
         let view = self.sideways_view(id, gutter);
         let cursor_band = self.panes.get(&id).map(|s| {
@@ -309,7 +315,12 @@ impl Workspace {
                 field_box = Some(self.comment_box(edit, x - sx, y, row_h));
             }
             let in_lit = lit.as_ref().is_some_and(|r| r.contains(&n));
-            let mut background = if starting == Some(n) {
+            // The debugger's: the stop's row and a caller's replace the
+            // row's own background.
+            let (arrow, glyph, settable) = self.listing_debug(&listing, n);
+            let mut background = if let Some(band) = self.debug_band(arrow) {
+                Some(band)
+            } else if starting == Some(n) {
                 Some(theme.active_line)
             } else if n == state.listing.cursor {
                 Some(if focused {
@@ -322,7 +333,7 @@ impl Workspace {
             {
                 Some(theme.selection)
             } else if line.kind == LineKind::Instruction && self.origin_address(line.address) {
-                Some(crate::theme::with_alpha(theme.accent, 0x30))
+                Some(theme.origin)
             } else if line.kind == LineKind::Instruction
                 && behind.binary_search(&line.address).is_ok()
             {
@@ -344,6 +355,7 @@ impl Workspace {
                     alpha_u8(alpha),
                 ));
             }
+            let ground = background.map_or(theme.editor, |b| over(b, solid(theme.editor)));
             let tint = linked
                 .as_ref()
                 .filter(|_| line.kind == LineKind::Instruction)
@@ -494,9 +506,11 @@ impl Workspace {
             if let Some(colors) = colors {
                 row = row.children(self.bookmark_marks(colors, row_h, column));
             }
+            // The pc's arrow and the breakpoint, in the debug column.
+            row = row.children(self.debug_cell((id, n), arrow, glyph, settable, (ground, row_h)));
             // The line's threads and findings, in the mark column.
             if let Some(mark) = mark {
-                let at = gpui_kit::point(origin.x, origin.y + px(y));
+                let at = gpui_kit::point(origin.x + self.z(DEBUG_COLUMN), origin.y + px(y));
                 let line = usize::try_from(n).unwrap_or(usize::MAX);
                 row = row.child(self.code_mark((id, line), mark, (at, row_h), cx));
             }
@@ -528,6 +542,11 @@ impl Workspace {
         }
         let sideways_bar = self.measured_sideways(id, gutter, widest);
         let total = listing.len();
+        let elsewhere = self.debug.pc_address().and_then(|pc| {
+            let row = listing_row(&listing, pc);
+            self.pc_elsewhere(id, row, first, self.settings.listing_line_height)
+        });
+        let overview = self.listing_overview(&listing);
         let h = self
             .panes
             .get(&id)
@@ -554,10 +573,13 @@ impl Workspace {
         pane.children(carets)
             .children(own)
             .child(gutter_el)
+            .child(self.debug_column(id, cx))
             .children(field_box)
             .child(self.scrollbar(id, total, cursor, anchor, rows))
+            .children(self.scrollbar_marks(id, total, &overview))
             .children(sideways_bar)
             .children(ticks)
+            .children(elsewhere.map(|at: Elsewhere| self.pc_elsewhere_button(id, at, cx)))
             .into_any_element()
     }
 
@@ -690,8 +712,8 @@ impl Workspace {
         let b = state.bounds.get();
         let x = f32::from(position.x - b.origin.x);
         let y = f32::from(position.y - b.origin.y);
-        // The arrows' own coordinates: past the mark column.
-        let x = x - f32::from(self.z(COLUMN));
+        // The arrows' own coordinates: past the debug and mark columns.
+        let x = x - f32::from(self.z(DEBUG_COLUMN + COLUMN));
         arrows::hit_at(&state.listing.arrow_hits, x, y)
             .filter(|_| (0.0..self.gutter_width()).contains(&x))
     }
@@ -1156,7 +1178,7 @@ impl Workspace {
         let gutter = div()
             .absolute()
             .top_0()
-            .left(self.z(COLUMN))
+            .left(self.z(DEBUG_COLUMN + COLUMN))
             .w(px(g.width))
             .h_full()
             .child(arrows::paint(drawn.quads))

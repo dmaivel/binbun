@@ -64,6 +64,10 @@ pub const LINE_CHROMA: f64 = 16.0;
 /// The faintest wash of an added, removed or changed line ([`Theme::wash`]):
 /// the IR view's tint before themes were checked.
 pub const WASH_ALPHA: u8 = 0x1c;
+/// The alpha of the Origin panel's wash a theme leaves out
+/// ([`Theme::origin`]): the accent's, as the wash was drawn before it was
+/// a role.
+pub const ORIGIN_ALPHA: u8 = 0x30;
 /// The alpha of a tag's wash ([`super::tag_wash`]): a soft tint of its
 /// meaning's colour, a surface step off every surface a tag sits on. Its
 /// text, the meaning's colour, is made to read on it ([`Theme::tags`]).
@@ -151,6 +155,7 @@ pub(super) fn computed(theme: &Theme, role: &str) -> Option<u32> {
         "--warning" => Some(Meaning::Amber.fixed(theme.dark)),
         "--debug-line" => Some(stop_line(theme)),
         "--debug-frame-line" => Some(paler(theme.debug_line, solid(theme.editor))),
+        "--origin" => Some(with_alpha(theme.accent, ORIGIN_ALPHA)),
         _ => None,
     }
 }
@@ -289,6 +294,10 @@ pub(super) fn adjust(theme: &mut Theme) {
     if contrast(t.on_accent, fill) < TEXT {
         t.on_accent = on(t.accent, panel, [t.editor, t.text]);
     }
+    // The pc's arrow: the accent, a mark beside the code on the
+    // debugger's rows too.
+    let rows = [editor, panel, debugging[0], debugging[1]].map(|g| (g, NON_TEXT));
+    t.pc_arrow = readable(solid(t.accent), &rows, dark);
 
     // Focus: the ring alone shows it.
     let edges = surfaces.map(|g| (g, NON_TEXT));
@@ -300,11 +309,13 @@ pub(super) fn adjust(theme: &mut Theme) {
 /// code's own (it replaces them on its row, and is never taken for them
 /// on others); a caller frame's paler, a step off it and off the editor;
 /// a breakpoint a red mark beside the code, on those rows too (the
-/// stop's, where it was hit, and a caller's) and in a panel.
+/// stop's, where it was hit, and a caller's) and in a panel; the Origin
+/// panel's wash, of the accent's hue too, never taken for the stop line.
 fn debugger(t: &mut Theme, editor: u32, panel: u32) -> [u32; 2] {
     let dark = t.dark;
     t.debug_line = wash_apart(t.debug_line, editor, &code_washes(t, editor), dark);
     let line = over(t.debug_line, editor);
+    t.origin = wash_apart(t.origin, editor, &[line], dark);
     let frame = over(t.debug_frame_line, editor);
     if delta(frame, editor) < SURFACE_STEP || delta(frame, line) < SURFACE_STEP {
         t.debug_frame_line = paler(t.debug_line, editor);

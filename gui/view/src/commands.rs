@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use binbun_session::HistoryEntry;
 use binbun_session::journal::Origin;
 
+use crate::debug::{Allowed, Control};
+
 /// An action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Command {
@@ -407,6 +409,33 @@ pub enum Command {
     /// Opens the type editor on an enumeration: the one the number under
     /// the cursor is shown by, else one picked.
     EditEnum,
+    /// Runs the program under the debugger: Run…'s configuration, asked.
+    DebugRun,
+    /// Connects the debugger to a stub (Connect…'s host and port).
+    DebugConnect,
+    /// Continues the stopped program; with no program, runs the
+    /// configuration run last (Run… if there is none).
+    DebugContinue,
+    /// Pauses the running program.
+    DebugPause,
+    /// Steps one instruction, into a call.
+    StepInto,
+    /// Steps one instruction, a call run whole.
+    StepOver,
+    /// Runs until the function returns to its caller.
+    StepOut,
+    /// Runs to the cursor's instruction.
+    RunToCursor,
+    /// Sets or removes a breakpoint on the cursor's instruction or C line.
+    ToggleBreakpoint,
+    /// Runs the configuration run last again, ending this run.
+    DebugRestart,
+    /// Kills the program launched.
+    DebugTerminate,
+    /// Leaves the program connected to running without the debugger.
+    DebugDetach,
+    /// Shows or hides the Frames panel (the right dock's).
+    Frames,
 }
 
 /// The menus of the menu bar, in order.
@@ -424,6 +453,8 @@ pub enum Menu {
     Search,
     /// Analysis.
     Analysis,
+    /// Debug.
+    Debug,
     /// Window.
     Window,
     /// Help.
@@ -432,13 +463,14 @@ pub enum Menu {
 
 impl Menu {
     /// Every menu, in the menu bar's order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::File,
         Self::Edit,
         Self::View,
         Self::Go,
         Self::Search,
         Self::Analysis,
+        Self::Debug,
         Self::Window,
         Self::Help,
     ];
@@ -452,6 +484,7 @@ impl Menu {
             Self::Go => "Go",
             Self::Search => "Search",
             Self::Analysis => "Analysis",
+            Self::Debug => "Debug",
             Self::Window => "Window",
             Self::Help => "Help",
         }
@@ -883,7 +916,7 @@ pub const COMMANDS: &[Info] = &[
         "edit.rename",
         "Rename",
         Some(M::Edit),
-        &["n", "f2"],
+        &["n"],
         Code,
     ),
     info(
@@ -1753,6 +1786,110 @@ pub const COMMANDS: &[Info] = &[
         Window,
     ),
     info(
+        C::DebugRun,
+        "debug.run",
+        "Run…",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::DebugConnect,
+        "debug.connect",
+        "Connect…",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::DebugContinue,
+        "debug.continue",
+        "Continue",
+        Some(M::Debug),
+        &["f9"],
+        Window,
+    ),
+    info(
+        C::DebugPause,
+        "debug.pause",
+        "Pause",
+        Some(M::Debug),
+        &["f12"],
+        Window,
+    ),
+    info(
+        C::StepInto,
+        "debug.step_into",
+        "Step Into",
+        Some(M::Debug),
+        &["f7"],
+        Window,
+    ),
+    info(
+        C::StepOver,
+        "debug.step_over",
+        "Step Over",
+        Some(M::Debug),
+        &["f8"],
+        Window,
+    ),
+    info(
+        C::StepOut,
+        "debug.step_out",
+        "Step Out",
+        Some(M::Debug),
+        &["ctrl-f7"],
+        Window,
+    ),
+    info(
+        C::RunToCursor,
+        "debug.run_to_cursor",
+        "Run to Cursor",
+        Some(M::Debug),
+        &["f4"],
+        Code,
+    ),
+    info(
+        C::ToggleBreakpoint,
+        "debug.toggle_breakpoint",
+        "Toggle Breakpoint",
+        Some(M::Debug),
+        &["f2"],
+        Code,
+    ),
+    info(
+        C::DebugRestart,
+        "debug.restart",
+        "Restart",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::DebugTerminate,
+        "debug.terminate",
+        "Terminate",
+        Some(M::Debug),
+        &["ctrl-f2"],
+        Window,
+    ),
+    info(
+        C::DebugDetach,
+        "debug.detach",
+        "Detach",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::Frames,
+        "debug.frames",
+        "Frames",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
         C::FocusNextPane,
         "window.next_pane",
         "Next Pane",
@@ -2010,6 +2147,10 @@ const GROUPS: &[Command] = &[
     C::StageImage,
     C::SearchEverywhere,
     C::SwitchView,
+    C::DebugContinue,
+    C::ToggleBreakpoint,
+    C::DebugRestart,
+    C::Frames,
     C::NextTab,
     C::MoveTabLeft,
     C::CloseTab,
@@ -2050,6 +2191,11 @@ pub fn title(command: Command, facts: &Facts) -> &'static str {
     }
     if command == C::MoveFeatureMap && facts.feature_map_top {
         return "Feature Map at the Right";
+    }
+    // F9 with no program runs the configuration run last (Run… asks
+    // for one where there is none).
+    if command == C::DebugContinue && facts.debug.go == Control::Run {
+        return "Run";
     }
     lookup(command).map_or("", |i| i.title)
 }
@@ -2127,6 +2273,18 @@ const ICONS: &[(Command, &str)] = &[
     (C::Strings, "quote"),
     (C::Bookmark, "bookmark"),
     (C::CloseTab, "x"),
+    (C::DebugRun, "circle-play"),
+    (C::DebugConnect, "plug"),
+    (C::DebugContinue, "play"),
+    (C::DebugPause, "pause"),
+    (C::StepInto, "arrow-down-to-dot"),
+    (C::StepOver, "redo-dot"),
+    (C::StepOut, "arrow-up-from-dot"),
+    (C::RunToCursor, "arrow-right-to-line"),
+    (C::ToggleBreakpoint, "circle-dot"),
+    (C::DebugRestart, "rotate-ccw"),
+    (C::DebugTerminate, "square"),
+    (C::DebugDetach, "unplug"),
 ];
 
 /// `command`'s icon, if it has one: a Lucide icon's name (`copy`, its
@@ -2445,6 +2603,10 @@ pub struct Facts {
     pub threads_panel: bool,
     /// The right dock shows the review.
     pub review_panel: bool,
+    /// The right dock shows the stop's frames.
+    pub frames_panel: bool,
+    /// What the debugger's state allows ([`crate::debug::DebugView::allowed`]).
+    pub debug: Allowed,
     /// A thread can start at the cursor (a listing, C or graph line).
     pub threadable: bool,
     /// This window is view-only in the shared session (a viewer, or
@@ -2716,6 +2878,19 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::InsertLocation => on(facts.live && facts.address),
         C::Threads => pane_toggle(facts.threads_panel),
         C::Review => pane_toggle(facts.review_panel),
+        C::Frames => pane_toggle(facts.frames_panel),
+        C::DebugRun
+        | C::DebugConnect
+        | C::DebugContinue
+        | C::DebugPause
+        | C::StepInto
+        | C::StepOver
+        | C::StepOut
+        | C::RunToCursor
+        | C::ToggleBreakpoint
+        | C::DebugRestart
+        | C::DebugTerminate
+        | C::DebugDetach => on(debug_refusal(command, facts).is_none()),
         C::StartThread => on(analysed && facts.threadable),
         C::ToggleConsole => pane_toggle(facts.console),
         C::ToggleFeatureMap => pane_toggle(facts.feature_map),
@@ -2798,6 +2973,18 @@ fn correction_refusal(command: Command, facts: &Facts) -> Option<&'static str> {
 )]
 pub fn reason(command: Command, facts: &Facts) -> Option<&'static str> {
     match command {
+        C::DebugRun
+        | C::DebugConnect
+        | C::DebugContinue
+        | C::DebugPause
+        | C::StepInto
+        | C::StepOver
+        | C::StepOut
+        | C::RunToCursor
+        | C::ToggleBreakpoint
+        | C::DebugRestart
+        | C::DebugTerminate
+        | C::DebugDetach => debug_refusal(command, facts),
         C::Rename | C::SetType if facts.renamable && facts.ir && !facts.subject => {
             Some("the IR's variables are not the C's")
         }
@@ -2851,6 +3038,46 @@ fn pane_toggle(facts: &Facts, checked: bool) -> State {
         enabled: facts.open,
         checked: Some(checked),
     }
+}
+
+/// The run control debugging command `command` is (F9's: Run with no
+/// program).
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the debugging commands are asked about"
+)]
+const fn control(command: Command, facts: &Facts) -> Option<Control> {
+    Some(match command {
+        C::DebugRun => Control::Run,
+        C::DebugConnect => Control::Connect,
+        C::DebugContinue if matches!(facts.debug.go, Control::Run) => Control::Run,
+        C::DebugContinue => Control::Continue,
+        C::DebugPause => Control::Pause,
+        C::StepInto => Control::StepInto,
+        C::StepOver => Control::StepOver,
+        C::StepOut => Control::StepOut,
+        C::RunToCursor => Control::RunToCursor,
+        C::ToggleBreakpoint => Control::ToggleBreakpoint,
+        C::DebugRestart => Control::Restart,
+        C::DebugTerminate => Control::Terminate,
+        C::DebugDetach => Control::Detach,
+        _ => return None,
+    })
+}
+
+/// Why debugging command `command` cannot run: no binary open, the
+/// debugger's state ([`Allowed`]), or no instruction at the cursor (a
+/// breakpoint's, a run to the cursor's).
+fn debug_refusal(command: Command, facts: &Facts) -> Option<&'static str> {
+    let control = control(command, facts)?;
+    if !facts.open {
+        return Some("No binary is open");
+    }
+    if let Some(refusal) = facts.debug.refusal(control) {
+        return Some(refusal);
+    }
+    (matches!(control, Control::RunToCursor | Control::ToggleBreakpoint) && !facts.address)
+        .then_some("The cursor is on no instruction")
 }
 
 /// An analysis stage shown as reached or not; never run from a menu.
@@ -3045,6 +3272,7 @@ mod tests {
         COMMANDS, Command, Entry, Facts, ICONS, MENU_LIMIT, Menu, Processor, State, Submenu,
         bindings, in_palette, label_of, lookup, menu, menu_for, reason, state, title,
     };
+    use crate::debug::{DebugView, NEEDS_LINUX};
 
     #[test]
     fn ids_and_commands_are_unique() {
@@ -3197,10 +3425,47 @@ mod tests {
         assert_eq!(label(Command::Back), "Esc");
     }
 
+    /// The Debug menu sits between Analysis and Window with IDA's keys (F2
+    /// a breakpoint's, Rename keeping `N`); a control the state refuses is
+    /// disabled saying why, and F9 runs with no program.
+    #[test]
+    fn the_debug_menu_has_idas_keys_and_says_why_a_control_is_off() {
+        let at = |menu| Menu::ALL.iter().position(|&m| m == menu);
+        assert_eq!(at(Menu::Debug), at(Menu::Analysis).map(|i| i + 1));
+        assert_eq!(at(Menu::Window), at(Menu::Debug).map(|i| i + 1));
+        let (map, _) = bindings(&BTreeMap::new());
+        let label = |command| label_of(&map, command, false);
+        assert_eq!(label(Command::ToggleBreakpoint).as_deref(), Some("F2"));
+        assert_eq!(label(Command::Rename).as_deref(), Some("N"));
+        assert_eq!(label(Command::StepOut).as_deref(), Some("Ctrl-F7"));
+
+        let idle = DebugView::default();
+        let mut facts = Facts {
+            open: true,
+            address: true,
+            debug: idle.allowed(),
+            ..Facts::default()
+        };
+        assert!(!state(Command::StepOver, &facts).enabled);
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                reason(Command::StepOver, &facts),
+                Some("No program is running")
+            );
+            assert!(state(Command::DebugContinue, &facts).enabled);
+            assert!(state(Command::ToggleBreakpoint, &facts).enabled);
+        } else {
+            assert_eq!(reason(Command::DebugRun, &facts), Some(NEEDS_LINUX));
+        }
+        assert_eq!(title(Command::DebugContinue, &facts), "Run");
+        facts.address = false;
+        assert!(!state(Command::ToggleBreakpoint, &facts).enabled);
+    }
+
     /// The default keys are Cmd on macOS and Ctrl elsewhere (`secondary-`),
     /// but for those Ctrl keeps there (the console's and the terminal's,
-    /// as VS Code's, and the bookmarks'); elsewhere every label is the one
-    /// the same keys with `ctrl-` had.
+    /// as VS Code's, the bookmarks', and the debugger's, as IDA's);
+    /// elsewhere every label is the one the same keys with `ctrl-` had.
     #[test]
     fn default_keys_are_cmd_on_macos_and_ctrl_elsewhere() {
         let (map, _) = bindings(&BTreeMap::new());
@@ -3214,7 +3479,9 @@ mod tests {
             BTreeSet::from([
                 Command::ToggleConsole,
                 Command::NewTerminal,
-                Command::Bookmarks
+                Command::Bookmarks,
+                Command::StepOut,
+                Command::DebugTerminate,
             ])
         );
         assert!(

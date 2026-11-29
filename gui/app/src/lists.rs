@@ -632,12 +632,24 @@ impl Workspace {
     /// Reference `r`'s line: its C when its function's is here (trimmed),
     /// else its listing line without the address prefix.
     fn excerpt(&self, r: &XrefRow, view: View) -> (String, Vec<TextRun>) {
+        let (_, text, runs) = self.excerpt_at(r.function.map(|(f, _)| f), r.from, view);
+        (text, runs)
+    }
+
+    /// The line standing for `address`: its `function`'s C line in `view`
+    /// when that C is here (trimmed, its number from 0 given), else its
+    /// listing line without the address prefix; in the code's colours.
+    pub fn excerpt_at(
+        &self,
+        function: Option<FunctionId>,
+        address: u64,
+        view: View,
+    ) -> (Option<usize>, String, Vec<TextRun>) {
         let theme = self.theme;
-        let document: Option<&Arc<CDocument>> = r
-            .function
-            .and_then(|(f, _)| self.session.as_ref()?.document(f, view));
+        let document: Option<&Arc<CDocument>> =
+            function.and_then(|f| self.session.as_ref()?.document(f, view));
         if let Some(document) = document
-            && let Some(n) = document.line_for(r.from)
+            && let Some(n) = document.line_for(address)
         {
             let shown = document.shown_line(n, None);
             let indent = shown.text.len() - shown.text.trim_start().len();
@@ -654,15 +666,16 @@ impl Workspace {
                     .map_or(theme.variable, |span| theme.c(span));
                 runs.push(self.text_run(len, color, None));
             }
-            return (shown.text.get(indent..).unwrap_or("").to_owned(), runs);
+            let text = shown.text.get(indent..).unwrap_or("").to_owned();
+            return (Some(n), text, runs);
         }
         let (Some(listing), Some(session)) = (&self.listing, &self.session) else {
-            return (String::new(), Vec::new());
+            return (None, String::new(), Vec::new());
         };
         let Some(db) = session.database() else {
-            return (String::new(), Vec::new());
+            return (None, String::new(), Vec::new());
         };
-        let rendered = listing.render(db, listing.line_of(r.from), session.overlay());
+        let rendered = listing.render(db, listing.line_of(address), session.overlay());
         let mut text = String::new();
         let mut runs = Vec::new();
         for t in rendered
@@ -690,7 +703,7 @@ impl Workspace {
             text.push_str(t_text);
             runs.push(self.text_run(t_text.len(), theme.token(t), None));
         }
-        (text, runs)
+        (None, text, runs)
     }
 }
 

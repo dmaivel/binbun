@@ -1,17 +1,18 @@
 //! The right dock: the panels beside the code as tabs (Threads, Review,
 //! the session's Chat, Conflicts, Refused changes and Your edits, the
-//! Origin panel, the Pathfinder). One shows at a time, or two stacked: a
-//! tab dragged onto the dock's lower part (or Move Below in its menu)
-//! makes a half of its own under the first, the divider between them
-//! dragged. A panel reopens in the half it was last in. The dock's width
-//! drags at its left edge; its › hides it with its panels kept, as View ›
-//! Right Dock does. Its tabs stay in it (they are panels, not panes);
-//! those that do not fit its width are in the » menu at the strip's end,
-//! the one shown always on the strip. A tab's menu moves it below (or to
-//! the other half), closes it or the others.
+//! Origin panel, the Pathfinder, the debugger's Frames). One shows at a
+//! time, or two stacked: a tab dragged onto the dock's lower part (or
+//! Move Below in its menu) makes a half of its own under the first, the
+//! divider between them dragged. A panel reopens in the half it was last
+//! in. The dock's width drags at its left edge; its › hides it with its
+//! panels kept, as View › Right Dock does. Its tabs stay in it (they are
+//! panels, not panes); those that do not fit its width are in the » menu
+//! at the strip's end, the one shown always on the strip. A tab's menu
+//! moves it below (or to the other half), closes it or the others.
 //! The panels that restore from the project alone (Threads, Review, the
 //! Pathfinder) are saved with the layout, as they were placed; the
-//! binary's panels close with it.
+//! binary's panels close with it. Frames comes on the window's first
+//! debugging session, behind the panel the person is using.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -97,6 +98,8 @@ pub enum Panel {
     Origin,
     /// The paths between two places.
     Pathfinder,
+    /// The debugged program's frames at its stop.
+    Frames,
 }
 
 impl Panel {
@@ -111,6 +114,7 @@ impl Panel {
             Self::Session(Tab::Local) => "Your edits",
             Self::Origin => "Origin",
             Self::Pathfinder => "Pathfinder",
+            Self::Frames => "Frames",
         }
     }
 
@@ -125,6 +129,7 @@ impl Panel {
             Self::Session(Tab::Local) => IconName::Upload,
             Self::Origin => IconName::Waypoints,
             Self::Pathfinder => IconName::Route,
+            Self::Frames => IconName::Layers,
         }
     }
 
@@ -132,7 +137,7 @@ impl Panel {
     /// not dragged.
     fn width(self) -> f32 {
         match self {
-            Self::Threads | Self::Review => DOCK_WIDTH,
+            Self::Threads | Self::Review | Self::Frames => DOCK_WIDTH,
             Self::Session(_) => SESSION_WIDTH,
             Self::Origin => ORIGIN_WIDTH,
             Self::Pathfinder => PATHFINDER_WIDTH,
@@ -145,7 +150,7 @@ impl Panel {
             Self::Threads => Some(SavedPanel::Threads),
             Self::Review => Some(SavedPanel::Review),
             Self::Pathfinder => Some(SavedPanel::Pathfinder),
-            Self::Session(_) | Self::Origin => None,
+            Self::Session(_) | Self::Origin | Self::Frames => None,
         }
     }
 
@@ -174,6 +179,8 @@ pub struct RightDock {
     halves: [Half; 2],
     split: f32,
     below: HashSet<Panel>,
+    /// The panels offered once ([`RightDock::offer`]).
+    offered: HashSet<Panel>,
     /// The dock's bounds as drawn (its divider dragged against them).
     bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -184,6 +191,7 @@ impl Default for RightDock {
             halves: [Half::default(), Half::default()],
             split: 0.5,
             below: HashSet::new(),
+            offered: HashSet::new(),
             bounds: Rc::default(),
         }
     }
@@ -232,15 +240,21 @@ impl RightDock {
             self.activate(h, i);
             return;
         }
+        let home = self.home(panel);
+        if let Some(half) = self.halves.get_mut(home) {
+            half.panels.push(panel);
+            half.active = half.panels.len() - 1;
+        }
+    }
+
+    /// The half panel `panel` opens in: the one it was last in (the
+    /// bottom one only beside a top).
+    fn home(&self, panel: Panel) -> usize {
         let top_empty = self
             .halves
             .first()
             .is_none_or(|half| half.panels.is_empty());
-        let h = usize::from(self.below.contains(&panel) && !top_empty);
-        if let Some(half) = self.halves.get_mut(h) {
-            half.panels.push(panel);
-            half.active = half.panels.len() - 1;
-        }
+        usize::from(self.below.contains(&panel) && !top_empty)
     }
 
     /// Closes panel `panel` (the tab on its left shown, if it was);
@@ -252,6 +266,26 @@ impl RightDock {
         self.take(h, i);
         self.settle();
         true
+    }
+
+    /// Offers panel `panel` once in the dock's life, the first time what
+    /// it shows begins: in front if the dock showed nothing (`shown`
+    /// false), else as a tab behind the panel the person is using (at
+    /// the end of the half it was last in). Whether the dock is to be
+    /// shown.
+    pub fn offer(&mut self, panel: Panel, shown: bool) -> bool {
+        if !self.offered.insert(panel) || self.is_open(panel) {
+            return false;
+        }
+        if !shown {
+            self.open(panel);
+            return true;
+        }
+        let home = self.home(panel);
+        if let Some(half) = self.halves.get_mut(home) {
+            half.panels.push(panel);
+        }
+        false
     }
 
     /// Moves panel `panel` into half `to` before its tab `at` (at the end
@@ -416,7 +450,7 @@ impl Workspace {
                 self.review_history();
             }
             Panel::Pathfinder => self.pathfinder_opened(),
-            Panel::Session(_) | Panel::Origin => {}
+            Panel::Session(_) | Panel::Origin | Panel::Frames => {}
         }
     }
 
@@ -446,6 +480,7 @@ impl Workspace {
             Panel::Review,
             Panel::Origin,
             Panel::Pathfinder,
+            Panel::Frames,
         ] {
             self.close_panel(panel);
         }
@@ -459,7 +494,7 @@ impl Workspace {
         match panel {
             Panel::Origin => self.facts.origin = None,
             Panel::Pathfinder => self.pathfinder_closed(),
-            Panel::Threads | Panel::Review | Panel::Session(_) => {}
+            Panel::Threads | Panel::Review | Panel::Session(_) | Panel::Frames => {}
         }
         if self.right_dock.is_empty() {
             self.right_sidebar = false;
@@ -704,7 +739,11 @@ impl Workspace {
         let dot_of = |panel: Panel| match panel {
             Panel::Session(Tab::Chat) => self.collab.unread.dot(),
             Panel::Threads => self.threads.unread.dot(),
-            Panel::Review | Panel::Session(_) | Panel::Origin | Panel::Pathfinder => None,
+            Panel::Review
+            | Panel::Session(_)
+            | Panel::Origin
+            | Panel::Pathfinder
+            | Panel::Frames => None,
         };
         for index in shown {
             let Some(&panel) = panels.get(index) else {
@@ -978,6 +1017,7 @@ impl Workspace {
                 .render_origin(cx)
                 .unwrap_or_else(|| div().into_any_element()),
             Panel::Pathfinder => self.render_pathfinder(cx),
+            Panel::Frames => self.render_frames(cx),
         }
     }
 }
@@ -1110,5 +1150,36 @@ mod tests {
         dock.move_to(CHAT, 1, 0);
         assert_eq!(halves(&dock)[0], (vec![CHAT], 0));
         assert!(!dock.stacked());
+    }
+
+    /// Frames offered on the window's first session: in front of an empty
+    /// or hidden dock (shown then), behind the panel the person is using
+    /// otherwise; once only, and never reopened once closed.
+    #[test]
+    fn frames_is_offered_once_and_never_takes_the_front() {
+        let mut dock = RightDock::default();
+        dock.open(Panel::Review);
+        assert!(!dock.offer(Panel::Frames, true));
+        assert_eq!(halves(&dock)[0], (vec![Panel::Review, Panel::Frames], 0));
+        dock.close(Panel::Frames);
+        assert!(!dock.offer(Panel::Frames, true));
+        assert!(!dock.is_open(Panel::Frames));
+
+        // Nothing shown (a hidden dock): in front, the dock shown.
+        let mut hidden = RightDock::default();
+        hidden.open(Panel::Threads);
+        assert!(hidden.offer(Panel::Frames, false));
+        assert!(hidden.shows(Panel::Frames));
+
+        // It goes behind in the half it was last in.
+        let mut stacked = RightDock::default();
+        stacked.open(Panel::Threads);
+        stacked.open(Panel::Frames);
+        stacked.move_to(Panel::Frames, 1, 0);
+        stacked.open(CHAT);
+        stacked.move_to(CHAT, 1, 0);
+        stacked.close(Panel::Frames);
+        assert!(!stacked.offer(Panel::Frames, true));
+        assert_eq!(halves(&stacked)[1], (vec![CHAT, Panel::Frames], 0));
     }
 }

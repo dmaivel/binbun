@@ -20,6 +20,7 @@ binbun-print = { path = "../crates/binbun-print" }
 # The `binbun` command's commands, which the GUI's `binbun` runs too.
 binbun-cli = { path = "../crates/binbun-cli", default-features = false }
 binbun-collab = { path = "../crates/binbun-collab" }
+binbun-debugger = { path = "../crates/binbun-debugger" }
 binbun-debuginfo = { path = "../crates/binbun-debuginfo" }
 binbun-decompile = { path = "../crates/binbun-decompile" }
 binbun-demangle = { path = "../crates/binbun-demangle" }

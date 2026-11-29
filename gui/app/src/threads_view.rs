@@ -92,6 +92,7 @@ use crate::selectable_text::SelectableText;
 use crate::start_page::unix_now;
 use crate::theme::{hsla, solid, with_alpha};
 use crate::ui::avatar;
+use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::ui::button::Kind;
 use crate::ui::code_mark::COLUMN;
 use crate::ui::popover::Dismiss;
@@ -2773,7 +2774,7 @@ impl Workspace {
         div()
             .id(("code-mark", line))
             .absolute()
-            .left_0()
+            .left(ui.z(DEBUG_COLUMN))
             .top_0()
             .w(ui.z(COLUMN))
             .h(px(row.1))

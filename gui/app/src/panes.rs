@@ -1513,7 +1513,7 @@ impl Render for Workspace {
             self.focus_pane(id, window, cx);
         }
         let theme = self.theme;
-        let titlebar = self.render_titlebar(cx);
+        let titlebar = self.render_titlebar(window, cx);
         let banners = self.render_banners(window, cx);
         let tree = match self.maximized {
             Some(id) => Node::Pane(id),

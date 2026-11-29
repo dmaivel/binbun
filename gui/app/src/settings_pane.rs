@@ -94,7 +94,7 @@ pub struct KeyRecording {
 }
 
 /// The operating system keystrokes are written for.
-const OS: OperatingSystem = if cfg!(target_os = "macos") {
+pub(crate) const OS: OperatingSystem = if cfg!(target_os = "macos") {
     OperatingSystem::Mac
 } else if cfg!(target_os = "windows") {
     OperatingSystem::Windows

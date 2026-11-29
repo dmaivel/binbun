@@ -95,6 +95,14 @@
 //! - [`search`]: finding text, bytes and immediates (the session's
 //!   searches), a pane's matches as they come.
 //! - [`scroll`]: 64-bit scroll anchors and smooth wheel scrolling.
+//! - [`debug`]: the person's debugging session as the window shows it:
+//!   its state, chip and run controls, the stop and its frames, the
+//!   breakpoints' glyphs, the requests the controls send.
+//! - [`debug_marks`]: where the debugger's marks go in the listing and the
+//!   C: the stop's and a caller's lines, the breakpoints' glyphs, which
+//!   way the pc is from a pane that does not show it.
+//! - [`debug_frames`]: the Frames panel's rows: each frame's place, C
+//!   line and unwinding, greyed once the program runs on or ended.
 
 pub mod agents;
 pub mod banners;
@@ -108,6 +116,9 @@ pub mod console;
 pub mod context;
 pub mod corrections;
 mod crash_safe;
+pub mod debug;
+pub mod debug_frames;
+pub mod debug_marks;
 pub mod facts;
 pub mod feature_map;
 pub mod findings;

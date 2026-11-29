@@ -32,6 +32,11 @@ ttf-parser.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["time"] }
 
+# The debugger's exec helper, run as `binbun`'s hidden subcommand
+# (`main.rs`); Linux only, as the debugger is.
+[target.'cfg(target_os = "linux")'.dependencies]
+binbun-debugger.workspace = true
+
 # The allocator (`main.rs`).
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true

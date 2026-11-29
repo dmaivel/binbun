@@ -19,6 +19,10 @@
 //! render to the end of its paint (`frame 3.71 ms`).
 //! `BINBUN_UPDATE_URL` replaces `https://binbun.org/latest.json` for the
 //! update checks agreed to (`updates.check`; tests: a local server).
+//!
+//! `binbun __exec <mode> …` is the debugger's exec helper
+//! (`binbun_debugger::helper`; Linux), hidden: what the window's debugger
+//! starts gdbserver and the program through.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -48,12 +52,15 @@ mod comment_field;
 mod console_view;
 mod context_menu;
 mod corrections;
+mod debug_column;
+mod debugging;
 mod facts_view;
 mod feature_map_view;
 mod files_and_folders;
 mod findings_view;
 mod folder_view;
 mod fonts;
+mod frames_view;
 mod graph_view;
 mod hex_view;
 mod highlight;
@@ -95,6 +102,8 @@ mod variables_view;
 mod window_tabs;
 mod workspace;
 
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::LazyLock;
@@ -126,7 +135,25 @@ pub fn since_start() -> f64 {
 
 fn main() -> ExitCode {
     LazyLock::force(&STARTED);
+    #[cfg(target_os = "linux")]
+    if let Some(code) = exec_helper() {
+        return code;
+    }
     binbun_cli::main(Some(gui))
+}
+
+/// The exec helper, if this process was started as it
+/// ([`debugging::EXEC_HELPER`] first): only returns if it could not exec.
+#[cfg(target_os = "linux")]
+fn exec_helper() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != debugging::EXEC_HELPER {
+        return None;
+    }
+    let args: Vec<OsString> = args.collect();
+    let error = binbun_debugger::helper::run(&args);
+    eprintln!("binbun: the debugger's helper: {error}");
+    Some(ExitCode::from(127))
 }
 
 /// The GUI, `path` open in it (else the start page).

@@ -340,9 +340,11 @@ impl Workspace {
     /// open.
     fn shut_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let collab = self.close_collab_dialog();
+        let debug = self.close_debug_dialog();
         let folders = self.files_and_folders.close();
         let details = self.banners.close_details();
         let open = collab
+            || debug
             || folders
             || details
             || self.prompt.is_some()
@@ -978,6 +980,28 @@ impl Workspace {
         false
     }
 
+    /// The About card: binbun's version, the fonts' licence.
+    fn render_about(&self) -> AnyElement {
+        div()
+            .id("about")
+            .track_focus(&self.overlay_focus)
+            .p(self.z(16.0))
+            .flex()
+            .flex_col()
+            .gap(self.z(6.0))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("binbun {}", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
+                    .text_color(hsla(self.theme.text_muted))
+                    .child("Iosevka, Lilex, IBM Plex Sans: SIL Open Font License 1.1"),
+            )
+            .into_any_element()
+    }
+
     /// The modal overlay (a prompt or a picker), if one is open.
     pub fn render_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
@@ -998,24 +1022,7 @@ impl Workspace {
             );
         }
         if self.about {
-            let content = div()
-                .id("about")
-                .track_focus(&self.overlay_focus)
-                .p(self.z(16.0))
-                .flex()
-                .flex_col()
-                .gap(self.z(6.0))
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(format!("binbun {}", env!("CARGO_PKG_VERSION"))),
-                )
-                .child(
-                    div()
-                        .text_color(hsla(theme.text_muted))
-                        .child("Iosevka, Lilex, IBM Plex Sans: SIL Open Font License 1.1"),
-                )
-                .into_any_element();
+            let content = self.render_about();
             return Some(self.modal_frame(420.0, content, cx));
         }
         if let Some(content) = self.render_clear_question(cx) {
@@ -1030,7 +1037,9 @@ impl Workspace {
         if let Some(content) = self.render_import_question(cx) {
             return Some(self.modal_frame(420.0, content, cx));
         }
-        if let Some((width, content)) = self.render_collab_dialog(window, cx) {
+        // A collaboration dialog, or Run… or Connect….
+        let dialog = self.render_collab_dialog(window, cx);
+        if let Some((width, content)) = dialog.or_else(|| self.render_debug_dialog(window, cx)) {
             return Some(self.modal_frame(width, content, cx));
         }
         let picker = self.picker.as_ref()?;

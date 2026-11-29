@@ -137,6 +137,9 @@ macro_rules! theme {
             /// A danger button's fill under the pointer: [`Theme::danger`]
             /// a surface step darker (computed).
             pub danger_hover: u32,
+            /// The pc's arrow: the accent, made a mark (3:1) on the
+            /// editor, the panel and the debugger's two lines (computed).
+            pub pc_arrow: u32,
             /// A tag's text in each tone.
             pub tags: Tags,
             $($(#[$doc])* pub $field: u32,)*
@@ -155,6 +158,7 @@ macro_rules! theme {
                 cast_alpha: CAST_ALPHA,
                 wash_alpha: derive::WASH_ALPHA,
                 danger_hover: 0,
+                pc_arrow: 0,
                 tags: Tags::EMPTY,
                 $($field: 0,)*
             };
@@ -406,6 +410,10 @@ theme! {
     /// A selected caller frame's row: the stop line paler (else computed:
     /// the stop line's wash over the editor, a surface step off both).
     debug_frame_line: "--debug-frame-line",
+    /// The Origin panel's instructions and C tokens (else computed: the
+    /// accent at 0x30, its alpha raised until it is a wash step off the
+    /// editor and off the stop line, which replaces it on the pc's row).
+    origin: "--origin",
 }
 
 impl Theme {

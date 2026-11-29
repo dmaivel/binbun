@@ -821,14 +821,17 @@ impl CDocument {
     }
 
     /// The line that stands for `address`: one holding it, else the first
-    /// line with an instruction after it (the nearest statement below).
+    /// line with an instruction after it (the line holding the nearest
+    /// instruction past it, over all of each line's instructions).
     pub fn line_for(&self, address: u64) -> Option<usize> {
         self.lines_of(address).next().or_else(|| {
             self.lines
                 .iter()
                 .enumerate()
-                .filter_map(|(i, l)| l.addresses.first().map(|&a| (i, a)))
-                .filter(|&(_, a)| a >= address)
+                .filter_map(|(i, l)| {
+                    let after = l.addresses.partition_point(|&a| a < address);
+                    l.addresses.get(after).map(|&a| (i, a))
+                })
                 .min_by_key(|&(_, a)| a)
                 .map(|(i, _)| i)
         })

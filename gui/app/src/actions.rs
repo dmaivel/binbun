@@ -220,6 +220,19 @@ command_actions!(
     NumberEnum,
     NewEnum,
     EditEnum,
+    DebugRun,
+    DebugConnect,
+    DebugContinue,
+    DebugPause,
+    StepInto,
+    StepOver,
+    StepOut,
+    RunToCursor,
+    ToggleBreakpoint,
+    DebugRestart,
+    DebugTerminate,
+    DebugDetach,
+    Frames,
 );
 
 /// Every open window's workspace.

@@ -9,27 +9,53 @@
 //! the window on a drag and maximises it on a double click). On macOS the
 //! menus are the native application menu instead. Either way the
 //! registry's submenus are submenus.
+//!
+//! While a debugging session shows, the command center narrows and the
+//! run controls follow it (ghost icon buttons, their keys in their
+//! tooltips, a disabled one saying why), then the state chip; after the
+//! end the chip stays until the next run or its ×. In a narrow window the
+//! chip shows its icon alone first, then the command center is cut; the
+//! controls never shrink.
 
 use std::rc::Rc;
 
-use binbun_gui_view::commands::{self, Command, Menu};
+use binbun_gui_view::commands::{self, Command, Facts, Menu};
+use binbun_gui_view::debug::{Chip, ChipIcon, Control, Tone as DebugTone};
 use binbun_gui_view::session::Session;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, DismissEvent, Entity, Focusable, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, SharedString, Window, anchored, deferred, div, px,
+    AnyElement, ClickEvent, Context, DismissEvent, Div, Entity, Focusable, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, SharedString, Stateful, Window, anchored, deferred, div,
+    px,
 };
 
 use crate::collab::Tab;
 use crate::popup::{self, ItemOf};
 use crate::right_dock::Panel;
 use crate::theme::hsla;
+use crate::ui::scale::{GROUP_GAP, ICON_BUTTON, space};
+use crate::ui::status::Status;
+use crate::ui::tag::Tone;
 use crate::workspace::{OpenMenu, TITLE_PAD, Workspace, titled_file};
 
 /// A menu title's height (logical).
 const MENU_TITLE: f32 = 22.0;
+
+/// The command center's widest (logical), and while a debugging session
+/// shows beside it.
+const CENTER_WIDE: f32 = 560.0;
+const CENTER_NARROWED: f32 = 320.0;
+
+/// Roughly how wide the command center needs to be read (logical): a
+/// narrower window shows the chip's icon alone first.
+const CENTER_READABLE: f32 = 220.0;
+
+/// What the bar's right side takes at least (logical): the avatars and
+/// the window's controls.
+const RIGHT_SIDE: f32 = 140.0;
 
 impl Workspace {
     /// Opens `menu`'s popup under its title.
@@ -164,7 +190,7 @@ impl Workspace {
     }
 
     /// The title bar.
-    pub fn render_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let mut menus = div().flex().flex_none().items_center().h_full();
         if !cfg!(target_os = "macos") {
@@ -178,6 +204,8 @@ impl Workspace {
             }
         }
         let avatars = self.collab_titlebar(cx);
+        let debug = self.debug_bar(window, cx);
+        let narrowed = debug.is_some();
         // The command center is centred on the window, as macOS's titles:
         // the two sides share what is left equally (each at least
         // as wide as its content), so the title moves off the centre only
@@ -197,7 +225,16 @@ impl Workspace {
                     .w_full()
                     .h_full()
                     .child(div().flex_1().h_full().flex().items_center().child(menus))
-                    .child(div().min_w_0().flex().child(self.command_center(cx)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            // Controls side by side keep 6 between them.
+                            .gap(self.z(space::S6))
+                            .child(self.command_center(narrowed, cx))
+                            .children(debug),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -264,8 +301,9 @@ impl Workspace {
 
     /// The command center: `file — function` (of a universal file, its
     /// slice after the file), plain at rest, a faint field on hover; a
-    /// click opens go anywhere.
-    fn command_center(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// click opens go anywhere. `narrowed` while the debugger's controls
+    /// follow it.
+    fn command_center(&self, narrowed: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let Some(session) = &self.session else {
             return div().into_any_element();
@@ -289,7 +327,11 @@ impl Workspace {
         }
         div()
             .id("command-center")
-            .max_w(self.z(560.0))
+            .max_w(self.z(if narrowed {
+                CENTER_NARROWED
+            } else {
+                CENTER_WIDE
+            }))
             .min_w_0()
             .h(self.z(MENU_TITLE))
             .px(self.z(10.0))
@@ -309,6 +351,186 @@ impl Workspace {
             .child(text)
             .into_any_element()
     }
+
+    /// The debugger's run controls and state chip, while a session shows:
+    /// Continue (Run once ended, Pause while running), Step Over, Step
+    /// Into, Step Out, Run to Cursor; Restart (launched); Terminate
+    /// (launched) or Detach (connected); the chip, its × once ended.
+    fn debug_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let chip = self.debug.chip()?;
+        let facts = self.facts();
+        let control = |command: Command, glyph: IconName, cx: &mut Context<Self>| {
+            self.debug_control(command, glyph, &facts, cx)
+        };
+        let go = if self.debug.go_control() == Control::Pause {
+            control(Command::DebugPause, IconName::Pause, cx)
+        } else {
+            control(Command::DebugContinue, IconName::Play, cx)
+        };
+        let group = || {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(self.z(space::S6))
+        };
+        let steps = group()
+            .child(go)
+            .child(control(Command::StepOver, IconName::RedoDot, cx))
+            .child(control(Command::StepInto, IconName::ArrowDownToDot, cx))
+            .child(control(Command::StepOut, IconName::ArrowUpFromDot, cx))
+            .child(control(
+                Command::RunToCursor,
+                IconName::ArrowRightToLine,
+                cx,
+            ));
+        let launched = self.debug.launched();
+        let restart = launched.then(|| control(Command::DebugRestart, IconName::RotateCcw, cx));
+        let end = if launched {
+            control(Command::DebugTerminate, IconName::Square, cx)
+        } else {
+            control(Command::DebugDetach, IconName::Unplug, cx)
+        };
+        let buttons = 7.0 - if launched { 0.0 } else { 1.0 };
+        let controls = buttons * ICON_BUTTON + 4.0 * space::S6 + 2.0 * GROUP_GAP;
+        let compact = f32::from(window.viewport_size().width)
+            < f32::from(self.z(menu_bar_width()
+                + CENTER_READABLE
+                + controls
+                + chip_width(&chip.text)
+                + RIGHT_SIDE));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(self.z(GROUP_GAP))
+                .child(steps)
+                .children(restart.map(|restart| group().child(restart)))
+                .child(group().child(end))
+                .child(self.debug_chip(chip, compact, cx)),
+        )
+    }
+
+    /// A run control: `command`'s icon `glyph`, its state under `facts`
+    /// (a disabled one's tooltip saying why), its keys in its tooltip.
+    fn debug_control(
+        &self,
+        command: Command,
+        glyph: IconName,
+        facts: &Facts,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let state = commands::state(command, facts);
+        let title = commands::title(command, facts);
+        let said = match commands::reason(command, facts).filter(|_| !state.enabled) {
+            Some(reason) => format!("{title}: {reason}"),
+            None => title.to_owned(),
+        };
+        let id = commands::lookup(command).map_or("debug-control", |info| info.id);
+        ui.icon_button(id, glyph)
+            .enabled(state.enabled)
+            .build()
+            .tooltip(ui.tooltip(said, commands::key_label(&self.keymap, command)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.run(command, window, cx);
+            }))
+    }
+
+    /// The state chip (its icon alone where `compact`, its words then in
+    /// its tooltip), its × once the program ended.
+    fn debug_chip(&self, chip: Chip, compact: bool, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui();
+        let glyph = match chip.icon {
+            ChipIcon::Busy => IconName::LoaderCircle,
+            ChipIcon::Running => IconName::Play,
+            ChipIcon::Stopped => IconName::Pause,
+            ChipIcon::Signal => IconName::Zap,
+            ChipIcon::Ended => IconName::CircleStop,
+            ChipIcon::Lost => IconName::Unplug,
+        };
+        let tone = match chip.tone {
+            DebugTone::Info => Tone::Of(Status::Open),
+            DebugTone::Muted => Tone::Neutral,
+            DebugTone::Warning => Tone::Of(Status::Warning),
+            DebugTone::Error => Tone::Of(Status::Error),
+        };
+        let tip = self.debug.tooltip(self.stop_line().as_deref());
+        let tip = if compact {
+            format!("{}\n{tip}", chip.text)
+        } else {
+            tip
+        };
+        let chip_element = div()
+            .id("debug-chip")
+            .flex_none()
+            .child(ui.icon_tag(glyph, (!compact).then(|| chip.text.into()), tone))
+            .tooltip(ui.tooltip(tip, None));
+        let close = self.debug.state.has_ended().then(|| {
+            ui.icon_button("debug-chip-close", IconName::X)
+                .small()
+                .build()
+                .tooltip(ui.tooltip("Close", None))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.debug.dismiss();
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(self.z(space::S4))
+            .child(chip_element)
+            .children(close)
+    }
+
+    /// The stop's C line, as the chip's tooltip says it (`C line 13`),
+    /// where its document is printed.
+    fn stop_line(&self) -> Option<String> {
+        let address = self.debug.pc_address()?;
+        let (function, _) = self.listing.as_ref()?.function_of(address)?;
+        let document = self
+            .session
+            .as_ref()?
+            .document(function, self.default_view())?;
+        let line = document.line_for(address)?;
+        Some(format!("C line {}", line + 1))
+    }
+}
+
+/// Roughly how wide the menu bar is (logical): each title's letters and
+/// padding.
+fn menu_bar_width() -> f32 {
+    if cfg!(target_os = "macos") {
+        return 80.0;
+    }
+    Menu::ALL
+        .iter()
+        .map(|menu| f(menu.title().len()) * 7.5 + 12.0)
+        .sum::<f32>()
+        + 4.0
+}
+
+/// Roughly how wide the chip is with its words (logical): the tag's
+/// letters, its icon and padding.
+fn chip_width(text: &str) -> f32 {
+    f(text.chars().count()) * 6.0 + 12.0 + 4.0 + 12.0
+}
+
+/// `n` as a width.
+#[expect(clippy::cast_precision_loss, reason = "a count of letters")]
+fn f(n: usize) -> f32 {
+    n as f32
 }
 
 /// The native application menu (macOS): the same registry, About and

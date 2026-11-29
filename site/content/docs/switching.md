@@ -12,12 +12,13 @@ Most everyday keys carry over. The important difference is what a tab represents
 | Jump to address or name | `G`, **Go Anywhere…**. |
 | Follow and return | `Enter` and `Escape`; `Alt+Left` also goes back. |
 | Cross-references | `X`; `Shift+X` follows a value's origin instead. |
-| Rename, type, comment | `N` or `F2`, `Y`, and `;`. |
+| Rename, type, comment | `N`, `Y`, and `;`. |
 | Code, undefine, data, string | `C`, `U`, `D`, `A`. |
 | Make array or function | `*` and `P`. |
 | Edit function | `Alt+P`. |
 | Strings | `Shift+F12`. |
 | Bookmark and bookmark list | `Alt+M` and `Ctrl+M`. |
+| Debugger | `F9` runs or continues, `F7` and `F8` step, `Ctrl+F7` runs to the return, `F4` to the cursor, `F2` sets a breakpoint, `Ctrl+F2` ends the program ([Debugging](@/docs/gui.md#debugging), on Linux). |
 | Scripts | The Python console and the `binbun` Python package, not IDAPython. |
 
 These are the default bindings in code panes. **File → Key Map** shows them; **File → Open Settings File** lets you override them.
@@ -32,4 +33,4 @@ Struct members can be edited in their printed definition or at a use. Layout-cha
 
 The C has [exact and reading views](@/docs/decompiler.md). Neither silently chooses a processor's value for architecturally undefined flags. **Verify Function** compares the recovered representation with lifted machine code on sample states; it is not a proof of the original program.
 
-A project lives outside the binary, found by its contents. Export and import use binbun's `.binbun` format, not an IDB. Python scripts need to be ported to the [binbun API](@/docs/python.md). There is no IDAPython compatibility layer or live debugger in 0.1.
+A project lives outside the binary, found by its contents. Export and import use binbun's `.binbun` format, not an IDB. Python scripts need to be ported to the [binbun API](@/docs/python.md). There is no IDAPython compatibility layer. The debugger runs Linux x86-64 programs under gdbserver; other platforms come later.

@@ -1,5 +1,8 @@
-//! A C pane: the function's C in rows, the mark column (a line's threads
-//! and findings, the cursor line's hint at its end) left of a line-number
+//! A C pane: the function's C in rows, the debug column (the pc's arrow,
+//! breakpoints; the stop's line and a caller frame's in their bands, a
+//! token that came from the pc underlined), the mark column (a line's
+//! threads and findings, the cursor line's hint at its end) left of a
+//! line-number
 //! gutter whose numbers carry the statements' link tints, the tokens a
 //! hovered instruction
 //! came to, and the rename field in place (a variable's or a member's:
@@ -36,10 +39,11 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollEvent, StyledText, TextRun, Window, div, px,
+    Point, ScrollEvent, StyledText, TextRun, UnderlineStyle, Window, div, px,
 };
 
 use crate::collab::{c_column, caret_bar, caret_wash, selection_wash};
+use crate::debug_column::Elsewhere;
 use crate::facts_view::FoundReveals;
 use crate::highlight::Highlight;
 use crate::listing_view::{SCROLLBAR, column, tones};
@@ -48,7 +52,8 @@ use crate::scrolling::scrolled;
 use crate::search_view::{FindKind, bookmarked_lines, marked};
 use crate::struct_editor::GUTTER;
 use crate::tabs::name_click;
-use crate::theme::{dim, hsla, solid, with_alpha};
+use crate::theme::{dim, hsla, over, solid};
+use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::ui::code_mark::COLUMN;
 use crate::workspace::{CHighlight, FieldEdit, Link, Renamed, TabKind, Workspace, f};
 
@@ -59,9 +64,9 @@ const PAD: f32 = 12.0;
 const REVEAL: f32 = 3.0;
 
 impl Workspace {
-    /// The C gutter's width for `document` in pane `id`, zoomed: the mark
-    /// column, then the line numbers' (or the struct editor's while a
-    /// definition is edited in place there).
+    /// The C gutter's width for `document` in pane `id`, zoomed: the debug
+    /// column, the mark column, then the line numbers' (or the struct
+    /// editor's while a definition is edited in place there).
     pub(crate) fn c_gutter(&self, id: PaneId, document: &CDocument) -> f32 {
         let digits = document.lines.len().max(1).to_string().len().max(3);
         let chars = if self.inline_struct.as_ref().is_some_and(|s| s.pane == id) {
@@ -69,7 +74,7 @@ impl Workspace {
         } else {
             digits as u64 + 2
         };
-        f32::from(self.z(COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
+        f32::from(self.z(DEBUG_COLUMN + COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
     }
 
     /// The C text's left edge in pane `id` showing `document`, before any
@@ -397,9 +402,16 @@ impl Workspace {
         };
         let bookmarked = bookmarked_lines(&document, &self.bookmark_colors(), inside);
         let talked = c_marks(&self.threads.all, &document, inside);
-        // The mark column's width; a thread being started on a line keeps
-        // it lit.
-        let column = f32::from(self.z(COLUMN));
+        // The debug and mark columns' width; a thread being started on a
+        // line keeps it lit.
+        let column = f32::from(self.z(DEBUG_COLUMN + COLUMN));
+        // The stop's and a caller's lines, the breakpoints.
+        let debug = self.c_debug(&document);
+        let pc_underline = UnderlineStyle {
+            color: Some(hsla(theme.accent)),
+            thickness: px(1.0),
+            wavy: false,
+        };
         let starting = self.starting_row(id);
         // The others' cursors in a shared session.
         let remote = self.c_carets(&document);
@@ -473,7 +485,12 @@ impl Workspace {
                     .map_or(0.0, |(lines, edited)| {
                         (f(*edited as u64) - f(lines.len() as u64)) * row_h
                     });
-            let background = if starting == Some(n as u64) {
+            // The debugger's: the stop's line and a caller's replace the
+            // line's own background.
+            let arrow = debug.arrow(n);
+            let background = if let Some(band) = self.debug_band(arrow) {
+                Some(band)
+            } else if starting == Some(n as u64) {
                 Some(theme.active_line)
             } else {
                 (n == state.c.line).then_some(if focused {
@@ -482,6 +499,7 @@ impl Workspace {
                     theme.lit()
                 })
             };
+            let ground = background.map_or(theme.editor, |b| over(b, solid(theme.editor)));
             let shown = document.shown_line(n, field);
             let runs: Vec<TextRun> = shown
                 .pieces
@@ -509,7 +527,7 @@ impl Workspace {
                         .node
                         .is_some_and(|node| self.origin_node(&document, node))
                     {
-                        Some(with_alpha(theme.accent, 0x30))
+                        Some(theme.origin)
                     } else {
                         None
                     };
@@ -522,10 +540,17 @@ impl Workspace {
                         theme.c(span)
                     };
                     let numeric = span.kind == CTokenKind::Number && text.starts_with("0x");
+                    // A token that came from the pc, on its line.
+                    let from_pc = debug.pc_spans.contains(&s);
                     tones(text, numeric)
                         .into_iter()
                         .map(|(len, tone)| {
-                            self.text_run(len, if tone { dim(color) } else { color }, back)
+                            let mut run =
+                                self.text_run(len, if tone { dim(color) } else { color }, back);
+                            if from_pc {
+                                run.underline = Some(pc_underline);
+                            }
+                            run
                         })
                         .collect()
                 })
@@ -781,9 +806,20 @@ impl Workspace {
             }
             body = body.children(marks);
             row = row.child(scrolled(gutter, sx, body)).child(numbers);
+            // The pc's arrow and the breakpoint, in the debug column; a
+            // line made from instructions can take one.
+            let settable = !line.addresses.is_empty();
+            let glyph = debug.breakpoints.get(&n).map(|b| b.glyph);
+            row = row.children(self.debug_cell(
+                (id, n as u64),
+                arrow,
+                glyph,
+                settable,
+                (ground, row_h),
+            ));
             // The line's threads and findings, in the mark column.
             if let Some(mark) = mark {
-                let at = gpui_kit::point(origin.x, origin.y + px(y));
+                let at = gpui_kit::point(origin.x + self.z(DEBUG_COLUMN), origin.y + px(y));
                 row = row.child(self.code_mark((id, n), mark, (at, row_h), cx));
             }
             // A caret scrolled under the gutter is not drawn.
@@ -817,8 +853,19 @@ impl Workspace {
         }
         let total = document.lines.len() as u64;
         let bar = self.scrollbar(id, total, state.c.line as u64, state.c.scroll.anchor, rows);
+        let pc_line = self.c_pc_line(&document);
+        let overview = Self::c_overview(&debug, pc_line);
+        let elsewhere = self.pc_elsewhere(
+            id,
+            pc_line.map(|n| n as u64),
+            first,
+            self.settings.c_line_height,
+        );
         pane.child(bar)
+            .children(self.scrollbar_marks(id, total, &overview))
             .children(self.measured_sideways(id, gutter, widest))
+            .child(self.debug_column(id, cx))
+            .children(elsewhere.map(|at: Elsewhere| self.pc_elsewhere_button(id, at, cx)))
             .into_any_element()
     }
 

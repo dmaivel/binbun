@@ -6,8 +6,10 @@
 //! (which hides and brings back the console or the terminal used last);
 //! closing its tab ends it, asked first while a program the shell started
 //! runs; the shell ending without an error closes its tab. Keys go to the
-//! program but binbun's: Ctrl+backtick, the Ctrl+Shift chords and the
-//! platform's; Ctrl+Shift+C and Ctrl+Shift+V (Cmd+C and Cmd+V on macOS,
+//! program but binbun's: Ctrl+backtick, the Ctrl+Shift chords, the
+//! platform's, and the debugger's while a debugging session shows (F2,
+//! F4, F7, F8, F9, F12, Ctrl+F2, Ctrl+F7: `debugging.rs`); Ctrl+Shift+C
+//! and Ctrl+Shift+V (Cmd+C and Cmd+V on macOS,
 //! Shift+Insert elsewhere) copy the selection and paste. The mouse selects
 //! (a drag; a word with two clicks, a line with three), or goes to a
 //! program that asks for it (Shift held selects there); the wheel scrolls
@@ -799,6 +801,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // While a debugging session shows, its keys are the debugger's.
+        if self
+            .terminals
+            .list
+            .values()
+            .any(|ui| ui.focus.is_focused(window))
+            && self.debugger_key(keystroke, window, cx)
+        {
+            return true;
+        }
         let Some((&id, ui)) = self
             .terminals
             .list

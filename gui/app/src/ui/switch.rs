@@ -52,6 +52,32 @@ impl Ui {
         description: Option<SharedString>,
         control: impl IntoElement,
     ) -> Stateful<Div> {
+        let muted = self.theme.text_muted;
+        self.described_row(id, label, description.map(|d| (d, muted)), control)
+    }
+
+    /// A setting's row whose value is refused: `label` over `error` (why,
+    /// in the error's colour, where the description goes), `control` at
+    /// the right.
+    pub fn setting_row_refused(
+        self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        error: SharedString,
+        control: impl IntoElement,
+    ) -> Stateful<Div> {
+        let red = self.theme.error;
+        self.described_row(id, label, Some((error, red)), control)
+    }
+
+    /// A setting's row, its description in its colour.
+    fn described_row(
+        self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        description: Option<(SharedString, u32)>,
+        control: impl IntoElement,
+    ) -> Stateful<Div> {
         let theme = self.theme;
         let height = if description.is_some() {
             SETTING_ROW_TWO
@@ -83,11 +109,11 @@ impl Ui {
                             .text_ellipsis()
                             .child(label.into()),
                     )
-                    .children(description.map(|d| {
+                    .children(description.map(|(d, color)| {
                         div()
                             .text_size(self.z(SMALL))
                             .line_height(self.z(SMALL_LINE))
-                            .text_color(hsla(theme.text_muted))
+                            .text_color(hsla(color))
                             .child(d)
                     })),
             )
