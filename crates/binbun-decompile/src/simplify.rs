@@ -49,6 +49,7 @@
 
 pub mod coalesce;
 pub mod copies;
+pub mod counters;
 pub mod division;
 pub(crate) mod expr;
 mod facts;

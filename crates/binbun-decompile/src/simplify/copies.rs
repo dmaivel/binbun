@@ -12,6 +12,7 @@ use binbun_ast::types::{Evidence, Type};
 use binbun_ast::verify::ordered;
 use binbun_semantics::bits::Bits;
 use binbun_semantics::core::pass::{Changed, Cx, Pass, Refusal};
+use binbun_semantics::ir::Binary;
 
 use super::expr::{Info, append, in_memory, loads, map_roots, reads, rebuild, roots};
 use super::facts::Facts;
@@ -24,7 +25,10 @@ use crate::pass::{Feeds, L2Env, size};
 /// an address, a copy of a variable not in memory, or a value wider than
 /// C's integers (over 128 bits: a vector, such as the lanes of an
 /// instruction without semantics concatenated) that neither loads, calls
-/// nor has an undefined part, which no C variable could hold; the one
+/// nor has an undefined part, which no C variable could hold; every
+/// reader for an index scaled by an element's size where each adds it
+/// to a pointer ([`scaled_index`]: `jobs[i]`, not `(uint8_t *)jobs + v`
+/// with `v = i << 3`); the one
 /// reader of any other value read once. A constant other than 0 of a
 /// local of type `char *` goes in as that type (a cast of its bits), so
 /// each reader keeps what the local said it is: the printer's string
@@ -96,7 +100,14 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
             if read.contains(&var) {
                 continue;
             }
-            if !copied(function, &info, value) && count != 1 {
+            let readers = facts.readers.get(index).map_or(&[][..], Vec::as_slice);
+            if !copied(function, &info, value)
+                && count != 1
+                && !(scaled_index(function, value)
+                    && readers
+                        .iter()
+                        .all(|&at| at == def || address_terms(function, &info, at, var)))
+            {
                 continue;
             }
             let value = typed_constant(function, &mut info, var, value);
@@ -182,6 +193,81 @@ fn copied(function: &Function, info: &Info, value: ExprId) -> bool {
         && !info.faults(value)
         && !info.calls(value)
         && !info.undefined(value)
+}
+
+/// Whether `value` is an index scaled by an element's size: a variable
+/// not in memory (or its extension or cast) shifted left by 1 to 4 or
+/// multiplied by 2, 4, 8 or 16 (`(uint64_t)i << 3`). Where every reader
+/// adds it to a pointer ([`address_terms`]), it moves into each, so the
+/// printer sees the product and writes the index (`p[i]`, `p + i`), not
+/// a byte offset in a variable (`*(T *)((uint8_t *)p + v)`).
+fn scaled_index(function: &Function, value: ExprId) -> bool {
+    let constant = |id| match function.expr(id) {
+        Some(Expr::Const(bits)) => Some(bits.low_u128()),
+        Some(_) | None => None,
+    };
+    let index = match function.expr(value) {
+        Some(&Expr::Binary(Binary::Shl, x, c))
+            if constant(c).is_some_and(|c| (1..=4).contains(&c)) =>
+        {
+            x
+        }
+        Some(&Expr::Binary(Binary::Mul, x, s)) if matches!(constant(s), Some(2 | 4 | 8 | 16)) => x,
+        Some(&Expr::Binary(Binary::Mul, s, x)) if matches!(constant(s), Some(2 | 4 | 8 | 16)) => x,
+        Some(_) | None => return false,
+    };
+    let index = match function.expr(index) {
+        Some(&(Expr::Extend { value, .. } | Expr::Cast { value, .. })) => value,
+        Some(_) | None => index,
+    };
+    matches!(function.expr(index), Some(&Expr::Var(var)) if !in_memory(function, var))
+}
+
+/// Whether statement `at` reads `var` only as a term of a sum of the
+/// pointer's width whose other term is typed a pointer (`p + v`).
+fn address_terms(function: &Function, info: &Info, at: StmtId, var: VarId) -> bool {
+    let Some(stmt) = function.stmt(at) else {
+        return false;
+    };
+    let pointer = function.types.pointer_width();
+    let is_var = |id| matches!(function.expr(id), Some(&Expr::Var(read)) if read == var);
+    let typed_pointer = |id| {
+        let ty = match function.expr(id) {
+            Some(&Expr::Var(read)) => function.var(read).map(|variable| variable.ty),
+            Some(&(Expr::Load { ty, .. } | Expr::Cast { ty, .. })) => Some(ty),
+            Some(Expr::AddressOf(_)) => return true,
+            Some(_) | None => None,
+        };
+        ty.is_some_and(|ty| matches!(function.types.get(ty), Some(Type::Pointer(_))))
+    };
+    let mut work = roots(stmt);
+    if work.iter().any(|&root| is_var(root)) {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(expr) = function.expr(id) else {
+            continue;
+        };
+        for operand in expr.operands(function) {
+            if !is_var(operand) {
+                work.push(operand);
+                continue;
+            }
+            let term = if let Expr::Binary(Binary::Add, x, y) = *expr {
+                Some(if x == operand { y } else { x })
+            } else {
+                None
+            };
+            if info.width(id) != Some(pointer) || !term.is_some_and(typed_pointer) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The value statement `def` gives `var`, its one assignment: an

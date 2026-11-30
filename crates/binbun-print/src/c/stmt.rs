@@ -22,7 +22,7 @@ use super::expr::{Shape, Shift};
 use super::plan::Site;
 use super::types::{CTy, container, native, with_specifier};
 use super::unlifted::{is_unlifted, pure};
-use super::value::{Op, Value};
+use super::value::{Op, Value, parenthesized};
 use super::{Intrinsic, Opaque, PrintError, Printer, error};
 use crate::document::{BlockKind, Braces, Doc, TokenKind};
 
@@ -501,7 +501,7 @@ impl Printer<'_> {
     /// write at the thread pointer) tokens.
     fn assignment(&mut self, place: &Place, value: ExprId) -> Result<Vec<Doc>, PrintError> {
         if let Place::Var(var) = *place
-            && let Some(tokens) = self.compound(var, value)?
+            && let Some((tokens, _)) = self.compound(var, value, false)?
         {
             return Ok(tokens);
         }
@@ -741,8 +741,17 @@ impl Printer<'_> {
     }
 
     /// `x op= b`, `x++`, `x--` for `x = x op b` on a variable of a native
-    /// integer type (C computes those exactly).
-    fn compound(&mut self, var: VarId, value: ExprId) -> Result<Option<Vec<Doc>>, PrintError> {
+    /// integer type (C computes those exactly); `p += i`, `p -= i`, `p++`
+    /// and `p--` for a pointer moved by whole elements
+    /// ([`Self::pointer_compound`]). With `prefix`, a step is `++x` or
+    /// `--x` (whose value, as an expression's, is the new one, as
+    /// `x = x + 1`'s is). Gives the tokens, and whether they are a step.
+    fn compound(
+        &mut self,
+        var: VarId,
+        value: ExprId,
+        prefix: bool,
+    ) -> Result<Option<(Vec<Doc>, bool)>, PrintError> {
         let Some(&Expr::Binary(op, x, b)) = self.f.expr(value) else {
             return Ok(None);
         };
@@ -750,6 +759,9 @@ impl Printer<'_> {
             return Ok(None);
         };
         let reads = matches!(self.f.expr(x), Some(&Expr::Var(read)) if read == var);
+        if reads && matches!(self.types.get(ty), Some(Type::Pointer(_))) {
+            return self.pointer_compound(var, value, (op, b), prefix);
+        }
         let Some(rep) = self.int_rep(ty) else {
             return Ok(None);
         };
@@ -798,10 +810,9 @@ impl Printer<'_> {
             let (negative, magnitude) = constant_value(bits, Class::Sign);
             if magnitude == 1 {
                 let increment = negative == (op == Binary::Sub);
-                let mut tokens = target.doc;
-                tokens.push(Doc::op(if increment { "++" } else { "--" }, self.node));
+                let tokens = self.step(target.doc, increment, prefix);
                 self.node = saved;
-                return Ok(Some(tokens));
+                return Ok(Some((tokens, true)));
             }
             if negative && magnitude < 1 << (width.min(32) - 1) {
                 text = if op == Binary::Add { "-=" } else { "+=" };
@@ -828,7 +839,124 @@ impl Printer<'_> {
         tokens.extend([Doc::Space, Doc::op(text, self.node), Doc::Space]);
         tokens.extend(operand.doc);
         self.node = saved;
-        Ok(Some(tokens))
+        Ok(Some((tokens, false)))
+    }
+
+    /// `x++` or `x--` (`up`), `++x` or `--x` with `prefix`: `target`
+    /// stepped.
+    fn step(&self, target: Vec<Doc>, up: bool, prefix: bool) -> Vec<Doc> {
+        let op = Doc::op(if up { "++" } else { "--" }, self.node);
+        if prefix {
+            let mut tokens = vec![op];
+            tokens.extend(target);
+            tokens
+        } else {
+            let mut tokens = target;
+            tokens.push(op);
+            tokens
+        }
+    }
+
+    /// `(x = x op b)` as an expression ([`Shape::Compound`]): `(x op= b)`,
+    /// `++x` or `--x` where [`Self::compound`] has a form for it, else
+    /// the assignment itself.
+    pub(super) fn compound_value(
+        &mut self,
+        var: VarId,
+        value: ExprId,
+    ) -> Result<Value, PrintError> {
+        let Some((tokens, step)) = self.compound(var, value, true)? else {
+            let printed = self.expr(value)?;
+            return self.assign_value(var, vec![printed]);
+        };
+        let storing = core::mem::replace(&mut self.storing, true);
+        let lhs = self.var_value(var);
+        self.storing = storing;
+        let lhs = lhs?;
+        let (doc, op) = if step {
+            (tokens, Op::Unary)
+        } else {
+            (parenthesized(tokens, self.node), Op::Postfix)
+        };
+        Ok(Value {
+            doc,
+            op,
+            lvalue: false,
+            constant: None,
+            // An effect: evaluated exactly when L2 evaluates it.
+            loads: true,
+            address_of: None,
+            unsigned_literal: None,
+            ..lhs
+        })
+    }
+
+    /// `p += n`, `p -= n`, `p++`, `p--` for `p = p + b` or `p = p - b` on
+    /// a pointer variable `var` (`value` the sum or difference), where `b`
+    /// is a whole number of the elements it points to: a constant, or an
+    /// index scaled by their size (on a byte or `void` pointer, any
+    /// integer). C moves a pointer by elements, as `p = p + n` does.
+    fn pointer_compound(
+        &mut self,
+        var: VarId,
+        value: ExprId,
+        (op, b): (Binary, ExprId),
+        prefix: bool,
+    ) -> Result<Option<(Vec<Doc>, bool)>, PrintError> {
+        // Microsoft's `va_list` is the compiler's `va_list` in C, no pointer
+        // a System V host moves ([`Self::host_va_list`]).
+        if !matches!(op, Binary::Add | Binary::Sub)
+            || self.pointerish(b)
+            || self.f.va_list() == Some(var)
+        {
+            return Ok(None);
+        }
+        let saved = self.node;
+        self.node = Some(Node::Expr(value));
+        let target = self.var_value(var)?;
+        let size = if self.is_void(target.ty) {
+            Some(1)
+        } else {
+            self.pointee(target.ty).and_then(|(_, size)| size)
+        };
+        let Some(size) = size.filter(|&size| size > 0 && target.ty.is_pointer()) else {
+            self.node = saved;
+            return Ok(None);
+        };
+        let width = self.pointer_width();
+        let minus = op == Binary::Sub;
+        let (text, operand) = if let Some(Expr::Const(bits)) = self.f.expr(b) {
+            let (negative, magnitude) = constant_value(*bits, Class::Sign);
+            let Some(count) = magnitude
+                .checked_rem(u128::from(size))
+                .filter(|&rest| rest == 0)
+                .map(|_| magnitude / u128::from(size))
+            else {
+                self.node = saved;
+                return Ok(None);
+            };
+            let back = negative != minus;
+            if count == 1 {
+                let tokens = self.step(target.doc, !back, prefix);
+                self.node = saved;
+                return Ok(Some((tokens, true)));
+            }
+            let literal = self.constant(Bits::from_u128(width, count), Class::Zero, false)?;
+            (if back { "-=" } else { "+=" }, literal)
+        } else {
+            let (index, scale) = self.scaled(b);
+            if scale != size {
+                self.node = saved;
+                return Ok(None);
+            }
+            let index = self.expr(index)?;
+            (if minus { "-=" } else { "+=" }, self.int_view(index)?)
+        };
+        let mut tokens = target.doc;
+        tokens.extend([Doc::Space, Doc::op(text, self.node), Doc::Space]);
+        tokens.extend(operand.doc);
+        self.node = saved;
+        Ok(Some((tokens, false)))
     }
 
     fn return_statement(&mut self, value: Option<ExprId>) -> Result<Vec<Doc>, PrintError> {

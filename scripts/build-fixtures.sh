@@ -266,6 +266,12 @@
 #                      character, its index the low byte of the character
 #                      less 'a'
 #
+# and from counters-x86_64.s:
+#
+#   counters-x86_64.elf  clang and ld.lld, static: loops indexed by a
+#                      count of bytes stepped by the elements' size, up
+#                      and down
+#
 # and from mangled-aarch64.s:
 #
 #   mangled-aarch64.elf  clang and ld.lld, static: functions with Itanium
@@ -591,6 +597,9 @@ rm switch-aarch64.o
 clang --target=x86_64-linux-gnu -c -o switch-x86_64.o switch-x86_64.s
 ld.lld -static -e _start -o switch-x86_64.elf switch-x86_64.o
 rm switch-x86_64.o
+clang --target=x86_64-linux-gnu -c -o counters-x86_64.o counters-x86_64.s
+ld.lld -static -e _start -o counters-x86_64.elf counters-x86_64.o
+rm counters-x86_64.o
 clang --target=aarch64-linux-gnu -c -o mangled-aarch64.o mangled-aarch64.s
 ld.lld -static -e _start -o mangled-aarch64.elf mangled-aarch64.o
 rm mangled-aarch64.o

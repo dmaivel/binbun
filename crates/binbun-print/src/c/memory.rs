@@ -438,6 +438,20 @@ impl Printer<'_> {
         }
         let (mut value, held) = if let Some(found) = access {
             found
+        } else if let Some((_, scale)) = index
+            && !volatile
+            && base.ty.is_pointer()
+            && scale == u64::from(width / 8)
+            && offset % i128::from(scale) == 0
+            && !matches!(cty, CTy::Other(_) | CTy::Vector(_))
+        {
+            // Elements of the access's type at an index scaled by their
+            // size, whatever the base points to: `((T *)p)[i + k]`, not
+            // `*(T *)((uint8_t *)p + i * s + k * s)`.
+            let pointer = CTy::Pointer(self.pointer_type(ty));
+            let elements = self.cast(base, pointer);
+            let form = Form::Subscript(offset / i128::from(scale));
+            (self.access(elements, false, form, index)?, ty)
         } else {
             // An access past the field it starts in, in a variable that is
             // a struct, is on the variable's bytes.
@@ -983,6 +997,27 @@ impl Printer<'_> {
             sum = self.pointer_term(sum, if offset < 0 { "-" } else { "+" }, literal);
         }
         Ok(sum)
+    }
+
+    /// `base - index * scale` ([`Shape::Back`](super::expr::Shape::Back)):
+    /// `base - index` where `base` points to elements of `scale` bytes,
+    /// else in bytes.
+    pub(super) fn pointer_back(
+        &mut self,
+        base: Value,
+        index: Value,
+        scale: u64,
+    ) -> Result<Value, PrintError> {
+        let index = self.int_view(index)?;
+        if base.ty.is_pointer() && self.pointee(base.ty).and_then(|(_, size)| size) == Some(scale) {
+            return Ok(self.pointer_term(base, "-", index));
+        }
+        let term = self.scale(index, scale)?;
+        if base.ty.is_pointer() {
+            return self.byte_offset(base, true, term);
+        }
+        let base = self.int_view(base)?;
+        self.binary(Binary::Sub, base, term, self.pointer_width())
     }
 
     /// `index * scale` at the pointer width.

@@ -38,7 +38,10 @@
 //!   and `!=` as it is (C's null pointer comparison); other comparisons
 //!   take the pointers' bits. `p - q` of two byte or `void` pointers of
 //!   one type is their distance; `p + i * s` (no constant) with `p`
-//!   surely a pointer to `s` bytes is `p + i`. A select of a pointer (or
+//!   surely a pointer to `s` bytes is `p + i`, `p - i * s` is `p - i`; a
+//!   pointer variable moved by whole elements is `p++`, `p--`, `p += n`,
+//!   `p -= i` (`p++` for an `int32_t *` stepped 4 bytes).
+//!   A select of a pointer (or
 //!   function pointer) and the constant 0 is the pointer's type, with 0
 //!   as C's null pointer constant (`c ? p : 0`, not
 //!   `(T *)(c ? (uint64_t)p : 0)`).
@@ -47,14 +50,17 @@
 //! - Literals are printed in the signedness and type the use needs (`int`
 //!   where it holds them, else the other operand's type, else the
 //!   narrowest that does), constants folded through extractions and
-//!   extensions; `x + -1` is `x - 1`, `x = x + 1` is `x++`.
+//!   extensions; `x + -1` is `x - 1`, `x = x + 1` is `x++` (`++x` in an
+//!   expression, whose value is the new one; `(x += k)` likewise).
 //! - A 1-bit `and`/`or` is `&&`/`||` when its right operand reads no
 //!   memory (evaluating it or not is then the same); a 1-bit sign
 //!   extension is `-x`.
 //! - Loads are `*(T *)(p + k)` (`*(T *)p` at `p` itself: any pointer
 //!   converts to `T *`), or `p[i]`, `p->field` and `*p` when the pointer's
 //!   type allows (at a union field, its member of the access's type:
-//!   `v.field.w32`); pointer arithmetic is scaled to the pointee or done in
+//!   `v.field.w32`), and `((T *)p)[i]` when it does not but the index is
+//!   scaled by the access's size; pointer arithmetic is scaled to the
+//!   pointee or done in
 //!   bytes, a pointer plus or minus a byte index too: on a `void *` as it
 //!   is (`p + i`, `*(int32_t *)(p - 32)`), on another pointer through a
 //!   byte pointer (`(uint8_t *)p + i`), not `(uint64_t)p + i`; an index

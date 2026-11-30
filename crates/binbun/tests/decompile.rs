@@ -21,6 +21,7 @@ use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
 use binbun::decompile::{Options, Output, View, callers, callers_for, count, stream, threads};
 use binbun::progress::Progress;
+use binbun::queries::verify::{self, Verdict};
 use binbun::references::References;
 use binbun::summary::{self, callees_first, calls};
 use binbun::target::setup;
@@ -1915,6 +1916,43 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
     for expected in ["uint8_t**field_8;", "returna1->field_8[a2][1];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
+}
+
+/// `tests/fixtures/counters-x86_64.s`: a loop's offset in bytes, stepped
+/// by the size of the elements it reads and writes (up from 0, and down
+/// from `n << 3`), is a count of the elements: the elements are
+/// subscripts, not bytes, and the C agrees with the machine code in
+/// both views.
+#[test]
+fn a_count_of_bytes_stepped_by_the_elements_size_counts_elements() {
+    let data = fixture("counters-x86_64.elf");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    for function in ["copy", "back"] {
+        let id = database.find_function(function).unwrap();
+        for view in [View::Exact, View::Reading] {
+            let options = verify::Options {
+                view,
+                ..verify::Options::default()
+            };
+            let verdict = verify::verify(&database, id, &options).verdict;
+            assert!(
+                matches!(verdict, Verdict::Agreed(_)),
+                "{function}: {verdict:?}"
+            );
+        }
+    }
+    let c = bare_c_in(&data, "copy", View::Reading);
+    assert!(
+        c.contains("((int32_t*)a1)[v11]=((int32_t*)a2)[v11];"),
+        "{c}"
+    );
+    assert!(c.contains("++v11"), "{c}");
+    let c = bare_c_in(&data, "back", View::Reading);
+    for expected in ["v6--;", "result+=((int64_t*)a1)[v6];"] {
+        assert!(c.contains(expected), "{expected}: {c}");
+    }
+    assert!(!c.contains("uint8_t"), "{c}");
 }
 
 /// A variadic definition that walks its `va_list` in place (the

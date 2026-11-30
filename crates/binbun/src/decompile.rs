@@ -31,6 +31,7 @@ use binbun_decompile::range::Indices;
 use binbun_decompile::scopes::Scopes;
 use binbun_decompile::simplify::coalesce::Coalesce;
 use binbun_decompile::simplify::copies::{Narrow, Propagate, Prune};
+use binbun_decompile::simplify::counters::Counters;
 use binbun_decompile::simplify::division::Divisions;
 use binbun_decompile::simplify::fields::DeclaredFields;
 use binbun_decompile::simplify::rules::Rewrite;
@@ -159,7 +160,7 @@ impl View {
 
 /// The names of the passes, in the order they run: on L1, then (after
 /// lowering) on L2.
-pub fn passes() -> [&'static str; 26] {
+pub fn passes() -> [&'static str; 27] {
     [
         TailJumps::default().name(),
         AssumeCanonical.name(),
@@ -179,6 +180,7 @@ pub fn passes() -> [&'static str; 26] {
         ShortCircuit::default().name(),
         Exits::default().name(),
         CommonArms.name(),
+        Counters.name(),
         ArrayLoops::default().name(),
         Loops::default().name(),
         Switches.name(),
@@ -266,7 +268,9 @@ impl<F> Recorded<F> {
 ///    (what the copies make foldable: `v = 0; return v;`);
 /// 4. [`CommonArms`] (the statements both arms of an `if` begin with
 ///    before it, those both end with after it: the guard of an inverted
-///    `for` is then its loop's alone), [`ArrayLoops`] (pointer loops
+///    `for` is then its loop's alone), [`Counters`] (a local stepped by
+///    an element's size and added to pointers as a count of the
+///    elements), [`ArrayLoops`] (pointer loops
 ///    through an array as loops of an index; then, if it rewrote one, the
 ///    fixed point and [`Prune`] again: the end pointers it leaves unread
 ///    go, a start read once moves into its reads, and their offsets fold),
@@ -371,6 +375,7 @@ pub(crate) fn l2_passes_recorded<'e>(
     }
     manager.run(&mut CommonArms, l2, env).map_err(fails)?;
     manager.run(&mut LoopHeads, l2, env).map_err(fails)?;
+    manager.run(&mut Counters, l2, env).map_err(fails)?;
     let mut arrays = ArrayLoops::default();
     manager.run(&mut arrays, l2, env).map_err(fails)?;
     if arrays.rewritten() > 0 {

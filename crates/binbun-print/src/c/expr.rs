@@ -63,6 +63,17 @@ pub(super) enum Shape {
         scale: u64,
         offset: i128,
     },
+    /// `pointer - index * scale`, `scale` the size of what `pointer` points
+    /// to: `pointer - index`.
+    Back {
+        pointer: ExprId,
+        index: ExprId,
+        scale: u64,
+    },
+    /// An assignment in an expression of a variable's own value and
+    /// another (`(x = x + b)`): `(x += b)`, `++x`
+    /// ([`Printer::compound_value`]).
+    Compound { var: VarId, value: ExprId },
     /// The sign bit of each lane of a mask extended to lanes of that width
     /// (`lanes.n.extract.(w-1).1(lanes.n.sext.w(mask))`, as SSE's
     /// `pmovmskb` of `pcmpeqb`): the mask.
@@ -179,6 +190,10 @@ impl Printer<'_> {
                 .rows_shape(address)
                 .unwrap_or_else(|| self.address_shape(address)),
             Some(&Expr::Binary(Binary::Add, x, y)) => self.index_shape(id, x, y),
+            Some(&Expr::Binary(Binary::Sub, x, y)) => self.back_shape(id, x, y),
+            Some(&Expr::Assign { var, value }) if self.updates(var, value) => {
+                Shape::Compound { var, value }
+            }
             Some(&Expr::Binary(op @ (Binary::Eq | Binary::Ne), masked, zero))
                 if let Some(shape) = self.float_relation_of(op == Binary::Eq, masked, zero) =>
             {
@@ -382,7 +397,10 @@ impl Printer<'_> {
                 columns: (columns, _),
                 ..
             } => vec![base, rows, columns],
-            Shape::Index { pointer, index, .. } => vec![pointer, index],
+            Shape::Index { pointer, index, .. } | Shape::Back { pointer, index, .. } => {
+                vec![pointer, index]
+            }
+            Shape::Compound { .. } => Vec::new(),
             Shape::Plain => match self.node_expr(id)? {
                 Expr::Lanes { op, operands, .. } => {
                     operands.iter().take(op.arity()).copied().collect()
@@ -451,22 +469,12 @@ impl Printer<'_> {
                 self.access_at(base_id, base, (index, bounds), offset, ty, false)
             }
             Shape::Rows { .. } => self.rows_load(id, shape, operands),
-            Shape::Index {
-                pointer: pointer_id,
-                index: index_id,
-                scale,
-                offset,
-            } => {
+            Shape::Index { .. } => self.index_value(shape, operands),
+            Shape::Back { scale, .. } => {
                 let [pointer, index] = take(operands)?;
-                let index = self.int_view(index)?;
-                let array = self.pointee_of(pointer_id).and_then(|target| {
-                    self.array_field_at(target, scale, offset, self.bounds(Some(index_id)))
-                });
-                match array {
-                    Some(found) => self.array_address(pointer, (index, scale), found),
-                    None => self.pointer_add(pointer, Some((index, scale)), offset),
-                }
+                self.pointer_back(pointer, index, scale)
             }
+            Shape::Compound { var, value } => self.compound_value(var, value),
             Shape::Mask(_) => {
                 let [mask] = take(operands)?;
                 Ok(mask)
@@ -623,7 +631,11 @@ impl Printer<'_> {
     /// expression: the value converted to `var`'s type, as an assignment
     /// statement converts it; its value is `var`'s after the assignment
     /// (C11 6.5.16p3).
-    fn assign_value(&mut self, var: VarId, operands: Vec<Value>) -> Result<Value, PrintError> {
+    pub(super) fn assign_value(
+        &mut self,
+        var: VarId,
+        operands: Vec<Value>,
+    ) -> Result<Value, PrintError> {
         let [value] = take(operands)?;
         let ty = self
             .var_ty(var)
@@ -1894,6 +1906,59 @@ impl Printer<'_> {
             }
         }
         None
+    }
+
+    /// Whether `value` is `var` and another operand (`var = var + b`):
+    /// an update [`Shape::Compound`] may write as `var += b`.
+    fn updates(&self, var: VarId, value: ExprId) -> bool {
+        matches!(self.f.expr(value), Some(&Expr::Binary(_, x, _))
+            if matches!(self.f.expr(x), Some(&Expr::Var(read)) if read == var))
+    }
+
+    /// The value of [`Shape::Index`] `shape`, its pointer's and index's
+    /// values `operands`: `&p->f[i]` into an array field the index is
+    /// proved in, else `p + i`.
+    fn index_value(&mut self, shape: Shape, operands: Vec<Value>) -> Result<Value, PrintError> {
+        let Shape::Index {
+            pointer: pointer_id,
+            index: index_id,
+            scale,
+            offset,
+        } = shape
+        else {
+            return Err(error(self.node, "not an index"));
+        };
+        let [pointer, index] = take(operands)?;
+        let index = self.int_view(index)?;
+        let array = self.pointee_of(pointer_id).and_then(|target| {
+            self.array_field_at(target, scale, offset, self.bounds(Some(index_id)))
+        });
+        match array {
+            Some(found) => self.array_address(pointer, (index, scale), found),
+            None => self.pointer_add(pointer, Some((index, scale)), offset),
+        }
+    }
+
+    /// Difference `id` (`x - y`) as [`Shape::Back`] where `x` is surely a
+    /// pointer and `y`, no constant and no pointer, an index scaled by the
+    /// size of what `x` points to; else [`Shape::Plain`].
+    fn back_shape(&self, id: ExprId, x: ExprId, y: ExprId) -> Shape {
+        if self.width(id) != self.pointer_width()
+            || matches!(self.f.expr(y), Some(Expr::Const(_)))
+            || self.pointerish(y)
+        {
+            return Shape::Plain;
+        }
+        let (index, scale) = self.scaled(y);
+        if self.pointee_size(x) == Some(scale) {
+            Shape::Back {
+                pointer: x,
+                index,
+                scale,
+            }
+        } else {
+            Shape::Plain
+        }
     }
 
     /// The size in bytes of what expression `id` points to: a pointer-typed
