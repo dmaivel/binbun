@@ -957,7 +957,9 @@ fn extended(data: &[u8]) -> f64 {
     if exponent == 0 {
         return sign * mantissa_value * 2f64.powi(1 - 16383 - 63);
     }
-    sign * mantissa_value * 2f64.powi(exponent - 16383 - 63)
+    // The mantissa scaled to [1, 2) first: 2^(exponent - 16383 - 63) alone
+    // underflows for values a double still holds.
+    sign * (mantissa_value * 2f64.powi(-63)) * 2f64.powi(exponent - 16383)
 }
 
 /// `value` as Python's `repr(float)` writes it (`1.0`, `1e+16`, `nan`).
@@ -1258,7 +1260,7 @@ fn register_bits(
 
 #[cfg(test)]
 mod tests {
-    use super::{bits_of, decimal, hex, python_float, quoted};
+    use super::{bits_of, decimal, extended, hex, python_float, quoted};
 
     #[test]
     fn floats_read_as_python_writes_them() {
@@ -1269,6 +1271,23 @@ mod tests {
         assert_eq!(python_float(1.5e-7), "1.5e-07");
         assert_eq!(python_float(0.0001), "0.0001");
         assert_eq!(python_float(123_456.0), "123456.0");
+    }
+
+    #[test]
+    fn extended_floats_as_small_as_a_double_holds() {
+        let bytes = |mantissa: u64, top: u16| {
+            let mut data = mantissa.to_le_bytes().to_vec();
+            data.extend(top.to_le_bytes());
+            data
+        };
+        assert_eq!(extended(&bytes(1 << 63, 0x3fff)), 1.0);
+        assert_eq!(extended(&bytes(3 << 62, 0xbfff)), -1.5);
+        // 2^-1020: a normal double, whose 2^(e - 16383 - 63) is not.
+        assert_eq!(extended(&bytes(1 << 63, 16383 - 1020)), 2f64.powi(-1020));
+        assert_eq!(
+            extended(&bytes(3 << 62, 16383 - 1020)),
+            1.5 * 2f64.powi(-1020)
+        );
     }
 
     #[test]
