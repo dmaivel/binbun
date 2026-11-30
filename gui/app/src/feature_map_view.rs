@@ -464,12 +464,14 @@ impl Workspace {
     }
 
     /// The feature map's container, running down (`vertical`) or along:
-    /// an island among the others (its frame and hairline added to its
-    /// width), or a strip with a hairline on the panes' side.
+    /// a panel island among the others (its frame and hairline added to
+    /// its width), or a panel strip with a hairline on the panes' side.
+    /// Its bands leave the panel showing, so it paints the panel even
+    /// while translucent.
     fn feature_strip(&self, vertical: bool) -> Div {
         let across = self.z(THICKNESS + LANE);
         if self.settings.islands {
-            let island = self.island().relative().flex_none();
+            let island = self.panel_island().relative().flex_none();
             let across = across + (self.z(FRAME) + self.island_inset()) * 2.0;
             if vertical {
                 island.w(across)
@@ -481,6 +483,7 @@ impl Workspace {
                 .relative()
                 .flex_none()
                 .overflow_hidden()
+                .bg(hsla(self.theme.panel))
                 .border_color(hsla(self.theme.border));
             if vertical {
                 strip.h_full().w(across).border_l_1()
@@ -520,11 +523,9 @@ impl Workspace {
         let id = self.layout.focused();
         let style = TickStyle::Band(self.feature_across());
         let ticks = self.person_ticks(id, length, vertical, style, fraction, cx);
-        let theme = self.theme;
         let element = self
             .feature_strip(vertical)
             .id("feature-map")
-            .bg(hsla(theme.under(theme.panel)))
             .child(
                 measured(Rc::clone(&self.feature_map.bounds))
                     .absolute()

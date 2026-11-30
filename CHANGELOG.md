@@ -137,6 +137,7 @@ always read by later versions.
 
 ### Fixed
 
+- GUI: with a see-through window (**Background** transparent or blurred), the feature map is the panel's colour like the other surfaces; before, its track showed the desktop and its bands darkened, a black stripe across a light theme on a dark desktop.
 - GUI: a control's menu opens beside the control, never over it: the robot's and the console's menus above the status bar, their left edge at their button's, and a person's **Role** dropdown's under it, its left edge at the dropdown's (moved only as far as the window needs).
 - GUI: menus, popovers, tooltips and dialogs stand off what they float over in every theme: their fill is a step off the code, the panels and the title and status bars (One Light's menus are lighter than its panels, between them and the code). Their edge is a theme role of its own, `--border-elevated` (else `--border`, darkened or lightened until it shows against the menu and against the surface under it, shadow included).
 - GUI: a click beside the command palette (left open by a toggle such as **Session**), go anywhere, a prompt or a dialog closes it and acts where it lands: the chat's box clicked takes the typing, an avatar opens its card. Before, the click only closed the palette and gave the focus back to the listing, where the letters typed next ran commands (`u` undefined the function). A click on a control that takes no typing leaves the keys in no pane.
