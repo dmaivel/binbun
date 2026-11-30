@@ -36,7 +36,7 @@ use crate::framing::{read_frame, write_frame};
 use crate::handshake::{DatabaseInfo, Initialize, Initialized, capability, negotiate};
 use crate::host::{Host, Owner};
 use crate::messages::{
-    Apply, At, Begin, ChangedNote, Changes, ChangesSince, CommitResult, Cursor, Entries,
+    Apply, At, Begin, ChangedNote, Changes, ChangesSince, CommitResult, Cursor, Debugging, Entries,
     FunctionInfo, FunctionPage, HistoryNote, ListFunctions, Member, Note, OfChange, Presence,
     ReanalysedNote, Revert, Reviewed, Settle, Span, StageNote, Subscribe, Text, method,
     notification,
@@ -62,6 +62,12 @@ pub trait Ui: Send + Sync {
     /// Agent connection `connection`'s code works at `address` (its
     /// cursor, as a collaborator's).
     fn agent_at(&self, connection: u64, address: Option<u64>);
+    /// Agent connection `connection`'s debugger says `debugging`: where
+    /// its program stopped, or that none is (each telling keeps a stop
+    /// shown a while longer).
+    fn agent_debugging(&self, connection: u64, debugging: Debugging) {
+        let _ = (connection, debugging);
+    }
     /// The people of the session as the window knows them: its user
     /// (`you`) and, in a shared session, the members (agents among them
     /// with their roles).
@@ -776,7 +782,16 @@ impl Connection {
         if self.agent.is_some()
             && let Some(ui) = &served.ui
         {
-            ui.agent_at(self.owner, presence.address);
+            // A telling of the debugger's alone leaves the cursor.
+            match presence.debugger {
+                Some(debugging) => {
+                    if presence.address.is_some() {
+                        ui.agent_at(self.owner, presence.address);
+                    }
+                    ui.agent_debugging(self.owner, debugging);
+                }
+                None => ui.agent_at(self.owner, presence.address),
+            }
         }
         Ok(Value::Null)
     }

@@ -55,7 +55,8 @@ use binbun_collab::bounded::Text;
 use binbun_collab::fetches::{self, Fetches};
 use binbun_collab::live::{
     Agent as LiveAgent, Analysis as LiveAnalysis, ChatLink as LiveLink, Cursor as LiveCursor,
-    DebugRef, HostedAgent, LiveEvent, Place as LivePlace, Selection as LiveSelection,
+    DebugRef, HostedAgent, LiveEvent, Module as LiveModule, Place as LivePlace,
+    Reason as LiveReason, Selection as LiveSelection, Stop as LiveStop,
 };
 use binbun_collab::membership::{Binary, Role as CollabRole};
 use binbun_collab::net::{IrohTransport, NetOptions, Relay};
@@ -67,11 +68,13 @@ use binbun_gui_view::collab::{
     Analysis, CardRefused, ChatLine, Cursor, Fetching, Offered, Person, Place, Role, Selection,
     card_refused, card_text, fingerprint, listed_members, shown_name, size_text,
 };
+use binbun_gui_view::debug_presence::{Reason, Stopped};
 use binbun_gui_view::session::Wake;
 use binbun_gui_view::settings::CollabRelay;
 use binbun_gui_view::sharing::{Listed, reopen_as};
 
 use binbun_session::Session;
+use binbun_session::debugger::{self, ModuleId};
 use binbun_session::identity::{self, Identity};
 use binbun_session::journal::{ChainId, EngineVersion, PublicKey, Refused};
 use binbun_session::project;
@@ -376,6 +379,66 @@ fn live_cursor(cursor: Cursor) -> LiveCursor {
             Selection::Addresses { first, last } => LiveSelection::Addresses { first, last },
             Selection::Text { from, to } => LiveSelection::Text { from, to },
         }),
+    }
+}
+
+/// `id` (hexadecimal) as bytes, if it is hexadecimal.
+fn id_bytes(id: &str) -> Option<Vec<u8>> {
+    (0..id.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(id.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Whether `module` is `ours`, the binary's: the same build-id where
+/// both have one (its first bytes, as a stop carries them), else the same
+/// file name.
+fn is_ours(module: &LiveModule, ours: &ModuleId) -> bool {
+    match (
+        &module.build_id,
+        ours.build_id.as_deref().and_then(id_bytes),
+    ) {
+        (Some(theirs), Some(ours)) => ours.starts_with(theirs),
+        _ => *module.name == *ours.name,
+    }
+}
+
+/// `stop` as the view models have it: in this binary (`ours`) or in a
+/// module named.
+fn shown_stop(stop: &LiveStop, ours: &ModuleId) -> Stopped {
+    Stopped {
+        module: (!is_ours(&stop.module, ours)).then(|| stop.module.name.to_string()),
+        address: stop.address,
+        thread: stop.thread,
+        reason: match stop.reason {
+            LiveReason::Entry => Reason::Entry,
+            LiveReason::Breakpoint => Reason::Breakpoint,
+            LiveReason::Step => Reason::Step,
+            LiveReason::Pause => Reason::Pause,
+            LiveReason::Signal(number) => Reason::Signal(number),
+        },
+    }
+}
+
+/// `stop` as the live session has it, `ours` the binary's identity.
+fn live_stop(stop: &Stopped, ours: &ModuleId) -> LiveStop {
+    LiveStop {
+        module: match &stop.module {
+            None => LiveModule::new(
+                &ours.name,
+                ours.build_id.as_deref().and_then(id_bytes).as_deref(),
+            ),
+            Some(name) => LiveModule::new(name, None),
+        },
+        address: stop.address,
+        thread: stop.thread,
+        reason: match stop.reason {
+            Reason::Entry => LiveReason::Entry,
+            Reason::Breakpoint => LiveReason::Breakpoint,
+            Reason::Step => LiveReason::Step,
+            Reason::Pause => LiveReason::Pause,
+            Reason::Signal(number) => LiveReason::Signal(number),
+        },
     }
 }
 
@@ -831,7 +894,9 @@ fn listen(peer: &Peer, sender: Sender<NetEvent>, wake: Wake) {
     peer.on_live(Arc::new(move |event: &LiveEvent| {
         let event = match event {
             LiveEvent::Cursor(key, cursor) => NetEvent::Cursor(*key, shown_cursor(*cursor)),
-            LiveEvent::Hi(_) | LiveEvent::Gone(_) | LiveEvent::Here(_) => NetEvent::People,
+            LiveEvent::Hi(_) | LiveEvent::Gone(_) | LiveEvent::Here(_) | LiveEvent::Stopped(_) => {
+                NetEvent::People
+            }
             LiveEvent::ChatRemoved(id) => NetEvent::ChatRemoved(*id),
             LiveEvent::Chat(message) => NetEvent::Chat(ChatLine {
                 id: message.id,
@@ -1526,6 +1591,7 @@ impl Net {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let now = std::time::Instant::now();
+        let ours = debugger::identity(&peer.session());
         peer.participants()
             .into_iter()
             .map(|p| Person {
@@ -1541,6 +1607,7 @@ impl Net {
                 role: membership.role(p.card.key).map(shown_role),
                 path: links.get(&p.card.key).cloned(),
                 view_only: view_only.get(&p.card.key).cloned(),
+                stop: p.live_stop(now).map(|stop| shown_stop(stop, &ours)),
                 agent: p.agent.map(|agent| Agent {
                     version: agent.version.map(Text::into_string),
                 }),
@@ -1595,16 +1662,18 @@ impl Net {
     }
 
     /// Speaks for the agents connected to this window now (`agents`: each
-    /// one's identity and how this window shows it), those that are
-    /// members: the others see them as participants.
-    pub fn host_agents(&self, agents: &[(Identity, Person)]) {
+    /// one's identity, how this window shows it, and how many times it
+    /// told its debugger's stop), those that are members: the others see
+    /// them as participants, and their stops each time they tell them.
+    pub fn host_agents(&self, agents: &[(Identity, Person, u64)]) {
         let Some(peer) = self.peer() else {
             return;
         };
+        let ours = debugger::identity(&peer.session());
         peer.host_agents(
             agents
                 .iter()
-                .map(|(identity, person)| HostedAgent {
+                .map(|(identity, person, told)| HostedAgent {
                     identity: identity.clone(),
                     name: person.name.clone(),
                     agent: LiveAgent {
@@ -1614,9 +1683,20 @@ impl Net {
                             .and_then(|a| a.version.as_deref().map(Text::truncated)),
                     },
                     cursor: person.cursor.map(live_cursor),
+                    stop: person.stop.as_ref().map(|stop| live_stop(stop, &ours)),
+                    stop_told: *told,
                 })
                 .collect(),
         );
+    }
+
+    /// Says where this window's own program stopped (`None`: it runs, or
+    /// no session): the others see it as this person's stop.
+    pub fn set_stop(&self, stop: Option<&Stopped>) {
+        if let Some(peer) = self.peer() {
+            let ours = debugger::identity(&peer.session());
+            peer.set_stop(stop.map(|stop| live_stop(stop, &ours)));
+        }
     }
 
     /// Says whom this window follows.

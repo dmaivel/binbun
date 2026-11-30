@@ -8,6 +8,11 @@
 //!
 //! A facepile: avatars overlapping, each ringed in the surface's colour,
 //! the oldest beyond [`STACK`] counted as `+N`.
+//!
+//! While someone's program is stopped in a debugger (theirs, or an
+//! agent's), their avatar carries the stop's arrow in their colour at its
+//! bottom right ([`Ui::stop_badge_of`]): the debug column's sign of a
+//! stop, edged in the surface's colour.
 
 use std::rc::Rc;
 
@@ -21,14 +26,23 @@ use gpui_kit::{
 };
 
 use super::Ui;
-use super::scale::{PILE_OVERLAP, RING};
+use super::scale::{ICON_SMALL, PILE_OVERLAP, RING};
 use crate::fonts::{AVATAR_FAMILY, avatar_ink};
 use crate::icons::icon;
-use crate::theme::hsla;
+use crate::theme::{derive, hsla, solid};
+
+/// How much of an avatar's size its debugging badge takes (a gutter's
+/// icon at most).
+const BADGE_SHARE: f32 = 0.625;
 
 /// `avatar`'s colour on a dark theme or a light one.
 pub fn color(avatar: &Avatar, dark: bool) -> Hsla {
-    rgba((avatar_rgb(avatar.slot, dark) << 8) | 0xff).into()
+    hsla(rgba_of(avatar, dark))
+}
+
+/// `avatar`'s colour on a dark theme or a light one, `0xRRGGBBff`.
+pub fn rgba_of(avatar: &Avatar, dark: bool) -> u32 {
+    (avatar_rgb(avatar.slot, dark) << 8) | 0xff
 }
 
 /// The ink on every avatar ([`AVATAR_INK`]).
@@ -118,6 +132,19 @@ impl Ui {
                     ring(i + usize::from(hidden > 0), self.avatar(avatar, size))
                 }),
             )
+    }
+
+    /// The debugging badge of `avatar`, `size` across, to lay over its
+    /// bottom right (the avatar's container relative): the stop's arrow
+    /// in its colour, edged in `surface`'s, a third of it past the circle.
+    pub fn stop_badge_of(self, avatar: &Avatar, size: f32, surface: u32) -> Div {
+        let badge = (size * BADGE_SHARE).round().min(ICON_SMALL);
+        let overhang = self.z(-(badge / 3.0).round());
+        let mark = derive::mark_on(rgba_of(avatar, self.theme.dark), solid(surface));
+        self.stop_badge(hsla(mark), surface, badge)
+            .absolute()
+            .right(overhang)
+            .bottom(overhang)
     }
 }
 

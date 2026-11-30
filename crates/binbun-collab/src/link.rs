@@ -64,7 +64,7 @@ use crate::transport::{
     Lane, Link, RecvStream, SendStream, read_bytes, read_frame, read_frame_length, write_bytes,
     write_frame,
 };
-use crate::wire::{Answer, Control, Engine, FEATURES, Hello, LOG, PROTOCOL};
+use crate::wire::{Answer, Control, Engine, Hello, LOG, PROTOCOL};
 
 /// How long a member has to open a lane or say hello, or a link to
 /// close once told why it ends.
@@ -276,6 +276,8 @@ pub(crate) struct LinkState {
     /// Why the peer is view-only in this session (another build), if it
     /// is: its changes of another build are not taken while it is linked.
     pub(crate) view_only: Option<String>,
+    /// The features the peer's hello or welcome told ([`crate::wire::FEATURES`]).
+    pub(crate) features: u32,
     /// Whether it is a reader's: its live and blob lanes open.
     pub(crate) reader: watch::Sender<bool>,
     /// Why this side closed it, if it did.
@@ -417,7 +419,7 @@ impl Inner {
         let welcome = Control::Welcome {
             role,
             view_only: view_only.as_deref().map(Text::truncated),
-            features: FEATURES,
+            features: self.features(),
         };
         let welcomed = by(&stranger).within(write_frame(&mut *send, &welcome));
         if !matches!(welcomed.await, Ok(Ok(()))) {
@@ -434,7 +436,7 @@ impl Inner {
             Ok(Ok(sync)) => {
                 let (Ended::Kicked(why) | Ended::Lost(why) | Ended::Refused(why)) =
                     Arc::clone(&self)
-                        .synced(&link, (send, recv), sync, view_only, true)
+                        .synced(&link, (send, recv), sync, (view_only, hello.features), true)
                         .await;
                 self.tell(&Notice::Unlinked { peer: remote, why });
             }
@@ -668,22 +670,26 @@ impl Inner {
             invite: Some(to.invite),
             card: self.card.clone(),
             membership,
-            features: FEATURES,
+            features: self.features(),
         }));
         write_frame(&mut *send, &hello).await?;
-        loop {
+        let features = loop {
             match read_frame::<Answer>(&mut *recv)
                 .await?
                 .map(|Answer(answer)| answer)
             {
                 Some(Control::Pending) => self.tell(&Notice::Waiting),
-                Some(Control::Welcome { view_only, .. }) => {
+                Some(Control::Welcome {
+                    view_only,
+                    features,
+                    ..
+                }) => {
                     let view_only = view_only.map(Text::into_string);
                     self.state().view_only.clone_from(&view_only);
                     if let Some(why) = view_only {
                         self.tell(&Notice::ViewOnly(why));
                     }
-                    break;
+                    break features;
                 }
                 Some(Control::Denied { reason }) => {
                     link.close("denied");
@@ -699,15 +705,18 @@ impl Inner {
                     return Err(Refusal::Failed(Error::new("the host did not answer")));
                 }
             }
-        }
+        };
         let sync = link.open(Lane::Sync).await?;
-        Ok(self.synced(&link, (send, recv), sync, None, false).await)
+        Ok(self
+            .synced(&link, (send, recv), sync, (None, features), false)
+            .await)
     }
 
     /// Syncs over `link` until it ends: the sync machine runs on its sync
     /// lane, the live and blob lanes beside it once it is a reader's. The
     /// peer's changes of another build are not taken while it is linked
-    /// if it is `view_only` (why). A chain that comes naming another
+    /// if it is `view_only` (why); `features` are those its hello or
+    /// welcome told. A chain that comes naming another
     /// binary than the session's ends it. The link holds a place among
     /// the process's links while it lasts; none free, it ends. This side
     /// `hosts` it if the other dialled.
@@ -716,7 +725,7 @@ impl Inner {
         link: &Arc<dyn Link>,
         control: Streams,
         sync: Streams,
-        view_only: Option<String>,
+        (view_only, features): (Option<String>, u32),
         hosts: bool,
     ) -> Ended {
         let remote = link.remote();
@@ -744,6 +753,7 @@ impl Inner {
             out,
             control: control_out,
             view_only: view_only.clone(),
+            features,
             reader,
             closed: Arc::clone(&closed),
         };
@@ -1137,6 +1147,7 @@ mod tests {
     use crate::mem::MemNet;
     use crate::ticket::Card;
     use crate::transport::{BoxFuture, Transport as _};
+    use crate::wire::FEATURES;
     use crate::{Config, Peer};
 
     /// A link whose other side reads nothing; why it was closed, if it

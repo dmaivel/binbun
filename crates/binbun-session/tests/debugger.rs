@@ -33,10 +33,11 @@ mod linux {
 
     use binbun::decompile::View;
     use binbun_session::debugger::{
-        Binding, Debug, DebuggerFile, EnvChange, Helper, Input, LineRef, Options as DebugOptions,
-        Read, Reason, Reply, Request, RunConfig, State, Stopped,
+        Binding, ChainContent, Debug, DebuggerFile, EnvChange, Helper, Input, LineRef, Matched,
+        Options as DebugOptions, Read, Reason, RegionKind, Reply, Request, RunConfig, State,
+        Stopped, ThreadState, identity,
     };
-    use binbun_session::{Debugger, Event, Options, Session, Stage};
+    use binbun_session::{Debugger, Event, Options, Session, Stage, debug};
     use rustix::pty::OpenptFlags;
 
     use super::{EXEC_HELPER, fixture};
@@ -185,8 +186,14 @@ mod linux {
     /// The first line of function `name`'s C in the exact view holding
     /// `text`, with its instructions.
     fn line(session: &Session, name: &str, text: &str) -> (usize, Vec<u64>) {
+        line_in(session, name, text, View::Exact)
+    }
+
+    /// The first line of function `name`'s C in `view` holding `text`,
+    /// with its instructions.
+    fn line_in(session: &Session, name: &str, text: &str, view: View) -> (usize, Vec<u64>) {
         let (id, _) = function(session, name);
-        let document = session.document_view(id, View::Exact).unwrap();
+        let document = session.document_view(id, view).unwrap();
         let number = (0..document.lines().len())
             .find(|&n| document.line_text(n).contains(text))
             .unwrap_or_else(|| panic!("no line with {text:?} in:\n{}", document.text));
@@ -280,6 +287,7 @@ mod linux {
             set[0].line,
             Some(LineRef {
                 function: entry,
+                view: View::Exact,
                 line: number
             })
         );
@@ -307,10 +315,7 @@ mod linux {
             (bound[0].binding.clone(), bound[0].hits),
             (Binding::Bound, 3)
         );
-        let Reply::Frames(frames) = read(&debugger, &told, &stopped, Read::Frames { limit: 8 })
-        else {
-            panic!("no frames");
-        };
+        let frames = frames_at(&debugger, &told, &stopped, None, 8);
         let names: Vec<_> = frames
             .iter()
             .map(|frame| frame.name.clone().unwrap_or_default())
@@ -320,22 +325,17 @@ mod linux {
         // In the binary, no file symbol; main's caller is libc's.
         assert!(frames[..3].iter().all(|frame| frame.symbol.is_none()));
         libc_caller(&frames[3]);
-        let Reply::Variables(variables) =
-            read(&debugger, &told, &stopped, Read::Variables { frame: 0 })
-        else {
-            panic!("no variables");
-        };
-        let total = variables
-            .iter()
-            .find(|shown| shown.variable.value.name() == "total")
-            .unwrap();
-        assert_eq!(total.text.as_deref(), Ok("98"));
+        assert_eq!(variable(&debugger, &told, &stopped, None, "total"), "98");
         // The frame's stack words, `rsp` pointing at the first.
         let Reply::Stack(words) = read(
             &debugger,
             &told,
             &stopped,
-            Read::Stack { frame: 0, words: 4 },
+            Read::Stack {
+                thread: None,
+                frame: 0,
+                words: 4,
+            },
         ) else {
             panic!("no stack");
         };
@@ -343,9 +343,15 @@ mod linux {
         assert!(words[0].registers.iter().any(|name| name == "rsp"));
         assert_eq!(words[1].address, words[0].address + 8);
         // The registers at a caller: rip its return address.
-        let Reply::Registers(registers) =
-            read(&debugger, &told, &stopped, Read::Registers { frame: 1 })
-        else {
+        let Reply::Registers(registers) = read(
+            &debugger,
+            &told,
+            &stopped,
+            Read::Registers {
+                thread: None,
+                frame: 1,
+            },
+        ) else {
             panic!("no registers");
         };
         let rip = registers
@@ -408,8 +414,15 @@ mod linux {
         let at = told.stop();
         let line_entry = at.address.unwrap();
         let innermost = |stopped: &Stopped| -> Option<String> {
-            let Reply::Frames(frames) = read(&debugger, &told, stopped, Read::Frames { limit: 1 })
-            else {
+            let Reply::Frames(frames) = read(
+                &debugger,
+                &told,
+                stopped,
+                Read::Frames {
+                    thread: None,
+                    limit: 1,
+                },
+            ) else {
                 panic!("no frames");
             };
             frames[0].name.clone()
@@ -418,7 +431,7 @@ mod linux {
         let mut stopped = Arc::clone(&at);
         let mut steps = 0;
         while stopped.address != Some(weigh) {
-            debugger.request(Request::StepInto);
+            debugger.request(Request::StepInto { thread: None });
             let next = told.stop();
             assert_eq!(next.reason, Reason::Step);
             assert!(next.generation > stopped.generation);
@@ -427,7 +440,7 @@ mod linux {
             assert!(steps < 64, "never entered weigh");
         }
         // Out: back in count_request, just after the call.
-        debugger.request(Request::StepOut);
+        debugger.request(Request::StepOut { thread: None });
         let out = told.stop();
         assert_eq!(out.reason, Reason::Step);
         assert_eq!(innermost(&out).as_deref(), Some("count_request"));
@@ -436,7 +449,7 @@ mod linux {
         let mut stopped = out;
         let mut steps = 0;
         while stopped.address != Some(line_entry) {
-            debugger.request(Request::StepOver);
+            debugger.request(Request::StepOver { thread: None });
             stopped = told.stop();
             assert_eq!(stopped.reason, Reason::Step);
             assert_eq!(innermost(&stopped).as_deref(), Some("count_request"));
@@ -446,7 +459,10 @@ mod linux {
         // To the cursor: the line after the loop.
         let (_, after) = line(&session, "count_request", "return total");
         let after = after[0];
-        debugger.request(Request::RunToCursor(after));
+        debugger.request(Request::RunToCursor {
+            address: after,
+            thread: None,
+        });
         let cursor = told.stop();
         assert_eq!(
             (cursor.reason.clone(), cursor.address),
@@ -489,8 +505,15 @@ mod linux {
         );
         let place = paused.place.clone().unwrap_or_default();
         assert!(place.ends_with(" in libc.so.6"), "{paused:?}");
-        let Reply::Frames(frames) = read(&debugger, &told, &paused, Read::Frames { limit: 16 })
-        else {
+        let Reply::Frames(frames) = read(
+            &debugger,
+            &told,
+            &paused,
+            Read::Frames {
+                thread: None,
+                limit: 16,
+            },
+        ) else {
             panic!("no frames");
         };
         assert_eq!(
@@ -564,7 +587,10 @@ mod linux {
         });
         let reading = Request::Read {
             generation: stopped.generation,
-            read: Read::Frames { limit: 4 },
+            read: Read::Frames {
+                thread: None,
+                limit: 4,
+            },
         };
         let first = debugger.request(reading.clone());
         held.recv_timeout(LONG).unwrap();
@@ -807,6 +833,7 @@ mod linux {
             read.breakpoints[1].line,
             Some(LineRef {
                 function: entry,
+                view: View::Exact,
                 line: number
             })
         );
@@ -831,6 +858,662 @@ mod linux {
                 .collect::<Vec<_>>()
         );
         assert_eq!(debugger.file(), read);
+    }
+
+    /// Frame 0's function at `stopped`.
+    fn innermost(debugger: &Debugger, told: &Told, stopped: &Stopped) -> String {
+        frames_at(debugger, told, stopped, None, 1)[0]
+            .name
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// `thread`'s frames at `stopped` (none: the one that stopped's), at
+    /// most `limit`.
+    fn frames_at(
+        debugger: &Debugger,
+        told: &Told,
+        stopped: &Stopped,
+        thread: Option<u64>,
+        limit: usize,
+    ) -> Arc<[binbun_session::debugger::Frame]> {
+        let Reply::Frames(frames) = read(debugger, told, stopped, Read::Frames { thread, limit })
+        else {
+            panic!("no frames");
+        };
+        frames
+    }
+
+    /// A statement step in the reading view, calls run whole if `over`:
+    /// its stop.
+    fn statement(debugger: &Debugger, told: &Told, over: bool) -> Arc<Stopped> {
+        ask(
+            debugger,
+            told,
+            Request::StepStatement {
+                over,
+                view: View::Reading,
+                thread: None,
+            },
+        );
+        let stopped = told.stop();
+        assert_eq!(stopped.reason, Reason::Step, "{stopped:?}");
+        stopped
+    }
+
+    /// A breakpoint on the first line of `function`'s C in `view` holding
+    /// `text`.
+    fn line_breakpoint(
+        debugger: &Debugger,
+        told: &Told,
+        session: &Session,
+        (function, text): (&str, &str),
+        view: View,
+    ) -> u64 {
+        let (id, _) = self::function(session, function);
+        let (number, _) = line_in(session, function, text, view);
+        let Reply::Breakpoint(breakpoint) = ask(
+            debugger,
+            told,
+            Request::AddLineBreakpoint {
+                function: id,
+                view,
+                line: number,
+            },
+        ) else {
+            panic!("no breakpoint");
+        };
+        breakpoint
+    }
+
+    pub(super) fn statement_steps() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        // In the reading view, where the loop's body is one line.
+        let entries = |function: &str, text: &str| {
+            let (id, _) = self::function(&session, function);
+            let (number, addresses) = line_in(&session, function, text, View::Reading);
+            (
+                debug::line_entries(&session, id, View::Reading, number),
+                addresses,
+            )
+        };
+        let (loop_entries, _) = entries("count_request", "for (");
+        let (body_entries, body) = entries("count_request", "+= weigh(");
+        let (weigh_body, _) = entries("weigh", "return");
+        let (after_memchr, _) = entries("parse_header", "if (");
+        let (_, weigh) = function(&session, "weigh");
+        let at_memchr = line_breakpoint(
+            &debugger,
+            &told,
+            &session,
+            ("parse_header", "= memchr("),
+            View::Reading,
+        );
+        let at_loop = line_breakpoint(
+            &debugger,
+            &told,
+            &session,
+            ("count_request", "for ("),
+            View::Reading,
+        );
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "statement", false),
+            terminal: None,
+        });
+        // Into a call to code without C (memchr, through the PLT): run
+        // whole, to the next line.
+        let stopped = told.stop();
+        assert_eq!(stopped.reason, Reason::Breakpoint { id: at_memchr });
+        ask(&debugger, &told, Request::RemoveBreakpoint(at_memchr));
+        let stopped = statement(&debugger, &told, false);
+        assert_eq!(innermost(&debugger, &told, &stopped), "parse_header");
+        assert_eq!(stopped.address, Some(after_memchr[0]));
+        // Over: the loop's top to its body, the body (its call run whole)
+        // to the loop's bottom, and back to the body.
+        debugger.request(Request::Continue);
+        let top = told.stop();
+        assert_eq!(
+            (top.reason.clone(), top.address),
+            (Reason::Breakpoint { id: at_loop }, Some(loop_entries[0]))
+        );
+        ask(&debugger, &told, Request::RemoveBreakpoint(at_loop));
+        for expected in [body_entries[0], loop_entries[1], body_entries[0]] {
+            let stopped = statement(&debugger, &told, true);
+            assert_eq!(stopped.address, Some(expected));
+            assert_eq!(innermost(&debugger, &told, &stopped), "count_request");
+        }
+        // Into: weigh's first line past its signature.
+        let stopped = statement(&debugger, &told, false);
+        assert_eq!(innermost(&debugger, &told, &stopped), "weigh");
+        let address = stopped.address.unwrap();
+        assert!(
+            weigh_body.contains(&address) && address != weigh,
+            "{address:#x} not in {weigh_body:#x?}"
+        );
+        let Reply::Frames(frames) = read(
+            &debugger,
+            &told,
+            &stopped,
+            Read::Frames {
+                thread: None,
+                limit: 2,
+            },
+        ) else {
+            panic!("no frames");
+        };
+        let returns_to = frames[1].address.unwrap();
+        // Over to its closing brace, then out to its caller's line, after
+        // the call (the `return` line's `ret` passed: the frame's end is
+        // its caller).
+        let mut steps = 0;
+        let back = loop {
+            let stopped = statement(&debugger, &told, true);
+            if innermost(&debugger, &told, &stopped) == "count_request" {
+                break stopped;
+            }
+            steps += 1;
+            assert!(steps < 4, "never out of weigh");
+        };
+        assert_eq!(steps, 1, "one line, its closing brace, between");
+        assert_eq!(back.address, Some(returns_to));
+        assert!(body[0] < returns_to && returns_to < body[body.len() - 1]);
+        // On from there: the loop's bottom.
+        let stopped = statement(&debugger, &told, true);
+        assert_eq!(stopped.address, Some(loop_entries[1]));
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    pub(super) fn reads_for_the_panels() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        line_breakpoint(
+            &debugger,
+            &told,
+            &session,
+            ("count_request", "+= weigh("),
+            View::Exact,
+        );
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "panels", false),
+            terminal: None,
+        });
+        let stopped = told.stop();
+        let at = |read: Read| self::read(&debugger, &told, &stopped, read);
+        // One thread: the one that stopped; its frames by its id are the
+        // stop's.
+        let Reply::Threads(threads) = at(Read::Threads) else {
+            panic!("no threads");
+        };
+        assert_eq!(
+            threads
+                .iter()
+                .map(|thread| (Some(thread.id), thread.state))
+                .collect::<Vec<_>>(),
+            [(stopped.thread, ThreadState::Stopped)]
+        );
+        let frames = |thread| {
+            let Reply::Frames(frames) = at(Read::Frames { thread, limit: 8 }) else {
+                panic!("no frames");
+            };
+            frames
+        };
+        assert_eq!(frames(Some(threads[0].id)), frames(None));
+        let number = debugger.request(Request::Read {
+            generation: stopped.generation,
+            read: Read::Frames {
+                thread: Some(threads[0].id + 1),
+                limit: 8,
+            },
+        });
+        assert!(told.reply(number).is_err());
+        // The variables' bytes: total, 0 at the first pass; req, the
+        // request's address in its caller's frame.
+        let Reply::Variables(variables) = at(Read::Variables {
+            thread: None,
+            frame: 0,
+        }) else {
+            panic!("no variables");
+        };
+        let bytes = |name: &str| {
+            variables
+                .iter()
+                .find(|shown| shown.variable.value.name() == name)
+                .and_then(|shown| shown.bytes.clone())
+                .unwrap_or_else(|| panic!("no bytes of {name}"))
+        };
+        assert_eq!(bytes("total"), 0i64.to_le_bytes());
+        let req = u64::from_le_bytes(bytes("req").try_into().unwrap());
+        chains(&at, req, stopped.pc);
+        // The registers count_request uses; none in libc's frame.
+        let used = |frame| {
+            let Reply::Registers(registers) = at(Read::Registers {
+                thread: None,
+                frame,
+            }) else {
+                panic!("no registers");
+            };
+            registers
+                .iter()
+                .filter(|register| register.used)
+                .map(|register| register.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let own = used(0);
+        for name in ["rax", "rdi", "rsi", "rbp", "rsp", "eflags"] {
+            assert!(own.iter().any(|used| used == name), "{name} not in {own:?}");
+        }
+        for name in ["r15", "xmm0", "fs_base"] {
+            assert!(!own.iter().any(|used| used == name), "{name} in {own:?}");
+        }
+        let libc = frames(None)
+            .iter()
+            .position(|frame| frame.address.is_none())
+            .unwrap();
+        assert_eq!(used(libc), Vec::<String>::new());
+        modules_and_memory(&at, &session, req);
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    /// The chains at the weighing line's stop, read by `at`: from `req`
+    /// (the request's address) and from the pc.
+    fn chains(at: &dyn Fn(Read) -> Reply, req: u64, pc: u64) {
+        // The request in describe_request's frame, its first word the
+        // buffer holding the input's text.
+        let Reply::Chain(chain) = at(Read::Chain {
+            thread: None,
+            value: req,
+            view: View::Exact,
+        }) else {
+            panic!("no chain");
+        };
+        assert_eq!(chain.links[0].address, req);
+        assert!(
+            chain.links[0].place.contains("describe_request"),
+            "{chain:?}"
+        );
+        assert_eq!(
+            chain.links[1].content,
+            ChainContent::String {
+                text: std::str::from_utf8(INPUT).unwrap().to_owned(),
+                more: false
+            }
+        );
+        // The pc's: code, its instruction's text.
+        let Reply::Chain(chain) = at(Read::Chain {
+            thread: None,
+            value: pc,
+            view: View::Exact,
+        }) else {
+            panic!("no chain");
+        };
+        assert!(chain.links[0].place.starts_with("count_request+"));
+        let ChainContent::Code(Some(instruction)) = &chain.links[0].content else {
+            panic!("{chain:?}");
+        };
+        assert!(instruction.starts_with("mov "), "{instruction}");
+    }
+
+    /// The modules and memory at the weighing line's stop, read by `at`;
+    /// `req` the request's address, on the stack.
+    fn modules_and_memory(at: &dyn Fn(Read) -> Reply, session: &Session, req: u64) {
+        // The binary first, this build, its regions under it; libc's; the
+        // stack under none.
+        let Reply::Modules(map) = at(Read::Modules) else {
+            panic!("no modules");
+        };
+        assert_eq!(map.unlisted, None);
+        let main = &map.modules[0];
+        assert_eq!(
+            (main.name.as_str(), main.matched, main.build_id.clone()),
+            (
+                "debuggee-O0-x86_64.elf",
+                Matched::Project,
+                identity(session).build_id
+            )
+        );
+        let regions = map.regions.as_ref().unwrap();
+        let of = |index: usize| {
+            regions
+                .iter()
+                .filter(move |region| region.module == Some(index))
+        };
+        assert!(of(0).all(|region| region.kind == RegionKind::Image));
+        assert_eq!(main.base, of(0).map(|region| region.start).min().unwrap());
+        assert_eq!(
+            main.base + main.size.unwrap(),
+            of(0).map(|region| region.end).max().unwrap()
+        );
+        let libc = map
+            .modules
+            .iter()
+            .position(|module| module.name == "libc.so.6")
+            .unwrap();
+        assert_eq!(map.modules[libc].matched, Matched::Other);
+        assert!(of(libc).count() > 1);
+        assert!(of(libc).all(|region| region.kind == RegionKind::Library));
+        assert!(of(libc).any(|region| region.permissions == "r-x"));
+        let stack = regions
+            .iter()
+            .find(|region| region.kind == RegionKind::Stack)
+            .unwrap();
+        assert_eq!(stack.module, None);
+        assert!(stack.start <= req && req < stack.end, "{stack:?}");
+        // Memory: the binary's ELF header; across a mapping's end, the
+        // bytes past it unreadable.
+        let Reply::Memory(bytes) = at(Read::Memory {
+            address: main.base,
+            size: 4,
+        }) else {
+            panic!("no memory");
+        };
+        assert_eq!(*bytes, [Some(0x7f), Some(b'E'), Some(b'L'), Some(b'F')]);
+        let end = regions
+            .iter()
+            .map(|region| region.end)
+            .find(|&end| !regions.iter().any(|region| region.start == end))
+            .unwrap();
+        let Reply::Memory(bytes) = at(Read::Memory {
+            address: end - 4,
+            size: 8,
+        }) else {
+            panic!("no memory");
+        };
+        assert!(bytes[..4].iter().all(Option::is_some), "{bytes:?}");
+        assert!(bytes[4..].iter().all(Option::is_none), "{bytes:?}");
+    }
+
+    pub(super) fn modules_name_another_build() {
+        let project = fixture("debuggee-O0-x86_64.elf");
+        // The -O2 build under the project's file name.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("another-build");
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("debuggee-O0-x86_64.elf");
+        std::fs::copy(fixture("debuggee-x86_64.elf"), &other).unwrap();
+        let session = open(&project);
+        let (debugger, told) = debugger(&session);
+        debugger.request(Request::Launch {
+            config: config(&other, "values", "another", true),
+            terminal: None,
+        });
+        let stopped = told.stop();
+        let Reply::Modules(map) = read(&debugger, &told, &stopped, Read::Modules) else {
+            panic!("no modules");
+        };
+        let main = &map.modules[0];
+        assert_eq!(main.matched, Matched::AnotherBuild);
+        assert!(main.build_id.is_some() && main.build_id != identity(&session).build_id);
+        // At the entry, before the dynamic linker ran: no libraries yet.
+        assert_eq!(
+            map.unlisted.as_deref(),
+            Some("the dynamic linker has not listed the libraries yet")
+        );
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    /// `thread`'s frames' functions at `stopped` (none: the one that
+    /// stopped's).
+    fn names(
+        debugger: &Debugger,
+        told: &Told,
+        stopped: &Stopped,
+        thread: Option<u64>,
+    ) -> Vec<String> {
+        frames_at(debugger, told, stopped, thread, 4)
+            .iter()
+            .map(|frame| frame.name.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// `thread`'s variable `name` in its frame 0 at `stopped`, as text.
+    fn variable(
+        debugger: &Debugger,
+        told: &Told,
+        stopped: &Stopped,
+        thread: Option<u64>,
+        name: &str,
+    ) -> String {
+        let Reply::Variables(variables) = read(
+            debugger,
+            told,
+            stopped,
+            Read::Variables { thread, frame: 0 },
+        ) else {
+            panic!("no variables");
+        };
+        variables
+            .iter()
+            .find(|shown| shown.variable.value.name() == name)
+            .and_then(|shown| shown.text.clone().ok())
+            .unwrap_or_else(|| panic!("no {name} in {variables:?}"))
+    }
+
+    pub(super) fn each_thread_reads_and_steps_its_own() {
+        let binary = fixture("threads-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_, main_stop) = function(&session, "main_stop");
+        ask(&debugger, &told, Request::AddBreakpoint(main_stop));
+        debugger.request(Request::Launch {
+            config: RunConfig::new("threads", &binary),
+            terminal: None,
+        });
+        // Main at its breakpoint, the worker spinning.
+        let stopped = told.stop();
+        assert_eq!(stopped.address, Some(main_stop));
+        let Reply::Threads(threads) = read(&debugger, &told, &stopped, Read::Threads) else {
+            panic!("no threads");
+        };
+        assert_eq!(threads.len(), 2, "{threads:?}");
+        let main = threads
+            .iter()
+            .find(|thread| thread.state == ThreadState::Stopped)
+            .unwrap()
+            .id;
+        assert_eq!(Some(main), stopped.thread);
+        let worker = threads.iter().find(|thread| thread.id != main).unwrap();
+        assert_eq!(worker.state, ThreadState::Held);
+        let worker = Some(worker.id);
+        // Each thread's frames, variables, registers and stack its own.
+        assert_eq!(
+            names(&debugger, &told, &stopped, None)[..2],
+            ["main_stop", "main"]
+        );
+        assert_eq!(
+            names(&debugger, &told, &stopped, worker)[..2],
+            ["worker_spin", "worker_main"]
+        );
+        assert_eq!(variable(&debugger, &told, &stopped, None, "seen"), "7");
+        assert_eq!(variable(&debugger, &told, &stopped, worker, "rounds"), "3");
+        let spinning = frames_at(&debugger, &told, &stopped, worker, 1);
+        let register = |thread, name: &str| {
+            let Reply::Registers(registers) = read(
+                &debugger,
+                &told,
+                &stopped,
+                Read::Registers { thread, frame: 0 },
+            ) else {
+                panic!("no registers");
+            };
+            registers
+                .iter()
+                .find(|register| register.name == name)
+                .and_then(binbun_session::debugger::Register::to_u64)
+                .unwrap()
+        };
+        assert_eq!(register(worker, "rip"), spinning[0].pc);
+        assert_eq!(register(None, "rip"), stopped.pc);
+        let Reply::Stack(words) = read(
+            &debugger,
+            &told,
+            &stopped,
+            Read::Stack {
+                thread: worker,
+                frame: 0,
+                words: 1,
+            },
+        ) else {
+            panic!("no stack");
+        };
+        assert_eq!(words[0].address, register(worker, "rsp"));
+        assert_ne!(words[0].address, register(None, "rsp"));
+        // A step of the worker steps it, main staying at its breakpoint.
+        ask(&debugger, &told, Request::StepInto { thread: worker });
+        let moved = told.stop();
+        assert_eq!((moved.reason.clone(), moved.thread), (Reason::Step, worker));
+        assert_ne!(moved.pc, spinning[0].pc);
+        assert_eq!(names(&debugger, &told, &moved, None)[0], "worker_spin");
+        let held = frames_at(&debugger, &told, &moved, Some(main), 1);
+        assert_eq!(held[0].pc, stopped.pc);
+        // A statement step of the worker (every thread running): its next
+        // line, in worker_spin, by it.
+        ask(
+            &debugger,
+            &told,
+            Request::StepStatement {
+                over: true,
+                view: View::Reading,
+                thread: worker,
+            },
+        );
+        let line = told.stop();
+        assert_eq!((line.reason.clone(), line.thread), (Reason::Step, worker));
+        assert_eq!(names(&debugger, &told, &line, None)[0], "worker_spin");
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    pub(super) fn a_passed_signal_does_not_end_a_step() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        debugger.request(Request::Launch {
+            config: config(&binary, "values", "winch", true),
+            terminal: None,
+        });
+        let pid = started(&told);
+        let entry = told.stop();
+        // The terminal resized while it is stopped: the step that follows
+        // takes the signal (passed, as GDB passes it), and is told as the
+        // step it is.
+        let process = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(process, rustix::process::Signal::WINCH).unwrap();
+        ask(&debugger, &told, Request::StepInto { thread: None });
+        let stepped = told.stop();
+        assert_eq!(stepped.reason, Reason::Step, "{stepped:?}");
+        assert_ne!(stepped.pc, entry.pc);
+        debugger.request(Request::Terminate);
+        told.state(|state| *state == State::Terminated);
+    }
+
+    pub(super) fn a_stub_without_a_memory_map_gives_modules_only() {
+        let binary = fixture("debuggee-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        // gdbserver, its host I/O (`vFile`) taken away by a proxy.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut gdbserver = std::process::Command::new("gdbserver")
+            .arg("--once")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg(&binary)
+            .arg("values")
+            .stdin(std::fs::File::open(input("no-vfile")).unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = proxy.local_addr().unwrap().to_string();
+        without_host_io(proxy, format!("127.0.0.1:{port}"));
+        debugger.request(Request::Connect {
+            address,
+            program: Some(binary),
+            allow_remote: false,
+        });
+        let stopped = told.stop();
+        // Stopped at the entry, before the dynamic linker ran.
+        let Reply::Modules(map) = read(&debugger, &told, &stopped, Read::Modules) else {
+            panic!("no modules");
+        };
+        assert_eq!(
+            map.regions,
+            Err("the stub has no host I/O (vFile): no memory map".to_owned())
+        );
+        let main = &map.modules[0];
+        assert_eq!(
+            (main.name.as_str(), main.matched, main.size),
+            ("debuggee-O0-x86_64.elf", Matched::Project, None)
+        );
+        // Its build-id read from its headers at its slide, without the map.
+        assert_eq!(main.build_id, identity(&session).build_id);
+        assert_eq!(main.base, main.slide);
+        drop(debugger);
+        let _ = gdbserver.kill();
+        let _ = gdbserver.wait();
+    }
+
+    /// Serves one connection on `listener`, forwarding it to the stub at
+    /// `stub` but for its `vFile` packets, answered empty (unsupported) as
+    /// a stub without host I/O does. The handshake turns acknowledgements
+    /// off before any is sent.
+    fn without_host_io(listener: std::net::TcpListener, stub: String) {
+        use std::io::{Read as _, Write as _};
+        std::thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + LONG;
+            let server = loop {
+                match std::net::TcpStream::connect(&stub) {
+                    Ok(server) => break server,
+                    Err(error) => assert!(Instant::now() < deadline, "{error}"),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let (mut from_server, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let (mut from_client, mut to_server, mut answer) =
+                (client.try_clone().unwrap(), server, client);
+            let mut pending = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(read) = from_client.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&buffer[..read]);
+                // Whole packets (`$…#xx`) taken out; what is between them
+                // (an interrupt) forwarded.
+                loop {
+                    let Some(start) = pending.iter().position(|&byte| byte == b'$') else {
+                        let _ = to_server.write_all(&pending);
+                        pending.clear();
+                        break;
+                    };
+                    let _ = to_server.write_all(&pending[..start]);
+                    pending.drain(..start);
+                    let Some(end) = pending.iter().position(|&byte| byte == b'#') else {
+                        break;
+                    };
+                    if pending.len() < end + 3 {
+                        break;
+                    }
+                    let packet: Vec<u8> = pending.drain(..end + 3).collect();
+                    let _ = if packet.starts_with(b"$vFile:") {
+                        answer.write_all(b"$#00")
+                    } else {
+                        to_server.write_all(&packet)
+                    };
+                }
+            }
+        });
     }
 }
 
@@ -904,6 +1587,28 @@ fn main() -> ExitCode {
             "debugger_toml_round_trips",
             linux::debugger_toml_round_trips,
             false,
+        ),
+        ("statement_steps", linux::statement_steps, true),
+        ("reads_for_the_panels", linux::reads_for_the_panels, true),
+        (
+            "modules_name_another_build",
+            linux::modules_name_another_build,
+            true,
+        ),
+        (
+            "a_stub_without_a_memory_map_gives_modules_only",
+            linux::a_stub_without_a_memory_map_gives_modules_only,
+            true,
+        ),
+        (
+            "each_thread_reads_and_steps_its_own",
+            linux::each_thread_reads_and_steps_its_own,
+            true,
+        ),
+        (
+            "a_passed_signal_does_not_end_a_step",
+            linux::a_passed_signal_does_not_end_a_step,
+            true,
         ),
     ];
     #[cfg(not(target_os = "linux"))]

@@ -32,6 +32,13 @@
 #                        stack slot, named and typed by its debug information
 #                        (the debugger's typed values, the variables' rows)
 #
+# and from threads.c:
+#
+#   threads-O0-x86_64.elf  GCC, -O0 -g, PIE: two threads, main stopped at
+#                        main_stop while a worker spins in worker_spin (the
+#                        debugger's threads: each one's frames, registers,
+#                        variables and steps)
+#
 # and from exceptions.cpp:
 #
 #   exceptions-x86_64.elf  G++, -O2, PIE: a catch block reached only through
@@ -445,6 +452,7 @@ cc -O2 -g0 -o stacked-x86_64.elf stacked.c
 gcc -O2 -g0 -o callbacks-x86_64.elf callbacks.c
 gcc -O2 -g0 -o debuggee-x86_64.elf debuggee.c
 gcc -O0 -g -o debuggee-O0-x86_64.elf debuggee.c
+gcc -O0 -g -pthread -o threads-O0-x86_64.elf threads.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o program-x86_64.exe program.c
 i686-w64-mingw32-gcc -O2 -g0 -o program-i686.exe program.c
 c++ -O2 -g0 -o exceptions-x86_64.elf exceptions.cpp

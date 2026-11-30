@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use binbun_session::HistoryEntry;
 use binbun_session::journal::Origin;
 
-use crate::debug::{Allowed, Control};
+use crate::debug::{Allowed, Control, STEP_INTO_STATEMENT, STEP_OVER_STATEMENT};
 
 /// An action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -434,8 +434,18 @@ pub enum Command {
     DebugTerminate,
     /// Leaves the program connected to running without the debugger.
     DebugDetach,
-    /// Shows or hides the Frames panel (the right dock's).
+    /// Shows the Variables panel (the right dock's), in front.
+    Variables,
+    /// Shows the Frames panel (the right dock's), in front.
     Frames,
+    /// Shows the Registers panel (the right dock's), in front.
+    Registers,
+    /// Shows the Stack panel (the right dock's), in front.
+    Stack,
+    /// Shows the Breakpoints panel (the right dock's), in front.
+    Breakpoints,
+    /// Shows the Modules panel (the right dock's), in front.
+    Modules,
 }
 
 /// The menus of the menu bar, in order.
@@ -496,7 +506,8 @@ impl Menu {
 /// submenus.
 pub const MENU_LIMIT: usize = 22;
 
-/// The submenus of the menus (Edit's and View's, Appearance),
+/// The submenus of the menus (Edit's and View's, Appearance; Debug's
+/// Panels),
 /// each after its menu's own commands, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Submenu {
@@ -522,11 +533,13 @@ pub enum Submenu {
     IrStages,
     /// Analysis: the processor runs and verifications are on.
     Processor,
+    /// Debug: the debugger's panels.
+    DebugPanels,
 }
 
 impl Submenu {
     /// Every submenu, in its menu's order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Number,
         Self::Functions,
         Self::Structs,
@@ -538,6 +551,7 @@ impl Submenu {
         Self::CallGraphLevels,
         Self::IrStages,
         Self::Processor,
+        Self::DebugPanels,
     ];
 
     /// Its title.
@@ -554,6 +568,7 @@ impl Submenu {
             Self::CallGraphLevels => "Call Graph Levels",
             Self::IrStages => "IR Stages",
             Self::Processor => "Processor",
+            Self::DebugPanels => "Panels",
         }
     }
 
@@ -568,6 +583,7 @@ impl Submenu {
             | Self::CallGraphLevels
             | Self::IrStages => Menu::View,
             Self::Processor => Menu::Analysis,
+            Self::DebugPanels => Menu::Debug,
         }
     }
 
@@ -624,6 +640,14 @@ impl Submenu {
                 C::ProcessorRaptorCove,
                 C::ProcessorGracemont,
                 C::ProcessorFile,
+            ],
+            Self::DebugPanels => &[
+                C::Variables,
+                C::Frames,
+                C::Registers,
+                C::Stack,
+                C::Breakpoints,
+                C::Modules,
             ],
         }
     }
@@ -1882,9 +1906,49 @@ pub const COMMANDS: &[Info] = &[
         Window,
     ),
     info(
+        C::Variables,
+        "debug.variables",
+        "Variables",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
         C::Frames,
         "debug.frames",
         "Frames",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::Registers,
+        "debug.registers",
+        "Registers",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::Stack,
+        "debug.stack",
+        "Stack",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::Breakpoints,
+        "debug.breakpoints",
+        "Breakpoints",
+        Some(M::Debug),
+        &[],
+        Window,
+    ),
+    info(
+        C::Modules,
+        "debug.modules",
+        "Modules",
         Some(M::Debug),
         &[],
         Window,
@@ -2150,7 +2214,6 @@ const GROUPS: &[Command] = &[
     C::DebugContinue,
     C::ToggleBreakpoint,
     C::DebugRestart,
-    C::Frames,
     C::NextTab,
     C::MoveTabLeft,
     C::CloseTab,
@@ -2196,6 +2259,13 @@ pub fn title(command: Command, facts: &Facts) -> &'static str {
     // for one where there is none).
     if command == C::DebugContinue && facts.debug.go == Control::Run {
         return "Run";
+    }
+    // In the C a step is a statement's.
+    if facts.c && command == C::StepOver {
+        return STEP_OVER_STATEMENT;
+    }
+    if facts.c && command == C::StepInto {
+        return STEP_INTO_STATEMENT;
     }
     lookup(command).map_or("", |i| i.title)
 }
@@ -2593,6 +2663,8 @@ pub struct Facts {
     pub searching: bool,
     /// The focused pane shows the listing (as text or as the graph).
     pub listing: bool,
+    /// The focused pane shows C: F7 and F8 step a statement.
+    pub c: bool,
     /// Why each correction of recovery cannot apply at the cursor.
     pub refusals: Refusals,
     /// The project is shared or joined (a live session).
@@ -2603,8 +2675,6 @@ pub struct Facts {
     pub threads_panel: bool,
     /// The right dock shows the review.
     pub review_panel: bool,
-    /// The right dock shows the stop's frames.
-    pub frames_panel: bool,
     /// What the debugger's state allows ([`crate::debug::DebugView::allowed`]).
     pub debug: Allowed,
     /// A thread can start at the cursor (a listing, C or graph line).
@@ -2878,7 +2948,9 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::InsertLocation => on(facts.live && facts.address),
         C::Threads => pane_toggle(facts.threads_panel),
         C::Review => pane_toggle(facts.review_panel),
-        C::Frames => pane_toggle(facts.frames_panel),
+        C::Variables | C::Frames | C::Registers | C::Stack | C::Breakpoints | C::Modules => {
+            on(facts.open)
+        }
         C::DebugRun
         | C::DebugConnect
         | C::DebugContinue

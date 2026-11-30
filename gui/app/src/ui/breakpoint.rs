@@ -5,14 +5,18 @@
 //! beside it, in the accent (binbun's "current"): filled at the stop,
 //! hollow at a caller frame's line; where both are on a row, the dot
 //! sits on the arrow's tail, ringed in the row's colour. Where a click
-//! would set one, a ghost of the dot.
+//! would set one, a ghost of the dot. Someone else's stop, followed, has
+//! the same arrow in their colour ([`Ui::debug_cell_in`]): the shape says
+//! a stop, the colour whose.
 
+use binbun_gui_view::collab::Avatar;
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, Div, PathBuilder, Pixels, canvas, div, fill, point, px, size};
+use gpui_kit::{Bounds, Div, Hsla, PathBuilder, Pixels, canvas, div, fill, point, px, size};
 
 use super::Ui;
+use super::avatar;
 use super::scale::{DOT, ICON_SMALL};
-use crate::theme::{hsla, solid, with_alpha};
+use crate::theme::{derive, hsla, solid, with_alpha};
 pub use binbun_gui_view::debug::Glyph as Breakpoint;
 pub use binbun_gui_view::debug_marks::Arrow;
 
@@ -42,6 +46,22 @@ const BESIDE: (f32, f32) = (4.0, -2.0);
 /// The debug column's width: a gutter's icon and 2 on each side, as the
 /// mark column's.
 pub const COLUMN: f32 = super::code_mark::COLUMN;
+
+/// Someone else's avatar on their stop's row, in the debug column: a
+/// gutter's icon.
+pub const THEIRS: f32 = ICON_SMALL;
+
+/// Their stop's arrow beside it, its head toward the code.
+const THEIRS_ARROW: f32 = 8.0;
+
+/// What a row's debug column points with.
+#[derive(Clone, Copy, Debug)]
+pub enum Pointer<'a> {
+    /// This window's own: the stop's or a caller's arrow, in the accent.
+    Own(Arrow),
+    /// Someone else's stop, followed: in their colour, their avatar on it.
+    Theirs(&'a Avatar),
+}
 
 impl Ui {
     /// `state`'s glyph, drawn over `ground` (the code's surface): what is
@@ -97,8 +117,27 @@ impl Ui {
     /// the stop, its edge alone at a caller frame's line; edged in `halo`
     /// where it lies over colours it would not read on (an overview's).
     pub fn pc_arrow(self, arrow: Arrow, halo: Option<u32>) -> Div {
-        let unit = self.z(STROKE);
-        let color = hsla(self.theme.pc_arrow);
+        self.pc_arrow_in(arrow, halo, hsla(self.theme.pc_arrow))
+    }
+
+    /// The pc's arrow in `color`: someone else's stop in theirs (a
+    /// person's badge, the line Follow shows).
+    pub fn pc_arrow_in(self, arrow: Arrow, halo: Option<u32>, color: Hsla) -> Div {
+        self.arrow_sized(arrow, (halo, color), ICON_SMALL)
+    }
+
+    /// A person's debugging badge, `size` across: the stop's arrow in
+    /// their `color`, edged in `halo` (the surface's colour, over their
+    /// avatar's edge).
+    pub fn stop_badge(self, color: Hsla, halo: u32, size: f32) -> Div {
+        self.arrow_sized(Arrow::Stop, (Some(halo), color), size)
+    }
+
+    /// The arrow in a square `size` across (its shape drawn on
+    /// [`ICON_SMALL`]'s grid, scaled).
+    fn arrow_sized(self, arrow: Arrow, (halo, color): (Option<u32>, Hsla), size: f32) -> Div {
+        let unit = self.z(STROKE * size / ICON_SMALL);
+        let line = self.z(STROKE);
         let shape = canvas(
             |_, _, _| {},
             move |bounds: Bounds<Pixels>, (), window, _| {
@@ -107,7 +146,7 @@ impl Ui {
                 };
                 let points: Vec<_> = ARROW.iter().copied().map(at).collect();
                 if let Some(halo) = halo {
-                    let mut edge = PathBuilder::stroke(unit * 2.0);
+                    let mut edge = PathBuilder::stroke(line * 2.0);
                     edge.add_polygon(&points, true);
                     if let Ok(edge) = edge.build() {
                         window.paint_path(edge, hsla(halo));
@@ -115,7 +154,7 @@ impl Ui {
                 }
                 let mut path = match arrow {
                     Arrow::Stop => PathBuilder::fill(),
-                    Arrow::Caller => PathBuilder::stroke(unit),
+                    Arrow::Caller => PathBuilder::stroke(line),
                 };
                 path.add_polygon(&points, true);
                 if let Ok(path) = path.build() {
@@ -125,11 +164,7 @@ impl Ui {
         )
         .absolute()
         .size_full();
-        div()
-            .relative()
-            .flex_none()
-            .size(self.z(ICON_SMALL))
-            .child(shape)
+        div().relative().flex_none().size(self.z(size)).child(shape)
     }
 
     /// A row's cell of the debug column ([`COLUMN`] wide, `row_h` tall):
@@ -138,6 +173,22 @@ impl Ui {
     pub fn debug_cell(
         self,
         arrow: Option<Arrow>,
+        glyph: Option<Breakpoint>,
+        ghost: bool,
+        ground: u32,
+        row_h: f32,
+    ) -> Option<Div> {
+        self.debug_cell_in(arrow.map(Pointer::Own), glyph, ghost, ground, row_h)
+    }
+
+    /// [`Self::debug_cell`] with this window's arrow or someone else's
+    /// stop ([`Pointer`]): theirs is the stop's arrow in their colour with
+    /// their avatar ([`THEIRS`] across) on its tail, so whose it is reads
+    /// without its hue; with a breakpoint on the row, the dot takes the
+    /// avatar's place.
+    pub fn debug_cell_in(
+        self,
+        pointer: Option<Pointer<'_>>,
         glyph: Option<Breakpoint>,
         ghost: bool,
         ground: u32,
@@ -155,11 +206,37 @@ impl Ui {
             .flex()
             .items_center()
             .justify_center();
-        match (arrow, dot) {
-            (None, None) => None,
-            (None, Some(one)) => Some(cell.child(one)),
-            (Some(arrow), None) => Some(cell.child(self.pc_arrow(arrow, None))),
-            (Some(arrow), Some(dot)) => {
+        let (arrow, color, theirs) = match pointer {
+            None => return dot.map(|dot| cell.child(dot)),
+            Some(Pointer::Own(arrow)) => (arrow, hsla(self.theme.pc_arrow), None),
+            Some(Pointer::Theirs(avatar)) => (
+                Arrow::Stop,
+                hsla(derive::mark_on(
+                    avatar::rgba_of(avatar, self.theme.dark),
+                    solid(ground),
+                )),
+                Some(avatar),
+            ),
+        };
+        match (theirs, dot) {
+            (None, None) => Some(cell.child(self.pc_arrow_in(arrow, None, color))),
+            (Some(avatar), None) => {
+                // Their face at the column's left, the arrow's head out of
+                // it toward the code, edged in the row's colour.
+                let both = div()
+                    .relative()
+                    .w(self.z(COLUMN))
+                    .h(self.z(ICON_SMALL))
+                    .child(self.avatar(avatar, THEIRS).absolute().top_0().left_0())
+                    .child(
+                        self.stop_badge(color, ground, THEIRS_ARROW)
+                            .absolute()
+                            .top(self.z((ICON_SMALL - THEIRS_ARROW) / 2.0))
+                            .left(self.z(COLUMN - THEIRS_ARROW)),
+                    );
+                Some(cell.child(both))
+            }
+            (_, Some(dot)) => {
                 let (arrow_at, dot_at) = BESIDE;
                 let square = self.z(ICON_SMALL);
                 let ring = DOT + 2.0 * STROKE;
@@ -168,7 +245,7 @@ impl Ui {
                     .w(self.z(COLUMN))
                     .h(square)
                     .child(
-                        self.pc_arrow(arrow, None)
+                        self.pc_arrow_in(arrow, None, color)
                             .absolute()
                             .top_0()
                             .left(self.z(arrow_at)),

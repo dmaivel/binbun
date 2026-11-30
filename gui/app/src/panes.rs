@@ -1495,6 +1495,8 @@ impl Render for Workspace {
         self.facts_tick(window, cx);
         #[cfg(all(debug_assertions, unix))]
         self.rig_program_terminal(window, cx);
+        #[cfg(debug_assertions)]
+        self.rig_debug(window, cx);
         // A terminal asked about keeps its tab until answered.
         self.show_asked_terminal(window, cx);
         // The overlay's focus never outlives it (a card closed by the

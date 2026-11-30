@@ -1,13 +1,19 @@
 //! The person's debugging session as the window shows it, folded from
 //! the session `Debugger`'s events ([`DebugView::apply`]): the state and
 //! its chip, which run controls it allows and why not, the stop and its
-//! frames, the breakpoints as glyphs by static address and C line; the
-//! requests the run controls and the code's debug column send.
+//! threads and their frames, the breakpoints as glyphs by static address
+//! and C line; the requests the run controls and the code's debug column
+//! send.
 //!
 //! Places are static (in the project's binary) wherever a view draws
 //! them: a stop outside the binary (the loader, libc) is drawn at the
 //! innermost frame inside it, as a caller line, the chip naming where the
 //! program really is.
+//!
+//! The selected thread (another's frame selected in Frames) is the one
+//! the panels read and the steps step; its frames stand in for the stop's
+//! ([`DebugView::frames`]) until the next stop, which selects its own
+//! thread again.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -17,14 +23,47 @@ use binbun::cfg::FunctionId;
 use binbun::decompile::View;
 use binbun_session::debugger::{
     Binding, Breakpoint, Debug, Frame, How, LineRef, Read, Reason, Reply, Request, Started, State,
-    Stopped,
+    Stopped, Thread, ThreadState,
 };
+
+use crate::debug_modules::Modules;
+use crate::debug_values::{FrameKey, Values};
 
 /// What every debugging command says off Linux.
 pub const NEEDS_LINUX: &str = "Debugging needs Linux for now";
 
 /// The most frames read at a stop.
 pub const FRAMES: usize = 64;
+
+/// What F8 and F7 are called where they step a statement of the C.
+pub const STEP_OVER_STATEMENT: &str = "Step Over (statement)";
+/// F7's.
+pub const STEP_INTO_STATEMENT: &str = "Step Into (statement)";
+
+/// The step F8 (`over`) or F7 sends: a statement of the C in `c` (the
+/// view of the C the focused pane shows), else an instruction; of
+/// `thread` (none: the thread that stopped).
+pub const fn step_request(over: bool, c: Option<View>, thread: Option<u64>) -> Request {
+    match (c, over) {
+        (Some(view), over) => Request::StepStatement { over, view, thread },
+        (None, true) => Request::StepOver { thread },
+        (None, false) => Request::StepInto { thread },
+    }
+}
+
+/// What a step `request` is called (the chip names its stop so), if it
+/// is one.
+#[expect(clippy::wildcard_enum_match_arm, reason = "only the steps are named")]
+pub const fn step_title(request: &Request) -> Option<&'static str> {
+    Some(match request {
+        Request::StepInto { .. } => "Step Into",
+        Request::StepOver { .. } => "Step Over",
+        Request::StepOut { .. } => "Step Out",
+        Request::StepStatement { over: true, .. } => STEP_OVER_STATEMENT,
+        Request::StepStatement { over: false, .. } => STEP_INTO_STATEMENT,
+        _ => return None,
+    })
+}
 
 /// Where the session is: the session's states, and `Pausing` (the
 /// window's own, between sending a pause and the stop).
@@ -263,6 +302,35 @@ impl From<&Stopped> for StopView {
     }
 }
 
+/// A thread at a stop, as Frames heads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadView {
+    /// Its id (the kernel's thread id under gdbserver).
+    pub id: u64,
+    /// Its name, if the stub gives it.
+    pub name: Option<String>,
+    /// The stop's own thread, or held with the program.
+    pub state: ThreadState,
+}
+
+impl From<&Thread> for ThreadView {
+    fn from(thread: &Thread) -> Self {
+        Self {
+            id: thread.id,
+            name: thread.name.clone(),
+            state: thread.state,
+        }
+    }
+}
+
+/// A thread's frames as read at a stop: as listed, and as the values'
+/// panels know them; or why they did not read.
+#[derive(Clone, Debug)]
+struct ThreadFrames {
+    generation: u64,
+    read: Result<(Vec<FrameView>, Vec<FrameKey>), String>,
+}
+
 /// A frame as Frames lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameView {
@@ -391,9 +459,9 @@ pub struct BreakpointView {
     pub id: u64,
     /// Its static addresses (a C line's entry instructions, or one).
     pub addresses: Vec<u64>,
-    /// The C line it was set on: its function's entry and the line (from
-    /// 0).
-    pub line: Option<(u64, usize)>,
+    /// The C line it was set on: its function's entry, the view of the C
+    /// it was set in (a line number is its view's) and the line (from 0).
+    pub line: Option<(u64, View, usize)>,
     /// Its glyph.
     pub glyph: Glyph,
     /// Why it is unbound, if it is.
@@ -412,9 +480,13 @@ impl From<&Breakpoint> for BreakpointView {
         Self {
             id: breakpoint.id,
             addresses: breakpoint.addresses.clone(),
-            line: breakpoint
-                .line
-                .map(|LineRef { function, line }| (function, line)),
+            line: breakpoint.line.map(
+                |LineRef {
+                     function,
+                     view,
+                     line,
+                 }| (function, view, line),
+            ),
             glyph,
             reason,
             hits: breakpoint.hits,
@@ -431,6 +503,12 @@ pub enum Sent {
     Connect,
     /// The frames at stop `.0`.
     Frames(u64),
+    /// Thread `.1`'s frames at stop `.0` (another thread than the stop's).
+    ThreadFrames(u64, u64),
+    /// The threads at stop `.0`.
+    Threads(u64),
+    /// The modules at stop `.0`.
+    Modules(u64),
     /// Anything else (run control, breakpoints, configurations).
     Other,
 }
@@ -447,8 +525,24 @@ impl Sent {
             Request::Connect { .. } => Self::Connect,
             Request::Read {
                 generation,
-                read: Read::Frames { .. },
+                read: Read::Frames { thread: None, .. },
             } => Self::Frames(*generation),
+            Request::Read {
+                generation,
+                read:
+                    Read::Frames {
+                        thread: Some(thread),
+                        ..
+                    },
+            } => Self::ThreadFrames(*generation, *thread),
+            Request::Read {
+                generation,
+                read: Read::Threads,
+            } => Self::Threads(*generation),
+            Request::Read {
+                generation,
+                read: Read::Modules,
+            } => Self::Modules(*generation),
             _ => Self::Other,
         }
     }
@@ -469,6 +563,8 @@ pub enum Fold {
     /// The stop's frames came: a stop outside the binary now has a place
     /// in it.
     Frames,
+    /// Another thread's frames came (its header opened in Frames).
+    ThreadFrames,
     /// The program ended (exited, killed, terminated, detached, lost).
     Ended,
     /// A request was refused: what it was and why.
@@ -487,17 +583,36 @@ pub struct DebugView {
     /// The last stop's frames, innermost first: read at each stop, kept
     /// (greyed: [`Self::frames_live`]) while running, after the end and
     /// until the next stop's replace them; cleared by a new run.
+    /// Another thread's while one of its frames is selected.
     pub frames: Vec<FrameView>,
     /// The generation of the stop [`Self::frames`] were read at.
     pub frames_generation: Option<u64>,
-    /// The thread [`Self::frames`] were read on (the stop's), if known.
+    /// The thread [`Self::frames`] were read on (the stop's, or the one
+    /// selected), if known: the one the panels read and the steps step.
     pub frames_thread: Option<u64>,
     /// The frame the views show (0, the innermost).
     pub selected_frame: usize,
+    /// The threads at the last stop (`Read::Threads`), as the stub lists
+    /// them; kept as the frames are.
+    pub threads: Vec<ThreadView>,
+    /// Each thread's frames read at a stop, by id: the stop's thread's,
+    /// and those of the others opened in Frames.
+    thread_frames: HashMap<u64, ThreadFrames>,
+    /// Each thread's number in this run, as first seen (the program's
+    /// own thread 1).
+    numbers: HashMap<u64, usize>,
     /// The breakpoints, in the order set.
     pub breakpoints: Vec<BreakpointView>,
+    /// The Modules panel's reads and the modules it opened.
+    pub modules: Modules,
+    /// The Variables, Registers and Stack panels' reads, what changed and
+    /// what they opened.
+    pub values: Values,
     /// Whether the ended session's chip was closed.
     pub dismissed: bool,
+    /// The step sent last, as [`step_title`] calls it: the chip names a
+    /// step's stop by it.
+    stepped: Option<&'static str>,
     /// The requests sent and not answered yet, by number.
     sent: HashMap<u64, Sent>,
 }
@@ -516,6 +631,9 @@ impl DebugView {
                 Fold::Changed
             }
             Debug::Reply { request, result } => {
+                if let Some((generation, pending)) = self.values.take(*request) {
+                    return self.values_replied(generation, pending, result);
+                }
                 let sent = self.sent.remove(request).unwrap_or(Sent::Other);
                 match (sent, result) {
                     (Sent::Frames(generation), Ok(Reply::Frames(frames))) => {
@@ -523,15 +641,85 @@ impl DebugView {
                             return Fold::Changed;
                         }
                         self.frames = frames.iter().map(frame_view).collect();
+                        self.values.frames(generation, frames);
                         self.frames_generation = Some(generation);
                         self.frames_thread = self.stop.as_ref().and_then(|stop| stop.thread);
                         self.selected_frame = 0;
+                        self.thread_frames
+                            .retain(|_, read| read.generation == generation);
+                        if let Some(thread) = self.frames_thread {
+                            let keys = frames.iter().map(FrameKey::from).collect();
+                            self.thread_frames.insert(
+                                thread,
+                                ThreadFrames {
+                                    generation,
+                                    read: Ok((self.frames.clone(), keys)),
+                                },
+                            );
+                        }
                         Fold::Frames
                     }
-                    (Sent::Frames(_), _) | (_, Ok(_)) => Fold::Changed,
+                    (Sent::ThreadFrames(generation, thread), result) => {
+                        if self.stop.as_ref().map(|stop| stop.generation) != Some(generation) {
+                            return Fold::Changed;
+                        }
+                        let (read, fold) = match result {
+                            Ok(Reply::Frames(frames)) => (
+                                Ok((
+                                    frames.iter().map(frame_view).collect(),
+                                    frames.iter().map(FrameKey::from).collect(),
+                                )),
+                                Fold::ThreadFrames,
+                            ),
+                            Ok(_) => return Fold::Changed,
+                            Err(why) => (Err(why.clone()), Fold::Changed),
+                        };
+                        self.thread_frames
+                            .insert(thread, ThreadFrames { generation, read });
+                        fold
+                    }
+                    (Sent::Threads(generation), Ok(Reply::Threads(threads))) => {
+                        if self.stop.as_ref().map(|stop| stop.generation) == Some(generation) {
+                            self.threads = threads.iter().map(ThreadView::from).collect();
+                            for thread in threads.iter() {
+                                self.number(thread.id);
+                            }
+                        }
+                        Fold::Changed
+                    }
+                    (Sent::Modules(generation), result) => {
+                        self.modules.replied(generation, result);
+                        Fold::Changed
+                    }
+                    (Sent::Frames(_) | Sent::Threads(_), _) | (_, Ok(_)) => Fold::Changed,
                     (sent, Err(why)) => Fold::Refused(sent, why.clone()),
                 }
             }
+        }
+    }
+
+    /// Numbers thread `id`, if it is not yet: the program's own thread
+    /// (its id the process's) 1, the others in the order seen.
+    fn number(&mut self, id: u64) {
+        if self.numbers.is_empty()
+            && let Some(pid) = self.started.as_ref().and_then(|started| started.pid)
+        {
+            self.numbers.insert(pid, 1);
+        }
+        let next = self.numbers.len() + 1;
+        self.numbers.entry(id).or_insert(next);
+    }
+
+    /// Thread `id`'s number in this run (as `Thread 2` names it), if seen.
+    pub fn thread_number(&self, id: u64) -> Option<usize> {
+        self.numbers.get(&id).copied()
+    }
+
+    /// Thread `id` as said in a sentence: `thread 2`, else by its id.
+    fn thread_said(&self, id: u64) -> String {
+        match self.thread_number(id) {
+            Some(number) => format!("thread {number}"),
+            None => format!("thread {id}"),
         }
     }
 
@@ -544,11 +732,20 @@ impl DebugView {
                 self.frames_generation = None;
                 self.frames_thread = None;
                 self.selected_frame = 0;
+                self.threads.clear();
+                self.thread_frames.clear();
+                self.numbers.clear();
+                self.modules.forget();
+                self.values.started();
                 (DebugState::Starting, Fold::Changed)
             }
             State::Running => (DebugState::Running, Fold::Running),
             State::Stopped(stopped) => {
                 self.stop = Some(StopView::from(&**stopped));
+                if let Some(thread) = stopped.thread {
+                    self.number(thread);
+                }
+                self.values.stopped(stopped.generation);
                 self.state = DebugState::Stopped;
                 return Fold::Stopped;
             }
@@ -587,6 +784,57 @@ impl DebugView {
         }
     }
 
+    /// Whether another thread than the stop's is selected (one of its
+    /// frames, in Frames).
+    fn other_thread(&self) -> bool {
+        self.frames_thread.is_some()
+            && self.frames_thread != self.stop.as_ref().and_then(|stop| stop.thread)
+    }
+
+    /// The stop's thread's frames (the last stop's while not stopped):
+    /// [`Self::frames`], unless another thread is selected.
+    fn stop_frames(&self) -> &[FrameView] {
+        if !self.other_thread() {
+            return &self.frames;
+        }
+        self.stop
+            .as_ref()
+            .and_then(|stop| stop.thread)
+            .and_then(|thread| self.frames_of(thread))
+            .and_then(Result::ok)
+            .unwrap_or(&[])
+    }
+
+    /// Thread `thread`'s frames read at the frames' stop, or why they did
+    /// not read; none if they were not read.
+    pub fn frames_of(&self, thread: u64) -> Option<Result<&[FrameView], &str>> {
+        if Some(thread) == self.frames_thread {
+            return Some(Ok(&self.frames));
+        }
+        let read = self.thread_frames.get(&thread)?;
+        if Some(read.generation) != self.frames_generation {
+            return None;
+        }
+        Some(match &read.read {
+            Ok((frames, _)) => Ok(frames),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// Every frame read at the frames' stop, of every thread read.
+    pub fn all_frames(&self) -> impl Iterator<Item = &FrameView> {
+        let generation = self.frames_generation;
+        self.frames.iter().chain(
+            self.thread_frames
+                .iter()
+                .filter(move |(thread, read)| {
+                    Some(**thread) != self.frames_thread && Some(read.generation) == generation
+                })
+                .filter_map(|(_, read)| read.read.as_ref().ok())
+                .flat_map(|(frames, _)| frames),
+        )
+    }
+
     /// Sends `request` by `send` (the debugger's, giving its number), noted
     /// for its reply; a pause marks the state `Pausing` until the stop.
     pub fn send(&mut self, request: Request, send: impl FnOnce(Request) -> u64) {
@@ -597,6 +845,10 @@ impl DebugView {
         if matches!(kind, Sent::Launch | Sent::Connect) {
             self.dismissed = false;
         }
+        // Only a step stops for `Reason::Step`: the last one sent named it.
+        if let Some(title) = step_title(&request) {
+            self.stepped = Some(title);
+        }
         let number = send(request);
         self.sent.insert(number, kind);
     }
@@ -605,20 +857,64 @@ impl DebugView {
     pub fn frames_request(&self) -> Option<Request> {
         self.stop.as_ref().map(|stop| Request::Read {
             generation: stop.generation,
-            read: Read::Frames { limit: FRAMES },
+            read: Read::Frames {
+                thread: None,
+                limit: FRAMES,
+            },
         })
     }
 
-    /// Fills each caller frame's call instruction: `call_before(address)`
-    /// is the static address of the instruction ending at `address` (a
-    /// return address), if one does.
+    /// The read of the stop's threads, if the program is stopped.
+    pub fn threads_request(&self) -> Option<Request> {
+        self.stop.as_ref().map(|stop| Request::Read {
+            generation: stop.generation,
+            read: Read::Threads,
+        })
+    }
+
+    /// The read of another thread's frames at the stop, unless they are
+    /// read or asked (the stop's own thread's come with the stop).
+    pub fn thread_frames_request(&self, thread: u64) -> Option<Request> {
+        let stop = self.stop.as_ref()?;
+        if stop.thread == Some(thread)
+            || self
+                .thread_frames
+                .get(&thread)
+                .is_some_and(|read| read.generation == stop.generation)
+            || self
+                .sent
+                .values()
+                .any(|sent| *sent == Sent::ThreadFrames(stop.generation, thread))
+        {
+            return None;
+        }
+        Some(Request::Read {
+            generation: stop.generation,
+            read: Read::Frames {
+                thread: Some(thread),
+                limit: FRAMES,
+            },
+        })
+    }
+
+    /// Fills each caller frame's call instruction, in every thread's
+    /// frames: `call_before(address)` is the static address of the
+    /// instruction ending at `address` (a return address), if one does.
     pub fn locate_calls(&mut self, call_before: impl Fn(u64) -> Option<u64>) {
-        for (index, frame) in self.frames.iter_mut().enumerate() {
-            frame.call = match (index, frame.address) {
-                (_, None) => None,
-                (0, Some(address)) => Some(address),
-                (_, Some(address)) => call_before(address).or(Some(address)),
-            };
+        let lists = std::iter::once(&mut self.frames).chain(
+            self.thread_frames
+                .values_mut()
+                .filter_map(|read| read.read.as_mut().ok())
+                .map(|(frames, _)| frames),
+        );
+        for frames in lists {
+            for (index, frame) in frames.iter_mut().enumerate() {
+                frame.call = match (index, frame.address) {
+                    (_, None) => None,
+                    (0, Some(address)) => Some(address),
+                    (_, Some(address)) => call_before(address).or(Some(address)),
+                };
+            }
         }
     }
 
@@ -627,23 +923,20 @@ impl DebugView {
     /// the loader or libc).
     pub fn pc_address(&self) -> Option<u64> {
         let stop = self.stop.as_ref()?;
-        stop.address.or_else(|| {
-            self.live_frames()
-                .iter()
-                .find(|frame| frame.in_binary())
-                .and_then(|frame| frame.call.or(frame.address))
-        })
+        if !self.frames_live() {
+            return stop.address;
+        }
+        stop.address.or_else(|| place_of(self.stop_frames(), 0))
     }
 
     /// The static address of the caller line, if one is drawn: the
-    /// selected caller frame's call instruction, or, at a stop outside
-    /// the binary with the innermost frame selected, the innermost frame
-    /// inside it.
+    /// selected caller frame's call instruction, another thread's frame's
+    /// place, or, at a stop outside the binary with the innermost frame
+    /// selected, the innermost frame inside it.
     pub fn frame_line(&self) -> Option<u64> {
         let stop = self.stop.as_ref()?;
-        if self.selected_frame > 0 {
-            let frame = self.live_frames().get(self.selected_frame)?;
-            return frame.call.or(frame.address);
+        if self.selected_frame > 0 || self.other_thread() {
+            return place_of(self.live_frames(), self.selected_frame);
         }
         if stop.address.is_none() {
             return self.pc_address();
@@ -651,19 +944,58 @@ impl DebugView {
         None
     }
 
-    /// The static address the views move to for frame `index`, if it is
-    /// in the binary; `index` selected. Nothing while the frames are not
-    /// the stop's now.
+    /// The static address the views move to for frame `index` of the
+    /// selected thread, if it is in the binary; `index` selected. Nothing
+    /// while the frames are not the stop's now.
     pub fn select_frame(&mut self, index: usize) -> Option<u64> {
         if index >= self.live_frames().len() {
             return None;
         }
         self.selected_frame = index;
-        if index == 0 {
+        if index == 0 && !self.other_thread() {
             return self.pc_address();
         }
-        let frame = self.frames.get(index)?;
-        frame.call.or(frame.address)
+        place_of(&self.frames, index)
+    }
+
+    /// Selects frame `index` of thread `thread` (none: the selected
+    /// thread's): another thread's frames, read, become
+    /// [`Self::frames`], the panels reading its frame and the steps
+    /// stepping it. The static address the views move to, as
+    /// [`Self::select_frame`].
+    pub fn select_thread_frame(&mut self, thread: Option<u64>, index: usize) -> Option<u64> {
+        if let Some(thread) = thread.filter(|&thread| Some(thread) != self.frames_thread) {
+            if !self.frames_live() {
+                return None;
+            }
+            let Some(ThreadFrames {
+                generation,
+                read: Ok((frames, keys)),
+            }) = self.thread_frames.get(&thread)
+            else {
+                return None;
+            };
+            if Some(*generation) != self.frames_generation || index >= frames.len() {
+                return None;
+            }
+            self.frames = frames.clone();
+            self.values.select_thread(keys.clone());
+            self.frames_thread = Some(thread);
+        }
+        self.select_frame(index)
+    }
+
+    /// The thread the steps step: the selected one, while the frames are
+    /// the stop's; else none (the one that stopped).
+    pub fn step_thread(&self) -> Option<u64> {
+        self.frames_thread.filter(|_| self.frames_live())
+    }
+
+    /// The selected thread as the steps' tooltips name it (`thread 2`),
+    /// where it is not the one that stopped.
+    pub fn step_thread_said(&self) -> Option<String> {
+        let thread = self.step_thread()?;
+        self.other_thread().then(|| self.thread_said(thread))
     }
 
     /// The glyph of the breakpoint at static `address`, if one is set
@@ -680,17 +1012,23 @@ impl DebugView {
             .find(|breakpoint| breakpoint.addresses.contains(&address))
     }
 
-    /// The breakpoint set on line `line` of the function at `entry`.
-    pub fn breakpoint_on_line(&self, entry: u64, line: usize) -> Option<&BreakpointView> {
+    /// The breakpoint set on line `line` of the C in `view` of the
+    /// function at `entry`.
+    pub fn breakpoint_on_line(
+        &self,
+        entry: u64,
+        view: View,
+        line: usize,
+    ) -> Option<&BreakpointView> {
         self.breakpoints
             .iter()
-            .find(|breakpoint| breakpoint.line == Some((entry, line)))
+            .find(|breakpoint| breakpoint.line == Some((entry, view, line)))
     }
 
-    /// The glyph of the breakpoint set on line `line` of the function at
-    /// `entry`.
-    pub fn glyph_on_line(&self, entry: u64, line: usize) -> Option<Glyph> {
-        self.breakpoint_on_line(entry, line)
+    /// The glyph of the breakpoint set on line `line` of the C in `view`
+    /// of the function at `entry`.
+    pub fn glyph_on_line(&self, entry: u64, view: View, line: usize) -> Option<Glyph> {
+        self.breakpoint_on_line(entry, view, line)
             .map(|breakpoint| breakpoint.glyph)
     }
 
@@ -712,7 +1050,7 @@ impl DebugView {
         view: View,
         line: usize,
     ) -> Request {
-        match self.breakpoint_on_line(entry, line) {
+        match self.breakpoint_on_line(entry, view, line) {
             Some(breakpoint) => Request::RemoveBreakpoint(breakpoint.id),
             None => Request::AddLineBreakpoint {
                 function,
@@ -779,7 +1117,12 @@ impl DebugView {
                     ChipIcon::Stopped,
                 )
             }
-            Reason::Step | Reason::Cursor => ("Step".to_owned(), Tone::Muted, ChipIcon::Stopped),
+            Reason::Step => (
+                self.stepped.unwrap_or("Step").to_owned(),
+                Tone::Muted,
+                ChipIcon::Stopped,
+            ),
+            Reason::Cursor => ("Step".to_owned(), Tone::Muted, ChipIcon::Stopped),
             Reason::Pause => ("Paused".to_owned(), Tone::Muted, ChipIcon::Stopped),
             Reason::Signal { signal, fault } => {
                 let name = signal_name(signal.name.as_deref(), signal.number);
@@ -798,6 +1141,13 @@ impl DebugView {
             Some(place) => format!("{text} · {}", offsets_written(place)),
             None => text,
         };
+        // A thread other than the program's own is named.
+        let text = match stop.thread {
+            Some(thread) if self.thread_number(thread).is_some_and(|number| number > 1) => {
+                format!("{text} · {}", self.thread_said(thread))
+            }
+            _ => text,
+        };
         Some(Chip { text, tone, icon })
     }
 
@@ -815,7 +1165,8 @@ impl DebugView {
         }
         if let Some(stop) = &self.stop {
             let mut place = Vec::new();
-            match (self.frames.first(), &stop.place) {
+            let frames = self.stop_frames();
+            match (frames.first(), &stop.place) {
                 (_, Some(outside)) => place.push(offsets_written(outside)),
                 (Some(frame), None) => place.push(frame.label()),
                 (None, None) => place.push(format!("{:X}", stop.address.unwrap_or(stop.pc))),
@@ -823,15 +1174,14 @@ impl DebugView {
             if let Some(line) = c_line {
                 place.push(line.to_owned());
             }
-            if let Some(module) = self
-                .frames
-                .first()
-                .and_then(|frame| frame.module.as_deref())
-            {
+            if let Some(module) = frames.first().and_then(|frame| frame.module.as_deref()) {
                 place.push(file_name(module).to_owned());
             }
             if let Some(thread) = stop.thread {
-                place.push(format!("thread {thread}"));
+                place.push(match self.thread_number(thread) {
+                    Some(number) => format!("thread {number} ({thread})"),
+                    None => format!("thread {thread}"),
+                });
             }
             lines.push(place.join(" · "));
         }
@@ -948,6 +1298,20 @@ fn is_fault(name: &str) -> bool {
     matches!(name, "SIGSEGV" | "SIGBUS" | "SIGFPE" | "SIGILL" | "SIGTRAP")
 }
 
+/// The static address the views show frame `index` of `frames` at: a
+/// caller's call, the innermost frame's pc, or for an innermost frame
+/// outside the binary the innermost frame inside it.
+fn place_of(frames: &[FrameView], index: usize) -> Option<u64> {
+    let frame = frames.get(index)?;
+    if index == 0 && !frame.in_binary() {
+        return frames
+            .iter()
+            .find(|frame| frame.in_binary())
+            .and_then(|frame| frame.call.or(frame.address));
+    }
+    frame.call.or(frame.address)
+}
+
 /// A frame as listed.
 fn frame_view(frame: &Frame) -> FrameView {
     FrameView {
@@ -1048,6 +1412,7 @@ pub fn split_args(text: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug_values::Shown;
     use binbun_semantics::core::Id as _;
     use binbun_session::debugger::{Fault, ModuleId, RunConfig, Signal};
 
@@ -1090,7 +1455,7 @@ mod tests {
         view.apply(&Debug::Started(Arc::new(Started {
             program: "/bin/debuggee".into(),
             args: vec!["values".into()],
-            pid: Some(42),
+            pid: Some(1),
             launched,
         })));
     }
@@ -1243,6 +1608,66 @@ mod tests {
         }
     }
 
+    /// F7 and F8 step a statement where the focused pane shows C, an
+    /// instruction elsewhere; the chip names a step's stop by the step
+    /// sent last, reads and breakpoints between leaving it so.
+    #[test]
+    fn a_steps_stop_is_named_by_its_kind() {
+        let mut view = DebugView::default();
+        launched(&mut view, true);
+        assert!(matches!(
+            step_request(true, Some(View::Reading), None),
+            Request::StepStatement {
+                over: true,
+                view: View::Reading,
+                thread: None
+            }
+        ));
+        assert!(matches!(
+            step_request(false, Some(View::Reading), None),
+            Request::StepStatement { over: false, .. }
+        ));
+        assert!(matches!(
+            step_request(true, None, Some(7)),
+            Request::StepOver { thread: Some(7) }
+        ));
+        assert!(matches!(
+            step_request(false, None, None),
+            Request::StepInto { thread: None }
+        ));
+        let mut number = 0;
+        let mut send = |view: &mut DebugView, request: Request| {
+            view.send(request, |_| {
+                number += 1;
+                number
+            });
+        };
+        view.apply(&stopped(Reason::Step, Some(0x14ed), None));
+        assert_eq!(chip(&view).0, "Step");
+        for (request, said) in [
+            (
+                step_request(true, Some(View::Reading), None),
+                "Step Over (statement)",
+            ),
+            (
+                step_request(false, Some(View::Reading), None),
+                "Step Into (statement)",
+            ),
+            (step_request(true, None, None), "Step Over"),
+            (step_request(false, None, None), "Step Into"),
+            (Request::StepOut { thread: None }, "Step Out"),
+        ] {
+            send(&mut view, request);
+            view.apply(&Debug::State(State::Running));
+            view.apply(&stopped(Reason::Step, Some(0x14ed), None));
+            // The stop's frames read, a breakpoint set: still the step's.
+            let read = view.frames_request().unwrap();
+            send(&mut view, read);
+            send(&mut view, Request::AddBreakpoint(0x14ed));
+            assert_eq!(chip(&view).0, said);
+        }
+    }
+
     #[test]
     fn ended_states_and_their_chip() {
         let mut view = DebugView::default();
@@ -1299,6 +1724,7 @@ mod tests {
         let mut line = breakpoint(2, &[0x14e0, 0x1510], true, Binding::Bound);
         line.line = Some(LineRef {
             function: 0x14cd,
+            view: View::Reading,
             line: 12,
         });
         view.apply(&Debug::Breakpoints(Arc::from([
@@ -1313,8 +1739,13 @@ mod tests {
         assert_eq!(view.glyph_at(0x1700), Some(Glyph::Enabled));
         assert_eq!(view.glyph_at(0x1401), None);
         assert_eq!(view.breakpoints[2].reason.as_deref(), Some("not loaded"));
-        assert_eq!(view.glyph_on_line(0x14cd, 12), Some(Glyph::Enabled));
-        assert_eq!(view.glyph_on_line(0x14cd, 11), None);
+        assert_eq!(
+            view.glyph_on_line(0x14cd, View::Reading, 12),
+            Some(Glyph::Enabled)
+        );
+        assert_eq!(view.glyph_on_line(0x14cd, View::Reading, 11), None);
+        // A line number is its view's: the exact view's line 12 is another.
+        assert_eq!(view.glyph_on_line(0x14cd, View::Exact, 12), None);
 
         assert!(matches!(
             view.toggle_at(0x1510),
@@ -1326,12 +1757,16 @@ mod tests {
         ));
         let function = FunctionId::from_raw(0);
         assert!(matches!(
-            view.toggle_line(function, 0x14cd, View::Exact, 12),
+            view.toggle_line(function, 0x14cd, View::Reading, 12),
             Request::RemoveBreakpoint(2)
         ));
         assert!(matches!(
-            view.toggle_line(function, 0x14cd, View::Exact, 13),
-            Request::AddLineBreakpoint { line: 13, .. }
+            view.toggle_line(function, 0x14cd, View::Exact, 12),
+            Request::AddLineBreakpoint {
+                view: View::Exact,
+                line: 12,
+                ..
+            }
         ));
     }
 
@@ -1363,7 +1798,11 @@ mod tests {
         assert_eq!(view.pc_address(), None);
         let Some(Request::Read {
             generation: 7,
-            read: Read::Frames { limit: FRAMES },
+            read:
+                Read::Frames {
+                    thread: None,
+                    limit: FRAMES,
+                },
         }) = view.frames_request()
         else {
             panic!("a frames read at generation 7");
@@ -1430,7 +1869,10 @@ mod tests {
         assert!(!view.frames_live());
         let read = Request::Read {
             generation: 6,
-            read: Read::Frames { limit: FRAMES },
+            read: Read::Frames {
+                thread: None,
+                limit: FRAMES,
+            },
         };
         view.send(read, |_| 2);
         let fold = view.apply(&Debug::Reply {
@@ -1456,6 +1898,165 @@ mod tests {
             fold,
             Fold::Refused(Sent::Launch, "gdbserver not found".into())
         );
+    }
+
+    /// Frames of the threads fixture's two threads: main (thread 1) in
+    /// `main_stop` and the worker (thread 2) in `worker_spin`, each on its
+    /// own stack.
+    fn thread_frames(thread: u64) -> Arc<[Frame]> {
+        let at = |pc: u64, name: &str, cfa: u64| Frame {
+            cfa,
+            ..frame(pc, Some(pc - 0x5555_5555_4000), name, "/bin/threads")
+        };
+        if thread == 1 {
+            Arc::from([
+                at(0x5555_5555_51d0, "main_stop", 0x7ffd_0010),
+                at(0x5555_5555_5260, "main", 0x7ffd_0050),
+            ])
+        } else {
+            Arc::from([
+                at(0x5555_5555_5190, "worker_spin", 0x7fff_f700_0010),
+                at(0x5555_5555_51c0, "worker_main", 0x7fff_f700_0040),
+            ])
+        }
+    }
+
+    /// Stopped at `generation` by `thread` (`reason`), its frames and the
+    /// threads read.
+    fn threads_stopped(view: &mut DebugView, generation: u64, thread: u64, reason: Reason) {
+        view.apply(&Debug::State(State::Stopped(Arc::new(Stopped {
+            generation,
+            thread: Some(thread),
+            pc: thread_frames(thread)[0].pc,
+            address: thread_frames(thread)[0].address,
+            place: None,
+            reason,
+        }))));
+        let number = generation * 100;
+        view.send(view.frames_request().unwrap(), |_| number);
+        view.apply(&Debug::Reply {
+            request: number,
+            result: Ok(Reply::Frames(thread_frames(thread))),
+        });
+        view.send(view.threads_request().unwrap(), |_| number + 1);
+        let state = |id| {
+            if id == thread {
+                ThreadState::Stopped
+            } else {
+                ThreadState::Held
+            }
+        };
+        view.apply(&Debug::Reply {
+            request: number + 1,
+            result: Ok(Reply::Threads(Arc::from([1, 2].map(|id| Thread {
+                id,
+                name: None,
+                core: None,
+                state: state(id),
+            })))),
+        });
+        view.locate_calls(|address| Some(address - 5));
+    }
+
+    /// Another thread's frame selected: the views go to its place, the
+    /// panels read its thread, the steps step it and their tooltips name
+    /// it; a step of it makes it the stop's, named in the chip.
+    #[test]
+    fn selecting_another_threads_frame_reads_and_steps_that_thread() {
+        let mut view = DebugView::default();
+        launched(&mut view, true);
+        threads_stopped(&mut view, 3, 1, Reason::Breakpoint { id: 1 });
+        assert_eq!(view.step_thread(), Some(1));
+        assert_eq!(view.step_thread_said(), None);
+        assert_eq!(chip(&view).0, "Breakpoint 1 · hit 0");
+        // Not read yet: nothing to select.
+        assert_eq!(view.select_thread_frame(Some(2), 0), None);
+        assert_eq!(view.frames_thread, Some(1));
+        let read = view.thread_frames_request(2).expect("the worker's frames");
+        assert!(view.thread_frames_request(1).is_none());
+        view.send(read, |_| 50);
+        assert!(view.thread_frames_request(2).is_none());
+        let fold = view.apply(&Debug::Reply {
+            request: 50,
+            result: Ok(Reply::Frames(thread_frames(2))),
+        });
+        assert_eq!(fold, Fold::ThreadFrames);
+        view.locate_calls(|address| Some(address - 5));
+        // The worker's caller, at its call.
+        assert_eq!(view.select_thread_frame(Some(2), 1), Some(0x11bb));
+        assert_eq!(view.frames_thread, Some(2));
+        assert_eq!(view.frames[0].name.as_deref(), Some("worker_spin"));
+        assert_eq!(view.frame_line(), Some(0x11bb));
+        // Its innermost frame is drawn as a caller line; the stop stays.
+        assert_eq!(view.select_thread_frame(None, 0), Some(0x1190));
+        assert_eq!(view.frame_line(), Some(0x1190));
+        assert_eq!(view.pc_address(), Some(0x11d0));
+        assert!(view.tooltip(None).contains("main_stop"));
+        let mut reads = Vec::new();
+        let shown = Shown {
+            variables: true,
+            registers: true,
+            stack: false,
+        };
+        let mut number = 60;
+        view.ask_values(shown, |request| {
+            reads.push(request);
+            number += 1;
+            number
+        });
+        let threads: Vec<_> = reads
+            .iter()
+            .filter_map(|request| {
+                if let Request::Read {
+                    read: Read::Registers { thread, frame } | Read::Variables { thread, frame },
+                    ..
+                } = request
+                {
+                    Some((*thread, *frame))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(threads, [(Some(2), 0), (Some(2), 0)]);
+        assert_eq!(view.step_thread(), Some(2));
+        assert_eq!(view.step_thread_said().as_deref(), Some("thread 2"));
+        assert!(matches!(
+            step_request(true, None, view.step_thread()),
+            Request::StepOver { thread: Some(2) }
+        ));
+        // Back on main.
+        assert_eq!(view.select_thread_frame(Some(1), 1), Some(0x125b));
+        assert_eq!(view.step_thread_said(), None);
+        assert_eq!(view.select_thread_frame(Some(2), 0), Some(0x1190));
+        // The worker stepped: its stop, main held.
+        view.send(step_request(true, None, view.step_thread()), |_| 70);
+        view.apply(&Debug::State(State::Running));
+        assert_eq!(view.step_thread(), None);
+        threads_stopped(&mut view, 4, 2, Reason::Step);
+        assert_eq!(chip(&view).0, "Step Over · thread 2");
+        assert_eq!(view.frames_thread, Some(2));
+        assert_eq!(view.step_thread_said(), None);
+        assert_eq!(view.pc_address(), Some(0x1190));
+        assert_eq!(view.frame_line(), None);
+    }
+
+    #[test]
+    fn a_refused_thread_read_is_kept_not_told() {
+        let mut view = DebugView::default();
+        launched(&mut view, true);
+        threads_stopped(&mut view, 3, 1, Reason::Pause);
+        view.send(view.thread_frames_request(2).unwrap(), |_| 50);
+        let fold = view.apply(&Debug::Reply {
+            request: 50,
+            result: Err("the stub lost the thread".into()),
+        });
+        // Said under its header, not in the status bar; not asked again.
+        assert_eq!(fold, Fold::Changed);
+        assert_eq!(view.frames_of(2), Some(Err("the stub lost the thread")));
+        assert!(view.thread_frames_request(2).is_none());
+        assert_eq!(view.select_thread_frame(Some(2), 0), None);
+        assert_eq!(view.frames_thread, Some(1));
     }
 
     #[test]

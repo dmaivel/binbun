@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+use binbun_gui_view::collab::{PALETTE, avatar_rgb};
 use binbun_gui_view::settings::{Backdrop, Settings, Theme as Mode};
 
 use super::*;
@@ -942,6 +943,44 @@ fn meanings_hold_in_every_theme() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
+/// A table's striped rows: seen on the panel, never loud; its text
+/// readable; the changed wash a tag's step off it and the stop line a
+/// wash step off it, as on the panel.
+#[test]
+fn table_stripes_hold_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let mut fail = |what: String| found.push(format!("{name} {what}"));
+        let panel = solid(t.panel);
+        let stripe = solid(t.row_stripe);
+        let apart = derive::delta(stripe, panel);
+        if !(derive::STRIPE_STEP..=derive::STRIPE_MOST).contains(&apart) {
+            fail(format!("--row-stripe off the panel: ΔE00 {apart:.2}"));
+        }
+        for (what, ink, floor) in [
+            ("text", t.text, derive::TEXT),
+            ("muted text", t.text_muted, derive::TEXT),
+            ("placeholder text", t.text_placeholder, derive::NON_TEXT),
+        ] {
+            let ratio = contrast(ink, stripe);
+            if ratio < floor {
+                fail(format!("{what} on --row-stripe: {ratio:.2}"));
+            }
+        }
+        let changed = derive::delta(over(tag_wash(t.modified), stripe), stripe);
+        if changed < derive::SURFACE_STEP {
+            fail(format!(
+                "the changed wash on --row-stripe: ΔE00 {changed:.2}"
+            ));
+        }
+        let line = derive::delta(over(t.debug_line, panel), stripe);
+        if line < derive::WASH_STEP {
+            fail(format!("--debug-line and --row-stripe: ΔE00 {line:.2}"));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 #[test]
 fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
     let mut found = Vec::new();
@@ -950,9 +989,9 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
         let editor = solid(t.editor);
         let line = over(t.debug_line, editor);
         let frame = over(t.debug_frame_line, editor);
-        // The stop line: found on the code, never taken for one of the
-        // washes it replaces on its row; of the accent's hue (binbun's
-        // "current"), as no bundled theme sets it.
+        // The stop line: seen at a glance on the code, never taken for one
+        // of the washes it replaces on its row; of the accent's hue
+        // (binbun's "current"), as no bundled theme sets it.
         let washes = derive::code_washes(t, editor);
         for (what, w) in [
             "the editor",
@@ -966,7 +1005,12 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
         .zip([editor].into_iter().chain(washes))
         {
             let apart = derive::delta(line, w);
-            if apart < derive::WASH_STEP {
+            let least = if w == editor {
+                derive::LINE_STEP
+            } else {
+                derive::WASH_STEP
+            };
+            if apart < least {
                 fail(format!("--debug-line and {what}: ΔE00 {apart:.2}"));
             }
         }
@@ -993,6 +1037,23 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
             let apart = derive::delta(frame, w);
             if apart < derive::SURFACE_STEP {
                 fail(format!("--debug-frame-line and {what}: ΔE00 {apart:.2}"));
+            }
+        }
+        // On a graph's block (its fill, the code's there), as on the
+        // editor: the stop line found, a caller's a step off both.
+        let block = solid(t.graph_surfaces().1);
+        let on_block = over(t.debug_line, block);
+        let frame_on_block = over(t.debug_frame_line, block);
+        let apart = derive::delta(on_block, block);
+        if apart < derive::LINE_STEP {
+            fail(format!("--debug-line and a graph block: ΔE00 {apart:.2}"));
+        }
+        for (what, w) in [("a graph block", block), ("--debug-line on it", on_block)] {
+            let apart = derive::delta(frame_on_block, w);
+            if apart < derive::SURFACE_STEP {
+                fail(format!(
+                    "--debug-frame-line on a graph block and {what}: ΔE00 {apart:.2}"
+                ));
             }
         }
         if derive::delta(frame, editor) >= derive::delta(line, editor) {
@@ -1029,6 +1090,52 @@ fn the_debuggers_rows_and_breakpoints_hold_in_every_theme() {
             let ratio = contrast(t.pc_arrow, g);
             if ratio < derive::NON_TEXT {
                 fail(format!("the pc's arrow on {ground}: {ratio:.2}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Someone else's stop line, followed, in their avatar's hue
+/// ([`derive::someones_line`]). For every avatar colour, in every theme,
+/// it is found and never taken for this window's own stop line, its text
+/// reads, and their arrow ([`derive::mark_on`]) is a mark on it, of their
+/// hue.
+#[test]
+fn someones_stop_line_holds_for_every_avatar_in_every_theme() {
+    let mut found = Vec::new();
+    for (name, t) in every_theme() {
+        let editor = solid(t.editor);
+        let line = over(t.debug_line, editor);
+        for slot in 0..PALETTE {
+            let mut fail = |what: String| found.push(format!("{name} avatar {slot}: {what}"));
+            let theirs = (avatar_rgb(slot, t.dark) << 8) | 0xff;
+            let band = derive::someones_line(t, editor, theirs);
+            let (want, _) = derive::hue(theirs);
+            let (got, chroma) = derive::hue(band);
+            let turned = (got - want + 180.0).rem_euclid(360.0) - 180.0;
+            if turned.abs() > 10.0 && chroma > 2.0 {
+                fail(format!(
+                    "their line is not of their hue: turned {turned:.0}°"
+                ));
+            }
+            let arrow = derive::mark_on(theirs, band);
+            for (what, w) in [("the editor", editor), ("--debug-line", line)] {
+                let apart = derive::delta(band, w);
+                if apart < derive::WASH_STEP {
+                    fail(format!("their line and {what}: ΔE00 {apart:.2}"));
+                }
+            }
+            for (role, c, least) in [
+                ("--text", t.text, derive::TEXT),
+                ("--text-muted", t.text_muted, derive::NON_TEXT),
+                ("--text-placeholder", t.text_placeholder, derive::NON_TEXT),
+                ("their arrow", arrow, derive::NON_TEXT),
+            ] {
+                let ratio = contrast(c, band);
+                if ratio < least {
+                    fail(format!("{role} on their line: {ratio:.2}"));
+                }
             }
         }
     }

@@ -122,6 +122,7 @@ import dataclasses
 import os
 import sys
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -216,6 +217,29 @@ OUTPUT_LIMIT: int = 1 << 20
 """The most bytes kept of each output (the last ones)."""
 
 _HELPER = ("-m", "binbun._exec")
+
+_PresenceStop = tuple[str | None, int, int | None, str, str | None]
+"""A stop as an agent's presence tells it (``Connection.presence``'s
+``stop``): the module's file name (``None`` for the database's binary),
+the pc's static address in it, the thread, the kind, a signal's name."""
+
+_latest: weakref.ref[Target] | None = None
+"""The target made last in this process: its stop is the agent's
+presence (:func:`_telling`)."""
+
+
+def _telling() -> tuple[bool, _PresenceStop | None]:
+    """What ``binbun.console --agent`` tells the GUI of the debugger:
+    whether a target was made in this process, and where the one made
+    last is stopped (``None`` while it runs or once it ended). Reads only
+    what the target keeps, never the stub, so another thread may ask
+    while a cell runs the program."""
+    if _latest is None:
+        return False, None
+    target = _latest()
+    if target is None or target._output is not None or target._stop is None:
+        return True, None
+    return True, target._told
 
 
 def launch(
@@ -1230,11 +1254,14 @@ class Target:
         self._tracker: _helpers._Tracker | None = None
         self._symbol_tables: dict[str, _native._Symbols | None] = {}
         self._entry_address: int | None = None
+        self._told: _PresenceStop | None = None
         self.breakpoints = Breakpoints(self)
         self.registers = Registers(self)
         self.memory = Memory(self)
         self.signals = Signals(self)
         self.stdin = Stdin(self)
+        global _latest  # noqa: PLW0603 - the process's agent presence
+        _latest = weakref.ref(self)
         raw = native.stop()
         if raw is not None:
             self._take(raw)
@@ -2120,7 +2147,29 @@ class Target:
             if self._tracker is not None:
                 self._tracker.ended()
         self._stop = stop
+        self._told = self._presence_of(stop)
         return stop
+
+    def _presence_of(self, stop: Stop) -> _PresenceStop | None:
+        """``stop`` as the agent's presence tells it: in the database's
+        binary by its static address, else in the module holding the pc
+        (the loaded one at the highest base under it); ``None`` for an
+        exit, or a pc in no module known."""
+        if isinstance(stop, ExitStop) or stop.live_address is None:
+            return None
+        signal = stop.signal if isinstance(stop, SignalStop) else None
+        if stop.address is not None:
+            return None, stop.address, stop.thread, stop.kind, signal
+        try:
+            modules = self.modules
+        except BinbunError:
+            return None
+        under = [m for m in modules if m.base <= stop.live_address]
+        if not under:
+            return None
+        module = max(under, key=lambda m: m.base)
+        name = module.path.replace("\\", "/").rsplit("/", 1)[-1]
+        return name, stop.live_address - module.base, stop.thread, stop.kind, signal
 
 
 def _deadline(timeout: float | None) -> float | None:

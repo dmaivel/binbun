@@ -461,6 +461,8 @@ async fn an_agent_on_the_hosts_window_is_a_participant_for_the_others() {
             version: Some(Text::truncated("0.42")),
         },
         cursor,
+        stop: None,
+        stop_told: 0,
     };
     let agent_of = |peer: &Peer| peer.participants().into_iter().find(|p| p.card.key == key);
 

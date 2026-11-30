@@ -1,6 +1,7 @@
 //! The debugger in the listing and the C: the debug column left of the
 //! mark column (the pc's arrow, breakpoints, a ghost dot where a click
-//! sets one; a click toggles one), the stop's and a caller's rows
+//! sets one; a click toggles one), as the unified listing's rows and the
+//! graph's blocks carry it row by row; the stop's and a caller's rows
 //! ([`Workspace::debug_band`]), "pc is elsewhere" at the edge of a pane
 //! on its own that does not show the pc, and the pc and the breakpoints
 //! on the scrollbar (the arrow, dots) and on the feature map.
@@ -19,8 +20,10 @@ use gpui_kit::{
     Point, Window, div, px,
 };
 
+use crate::collab::FollowedStop;
 use crate::listing_view::SCROLLBAR;
 use crate::theme::{hsla, solid};
+use crate::ui::Ui;
 use crate::ui::breakpoint::{Breakpoint, COLUMN};
 use crate::ui::button::Kind;
 use crate::ui::scale::{CONTROL_INSET, DOT, ICON_SMALL, RADIUS};
@@ -72,21 +75,63 @@ impl Workspace {
             .map(|(_, row)| row)
     }
 
-    /// Row `n`'s cell of pane `id`'s debug column, its row's colour as
-    /// drawn `ground`: the arrow, the breakpoint, the ghost where it
-    /// could be set (`settable`).
-    pub(crate) fn debug_cell(
+    /// Row `n`'s cell of pane `id`'s debug column where each row carries
+    /// its own (the unified listing's, a graph block's), drawn by `ui` (a
+    /// graph's zoom in it) over `ground`, `row_h` tall: the `arrow`, and
+    /// else the stop this window follows (`followed`, in its person's
+    /// colour with their face), and for an instruction at `address` its
+    /// breakpoint, the ghost dot under the pointer, the breakpoint's
+    /// tooltip, a click toggling it.
+    pub(crate) fn row_debug_cell(
         &self,
         (id, n): (PaneId, u64),
-        arrow: Option<Arrow>,
-        glyph: Option<Breakpoint>,
-        settable: bool,
-        (ground, row_h): (u32, f32),
+        address: Option<u64>,
+        (arrow, followed): (Option<Arrow>, Option<&FollowedStop>),
+        (ui, ground, row_h): (Ui, u32, f32),
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ghost = settable && glyph.is_none() && self.ghost_row(id) == Some(n);
-        self.ui()
-            .debug_cell(arrow, glyph, ghost, ground, row_h)
-            .map(IntoElement::into_any_element)
+        let glyph = address.and_then(|a| self.debug.glyph_at(a));
+        let ghost = address.is_some() && glyph.is_none() && self.ghost_row(id) == Some(n);
+        let cell = ui.debug_cell_in(Self::pointer(arrow, followed), glyph, ghost, ground, row_h);
+        let Some(address) = address else {
+            return cell.map(IntoElement::into_any_element);
+        };
+        let tip = self
+            .debug
+            .breakpoint_at(address)
+            .map_or_else(|| "Set Breakpoint".to_owned(), breakpoint_tip);
+        Some(
+            div()
+                .id(ElementId::NamedInteger(
+                    format!("debug-cell-{}", id.0).into(),
+                    n,
+                ))
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(ui.z(COLUMN))
+                .h(px(row_h))
+                .cursor_pointer()
+                .tooltip(self.key_tooltip(tip, Command::ToggleBreakpoint))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    let hover = hovered.then_some((id, n));
+                    if this.debug_hover != hover && (*hovered || this.ghost_row(id) == Some(n)) {
+                        this.debug_hover = hover;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let request = this.debug.toggle_at(address);
+                        this.send_debug(request, cx);
+                    }),
+                )
+                .children(cell)
+                .into_any_element(),
+        )
     }
 
     /// The listing row `n` of pane `id` shows: its arrow, its breakpoint's

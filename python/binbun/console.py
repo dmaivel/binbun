@@ -139,7 +139,13 @@ AGENT = "Agent"
 
 PRESENCE_SECONDS = 0.25
 """``--agent``: how often where the agent's code works is told to the GUI
-while a cell runs (its cursor there)."""
+while a cell runs (its cursor there), and whether its debugger's program
+stopped, at any time."""
+
+STOP_SECONDS = 5.0
+"""``--agent``: how often a stop of the agent's program is told again
+while it lasts: the GUI and the others show one not told again for 15 s
+no longer."""
 
 _FLUSH_SECONDS = 0.03
 _FLUSH_BYTES = 1 << 16
@@ -488,6 +494,9 @@ class Console:
         # `--agent`: cells run as sent (never "incomplete"), `run_agent`.
         self.agent = isinstance(channel, AgentChannel)
         self.pipes: list[Pipe] = []
+        # `--agent`: the debugger's stop told last, and when.
+        self._stop_told: tuple[Any, float] | None = None
+        self._telling = threading.Lock()
 
     @property
     def completer(self) -> str:
@@ -650,20 +659,45 @@ class Console:
     def tell_presence(self) -> None:
         """``--agent``: tells the GUI where the agent's code worked last
         (an address it named or a function it used), if anywhere since
-        last told: its cursor there."""
+        last told: its cursor there; and where its debugger's program
+        stopped (``binbun.debugger``'s target made last), when that
+        changed and every :data:`STOP_SECONDS` while it stays stopped."""
         connection = self.connection
         presence = getattr(connection, "presence", None)
         if presence is None:
             return
         from binbun import _native
 
-        address = _native._touched()
-        if address is None:
-            return
-        try:
-            presence(address)
-        except Exception:  # noqa: BLE001 - presence is best effort
-            pass
+        with self._telling:
+            address = _native._touched()
+            stop = self._stop_to_tell()
+            if address is None and stop is None:
+                return
+            try:
+                if stop is None:
+                    presence(address)
+                else:
+                    presence(address, stop=stop[0], debugging=True)
+            except Exception:  # noqa: BLE001 - presence is best effort
+                pass
+
+    def _stop_to_tell(self) -> tuple[Any] | None:
+        """``(stop,)`` if the debugger's stop (``None``: none) is to be
+        told now: it changed, or it lasts and was told
+        :data:`STOP_SECONDS` ago; ``None`` if not, or if no program was
+        debugged here."""
+        debugger = sys.modules.get("binbun.debugger")
+        if debugger is None:
+            return None
+        made, stop = debugger._telling()
+        if not made:
+            return None
+        now = time.monotonic()
+        told = self._stop_told
+        if told is not None and told[0] == stop and (stop is None or now - told[1] < STOP_SECONDS):
+            return None
+        self._stop_told = (stop, now)
+        return (stop,)
 
     def doc(self, request: dict[str, Any]) -> None:
         """``--agent``: answers ``request`` (the ``api`` tool) from the
@@ -996,11 +1030,11 @@ def _sigint(_signal: int, _frame: types.FrameType | None, console: Console) -> N
 
 def _present(console: Console) -> None:
     """``--agent``: tells the GUI where the agent's code works while a cell
-    runs, every :data:`PRESENCE_SECONDS`."""
+    runs, and its debugger's stop at any time, every
+    :data:`PRESENCE_SECONDS`."""
     while True:
         time.sleep(PRESENCE_SECONDS)
-        if console.running:
-            console.tell_presence()
+        console.tell_presence()
 
 
 def main(argv: list[str] | None = None) -> int:

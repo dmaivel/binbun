@@ -36,8 +36,8 @@ use binbun_protocol::handshake::{
     AgentHello, DatabaseInfo, Initialize, PROTOCOL_VERSION, capability,
 };
 use binbun_protocol::messages::{
-    Apply, Begin, Changes, ChangesSince, CommitResult, Cursor, Entries, Member, OfChange, Presence,
-    Revert, Reviewed, Settle, Span, Subscribe, method, notification,
+    AgentStop, Apply, Begin, Changes, ChangesSince, CommitResult, Cursor, Debugging, Entries,
+    Member, OfChange, Presence, Revert, Reviewed, Settle, Span, Subscribe, method, notification,
 };
 use binbun_protocol::server::{ConnectedAgent, Server as Serving, Ui};
 use binbun_protocol::types::ChangeData;
@@ -57,6 +57,11 @@ use crate::writes::{HistoryEntry, script, settle};
 
 /// The owner the local mirror of the GUI's open group writes as.
 const MIRROR: Owner = Owner::MAX;
+
+/// A stop as Python code tells it to `presence`: the module's file name
+/// (`None` for the database's binary), the static address, the thread, the
+/// reason and a signal's name.
+type StopTuple = (Option<String>, u64, Option<u64>, String, Option<String>);
 
 /// The capability a method needs (checked before it is sent).
 fn needed(method: &str) -> Option<&'static str> {
@@ -713,9 +718,19 @@ impl Connection {
     }
 
     /// Says where the agent's code works (its cursor in the GUI, as a
-    /// collaborator's); nothing for a connection of no agent, or a server
-    /// without it.
-    fn presence(&self, py: Python<'_>, address: Option<u64>) -> PyResult<()> {
+    /// collaborator's) and, with `debugging`, where its program stopped:
+    /// `stop`, `(module, address, thread, reason, signal)` (`module`
+    /// `None` for the database's binary; `address` static in it), or
+    /// `None` while it runs or once it ended. Nothing for a connection of
+    /// no agent, or a server without it.
+    #[pyo3(signature = (address, *, stop = None, debugging = false))]
+    fn presence(
+        &self,
+        py: Python<'_>,
+        address: Option<u64>,
+        stop: Option<StopTuple>,
+        debugging: bool,
+    ) -> PyResult<()> {
         let initialized = self.link.client.initialized();
         if initialized.agent.is_none()
             || !initialized
@@ -726,9 +741,18 @@ impl Connection {
             return Ok(());
         }
         let client = &self.link.client;
+        let debugger = debugging.then(|| Debugging {
+            stop: stop.map(|(module, address, thread, reason, signal)| AgentStop {
+                module,
+                address,
+                thread,
+                reason,
+                signal,
+            }),
+        });
         py.detach(|| {
             client
-                .send(method::PRESENCE, Presence { address })
+                .send(method::PRESENCE, Presence { address, debugger })
                 .map(drop)
         })
         .map_err(|f| fault(py, f))
@@ -972,17 +996,21 @@ pub(crate) struct Server {
     ui: Option<Arc<Shown>>,
 }
 
+/// The agents connected, by connection: each one, where its code works,
+/// where its program stopped.
+type AgentsShown = BTreeMap<u64, (ConnectedAgent, Option<u64>, Option<AgentStop>)>;
+
 /// A server's window as plain data: its cursor and selection, the agents
-/// connected and where each one's code works.
+/// connected, where each one's code works and where its program stopped.
 #[derive(Debug, Default)]
 struct Shown {
     cursor: Mutex<Option<u64>>,
     selection: Mutex<Option<(u64, u64)>>,
-    agents: Mutex<BTreeMap<u64, (ConnectedAgent, Option<u64>)>>,
+    agents: Mutex<AgentsShown>,
 }
 
 impl Shown {
-    fn agents(&self) -> MutexGuard<'_, BTreeMap<u64, (ConnectedAgent, Option<u64>)>> {
+    fn agents(&self) -> MutexGuard<'_, AgentsShown> {
         self.agents.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1007,7 +1035,7 @@ impl Ui for Shown {
         let mut agents = self.agents();
         match agent {
             Some(agent) => {
-                agents.insert(connection, (agent, None));
+                agents.insert(connection, (agent, None, None));
             }
             None => {
                 agents.remove(&connection);
@@ -1016,8 +1044,14 @@ impl Ui for Shown {
     }
 
     fn agent_at(&self, connection: u64, address: Option<u64>) {
-        if let Some((_, at)) = self.agents().get_mut(&connection) {
+        if let Some((_, at, _)) = self.agents().get_mut(&connection) {
             *at = address;
+        }
+    }
+
+    fn agent_debugging(&self, connection: u64, debugging: Debugging) {
+        if let Some((_, _, stop)) = self.agents().get_mut(&connection) {
+            *stop = debugging.stop;
         }
     }
 
@@ -1105,19 +1139,22 @@ impl Server {
 
     /// The agents connected, as its window would show them: each one's
     /// `name`, `key` (hexadecimal), `version` and `address` (where its
-    /// code works, if it said); `serve(ui=True)` only.
+    /// code works, if it said) and `stop` (where its program stopped, as
+    /// it last said: `module` outside the binary, `address`, `thread`,
+    /// `reason`, `signal`); `serve(ui=True)` only.
     #[getter]
     fn agents(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let agents: Vec<Value> = self
             .shown()?
             .agents()
             .values()
-            .map(|(agent, address)| {
+            .map(|(agent, address, stop)| {
                 serde_json::json!({
                     "name": agent.name,
                     "key": agent.key.to_string(),
                     "version": agent.version,
                     "address": address,
+                    "stop": stop,
                 })
             })
             .collect();

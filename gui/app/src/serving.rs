@@ -6,18 +6,21 @@
 //! plain data for `ui.cursor` and `ui.selection`, and a script's move of
 //! the cursor reaches the window as a jump. The agents connected (an
 //! agent's harness through `binbun mcp`) are kept here too, with where
-//! each one's code works, for the window to show among the participants;
+//! each one's code works and where its debugger's program stopped, for
+//! the window to show among the participants;
 //! and the people as the window knows them, for `session.members`. The
 //! window focused last is told to the server: `binbun mcp` attaches there.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use async_channel::Sender;
+use binbun_gui_view::debug_presence::{Reason, STALE, Stopped};
 use binbun_gui_view::session::Session;
 use binbun_protocol::discovery;
-use binbun_protocol::messages::Member;
+use binbun_protocol::messages::{AgentStop, Debugging, Member};
 use binbun_protocol::server::{ConnectedAgent, Server, Ui};
 use binbun_session::journal::PublicKey;
 
@@ -31,6 +34,17 @@ fn server() -> MutexGuard<'static, Option<Server>> {
 /// Locks `mutex`, poisoned or not.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An agent's stop as the window shows it: `None` for a reason it does
+/// not know (a newer `binbun.debugger`'s).
+fn stopped(stop: &AgentStop) -> Option<Stopped> {
+    Some(Stopped {
+        module: stop.module.clone(),
+        address: stop.address,
+        thread: stop.thread,
+        reason: Reason::of_kind(&stop.reason, stop.signal.as_deref())?,
+    })
 }
 
 /// What a window shows, for scripts: its cursor and selection.
@@ -57,6 +71,10 @@ struct Connection {
     at: Option<u64>,
     /// When it last moved (the window's count of moves).
     moved: u64,
+    /// Where its debugger's program stopped, as it last told, and when.
+    stop: Option<(Stopped, Instant)>,
+    /// How many times its debugger was told.
+    stop_told: u64,
 }
 
 /// An agent connected, as the window shows it: one per key, however
@@ -71,6 +89,12 @@ pub struct AgentHere {
     pub version: Option<String>,
     /// Where its code works now (its connection that moved last).
     pub at: Option<u64>,
+    /// Where its debugger's program stopped (its connection that told
+    /// last), unless not told again for [`STALE`].
+    pub stop: Option<Stopped>,
+    /// How many times its connections told their debugger's state: a new
+    /// count says the stop again to the others.
+    pub stop_told: u64,
 }
 
 /// A window's side of `ui.cursor` and `ui.selection`, its agents and its
@@ -110,14 +134,22 @@ impl WindowUi {
     /// that moved last.
     pub fn agents(&self) -> Vec<AgentHere> {
         let connections = lock(&self.agents);
+        let now = Instant::now();
         let mut out: Vec<(AgentHere, u64)> = Vec::new();
         for connection in connections.values() {
+            let stop = connection
+                .stop
+                .as_ref()
+                .filter(|(_, told)| now.saturating_duration_since(*told) < STALE)
+                .map(|(stop, _)| stop.clone());
             match out.iter_mut().find(|(a, _)| a.key == connection.agent.key) {
                 Some((here, moved)) => {
                     if connection.moved > *moved && connection.at.is_some() {
                         here.at = connection.at;
                         *moved = connection.moved;
                     }
+                    here.stop = here.stop.take().or(stop);
+                    here.stop_told += connection.stop_told;
                 }
                 None => out.push((
                     AgentHere {
@@ -125,6 +157,8 @@ impl WindowUi {
                         name: connection.agent.name.clone(),
                         version: connection.agent.version.clone(),
                         at: connection.at,
+                        stop,
+                        stop_told: connection.stop_told,
                     },
                     connection.moved,
                 )),
@@ -163,6 +197,8 @@ impl Ui for WindowUi {
                             agent,
                             at: None,
                             moved: 0,
+                            stop: None,
+                            stop_told: 0,
                         },
                     );
                 }
@@ -185,6 +221,22 @@ impl Ui for WindowUi {
             }
             connection.at = address;
             connection.moved = self.moves.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        let _ = self.told.try_send(Told::Agents);
+    }
+
+    fn agent_debugging(&self, connection: u64, debugging: Debugging) {
+        {
+            let mut agents = lock(&self.agents);
+            let Some(connection) = agents.get_mut(&connection) else {
+                return;
+            };
+            connection.stop = debugging
+                .stop
+                .as_ref()
+                .and_then(stopped)
+                .map(|stop| (stop, Instant::now()));
+            connection.stop_told += 1;
         }
         let _ = self.told.try_send(Told::Agents);
     }

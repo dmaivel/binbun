@@ -2,7 +2,7 @@
 //! and breakpoint changes ahead of reads), waits for the running program's
 //! stop a slice at a time between them, and tells what happened.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read as _;
@@ -12,21 +12,30 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use binbun::decompile::View;
 use binbun_debugger::Error as TargetError;
 use binbun_debugger::breakpoints::{BreakpointId, BreakpointKind};
+use binbun_debugger::chain::{self, Content};
 use binbun_debugger::frames::{self, StackOffsets};
 use binbun_debugger::helper;
 use binbun_debugger::launch::{Launch, Stdio};
+use binbun_debugger::memory::{Kind, real_path};
+use binbun_debugger::modules::Linked;
 use binbun_debugger::remote::{self, Address};
 use binbun_debugger::steps::RunTo;
 use binbun_debugger::stop::{Stop, StopKind};
 use binbun_debugger::target::{self, Target};
+use binbun_x86::Mode;
+use gdb_remote::thread::ThreadId;
 
+use super::code;
+use super::file::hex;
 use super::module::{self, Verdict};
 use super::{
-    Binding, Breakpoint, Debug, DebuggerFile, Fault, Frame, How, Input, LineRef, Message, ModuleId,
-    Options, Read, Reason, Register, Reply, Request, RunConfig, SavedBreakpoint, Shared,
-    ShownValue, ShownVariable, Signal, StackWord, Started, State, Stopped,
+    Binding, Breakpoint, Chain, ChainContent, ChainLink, Debug, DebuggerFile, Fault, Frame, How,
+    Input, LineRef, LoadedModule, MEMORY_LIMIT, Matched, Message, ModuleId, ModuleMap, Options,
+    Read, Reason, Region, Register, Reply, Request, RunConfig, SavedBreakpoint, Shared, ShownValue,
+    ShownVariable, Signal, StackWord, Started, State, Stopped, Thread, ThreadState, identity,
 };
 use crate::{Error, Session, debug, project};
 
@@ -65,7 +74,7 @@ pub(super) fn start(
         None => (DebuggerFile::default(), false),
     };
     shared.set_file(&file);
-    let module = module::identity(&session);
+    let module = identity(&session);
     let mut actor = Actor {
         breakpoints: Vec::new(),
         next_breakpoint: 0,
@@ -116,11 +125,18 @@ enum Located {
 enum Going {
     /// A continue.
     Continue,
-    /// One instruction.
-    Step,
+    /// One instruction of this thread.
+    Step(ThreadId),
     /// A run to an address (a step over a call, a step out, a run to the
-    /// cursor): its own stop is `reason`.
-    RunTo { run: RunTo, reason: ReasonOf },
+    /// cursor): its own stop is `reason`, when `thread` (if one is named:
+    /// its number) reaches it; another thread's is passed.
+    RunTo {
+        run: RunTo,
+        reason: ReasonOf,
+        thread: Option<u64>,
+    },
+    /// A statement step ([`Run::statement`]).
+    Statement,
 }
 
 /// What a run to an address's own stop is told as.
@@ -142,10 +158,69 @@ struct Run {
     /// The person asked to terminate it.
     terminating: bool,
     located: Located,
-    /// The frames read at this stop.
-    frames: Option<Vec<frames::Frame>>,
+    /// The frames read at this stop, by thread (none: the one that
+    /// stopped).
+    frames: HashMap<Option<u64>, Vec<frames::Frame>>,
     /// The program's breakpoints by the debugger's they are bound for.
     placed: HashMap<BreakpointId, u64>,
+    /// The statement step under way, or ending at this stop.
+    statement: Option<Statement>,
+    /// The registers each function of the binary uses, by its entry.
+    used: HashMap<u64, Arc<HashSet<String>>>,
+}
+
+/// A statement step under way ([`Request::StepStatement`]): the live
+/// addresses it may stop at, each with what it is, and its temporary
+/// breakpoints there.
+#[derive(Debug)]
+struct Statement {
+    over: bool,
+    view: View,
+    /// The thread stepped: another thread's hits are passed.
+    thread: ThreadId,
+    /// The stop's frame's canonical frame address.
+    cfa: u64,
+    /// The binary's slide.
+    slide: u64,
+    marks: HashMap<u64, Mark>,
+    /// The temporary breakpoints at the marks.
+    placed: Vec<BreakpointId>,
+    /// A call is being stepped into (one instruction).
+    entering: bool,
+    /// A call into code without C being run whole: the return it waits
+    /// for.
+    returning: Option<Back>,
+    /// It reached where it stops: told as [`Reason::Step`].
+    arrived: bool,
+    /// It stepped into a function at one of the person's breakpoints: told
+    /// as that breakpoint.
+    breakpoint: Option<u64>,
+}
+
+/// What a statement step's address is.
+#[derive(Clone, Copy, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "an address can be each of them at once"
+)]
+struct Mark {
+    /// An entry instruction of another line of the stop's function.
+    line: bool,
+    /// An entry instruction of a line of a function stepped into.
+    callee: bool,
+    /// A call instruction of the stop's function (into only).
+    call: bool,
+    /// Where the stop's function returns to.
+    ret: bool,
+}
+
+/// The return from a call run whole.
+#[derive(Clone, Copy, Debug)]
+struct Back {
+    address: u64,
+    /// The least stack pointer it is taken at (a deeper hit is passed).
+    sp_above: u64,
+    breakpoint: BreakpointId,
 }
 
 struct Actor {
@@ -204,7 +279,8 @@ impl Actor {
             Message::Session(session) => {
                 self.session = session;
                 if let Some(run) = &mut self.run {
-                    run.frames = None;
+                    run.frames.clear();
+                    run.used.clear();
                 }
             }
         }
@@ -240,10 +316,13 @@ impl Actor {
                 allow_remote,
             } => self.connect(&address, program, allow_remote),
             Request::Continue => self.resume(Resume::Continue),
-            Request::StepInto => self.resume(Resume::Step),
-            Request::StepOver => self.resume(Resume::Over),
-            Request::StepOut => self.resume(Resume::Out),
-            Request::RunToCursor(address) => self.resume(Resume::To(address)),
+            Request::StepInto { thread } => self.resume(Resume::Step(thread)),
+            Request::StepOver { thread } => self.resume(Resume::Over(thread)),
+            Request::StepOut { thread } => self.resume(Resume::Out(thread)),
+            Request::StepStatement { over, view, thread } => {
+                self.resume(Resume::Statement { over, view, thread })
+            }
+            Request::RunToCursor { address, thread } => self.resume(Resume::To { address, thread }),
             Request::Pause => self.pause(),
             Request::Terminate => self.terminate(),
             Request::Detach => self.detach(),
@@ -265,6 +344,7 @@ impl Actor {
                     addresses,
                     Some(LineRef {
                         function: entry,
+                        view,
                         line,
                     }),
                 )
@@ -407,8 +487,10 @@ impl Actor {
             pausing: false,
             terminating: false,
             located: Located::Unknown,
-            frames: None,
+            frames: HashMap::new(),
             placed: HashMap::new(),
+            statement: None,
+            used: HashMap::new(),
         });
         let first = self
             .target()
@@ -515,54 +597,19 @@ impl Actor {
             return Err("the program is running".to_owned());
         }
         let stop = run.target.stop().cloned().ok_or("the program has ended")?;
-        let started = match resume {
-            Resume::Continue => run.target.cont().map(|()| Going::Continue),
-            Resume::Step => match stop.thread {
-                Some(thread) => run.target.step(thread).map(|()| Going::Step),
-                None => Err(TargetError::Misuse(
-                    "the stub did not say which thread stopped",
-                )),
-            },
-            Resume::Over => run.target.begin_step_over().map(|run| match run {
-                Some(run) => Going::RunTo {
-                    run,
-                    reason: ReasonOf::Step,
-                },
-                None => Going::Step,
-            }),
-            Resume::Out => {
-                let offsets = debug::Offsets::new(&session);
-                run.target
-                    .begin_step_out(Some(&offsets as &dyn StackOffsets))
-                    .map(|run| Going::RunTo {
-                        run,
-                        reason: ReasonOf::Step,
-                    })
-            }
-            Resume::To(address) => {
-                let Located::At { slide, .. } = run.located else {
-                    return Err(format!(
-                        "{} is not in this process at a known place",
-                        self.module.name
-                    ));
-                };
-                run.target
-                    .begin_run_to(address.wrapping_add(slide), None)
-                    .map(|run| Going::RunTo {
-                        run,
-                        reason: ReasonOf::Cursor,
-                    })
-            }
-        };
-        match started {
+        if stop.kind.is_end() {
+            return Err("the program has ended".to_owned());
+        }
+        match run.start(&session, resume) {
             Ok(going) => {
                 run.going = Some(going);
                 run.stopped = None;
-                run.frames = None;
+                run.frames.clear();
                 self.shared.emit(Debug::State(State::Running));
                 Ok(Reply::Done)
             }
-            Err(error) => Err(self.lost_or(&error)),
+            Err(Failure::Target(error)) => Err(self.lost_or(&error)),
+            Err(Failure::Said(message)) => Err(message),
         }
     }
 
@@ -591,14 +638,14 @@ impl Actor {
         };
         let waited = match run.going {
             Some(Going::RunTo { run: to, .. }) => run.target.wait_run_to(&to, SLICE),
-            Some(Going::Continue | Going::Step) => run.target.wait(SLICE),
+            Some(Going::Continue | Going::Step(_) | Going::Statement) => run.target.wait(SLICE),
             None => return,
         };
         match waited {
             Ok(None) => {}
             Ok(Some(stop)) => {
                 let going = self.run.as_mut().and_then(|run| run.going.take());
-                self.stopped(&stop, going);
+                self.arrived(&stop, going);
             }
             Err(error) => {
                 let message = error.to_string();
@@ -607,15 +654,103 @@ impl Actor {
         }
     }
 
+    /// The program stopped with `stop`, resumed for `going`: a statement
+    /// step goes on if the stop is not where it ends, a run to an address
+    /// if another thread than its own reached it; else the stop is
+    /// [`Self::stopped`]'s.
+    fn arrived(&mut self, stop: &Stop, going: Option<Going>) {
+        // A signal the policy passes (`SIGWINCH` as the terminal resizes,
+        // `SIGALRM`): the stub passes it while the program runs, but tells
+        // it during a step. Delivered, and the program goes on as it went.
+        if let (Some(going), StopKind::Signal { signal, .. }) = (going, &stop.kind)
+            && let Some(run) = &mut self.run
+            && run.target.signal_policy().passes(*signal)
+        {
+            let entering = run
+                .statement
+                .as_ref()
+                .filter(|statement| statement.entering)
+                .map(|statement| statement.thread);
+            let resumed = match (going, entering) {
+                (Going::Step(thread), _) | (Going::Statement, Some(thread)) => {
+                    run.target.step(thread)
+                }
+                (Going::Continue | Going::RunTo { .. } | Going::Statement, _) => run.target.cont(),
+            };
+            match resumed {
+                Ok(()) => {
+                    run.going = Some(going);
+                    return;
+                }
+                Err(error) if matches!(error, TargetError::Lost) => {
+                    self.lost_or(&error);
+                    return;
+                }
+                // The program is stopped where it is: told so.
+                Err(_) => {}
+            }
+        }
+        if let Some(Going::RunTo {
+            thread: Some(thread),
+            ..
+        }) = going
+            && stop.kind == StopKind::Step
+            && stop.thread.and_then(|stopped| stopped.thread.number()) != Some(thread)
+            && let Some(run) = &mut self.run
+        {
+            match run.target.cont() {
+                Ok(()) => {
+                    run.going = going;
+                    return;
+                }
+                Err(error) if matches!(error, TargetError::Lost) => {
+                    self.lost_or(&error);
+                    return;
+                }
+                // The program is stopped where it is: told so.
+                Err(_) => {}
+            }
+        }
+        if matches!(going, Some(Going::Statement)) {
+            let session = Arc::clone(&self.session);
+            let Some(run) = &mut self.run else {
+                return;
+            };
+            match run.statement_goes_on(&session, stop) {
+                Ok(true) => {
+                    run.going = going;
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if matches!(error, TargetError::Lost) {
+                        self.lost_or(&error);
+                        return;
+                    }
+                    // The program is stopped where it is: told so.
+                }
+            }
+        }
+        self.stopped(stop, going);
+    }
+
     /// The program stopped with `stop`, resumed for `going`: its run to an
     /// address ended, its end told, or the stop told and the breakpoints
     /// bound where its module has appeared.
+    #[expect(clippy::too_many_lines, reason = "each kind of stop in turn")]
     fn stopped(&mut self, stop: &Stop, going: Option<Going>) {
         let Some(run) = &mut self.run else {
             return;
         };
         if let Some(Going::RunTo { run: to, .. }) = going
             && let Err(error) = run.target.end_run_to(&to)
+        {
+            self.lost_or(&error);
+            return;
+        }
+        let statement = run.statement.take();
+        if let Some(statement) = &statement
+            && let Err(error) = run.end_statement(statement)
         {
             self.lost_or(&error);
             return;
@@ -639,7 +774,12 @@ impl Actor {
             }
             StopKind::Entry => Reason::Entry,
             StopKind::Breakpoint { id } | StopKind::Watch { id, .. } => {
-                match run.placed.get(id).copied() {
+                match run
+                    .placed
+                    .get(id)
+                    .copied()
+                    .or_else(|| run.ours_at(stop.pc?))
+                {
                     Some(ours) => Reason::Breakpoint { id: ours },
                     None => Reason::Pause,
                 }
@@ -661,12 +801,23 @@ impl Actor {
                         reason: ReasonOf::Step,
                         ..
                     }
-                    | Going::Step
-                    | Going::Continue,
+                    | Going::Step(_)
+                    | Going::Continue
+                    | Going::Statement,
                 )
                 | None => Reason::Step,
             },
             StopKind::Interrupt => Reason::Pause,
+        };
+        // A statement step's own end, or a function it stepped into at a
+        // breakpoint of the person's.
+        let reason = match &statement {
+            Some(statement) if statement.arrived => Reason::Step,
+            Some(Statement {
+                breakpoint: Some(id),
+                ..
+            }) => Reason::Breakpoint { id: *id },
+            Some(_) | None => reason,
         };
         if let Reason::Breakpoint { id } = reason
             && let Some(kept) = self
@@ -703,7 +854,7 @@ impl Actor {
             reason,
         });
         run.stopped = Some(Arc::clone(&stopped));
-        run.frames = None;
+        run.frames.clear();
         self.tell_breakpoints();
         self.shared.emit(Debug::State(State::Stopped(stopped)));
     }
@@ -735,7 +886,9 @@ impl Actor {
             };
             let waited = match going {
                 Some(Going::RunTo { run: to, .. }) => run.target.wait_run_to(&to, SLICE),
-                Some(Going::Continue | Going::Step) | None => run.target.wait(SLICE),
+                Some(Going::Continue | Going::Step(_) | Going::Statement) | None => {
+                    run.target.wait(SLICE)
+                }
             };
             match waited {
                 Ok(Some(stop)) => break stop,
@@ -756,19 +909,25 @@ impl Actor {
                 run.going = None;
             }
             let changed = change(self);
-            self.stopped(&stop, going);
+            self.arrived(&stop, going);
             return changed;
         }
         let changed = change(self);
         let Some(run) = &mut self.run else {
             return changed;
         };
-        let resumed = match going {
-            Some(Going::Step) => match stop.thread {
-                Some(thread) => run.target.step(thread),
-                None => run.target.cont(),
-            },
-            Some(Going::Continue | Going::RunTo { .. }) | None => run.target.cont(),
+        let entering = run
+            .statement
+            .as_ref()
+            .filter(|statement| statement.entering)
+            .map(|statement| statement.thread);
+        let resumed = match (going, entering) {
+            (Some(Going::Step(thread)), _) | (Some(Going::Statement), Some(thread)) => {
+                run.target.step(thread)
+            }
+            (Some(Going::Continue | Going::RunTo { .. } | Going::Statement) | None, _) => {
+                run.target.cont()
+            }
         };
         if let Err(error) = resumed {
             let message = self.lost_or(&error);
@@ -975,10 +1134,18 @@ impl Actor {
 #[derive(Clone, Copy, Debug)]
 enum Resume {
     Continue,
-    Step,
-    Over,
-    Out,
-    To(u64),
+    Step(Option<u64>),
+    Over(Option<u64>),
+    Out(Option<u64>),
+    Statement {
+        over: bool,
+        view: View,
+        thread: Option<u64>,
+    },
+    To {
+        address: u64,
+        thread: Option<u64>,
+    },
 }
 
 /// Why a read failed.
@@ -1024,31 +1191,416 @@ impl Run {
             .then_some(address)
     }
 
-    /// The frames at this stop, read once.
-    fn frames(&mut self, session: &Session) -> Result<&[frames::Frame], TargetError> {
-        if self.frames.is_none() {
+    /// The person's breakpoint at the live `pc`, if one is placed there.
+    fn ours_at(&self, pc: u64) -> Option<u64> {
+        self.placed.iter().find_map(|(&live, &ours)| {
+            self.target
+                .breakpoint(live)
+                .is_some_and(|breakpoint| breakpoint.address == pc)
+                .then_some(ours)
+        })
+    }
+
+    /// Thread `thread` ([`super::Thread::id`]; none, the one that
+    /// stopped) as the stub names it, and its number.
+    fn thread_id(&mut self, thread: Option<u64>) -> Result<(ThreadId, Option<u64>), Failure> {
+        let stopped = self.target.stop().and_then(|stop| stop.thread);
+        match (thread, stopped) {
+            (None, Some(stopped)) => Ok((stopped, stopped.thread.number())),
+            (None, None) => Err(Failure::Said(
+                "the stub did not say which thread stopped".to_owned(),
+            )),
+            (Some(number), Some(stopped)) if stopped.thread.number() == Some(number) => {
+                Ok((stopped, Some(number)))
+            }
+            (Some(number), _) => self
+                .target
+                .threads()?
+                .into_iter()
+                .find(|found| found.id.thread.number() == Some(number))
+                .map(|found| (found.id, Some(number)))
+                .ok_or_else(|| Failure::Said(format!("no thread {number}"))),
+        }
+    }
+
+    /// Thread `thread` if it is another than the one that stopped (whose
+    /// registers are read without selecting it).
+    fn other_thread(&mut self, thread: Option<u64>) -> Result<Option<ThreadId>, Failure> {
+        if thread.is_none() {
+            return Ok(None);
+        }
+        let (id, _) = self.thread_id(thread)?;
+        let stopped = self.target.stop().and_then(|stop| stop.thread);
+        Ok((Some(id) != stopped).then_some(id))
+    }
+
+    /// Runs `read` with the target's registers `thread`'s (none: the one
+    /// that stopped's).
+    fn on_thread<T>(
+        &mut self,
+        thread: Option<ThreadId>,
+        read: impl FnOnce(&mut Target) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        match thread {
+            Some(thread) => self.target.with_thread(thread, read),
+            None => read(&mut self.target),
+        }
+    }
+
+    /// Resumes the stopped program for `resume`: what it goes for.
+    fn start(&mut self, session: &Session, resume: Resume) -> Result<Going, Failure> {
+        let run_to = |run, reason, thread| Going::RunTo {
+            run,
+            reason,
+            thread,
+        };
+        match resume {
+            Resume::Continue => {
+                self.target.cont()?;
+                Ok(Going::Continue)
+            }
+            Resume::Step(thread) => {
+                let (id, _) = self.thread_id(thread)?;
+                self.target.step(id)?;
+                Ok(Going::Step(id))
+            }
+            Resume::Over(thread) => {
+                let (id, number) = self.thread_id(thread)?;
+                Ok(match self.target.begin_step_over_of(id)? {
+                    Some(run) => run_to(run, ReasonOf::Step, number),
+                    None => Going::Step(id),
+                })
+            }
+            Resume::Out(thread) => {
+                let (id, number) = self.thread_id(thread)?;
+                let offsets = debug::Offsets::new(session);
+                let frames =
+                    self.target
+                        .frames(Some(id), 2, Some(&offsets as &dyn StackOffsets))?;
+                let [frame, caller] = frames.as_slice() else {
+                    return Err(Failure::Said(
+                        "the caller is unknown: no frame unwinds past this one".to_owned(),
+                    ));
+                };
+                let run = self.target.begin_run_to(caller.pc, Some(frame.cfa))?;
+                Ok(run_to(run, ReasonOf::Step, number))
+            }
+            Resume::Statement { over, view, thread } => {
+                self.begin_statement(session, over, view, thread)?;
+                Ok(Going::Statement)
+            }
+            Resume::To { address, thread } => {
+                let Located::At { slide, .. } = self.located else {
+                    return Err(Failure::Said(
+                        "the binary is not in this process at a known place".to_owned(),
+                    ));
+                };
+                let number = match thread {
+                    Some(_) => self.thread_id(thread)?.1,
+                    None => None,
+                };
+                let run = self
+                    .target
+                    .begin_run_to(address.wrapping_add(slide), None)?;
+                Ok(run_to(run, ReasonOf::Cursor, number))
+            }
+        }
+    }
+
+    /// Starts a statement step of `thread` ([`Request::StepStatement`]):
+    /// its temporary breakpoints placed, the program resumed (a call at
+    /// the thread's pc, into, stepped into).
+    fn begin_statement(
+        &mut self,
+        session: &Session,
+        over: bool,
+        view: View,
+        thread: Option<u64>,
+    ) -> Result<(), Failure> {
+        let Located::At { slide, .. } = self.located else {
+            return Err(Failure::Said(
+                "the binary is not in this process at a known place".to_owned(),
+            ));
+        };
+        let (id, _) = self.thread_id(thread)?;
+        let offsets = debug::Offsets::new(session);
+        let frames = self
+            .target
+            .frames(Some(id), 2, Some(&offsets as &dyn StackOffsets))?;
+        let (pc, cfa) = frames
+            .first()
+            .map(|frame| (frame.pc, frame.cfa))
+            .ok_or_else(|| Failure::Said("the thread's frame does not unwind".to_owned()))?;
+        let address = self.static_of(session, pc).ok_or_else(|| {
+            Failure::Said("the pc is outside the binary: no C line to step".to_owned())
+        })?;
+        let lines = code::statement(session, view, address).map_err(Failure::Said)?;
+        let mut marks: HashMap<u64, Mark> = HashMap::new();
+        for entry in lines.entries {
+            marks.entry(entry.wrapping_add(slide)).or_default().line = true;
+        }
+        if !over {
+            for call in lines.calls {
+                marks.entry(call.wrapping_add(slide)).or_default().call = true;
+            }
+        }
+        if let Some(caller) = frames.get(1) {
+            marks.entry(caller.pc).or_default().ret = true;
+        }
+        let mut statement = Statement {
+            over,
+            view,
+            thread: id,
+            cfa,
+            slide,
+            marks,
+            placed: Vec::new(),
+            entering: false,
+            returning: None,
+            arrived: false,
+            breakpoint: None,
+        };
+        let live: Vec<u64> = statement.marks.keys().copied().collect();
+        let started = live
+            .into_iter()
+            .try_for_each(|live| {
+                let id = self.target.add_breakpoint(live, BreakpointKind::Software)?;
+                statement.placed.push(id);
+                Ok(())
+            })
+            .and_then(|()| {
+                if statement.marks.get(&pc).is_some_and(|mark| mark.call) {
+                    statement.entering = true;
+                    self.target.step(id)
+                } else {
+                    self.target.cont()
+                }
+            });
+        if let Err(error) = started {
+            self.end_statement(&statement)?;
+            return Err(error.into());
+        }
+        self.statement = Some(statement);
+        Ok(())
+    }
+
+    /// Takes a statement step's temporary breakpoints out (nothing to do
+    /// once the program ended).
+    fn end_statement(&mut self, statement: &Statement) -> Result<(), TargetError> {
+        if self.target.stop().is_none_or(|stop| stop.kind.is_end()) {
+            return Ok(());
+        }
+        let back = statement.returning.map(|back| back.breakpoint);
+        for &id in statement.placed.iter().chain(back.as_ref()) {
+            match self.target.remove_breakpoint(id) {
+                Ok(()) | Err(TargetError::Misuse(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the statement step under way goes on past `stop` (the
+    /// program resumed), else it ends there: arrived where it stops, or
+    /// stopped by something else on the way.
+    fn statement_goes_on(&mut self, session: &Session, stop: &Stop) -> Result<bool, TargetError> {
+        let Some(mut statement) = self.statement.take() else {
+            return Ok(false);
+        };
+        let goes_on = self.statement_next(session, &mut statement, stop);
+        self.statement = Some(statement);
+        goes_on
+    }
+
+    fn statement_next(
+        &mut self,
+        session: &Session,
+        statement: &mut Statement,
+        stop: &Stop,
+    ) -> Result<bool, TargetError> {
+        let Some(pc) = stop.pc.filter(|_| !stop.kind.is_end()) else {
+            return Ok(false);
+        };
+        if statement.entering {
+            statement.entering = false;
+            if stop.kind != StopKind::Step {
+                return Ok(false);
+            }
+            return self.entered(session, statement, pc);
+        }
+        // Another stop (a signal, a pause), or a breakpoint of the
+        // person's here: the step ends as it.
+        if !matches!(stop.kind, StopKind::Breakpoint { .. }) || self.ours_at(pc).is_some() {
+            return Ok(false);
+        }
+        if stop.thread != Some(statement.thread) {
+            // Another thread at the step's places: it goes on.
+            self.target.cont()?;
+            return Ok(true);
+        }
+        let sp = self
+            .target
+            .register("rsp")?
+            .and_then(|value| value.to_u64());
+        let high = |above: u64| sp.is_none_or(|sp| sp >= above);
+        if let Some(back) = statement.returning
+            && back.address == pc
+        {
+            if high(back.sp_above) {
+                // Back from the call run whole: on as from the instruction
+                // after it.
+                self.target.remove_breakpoint(back.breakpoint)?;
+                statement.returning = None;
+                return self.at(session, statement, pc, sp);
+            }
+            if !statement.marks.contains_key(&pc) {
+                self.target.cont()?;
+                return Ok(true);
+            }
+        }
+        self.at(session, statement, pc, sp)
+    }
+
+    /// The statement step at the live `pc` (a mark's, or one it came back
+    /// to), the stack pointer `sp`: arrived, else resumed.
+    fn at(
+        &mut self,
+        session: &Session,
+        statement: &mut Statement,
+        pc: u64,
+        sp: Option<u64>,
+    ) -> Result<bool, TargetError> {
+        let mark = statement.marks.get(&pc).copied().unwrap_or_default();
+        let arrived = mark.callee
+            || (mark.ret && sp.is_none_or(|sp| sp >= statement.cfa))
+            || (mark.line && (!statement.over || self.cfa(session)? >= statement.cfa));
+        if arrived {
+            statement.arrived = true;
+            return Ok(false);
+        }
+        if mark.call {
+            statement.entering = true;
+            self.target.step(statement.thread)?;
+        } else {
+            self.target.cont()?;
+        }
+        Ok(true)
+    }
+
+    /// The innermost frame's canonical frame address (none unwinds: the
+    /// least, so a step over takes the line).
+    fn cfa(&mut self, session: &Session) -> Result<u64, TargetError> {
+        let offsets = debug::Offsets::new(session);
+        Ok(self
+            .target
+            .frames(None, 1, Some(&offsets as &dyn StackOffsets))?
+            .first()
+            .map_or(u64::MAX, |frame| frame.cfa))
+    }
+
+    /// A call stepped into, the pc at the live `pc`: a function of the
+    /// binary with C runs to its first line past the signature; other code
+    /// runs back to the call's return.
+    fn entered(
+        &mut self,
+        session: &Session,
+        statement: &mut Statement,
+        pc: u64,
+    ) -> Result<bool, TargetError> {
+        if let Some(ours) = self.ours_at(pc) {
+            statement.breakpoint = Some(ours);
+            return Ok(false);
+        }
+        let callee = self
+            .static_of(session, pc)
+            .and_then(|address| Some((address, code::callee(session, statement.view, address)?)));
+        if let Some((address, entries)) = callee {
+            if entries.contains(&address) {
+                statement.arrived = true;
+                return Ok(false);
+            }
+            for entry in entries {
+                let live = entry.wrapping_add(statement.slide);
+                let mark = statement.marks.entry(live).or_default();
+                let new = !(mark.line || mark.callee || mark.call || mark.ret);
+                mark.callee = true;
+                if new {
+                    let id = self.target.add_breakpoint(live, BreakpointKind::Software)?;
+                    statement.placed.push(id);
+                }
+            }
+            self.target.cont()?;
+            return Ok(true);
+        }
+        // No C: the call is run whole, to the return address it pushed.
+        let Some(sp) = self
+            .target
+            .register("rsp")?
+            .and_then(|value| value.to_u64())
+        else {
+            statement.arrived = true;
+            return Ok(false);
+        };
+        let mut word = [0; 8];
+        if self.target.read_memory(sp, &mut word)? < word.len() {
+            statement.arrived = true;
+            return Ok(false);
+        }
+        let address = u64::from_le_bytes(word);
+        let breakpoint = self
+            .target
+            .add_breakpoint(address, BreakpointKind::Software)?;
+        statement.returning = Some(Back {
+            address,
+            sp_above: sp.wrapping_add(8),
+            breakpoint,
+        });
+        self.target.cont()?;
+        Ok(true)
+    }
+
+    /// `thread`'s frames at this stop (none: the thread that stopped),
+    /// read once.
+    fn frames(
+        &mut self,
+        session: &Session,
+        thread: Option<u64>,
+    ) -> Result<&[frames::Frame], Failure> {
+        let other = self.other_thread(thread)?;
+        let key = other.and(thread);
+        if !self.frames.contains_key(&key) {
             let offsets = debug::Offsets::new(session);
             let frames = self
                 .target
-                .frames(None, FRAMES, Some(&offsets as &dyn StackOffsets))?;
-            self.frames = Some(frames);
+                .frames(other, FRAMES, Some(&offsets as &dyn StackOffsets))?;
+            self.frames.insert(key, frames);
         }
-        Ok(self.frames.as_deref().unwrap_or_default())
+        Ok(self.frames.get(&key).map(Vec::as_slice).unwrap_or_default())
     }
 
-    /// Frame `index` at this stop.
-    fn frame(&mut self, session: &Session, index: usize) -> Result<frames::Frame, Failure> {
-        self.frames(session)?
+    /// `thread`'s frame `index` at this stop.
+    fn frame(
+        &mut self,
+        session: &Session,
+        thread: Option<u64>,
+        index: usize,
+    ) -> Result<frames::Frame, Failure> {
+        self.frames(session, thread)?
             .get(index)
             .cloned()
             .ok_or_else(|| Failure::Said(format!("no frame {index} at this stop")))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per read")]
     fn read(&mut self, session: &Session, read: Read) -> Result<Reply, Failure> {
         match read {
-            Read::Frames { limit } => {
-                let frames: Vec<frames::Frame> =
-                    self.frames(session)?.iter().take(limit).cloned().collect();
+            Read::Frames { thread, limit } => {
+                let frames: Vec<frames::Frame> = self
+                    .frames(session, thread)?
+                    .iter()
+                    .take(limit)
+                    .cloned()
+                    .collect();
                 let rows: Result<Arc<[Frame]>, Failure> = frames
                     .iter()
                     .enumerate()
@@ -1056,21 +1608,63 @@ impl Run {
                     .collect();
                 rows.map(Reply::Frames)
             }
-            Read::Variables { frame } => {
-                let frame = self.frame(session, frame)?;
-                let variables = debug::variables(session, &mut self.target, &frame)?;
-                Ok(Reply::Variables(
-                    variables
+            Read::Threads => {
+                let stopped = self.stopped.as_ref().and_then(|stopped| stopped.thread);
+                Ok(Reply::Threads(
+                    self.target
+                        .threads()?
                         .into_iter()
-                        .map(|variable| {
-                            let text = variable
-                                .value
-                                .text(&mut self.target)
-                                .map_err(|error| error.to_string());
-                            ShownVariable { variable, text }
+                        .filter_map(|thread| {
+                            let id = thread.id.thread.number()?;
+                            Some(Thread {
+                                id,
+                                name: thread.name,
+                                core: thread.core,
+                                state: if Some(id) == stopped {
+                                    ThreadState::Stopped
+                                } else {
+                                    ThreadState::Held
+                                },
+                            })
                         })
                         .collect(),
                 ))
+            }
+            Read::Modules => Ok(Reply::Modules(Arc::new(self.modules(session)?))),
+            Read::Memory { address, size } => Ok(Reply::Memory(self.memory(address, size)?)),
+            Read::Chain {
+                thread,
+                value,
+                view,
+            } => {
+                let other = self.other_thread(thread)?;
+                let chain =
+                    self.on_thread(other, |target| Self::chain(target, session, value, view))?;
+                Ok(Reply::Chain(Arc::new(chain)))
+            }
+            Read::Variables { thread, frame } => {
+                let frame = self.frame(session, thread, frame)?;
+                let other = self.other_thread(thread)?;
+                self.on_thread(other, |target| {
+                    let variables = debug::variables(session, target, &frame)?;
+                    Ok(Reply::Variables(
+                        variables
+                            .into_iter()
+                            .map(|variable| {
+                                let text = variable
+                                    .value
+                                    .text(target)
+                                    .map_err(|error| error.to_string());
+                                let bytes = variable.value.bytes(target).ok();
+                                ShownVariable {
+                                    variable,
+                                    text,
+                                    bytes,
+                                }
+                            })
+                            .collect(),
+                    ))
+                })
             }
             Read::Children(value) => {
                 let children = value.children(&mut self.target)?;
@@ -1081,17 +1675,28 @@ impl Run {
                             let text = value
                                 .text(&mut self.target)
                                 .map_err(|error| error.to_string());
-                            ShownValue { value, text }
+                            let bytes = value.bytes(&mut self.target).ok();
+                            ShownValue { value, text, bytes }
                         })
                         .collect(),
                 ))
             }
-            Read::Registers { frame } => {
-                let frame = self.frame(session, frame)?;
-                self.registers(&frame).map(Reply::Registers)
+            Read::Registers {
+                thread,
+                frame: index,
+            } => {
+                let frame = self.frame(session, thread, index)?;
+                let used = self.used(session, index, &frame);
+                let other = self.other_thread(thread)?;
+                self.on_thread(other, |target| Self::registers(target, &frame, &used))
+                    .map(Reply::Registers)
             }
-            Read::Stack { frame, words } => {
-                let frame = self.frame(session, frame)?;
+            Read::Stack {
+                thread,
+                frame,
+                words,
+            } => {
+                let frame = self.frame(session, thread, frame)?;
                 self.stack(&frame, words).map(Reply::Stack)
             }
             Read::Describe { address, view } => Ok(Reply::Address(Arc::new(debug::describe(
@@ -1147,13 +1752,18 @@ impl Run {
     }
 
     /// Every register of the target description at `frame`: the target's
-    /// at the innermost, what the unwinder recovered at a caller.
-    fn registers(&mut self, frame: &frames::Frame) -> Result<Arc<[Register]>, Failure> {
-        let slots = self.target.register_infos().to_vec();
+    /// at the innermost, what the unwinder recovered at a caller; `used`
+    /// those its function reads or writes.
+    fn registers(
+        target: &mut Target,
+        frame: &frames::Frame,
+        used: &HashSet<String>,
+    ) -> Result<Arc<[Register]>, Failure> {
+        let slots = target.register_infos().to_vec();
         let mut registers = Vec::with_capacity(slots.len());
         for slot in slots {
             let value = if frame.how == frames::How::Registers {
-                self.target
+                target
                     .register(slot.name.as_str())?
                     .map(|value| value.bytes)
             } else {
@@ -1163,12 +1773,224 @@ impl Run {
                     .map(|value| value.to_le_bytes().to_vec())
             };
             registers.push(Register {
+                used: used.contains(&slot.name),
                 name: slot.name,
                 group: slot.group,
                 value,
             });
         }
         Ok(registers.into())
+    }
+
+    /// The registers the function of frame `index` (at `frame`) reads or
+    /// writes, read once per function; none outside the binary.
+    fn used(
+        &mut self,
+        session: &Session,
+        index: usize,
+        frame: &frames::Frame,
+    ) -> Arc<HashSet<String>> {
+        // A caller's pc is a return address: its call is before it.
+        let function = self
+            .static_of(session, frame.pc)
+            .map(|address| address - u64::from(index != 0))
+            .and_then(|inside| debug::function_holding(session, inside));
+        let Some(function) = function else {
+            return Arc::default();
+        };
+        Arc::clone(
+            self.used
+                .entry(function.entry)
+                .or_insert_with(|| Arc::new(code::used_registers(session, function.id))),
+        )
+    }
+
+    /// `size` bytes from the live `address` (at most [`MEMORY_LIMIT`]),
+    /// none for each that does not read.
+    fn memory(&mut self, address: u64, size: usize) -> Result<Arc<[Option<u8>]>, Failure> {
+        let size = size.min(MEMORY_LIMIT);
+        let mut buffer = vec![0; size];
+        let mut bytes = vec![None; size];
+        let mut at = 0;
+        while let Some(rest) = buffer.get_mut(at..).filter(|rest| !rest.is_empty()) {
+            // Up to the first byte that does not read; the pages read are
+            // kept for the stop, so going on past it a byte at a time asks
+            // the stub nothing again.
+            let read = self
+                .target
+                .read_memory(address.wrapping_add(at as u64), rest)?;
+            for (slot, &byte) in bytes.iter_mut().skip(at).zip(rest.iter().take(read)) {
+                *slot = Some(byte);
+            }
+            at += read + 1;
+        }
+        Ok(bytes.into())
+    }
+
+    /// The chain of dereferences from `value`, each place described with
+    /// its C line in `view` (a stack place by the frames of the thread
+    /// `target` reads).
+    fn chain(
+        target: &mut Target,
+        session: &Session,
+        value: u64,
+        view: View,
+    ) -> Result<Chain, Failure> {
+        let found = target.chain(value, chain::DEPTH)?;
+        let mut describer = debug::Describer::new(view);
+        let mut links = Vec::with_capacity(found.links.len());
+        for link in found.links {
+            let place = describer
+                .describe(Some(session), target, link.address)?
+                .short();
+            let content = match link.content {
+                Content::Word(word) => ChainContent::Word(word),
+                Content::Code(bytes) => ChainContent::Code(bytes.and_then(|bytes| {
+                    let instruction = binbun_x86::decode(&bytes, Mode::Bits64).ok()?;
+                    Some(instruction.intel(link.address).to_string())
+                })),
+                Content::String { text, more } => ChainContent::String {
+                    text: String::from_utf8_lossy(&text).into_owned(),
+                    more,
+                },
+            };
+            links.push(ChainLink {
+                address: link.address,
+                place,
+                content,
+            });
+        }
+        Ok(Chain {
+            links,
+            cycle: found.cycle,
+        })
+    }
+
+    /// The modules loaded and the memory map, each region under the
+    /// module whose file it maps.
+    fn modules(&mut self, session: &Session) -> Result<ModuleMap, Failure> {
+        let listed = self.target.modules()?;
+        let unlisted = match listed.linked {
+            Linked::Listed => None,
+            Linked::NotYet => {
+                Some("the dynamic linker has not listed the libraries yet".to_owned())
+            }
+            Linked::Unknown => Some("the stub gives no library list".to_owned()),
+        };
+        let has_main = listed.main.is_some();
+        let loaded: Vec<binbun_debugger::modules::Module> = listed
+            .main
+            .into_iter()
+            .chain(
+                listed
+                    .libraries
+                    .into_iter()
+                    .filter(|library| !library.name.is_empty()),
+            )
+            .collect();
+        let reals: Vec<_> = loaded
+            .iter()
+            .map(|module| real_path(&module.name))
+            .collect();
+        let regions = match self.target.regions()? {
+            Some(regions) => Ok(regions
+                .into_iter()
+                .map(|(mapping, kind)| {
+                    let module = if kind == Kind::Image && has_main {
+                        Some(0)
+                    } else if mapping.path.as_deref() == Some("[vdso]") {
+                        // The vDSO's own page; `[vsyscall]` (of the same
+                        // kind) and `[vvar]` are no module's.
+                        loaded
+                            .iter()
+                            .position(|module| module.name.contains("vdso"))
+                    } else {
+                        mapping.file().and_then(|file| {
+                            let real = real_path(file);
+                            reals.iter().position(|module| *module == real)
+                        })
+                    };
+                    region(mapping, kind, module)
+                })
+                .collect::<Vec<_>>()),
+            None if self.target.pid().is_none() => {
+                Err("the stub does not say the process id: no memory map".to_owned())
+            }
+            None => Err("the stub has no host I/O (vFile): no memory map".to_owned()),
+        };
+        let project = identity(session);
+        let mut modules = Vec::with_capacity(loaded.len());
+        for (index, module) in loaded.into_iter().enumerate() {
+            let mapped = regions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|region| region.module == Some(index));
+            let main = (index == 0 && has_main).then(|| session.image()).flatten();
+            modules.push(self.loaded_module(
+                module,
+                mapped,
+                main.map(|image| image.base),
+                &project,
+            )?);
+        }
+        Ok(ModuleMap {
+            modules,
+            unlisted,
+            regions,
+        })
+    }
+
+    /// `module` as the Modules panel lists it: its `mapped` regions'
+    /// span, its identity from its live headers against `project`'s.
+    /// `main`: the binary's static base, if it is the main image.
+    fn loaded_module<'r>(
+        &mut self,
+        module: binbun_debugger::modules::Module,
+        mapped: impl Iterator<Item = &'r Region>,
+        main: Option<u64>,
+        project: &ModuleId,
+    ) -> Result<LoadedModule, TargetError> {
+        let (start, end, header) =
+            mapped.fold((None, None, None), |(start, end, header), region| {
+                (
+                    Some(start.map_or(region.start, |start: u64| start.min(region.start))),
+                    Some(end.map_or(region.end, |end: u64| end.max(region.end))),
+                    header.or((region.offset == 0).then_some(region.start)),
+                )
+            });
+        let name = project::file_name(Path::new(&module.name));
+        // Where its ELF header is: its mapping of the file's start, its slide
+        // then from its headers (the main image's from the entry is the
+        // binary's, wrong for another build); without the map, the main
+        // image's where the binary has it, a library's at its base.
+        let image = if let Some(header) = header {
+            module::live_image(&mut self.target, header, None)?
+        } else {
+            let header = main.map_or(module.base, |base| base.wrapping_add(module.base));
+            module::live_image(&mut self.target, header, Some(module.base))?
+        };
+        let (slide, build_id) = image.map_or((module.base, None), |(slide, id)| {
+            (slide, id.map(|id| hex(&id)))
+        });
+        let matched = if name != project.name {
+            Matched::Other
+        } else if let (Some(theirs), Some(ours)) = (&build_id, &project.build_id)
+            && theirs != ours
+        {
+            Matched::AnotherBuild
+        } else {
+            Matched::Project
+        };
+        Ok(LoadedModule {
+            path: module.name,
+            name,
+            base: start.unwrap_or(module.base),
+            size: start.zip(end).map(|(start, end)| end - start),
+            slide,
+            build_id,
+            matched,
+        })
     }
 
     /// `words` words of the stack from `frame`'s stack pointer up, with
@@ -1304,6 +2126,27 @@ fn locate(session: &Session, target: &mut Target, name: &str) -> Result<Located,
     } else {
         Located::Absent(format!("{name} is not loaded"))
     })
+}
+
+/// `mapping`, of `kind`, as a region of the memory map, of the module of
+/// that index.
+fn region(mapping: binbun_debugger::memory::Mapping, kind: Kind, module: Option<usize>) -> Region {
+    let flag = |on: bool, letter: char| if on { letter } else { '-' };
+    Region {
+        start: mapping.start,
+        end: mapping.end,
+        permissions: [
+            flag(mapping.permissions.read, 'r'),
+            flag(mapping.permissions.write, 'w'),
+            flag(mapping.permissions.execute, 'x'),
+        ]
+        .iter()
+        .collect(),
+        offset: mapping.offset,
+        path: mapping.path,
+        kind,
+        module,
+    }
 }
 
 /// Feeds a program on pipes its input: `file`'s bytes, then the end.

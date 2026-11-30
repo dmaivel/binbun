@@ -41,6 +41,17 @@ pub const HOVER_STEP: f64 = 1.0;
 /// added or removed line) and its ground, or another such wash it must not
 /// be taken for: five steps, so it is found, not looked for.
 pub const WASH_STEP: f64 = 5.0;
+/// The least CIEDE2000 difference between the stop line
+/// ([`Theme::debug_line`]) and what it is drawn on (the editor, a graph's
+/// block): eight steps, so the stop is seen at a glance on any theme (at
+/// five, Solarized Light's was a cream on a cream). From the other washes
+/// it keeps [`WASH_STEP`].
+pub const LINE_STEP: f64 = 8.0;
+/// The least CIEDE2000 difference between a table's striped rows and the
+/// panel: seen between flush rows, under a step.
+pub const STRIPE_STEP: f64 = 1.5;
+/// The most: a stripe never reads as a surface or a meaning.
+pub const STRIPE_MOST: f64 = 3.0;
 /// The least CIEDE2000 difference between the two colours of a pair of
 /// meanings (added and removed, a branch taken and not, success and
 /// error): a different colour, not a shade (past about 10 two colours are
@@ -154,8 +165,13 @@ pub(super) fn computed(theme: &Theme, role: &str) -> Option<u32> {
         )),
         "--warning" => Some(Meaning::Amber.fixed(theme.dark)),
         "--debug-line" => Some(stop_line(theme)),
-        "--debug-frame-line" => Some(paler(theme.debug_line, solid(theme.editor))),
+        "--debug-frame-line" => Some(paler(
+            theme.debug_line,
+            solid(theme.editor),
+            solid(theme.graph_surfaces().1),
+        )),
         "--origin" => Some(with_alpha(theme.accent, ORIGIN_ALPHA)),
+        "--row-stripe" => Some(stripe(theme, solid(theme.panel))),
         _ => None,
     }
 }
@@ -302,28 +318,131 @@ pub(super) fn adjust(theme: &mut Theme) {
     // Focus: the ring alone shows it.
     let edges = surfaces.map(|g| (g, NON_TEXT));
     t.border_focused = readable(t.border_focused, &edges, dark);
+
+    // A table's alternate rows, on the text as it is now: a step off the
+    // panel, no more.
+    let set = solid(t.row_stripe);
+    if !(STRIPE_STEP..=STRIPE_MOST).contains(&delta(set, panel)) || !stripe_holds(t, set, panel) {
+        t.row_stripe = stripe(t, panel);
+    }
+}
+
+/// A table's alternate rows' fill on `panel`: the text over it at the
+/// least alpha a stripe step off it (lighter on a dark theme, darker on a
+/// light one), opaque; the other way where that leaves the secondary text
+/// too faint on it or the stop line too near it.
+fn stripe(theme: &Theme, panel: u32) -> u32 {
+    let away = if theme.dark { 0x0000_00ff } else { 0xffff_ffff };
+    let toward = |ink: u32| {
+        (1..=u8::MAX)
+            .map(|alpha| over(with_alpha(ink, alpha), panel))
+            .find(|&c| delta(c, panel) >= STRIPE_STEP + 0.3)
+    };
+    let candidates = [toward(solid(theme.text)), toward(away)];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|&c| stripe_holds(theme, c, panel))
+        .or(candidates[0])
+        .unwrap_or(panel)
+}
+
+/// Whether stripe `c` on `panel` keeps the secondary text readable and
+/// the stop line a wash step off it.
+fn stripe_holds(theme: &Theme, c: u32, panel: u32) -> bool {
+    contrast(theme.text_muted, c) >= TEXT
+        && contrast(theme.text_placeholder, c) >= NON_TEXT
+        && delta(over(theme.debug_line, panel), c) >= WASH_STEP
 }
 
 /// The debugger's colours on `editor` and `panel`, and its rows as drawn
 /// (the stop line, a caller frame's): the stop's a wash found among the
 /// code's own (it replaces them on its row, and is never taken for them
-/// on others); a caller frame's paler, a step off it and off the editor;
-/// a breakpoint a red mark beside the code, on those rows too (the
-/// stop's, where it was hit, and a caller's) and in a panel; the Origin
-/// panel's wash, of the accent's hue too, never taken for the stop line.
+/// on others) and on a graph's block; a caller frame's paler, a step off
+/// it and off the editor and the block; a breakpoint a red mark beside
+/// the code, on those rows too (the stop's, where it was hit, and a
+/// caller's) and in a panel; the Origin panel's wash, of the accent's hue
+/// too, never taken for the stop line.
 fn debugger(t: &mut Theme, editor: u32, panel: u32) -> [u32; 2] {
     let dark = t.dark;
-    t.debug_line = wash_apart(t.debug_line, editor, &code_washes(t, editor), dark);
+    let block = solid(t.graph_surfaces().1);
+    let mut apart_from: Vec<(u32, f64)> = code_washes(t, editor)
+        .into_iter()
+        .map(|w| (w, WASH_STEP))
+        .collect();
+    apart_from.extend([(editor, LINE_STEP), (block, LINE_STEP)]);
+    t.debug_line = wash_apart_by(t.debug_line, editor, &apart_from, dark);
+    // A translucent line drawn on the block, not on the editor: opaque, it
+    // is the same on both.
+    if delta(over(t.debug_line, block), block) < LINE_STEP {
+        t.debug_line = wash_apart_by(over(t.debug_line, editor), editor, &apart_from, dark);
+    }
     let line = over(t.debug_line, editor);
     t.origin = wash_apart(t.origin, editor, &[line], dark);
+    let on_block = over(t.debug_line, block);
     let frame = over(t.debug_frame_line, editor);
-    if delta(frame, editor) < SURFACE_STEP || delta(frame, line) < SURFACE_STEP {
-        t.debug_frame_line = paler(t.debug_line, editor);
+    let frame_on_block = over(t.debug_frame_line, block);
+    if delta(frame, editor) < SURFACE_STEP
+        || delta(frame, line) < SURFACE_STEP
+        || delta(frame_on_block, block) < SURFACE_STEP
+        || delta(frame_on_block, on_block) < SURFACE_STEP
+    {
+        t.debug_frame_line = paler(t.debug_line, editor, block);
     }
     let frame = over(t.debug_frame_line, editor);
     let mark = [editor, panel, line, frame].map(|g| (g, NON_TEXT));
     t.breakpoint = meant(t.breakpoint, Meaning::Red, &mark, dark);
     [line, frame]
+}
+
+/// Someone else's stop line, followed, in the hue of `colour` (their
+/// avatar's): opaque, as near the editor's lightness and as pale as is a
+/// wash step off `editor` and off this window's stop line, with the
+/// text, the muted and the placeholder text reading on it. None found
+/// (no bundled theme): their colour as a changed line's wash.
+pub fn someones_line(t: &Theme, editor: u32, colour: u32) -> u32 {
+    let (h, _) = hue(colour);
+    let [l, ..] = lab(editor);
+    let line = over(t.debug_line, editor);
+    // Away from the text first: its contrast only grows.
+    let away = if t.dark { -1.0 } else { 1.0 };
+    let holds = |c: u32| {
+        delta(c, editor) >= WASH_STEP
+            && delta(c, line) >= WASH_STEP
+            && contrast(t.text, c) >= TEXT
+            && contrast(t.text_muted, c) >= NON_TEXT
+            && contrast(t.text_placeholder, c) >= NON_TEXT
+    };
+    (0..=12u8)
+        .flat_map(|step| [away, -away].map(|sign| l + sign * f64::from(step)))
+        .filter(|l| (0.0..=100.0).contains(l))
+        .find_map(|l| {
+            (2..=30u8)
+                .filter_map(|k| lch(l, h, f64::from(k) * 2.0))
+                .find(|&c| holds(c))
+        })
+        .unwrap_or_else(|| over(t.wash(colour), editor))
+}
+
+/// `colour` as a mark on `ground` (at least [`NON_TEXT`] off it): kept
+/// if it is one, else its lightness moved as little as makes it one,
+/// away from the ground's first (its hue kept).
+pub fn mark_on(colour: u32, ground: u32) -> u32 {
+    if contrast(colour, ground) >= NON_TEXT {
+        return colour;
+    }
+    let ([own, ..], [under, ..]) = (lab(colour), lab(ground));
+    let away = if own < under { -1.0 } else { 1.0 };
+    [away, -away]
+        .into_iter()
+        .find_map(|sign| {
+            (1..=100u8)
+                .map(|step| own + sign * f64::from(step))
+                .take_while(|l| (0.0..=100.0).contains(l))
+                .map(|l| with_lightness(colour, l))
+                .find(|&c| contrast(c, ground) >= NON_TEXT)
+        })
+        .unwrap_or(colour)
 }
 
 /// A control's states on `surfaces` (the editor, the panel, what floats),
@@ -630,9 +749,19 @@ fn tint_apart(c: u32, grounds: &[u32]) -> u32 {
 /// each of `others` (washes as drawn over the same ground): its alpha
 /// raised if it has one, else moved along L\* (toward the text).
 fn wash_apart(c: u32, ground: u32, others: &[u32], dark: bool) -> u32 {
+    let mut from = vec![(ground, WASH_STEP)];
+    from.extend(others.iter().map(|&o| (o, WASH_STEP)));
+    wash_apart_by(c, ground, &from, dark)
+}
+
+/// A wash over `ground` made strong enough that, drawn there, it is each
+/// of `from`'s least difference off its colour (the ground among them):
+/// its alpha raised if it has one, else moved along L\* (toward the
+/// text).
+fn wash_apart_by(c: u32, ground: u32, from: &[(u32, f64)], dark: bool) -> u32 {
     let passes = |c: u32| {
         let drawn = over(c, ground);
-        delta(drawn, ground) >= WASH_STEP && others.iter().all(|&o| delta(drawn, o) >= WASH_STEP)
+        from.iter().all(|&(f, least)| delta(drawn, f) >= least)
     };
     if passes(c) {
         return c;
@@ -644,9 +773,7 @@ fn wash_apart(c: u32, ground: u32, others: &[u32], dark: bool) -> u32 {
     {
         return raised;
     }
-    let mut from = vec![(ground, WASH_STEP)];
-    from.extend(others.iter().map(|&o| (o, WASH_STEP)));
-    apart(over(c, ground), &from, dark)
+    apart(over(c, ground), from, dark)
 }
 
 /// The alpha of an added, removed or changed line's wash: the least from
@@ -683,20 +810,24 @@ pub fn code_washes(t: &Theme, editor: u32) -> [u32; 5] {
 
 /// The stop line of a theme that leaves it out: of the accent's hue, its
 /// chroma at least [`LINE_CHROMA`] (the accent's if less), a
-/// [`WASH_STEP`] off the editor and off every wash on the code
-/// ([`code_washes`]). The first such from the editor's lightness toward
-/// the text's (at the editor's own, the text reads on it as on the
-/// editor), its chroma the least that passes: the quietest band that is
-/// found. One the text, the muted and the placeholder text read on
-/// ([`TEXT`], [`NON_TEXT`]) as they are, where there is one; else the
-/// first, and they are brought to it ([`adjust`]). Opaque.
+/// [`LINE_STEP`] off the editor and a graph's block and a [`WASH_STEP`]
+/// off every wash on the code ([`code_washes`]). The first such from the
+/// editor's lightness toward the text's (at the editor's own, the text
+/// reads on it as on the editor), its chroma the least that passes: the
+/// quietest band that is found. One the text, the muted and the
+/// placeholder text read on ([`TEXT`], [`NON_TEXT`]) as they are, where
+/// there is one; else the first, and they are brought to it ([`adjust`]).
+/// Opaque.
 fn stop_line(t: &Theme) -> u32 {
     let editor = solid(t.editor);
     let washes = code_washes(t, editor);
+    let block = solid(t.graph_surfaces().1);
     let (angle, chroma) = hue(solid(t.accent));
     let least = chroma.min(LINE_CHROMA);
     let found = |line: u32| {
-        delta(line, editor) >= WASH_STEP && washes.iter().all(|&w| delta(line, w) >= WASH_STEP)
+        delta(line, editor) >= LINE_STEP
+            && delta(line, block) >= LINE_STEP
+            && washes.iter().all(|&w| delta(line, w) >= WASH_STEP)
     };
     let inks = [
         (t.text, TEXT),
@@ -737,13 +868,14 @@ fn stop_line(t: &Theme) -> u32 {
 }
 
 /// A caller frame's line from the stop `line`: its wash over `editor` at
-/// the least alpha that is a [`SURFACE_STEP`] off the editor and off the
-/// stop line (opaque).
-fn paler(line: u32, editor: u32) -> u32 {
+/// the least alpha that is a [`SURFACE_STEP`] off the editor, a graph's
+/// `block` and the stop line on each (opaque).
+fn paler(line: u32, editor: u32, block: u32) -> u32 {
+    let grounds = [editor, block, over(line, editor), over(line, block)];
     let line = over(line, editor);
     (0..=u8::MAX)
         .map(|alpha| over(with_alpha(line, alpha), editor))
-        .find(|&f| delta(f, editor) >= SURFACE_STEP && delta(f, line) >= SURFACE_STEP)
+        .find(|&f| grounds.iter().all(|&g| delta(f, g) >= SURFACE_STEP))
         .unwrap_or(line)
 }
 

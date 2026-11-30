@@ -17,15 +17,19 @@
 //!   it. Restart on the tab launches the configuration again on the new
 //!   pseudo-terminal; closing the tab while the program runs terminates
 //!   it.
-//! - **The keys** (the Debug menu's): IDA's, steps by instruction in any
-//!   pane.
+//! - **The keys** (the Debug menu's): IDA's; F7 and F8 step a statement
+//!   where the focused pane shows C, an instruction elsewhere.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use binbun_gui_view::commands::Command;
-use binbun_gui_view::debug::{Control, DebugState, DebugView, Fold, Sent, quote, split_args};
+use binbun_gui_view::debug::{
+    Control, DebugState, DebugView, Fold, Sent, quote, split_args, step_request,
+};
+use binbun_gui_view::debug_presence::Stopped;
+use binbun_gui_view::debug_values::Shown;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{LineKind, Listing};
 use binbun_gui_view::terminal::{Exit, Program};
@@ -316,7 +320,32 @@ impl Workspace {
             self.debug_folded(&fold, cx);
             self.frames_folded(&fold);
         }
+        // The others see where this person's program stopped.
+        let stop = self.debug.stop.as_ref().and_then(Stopped::of_own);
+        self.publish_stop(stop);
+        self.ask_debug_values();
         cx.notify();
+    }
+
+    /// Sends the reads the Variables, Registers and Stack panels shown
+    /// need at this stop and have not asked, and Frames' threads opened
+    /// (none without a debugger).
+    pub fn ask_debug_values(&mut self) {
+        let Some(debugger) = &self.debugging.debugger else {
+            return;
+        };
+        if self.right_sidebar && self.right_dock.shows(Panel::Frames) {
+            for read in self.frames_panel.reads(&self.debug) {
+                self.debug.send(read, |request| debugger.request(request));
+            }
+        }
+        let shown = Shown {
+            variables: self.right_sidebar && self.right_dock.shows(Panel::Variables),
+            registers: self.right_sidebar && self.right_dock.shows(Panel::Registers),
+            stack: self.right_sidebar && self.right_dock.shows(Panel::Stack),
+        };
+        self.debug
+            .ask_values(shown, |request| debugger.request(request));
     }
 
     /// What the window does as an event folds.
@@ -327,12 +356,17 @@ impl Workspace {
                 if self.debugging.dialog.as_ref().is_some_and(Dialog::waiting) {
                     self.debugging.dialog = None;
                 }
+                self.unified_stop(None);
             }
             Fold::Stopped => {
                 if let Some(read) = self.debug.frames_request() {
                     self.send_debug(read, cx);
                 }
+                if let Some(read) = self.debug.threads_request() {
+                    self.send_debug(read, cx);
+                }
                 if let Some(address) = self.debug.pc_address() {
+                    self.unified_stop(Some(address));
                     self.show_debug_address(address);
                 }
             }
@@ -351,8 +385,17 @@ impl Workspace {
                     .is_some_and(|stop| stop.address.is_none())
                     && let Some(address) = self.debug.pc_address()
                 {
+                    self.unified_stop(Some(address));
                     self.show_debug_address(address);
                 }
+            }
+            Fold::ThreadFrames => {
+                let listing = self.listing.clone();
+                self.debug.locate_calls(|address| {
+                    listing
+                        .as_deref()
+                        .and_then(|listing| call_before(listing, address))
+                });
             }
             Fold::Ended => self.program_ended(),
             Fold::Refused(sent, why) => self.debug_refused(*sent, why),
@@ -392,21 +435,28 @@ impl Workspace {
         self.shared = Some(address);
         for id in synced {
             self.set_cursor(id, address, false);
+            // A graph shows the block holding it whole.
+            if let Some(state) = self.panes.get_mut(&id) {
+                state.graph.stop = true;
+            }
         }
         self.ensure_documents();
     }
 
-    /// Frame `index` selected (Frames' row): the synced panes go to it,
-    /// the keys back in the focused pane.
+    /// Frame `index` of thread `thread` selected (Frames' row; another
+    /// thread's makes it the one the panels read and the steps step): the
+    /// synced panes go to it, the keys back in the focused pane.
     pub fn select_debug_frame(
         &mut self,
+        thread: Option<u64>,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(address) = self.debug.select_frame(index) {
+        if let Some(address) = self.debug.select_thread_frame(thread, index) {
             self.show_debug_address(address);
         }
+        self.ask_debug_values();
         let id = self.layout.focused();
         self.focus_pane(id, window, cx);
         cx.notify();
@@ -458,12 +508,28 @@ impl Workspace {
             }
             Command::DebugContinue => self.send_debug(Request::Continue, cx),
             Command::DebugPause => self.send_debug(Request::Pause, cx),
-            Command::StepInto => self.send_debug(Request::StepInto, cx),
-            Command::StepOver => self.send_debug(Request::StepOver, cx),
-            Command::StepOut => self.send_debug(Request::StepOut, cx),
+            Command::StepInto | Command::StepOver => {
+                // In the C a statement, elsewhere an instruction.
+                let c = match self.layout.active(self.layout.focused()) {
+                    Some(TabKind::C { view, .. }) => Some(*view),
+                    _ => None,
+                };
+                let thread = self.debug.step_thread();
+                self.send_debug(step_request(command == Command::StepOver, c, thread), cx);
+            }
+            Command::StepOut => {
+                let thread = self.debug.step_thread();
+                self.send_debug(Request::StepOut { thread }, cx);
+            }
             Command::RunToCursor => {
                 if let Some(address) = self.current_address() {
-                    self.send_debug(Request::RunToCursor(address), cx);
+                    self.send_debug(
+                        Request::RunToCursor {
+                            address,
+                            thread: self.debug.step_thread(),
+                        },
+                        cx,
+                    );
                 }
             }
             Command::ToggleBreakpoint => {
@@ -473,7 +539,12 @@ impl Workspace {
             Command::DebugRestart => self.restart_program(window, cx),
             Command::DebugTerminate => self.send_debug(Request::Terminate, cx),
             Command::DebugDetach => self.send_debug(Request::Detach, cx),
-            Command::Frames => self.toggle_panel(Panel::Frames),
+            Command::Variables => self.open_panel(Panel::Variables),
+            Command::Frames => self.open_panel(Panel::Frames),
+            Command::Registers => self.open_panel(Panel::Registers),
+            Command::Stack => self.open_panel(Panel::Stack),
+            Command::Breakpoints => self.open_panel(Panel::Breakpoints),
+            Command::Modules => self.open_panel(Panel::Modules),
             _ => return false,
         }
         true
@@ -541,7 +612,13 @@ impl Workspace {
             if self.debug.allows(Control::RunToCursor).is_ok()
                 && let Some(address) = pane.and_then(|id| self.cursor_address(id))
             {
-                self.send_debug(Request::RunToCursor(address), cx);
+                self.send_debug(
+                    Request::RunToCursor {
+                        address,
+                        thread: self.debug.step_thread(),
+                    },
+                    cx,
+                );
             }
         } else {
             self.run(command, window, cx);
@@ -579,7 +656,12 @@ impl Workspace {
     }
 
     /// Launches `config` on the program's terminal (made, or run again).
-    fn launch(&mut self, config: RunConfig, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn launch(
+        &mut self,
+        config: RunConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.ensure_debugger(cx) {
             return;
         }

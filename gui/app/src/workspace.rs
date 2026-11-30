@@ -87,6 +87,7 @@ use crate::threads_view::ThreadsUi;
 use crate::type_field::CTypeField;
 use crate::ui::gallery::Gallery;
 use crate::unified_view::UnifiedUi;
+use crate::values_view::ValuesUi;
 use crate::variables_view::VariablesUi;
 use crate::window_tabs::WindowTabs;
 
@@ -680,6 +681,8 @@ pub struct Workspace {
     pub debugging: DebugUi,
     /// The Frames panel's library runs opened.
     pub frames_panel: FramesPanel,
+    /// How the Variables, Registers and Stack panels were drawn.
+    pub values_ui: ValuesUi,
     /// The view last chosen for a listing pane: the graph.
     pub last_graph: bool,
     /// The hex view's byte space, overlays and inspector.
@@ -897,6 +900,7 @@ impl Workspace {
             debug: DebugView::default(),
             debugging: DebugUi::default(),
             frames_panel: FramesPanel::default(),
+            values_ui: ValuesUi::default(),
             last_graph: false,
             hex: HexUi::default(),
             unified: UnifiedUi::default(),
@@ -2456,12 +2460,12 @@ impl Workspace {
             symbols_offer: matches!(symbols, Some(Bar::Offer { .. })),
             downloading: matches!(symbols, Some(Bar::Downloading { .. })),
             listing: self.shows_listing(),
+            c: matches!(kind, Some(TabKind::C { .. })),
             refusals: self.refusals(),
             live: self.collab.live(),
             session_panel: self.panel_shown(Panel::Session(Tab::Chat)),
             threads_panel: self.panel_shown(Panel::Threads),
             review_panel: self.panel_shown(Panel::Review),
-            frames_panel: self.panel_shown(Panel::Frames),
             debug: self.debug.allowed(),
             threadable: self.threadable(),
             view_only: self.edits_off().is_some(),
@@ -2633,7 +2637,12 @@ impl Workspace {
             | Command::DebugRestart
             | Command::DebugTerminate
             | Command::DebugDetach
-            | Command::Frames => {}
+            | Command::Variables
+            | Command::Frames
+            | Command::Registers
+            | Command::Stack
+            | Command::Breakpoints
+            | Command::Modules => {}
             Command::SaveProject => {
                 self.apply_struct_tab(id, window, cx);
                 if let Some(Err(error)) = self.session.as_ref().map(Session::save) {

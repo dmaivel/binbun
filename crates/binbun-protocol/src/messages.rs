@@ -150,12 +150,47 @@ pub struct OfChange {
     pub id: String,
 }
 
-/// `presence.set`'s parameters: the address an agent's code works at.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `presence.set`'s parameters: the address an agent's code works at,
+/// and what its debugger says, if it says it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Presence {
     /// The address.
     #[serde(default, with = "hex::option")]
     pub address: Option<u64>,
+    /// The agent's debugger, if this says it: where its program stopped,
+    /// or that none is stopped. Absent: as last said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debugger: Option<Debugging>,
+}
+
+/// What an agent's debugger says in `presence.set`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Debugging {
+    /// Where its program stopped; none while it runs, or once it ended.
+    /// Said again while it stays stopped: a stop not said again for a
+    /// while is no longer shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<AgentStop>,
+}
+
+/// Where an agent's program stopped. No values: only the place.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStop {
+    /// The module the pc is in, by its file name; none for the
+    /// database's binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// The pc's static address in that module.
+    #[serde(with = "hex")]
+    pub address: u64,
+    /// The thread that stopped, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<u64>,
+    /// Why: `entry`, `breakpoint`, `step`, `interrupt` or `signal`.
+    pub reason: String,
+    /// The signal's name (`SIGSEGV`), for `signal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
 }
 
 /// Someone in the session (`session.members`): a person or an agent.

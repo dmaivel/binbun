@@ -103,6 +103,13 @@
 //!   way the pc is from a pane that does not show it.
 //! - [`debug_frames`]: the Frames panel's rows: each frame's place, C
 //!   line and unwinding, greyed once the program runs on or ended.
+//! - [`debug_breakpoints`]: the Breakpoints panel's rows: each
+//!   breakpoint's state, place, kind and hits, why it is unbound.
+//! - [`debug_modules`]: the Modules panel: the program's modules, their
+//!   identity against the project's, the memory map folded under them.
+//! - [`debug_values`]: the Variables, Registers and Stack panels: the
+//!   values each reads at a stop, kept per frame, and what changed since
+//!   the last stop.
 
 pub mod agents;
 pub mod banners;
@@ -117,8 +124,12 @@ pub mod context;
 pub mod corrections;
 mod crash_safe;
 pub mod debug;
+pub mod debug_breakpoints;
 pub mod debug_frames;
 pub mod debug_marks;
+pub mod debug_modules;
+pub mod debug_presence;
+pub mod debug_values;
 pub mod facts;
 pub mod feature_map;
 pub mod findings;

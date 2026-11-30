@@ -1,26 +1,31 @@
-//! The Frames panel: the stop's thread as a section header over its
-//! frames, innermost first, each a two-line row: its icon (the stop's
+//! The Frames panel: each thread as a section header over its frames
+//! (the stop's thread first and open, the others folded until opened,
+//! their frames read then; a program of one thread has its one header),
+//! innermost first, each a two-line row: its icon (the stop's
 //! arrow, a caller's return, a library), the function and the offset of
 //! its place (frame 0's pc, a caller's call), its static address; under
 //! them the code at that place (the app reads it: the C line, else the
 //! instruction) or, outside the binary, the module's path. A frame
 //! unwound the weaker way (the frame pointer, the analysis's offsets) is
 //! tagged. Runs of frames outside the binary fold into one row that opens
-//! on a click. The selected frame is lit; the last stop's frames are
-//! greyed while the program runs and after it ended; with no session, how
-//! to start one.
+//! on a click. The selected frame is lit (another thread's selects that
+//! thread); the last stop's frames are greyed while the program runs and
+//! after it ended; with no session, how to start one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use binbun_session::debugger::How;
+use binbun_session::debugger::{How, Request, ThreadState};
 
-use crate::debug::{DebugState, DebugView, FrameView};
+use crate::debug::{DebugState, DebugView, FrameView, ThreadView};
 
 /// A frame's icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameIcon {
     /// The innermost frame: the stop's arrow.
     Stop,
+    /// The innermost frame of a thread held with the program: the
+    /// caller line's arrow, as the views draw it.
+    Held,
     /// A caller in the binary: a return.
     Caller,
     /// A caller outside the binary: a library.
@@ -105,12 +110,10 @@ pub enum Entry {
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FramesBody {
-    /// The frames under their thread's header.
+    /// The frames under their threads' headers.
     List {
-        /// The header: `Thread 1 · debuggee`.
-        thread: String,
-        /// The rows, innermost first.
-        entries: Vec<Entry>,
+        /// The threads, the stop's first.
+        threads: Vec<ThreadSection>,
         /// They are the stop's (else the last stop's: greyed, and not
         /// selectable).
         live: bool,
@@ -124,28 +127,96 @@ pub enum FramesBody {
     },
 }
 
+/// A thread's header and its frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSection {
+    /// Its thread's id, if known.
+    pub thread: Option<u64>,
+    /// Its header: `Main thread · debuggee` (the one thread of a
+    /// program), `Main thread`, its name, `Thread 2`.
+    pub title: String,
+    /// With more than one thread: whether it is the stop's or held.
+    pub state: Option<ThreadState>,
+    /// With more than one thread: whether it is open (it folds).
+    pub open: Option<bool>,
+    /// Its rows, innermost first, while open.
+    pub entries: Vec<Entry>,
+    /// While open without rows: why (being read, or did not read).
+    pub note: Option<String>,
+}
+
+/// What a thread's state says beside its header.
+pub const fn state_word(state: ThreadState) -> &'static str {
+    match state {
+        ThreadState::Stopped => "stopped",
+        ThreadState::Held => "held",
+    }
+}
+
+/// What a thread's state means, for its tooltip.
+pub const fn state_why(state: ThreadState) -> &'static str {
+    match state {
+        ThreadState::Stopped => "The thread whose stop it is",
+        ThreadState::Held => "Stopped with the program, where it was",
+    }
+}
+
 /// The panel's own state: the runs of library frames opened, for the
-/// frames read at one stop.
+/// frames read at one stop; the threads opened or folded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FramesPanel {
     generation: Option<u64>,
-    open: HashSet<usize>,
+    open: HashSet<(Option<u64>, usize)>,
+    /// Threads opened or folded by the person (else the stop's and the
+    /// selected one open, the others folded).
+    threads: HashMap<u64, bool>,
 }
 
 impl FramesPanel {
-    /// Opens the folded run starting at frame `first` of `view`'s frames.
-    pub fn open(&mut self, view: &DebugView, first: usize) {
+    /// Opens the folded run starting at frame `first` of `thread`'s
+    /// frames in `view`.
+    pub fn open(&mut self, view: &DebugView, thread: Option<u64>, first: usize) {
         if self.generation != view.frames_generation {
             self.generation = view.frames_generation;
             self.open.clear();
         }
-        self.open.insert(first);
+        self.open.insert((thread, first));
     }
 
-    /// Whether the run starting at frame `first` of `view`'s frames is
-    /// open.
-    fn is_open(&self, view: &DebugView, first: usize) -> bool {
-        self.generation == view.frames_generation && self.open.contains(&first)
+    /// Whether the run starting at frame `first` of `thread`'s frames in
+    /// `view` is open.
+    fn is_open(&self, view: &DebugView, thread: Option<u64>, first: usize) -> bool {
+        self.generation == view.frames_generation && self.open.contains(&(thread, first))
+    }
+
+    /// Whether thread `thread`'s header is open in `view`.
+    fn thread_open(&self, view: &DebugView, thread: &ThreadView) -> bool {
+        self.threads.get(&thread.id).copied().unwrap_or(
+            thread.state == ThreadState::Stopped || Some(thread.id) == view.frames_thread,
+        )
+    }
+
+    /// Opens thread `id`'s header in `view`, or folds it.
+    pub fn toggle_thread(&mut self, view: &DebugView, id: u64) {
+        let open = view
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .is_some_and(|thread| self.thread_open(view, thread));
+        self.threads.insert(id, !open);
+    }
+
+    /// The reads of the frames of the threads opened that are not read or
+    /// asked at the stop.
+    pub fn reads(&self, view: &DebugView) -> Vec<Request> {
+        if view.threads.len() < 2 {
+            return Vec::new();
+        }
+        view.threads
+            .iter()
+            .filter(|thread| self.thread_open(view, thread))
+            .filter_map(|thread| view.thread_frames_request(thread.id))
+            .collect()
     }
 
     /// The panel's body for `view`.
@@ -167,23 +238,61 @@ impl FramesPanel {
             };
             return FramesBody::Empty { sentence, run };
         }
-        let program = view
-            .started
-            .as_ref()
-            .map(|started| file_name(&started.program).to_owned());
-        // The thread whose id is the process's is its main thread.
-        let pid = view.started.as_ref().and_then(|started| started.pid);
-        let thread = match view.frames_thread {
-            Some(thread) if Some(thread) == pid => "Main thread".to_owned(),
-            Some(thread) => format!("Thread {thread}"),
-            None => "Thread".to_owned(),
-        };
-        let thread = match program {
-            Some(program) => format!("{thread} · {program}"),
-            None => thread,
-        };
+        let live = view.frames_live();
+        if view.threads.len() < 2 {
+            let section = ThreadSection {
+                thread: view.frames_thread,
+                title: one_thread(view),
+                state: None,
+                open: None,
+                entries: self.entries(view, view.frames_thread, &view.frames, true),
+                note: None,
+            };
+            return FramesBody::List {
+                threads: vec![section],
+                live,
+            };
+        }
+        // The stop's thread first, the others as the stub lists them.
+        let mut threads: Vec<_> = view.threads.iter().collect();
+        threads.sort_by_key(|thread| thread.state != ThreadState::Stopped);
+        let threads = threads
+            .into_iter()
+            .map(|thread| {
+                let open = self.thread_open(view, thread);
+                let (entries, note) = match (open, view.frames_of(thread.id)) {
+                    (false, _) => (Vec::new(), None),
+                    (true, Some(Ok(frames))) => {
+                        let stopped = thread.state == ThreadState::Stopped;
+                        (self.entries(view, Some(thread.id), frames, stopped), None)
+                    }
+                    (true, Some(Err(why))) => (Vec::new(), Some(why.to_owned())),
+                    (true, None) if live => (Vec::new(), Some("Reading the frames…".to_owned())),
+                    (true, None) => (Vec::new(), Some("Not read at this stop".to_owned())),
+                };
+                ThreadSection {
+                    thread: Some(thread.id),
+                    title: thread_title(view, thread),
+                    state: Some(thread.state),
+                    open: Some(open),
+                    entries,
+                    note,
+                }
+            })
+            .collect();
+        FramesBody::List { threads, live }
+    }
+
+    /// The rows of `frames`, `thread`'s in `view` (`stopped`: the stop's).
+    fn entries(
+        &self,
+        view: &DebugView,
+        thread: Option<u64>,
+        frames: &[FrameView],
+        stopped: bool,
+    ) -> Vec<Entry> {
+        let selected = (thread == view.frames_thread).then_some(view.selected_frame);
         let mut entries = Vec::new();
-        let frames = &view.frames;
         let mut index = 0;
         while let Some(frame) = frames.get(index) {
             // A run of two or more frames outside the binary in one
@@ -197,7 +306,7 @@ impl FramesPanel {
             } else {
                 1
             };
-            if run >= 2 && !self.is_open(view, index) {
+            if run >= 2 && !self.is_open(view, thread, index) {
                 entries.push(Entry::Folded {
                     first: index,
                     count: run,
@@ -206,18 +315,56 @@ impl FramesPanel {
                 index += run;
                 continue;
             }
-            entries.push(Entry::Frame(row(
-                index,
-                frame,
-                index == view.selected_frame,
-            )));
+            let mut shown = row(index, frame, Some(index) == selected);
+            if index == 0 && !stopped {
+                shown.icon = FrameIcon::Held;
+            }
+            entries.push(Entry::Frame(shown));
             index += 1;
         }
-        FramesBody::List {
-            thread,
-            entries,
-            live: view.frames_live(),
-        }
+        entries
+    }
+}
+
+/// The one thread's header: `Main thread · debuggee` (the thread whose
+/// id is the process's is its main thread).
+fn one_thread(view: &DebugView) -> String {
+    let program = view
+        .started
+        .as_ref()
+        .map(|started| file_name(&started.program).to_owned());
+    let pid = view.started.as_ref().and_then(|started| started.pid);
+    let thread = match view.frames_thread {
+        Some(thread) if Some(thread) == pid => "Main thread".to_owned(),
+        Some(thread) => format!("Thread {thread}"),
+        None => "Thread".to_owned(),
+    };
+    match program {
+        Some(program) => format!("{thread} · {program}"),
+        None => thread,
+    }
+}
+
+/// A thread's header among several: `Main thread` (its id the
+/// process's), the name the program gave it, else `Thread 2` (its number
+/// in the run, else its id).
+fn thread_title(view: &DebugView, thread: &ThreadView) -> String {
+    let pid = view.started.as_ref().and_then(|started| started.pid);
+    if Some(thread.id) == pid {
+        return "Main thread".to_owned();
+    }
+    // A thread's name is the program's own unless the program named it.
+    let main = view
+        .threads
+        .iter()
+        .find(|other| Some(other.id) == pid)
+        .and_then(|main| main.name.as_deref());
+    match thread.name.as_deref() {
+        Some(name) if !name.is_empty() && pid.is_some() && Some(name) != main => name.to_owned(),
+        _ => match view.thread_number(thread.id) {
+            Some(number) => format!("Thread {number}"),
+            None => format!("Thread {}", thread.id),
+        },
     }
 }
 
@@ -284,10 +431,11 @@ mod tests {
     use std::sync::Arc;
 
     use binbun_session::debugger::{
-        Debug, Frame, How, Read, Reason, Reply, Request, Started, State, Stopped,
+        Debug, Frame, How, Read, Reason, Reply, Request, Started, State, Stopped, Thread,
+        ThreadState,
     };
 
-    use super::{Entry, FramesBody, FramesPanel, Weak};
+    use super::{Entry, FrameIcon, FramesBody, FramesPanel, ThreadSection, Weak};
     use crate::debug::{DebugView, FRAMES};
 
     const BINARY: &str = "/repo/tests/fixtures/debuggee-O0-x86_64.elf";
@@ -345,7 +493,10 @@ mod tests {
             read,
             Request::Read {
                 generation: 3,
-                read: Read::Frames { limit: FRAMES }
+                read: Read::Frames {
+                    thread: None,
+                    limit: FRAMES
+                }
             }
         ));
         view.send(read, |_| 1);
@@ -365,13 +516,24 @@ mod tests {
         view
     }
 
-    /// Each entry in short: a frame's icon, name and offset, address,
-    /// code place or module, tag; a fold's count and module.
-    fn shown(body: &FramesBody) -> Vec<String> {
-        let FramesBody::List { entries, .. } = body else {
+    /// The body's threads.
+    fn sections(body: &FramesBody) -> &[ThreadSection] {
+        let FramesBody::List { threads, .. } = body else {
             panic!("a list");
         };
-        entries
+        threads
+    }
+
+    /// Each entry of the first thread in short.
+    fn shown(body: &FramesBody) -> Vec<String> {
+        entries(&sections(body)[0])
+    }
+
+    /// Each entry in short: a frame's icon, name and offset, address,
+    /// code place or module, tag; a fold's count and module.
+    fn entries(section: &ThreadSection) -> Vec<String> {
+        section
+            .entries
             .iter()
             .map(|entry| match entry {
                 Entry::Frame(row) => format!(
@@ -402,10 +564,12 @@ mod tests {
         let view = at_the_stop();
         let mut panel = FramesPanel::default();
         let body = panel.body(&view);
-        let FramesBody::List { thread, live, .. } = &body else {
+        let FramesBody::List { threads, live } = &body else {
             panic!("a list");
         };
-        assert_eq!(thread, "Main thread · debuggee-O0-x86_64.elf");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "Main thread · debuggee-O0-x86_64.elf");
+        assert_eq!((threads[0].state, threads[0].open), (None, None));
         assert!(live);
         // A caller's place is its call (5 bytes before its return).
         assert_eq!(
@@ -418,7 +582,7 @@ mod tests {
                 "Caller _start+20h 1140 1140 analysis",
             ]
         );
-        panel.open(&view, 3);
+        panel.open(&view, Some(1), 3);
         assert_eq!(
             shown(&panel.body(&view))[3..5],
             [
@@ -458,10 +622,7 @@ mod tests {
         assert!(entries[0].starts_with("Stop read+9Dh 7FFFF7E9D1AD"));
         assert_eq!(entries[1], "2 frames in libc.so.6 from 1");
         assert!(entries[2].ends_with("frame pointer"));
-        let FramesBody::List { thread, .. } = body else {
-            panic!("a list");
-        };
-        assert_eq!(thread, "Thread 1");
+        assert_eq!(sections(&body)[0].title, "Thread 1");
     }
 
     #[test]
@@ -469,10 +630,9 @@ mod tests {
         let mut view = at_the_stop();
         assert_eq!(view.select_frame(1), Some(0x15b4));
         assert_eq!(view.frame_line(), Some(0x15b4));
-        let FramesBody::List { entries, .. } = FramesPanel::default().body(&view) else {
-            panic!("a list");
-        };
-        let lit: Vec<usize> = entries
+        let body = FramesPanel::default().body(&view);
+        let lit: Vec<usize> = sections(&body)[0]
+            .entries
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Frame(row) if row.selected => Some(row.index),
@@ -492,17 +652,13 @@ mod tests {
         view.select_frame(1);
         view.apply(&Debug::State(State::Running));
         let panel = FramesPanel::default();
-        let FramesBody::List {
-            entries,
-            live,
-            thread,
-        } = panel.body(&view)
-        else {
+        let body = panel.body(&view);
+        let FramesBody::List { threads, live } = &body else {
             panic!("the last stop's rows");
         };
         assert!(!live);
-        assert_eq!(entries.len(), 5);
-        assert_eq!(thread, "Main thread · debuggee-O0-x86_64.elf");
+        assert_eq!(threads[0].entries.len(), 5);
+        assert_eq!(threads[0].title, "Main thread · debuggee-O0-x86_64.elf");
         // Not live: selecting does nothing.
         assert_eq!(view.select_frame(2), None);
         assert_eq!(view.selected_frame, 1);
@@ -533,5 +689,160 @@ mod tests {
         view.frames.remove(4);
         let entries = shown(&FramesPanel::default().body(&view));
         assert!(entries[3].starts_with("Library __libc_init_first+91h"));
+    }
+
+    /// The threads fixture's stop: main (thread 1) at `main_stop`, the
+    /// worker (thread 2) held in `worker_spin`.
+    const WORKER: u64 = 2;
+
+    fn threads_stop(view: &mut DebugView, generation: u64, number: &mut u64) {
+        fn send(view: &mut DebugView, request: Request, number: &mut u64) -> u64 {
+            *number += 1;
+            view.send(request, |_| *number);
+            *number
+        }
+        view.apply(&Debug::State(State::Stopped(Arc::new(Stopped {
+            generation,
+            thread: Some(1),
+            pc: 0x5555_5555_51d0,
+            address: Some(0x11d0),
+            place: None,
+            reason: Reason::Breakpoint { id: 1 },
+        }))));
+        let read = view.frames_request().expect("stopped");
+        let request = send(view, read, number);
+        view.apply(&Debug::Reply {
+            request,
+            result: Ok(Reply::Frames(Arc::from([
+                inside(0x5555_5555_51d0, 0x11c9, "main_stop", How::Registers),
+                inside(0x5555_5555_5260, 0x11e0, "main", How::Cfi),
+            ]))),
+        });
+        let read = view.threads_request().expect("stopped");
+        let request = send(view, read, number);
+        view.apply(&Debug::Reply {
+            request,
+            result: Ok(Reply::Threads(Arc::from([
+                Thread {
+                    id: 1,
+                    name: Some("threads-O0-x86_".into()),
+                    core: Some(0),
+                    state: ThreadState::Stopped,
+                },
+                Thread {
+                    id: WORKER,
+                    name: Some("threads-O0-x86_".into()),
+                    core: Some(1),
+                    state: ThreadState::Held,
+                },
+            ]))),
+        });
+    }
+
+    #[test]
+    fn each_thread_has_a_header_the_others_read_when_opened() {
+        let mut view = DebugView::default();
+        view.apply(&Debug::State(State::Starting));
+        view.apply(&Debug::Started(Arc::new(Started {
+            program: "/repo/tests/fixtures/threads-O0-x86_64.elf".into(),
+            args: Vec::new(),
+            pid: Some(1),
+            launched: true,
+        })));
+        let mut number = 0;
+        threads_stop(&mut view, 3, &mut number);
+        let mut panel = FramesPanel::default();
+        let body = panel.body(&view);
+        let threads = sections(&body);
+        let heads: Vec<_> = threads
+            .iter()
+            .map(|thread| (thread.title.as_str(), thread.state, thread.open))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                ("Main thread", Some(ThreadState::Stopped), Some(true)),
+                ("Thread 2", Some(ThreadState::Held), Some(false)),
+            ]
+        );
+        assert_eq!(entries(&threads[0]).len(), 2);
+        assert_eq!(threads[1].entries, Vec::<Entry>::new());
+        // Folded: nothing read.
+        assert!(panel.reads(&view).is_empty());
+        panel.toggle_thread(&view, WORKER);
+        let reads = panel.reads(&view);
+        assert!(matches!(
+            reads.as_slice(),
+            [Request::Read {
+                generation: 3,
+                read: Read::Frames {
+                    thread: Some(WORKER),
+                    limit: FRAMES
+                }
+            }]
+        ));
+        let body = panel.body(&view);
+        assert_eq!(
+            sections(&body)[1].note.as_deref(),
+            Some("Reading the frames…")
+        );
+        for read in reads {
+            view.send(read, |_| 10);
+        }
+        // Asked once.
+        assert!(panel.reads(&view).is_empty());
+        view.apply(&Debug::Reply {
+            request: 10,
+            result: Ok(Reply::Frames(Arc::from([
+                inside(0x5555_5555_5190, 0x1169, "worker_spin", How::Registers),
+                inside(0x5555_5555_51c0, 0x11a0, "worker_main", How::Cfi),
+            ]))),
+        });
+        view.locate_calls(|address| Some(address - 5));
+        let body = panel.body(&view);
+        let worker = &sections(&body)[1];
+        assert_eq!(
+            entries(worker),
+            [
+                "Held worker_spin+27h 1190 1190 ",
+                "Caller worker_main+1Bh 11BB 11BB "
+            ]
+        );
+        assert!(worker.entries.iter().all(|entry| !matches!(
+            entry,
+            Entry::Frame(row) if row.selected
+        )));
+        assert!(matches!(
+            &sections(&body)[0].entries[0],
+            Entry::Frame(row) if row.selected && row.icon == FrameIcon::Stop
+        ));
+        // Folded again, it stays read; the next stop reads it again.
+        panel.toggle_thread(&view, WORKER);
+        assert_eq!(sections(&panel.body(&view))[1].open, Some(false));
+        panel.toggle_thread(&view, WORKER);
+        threads_stop(&mut view, 4, &mut number);
+        assert_eq!(panel.reads(&view).len(), 1);
+    }
+
+    #[test]
+    fn a_lone_thread_keeps_its_one_header_once_threads_are_read() {
+        let mut view = at_the_stop();
+        view.send(view.threads_request().expect("stopped"), |_| 9);
+        view.apply(&Debug::Reply {
+            request: 9,
+            result: Ok(Reply::Threads(Arc::from([Thread {
+                id: 1,
+                name: None,
+                core: None,
+                state: ThreadState::Stopped,
+            }]))),
+        });
+        let body = FramesPanel::default().body(&view);
+        assert_eq!(sections(&body).len(), 1);
+        assert_eq!(
+            sections(&body)[0].title,
+            "Main thread · debuggee-O0-x86_64.elf"
+        );
+        assert!(FramesPanel::default().reads(&view).is_empty());
     }
 }

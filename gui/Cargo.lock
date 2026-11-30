@@ -867,6 +867,7 @@ dependencies = [
  "rustix",
  "tikv-jemallocator",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "ttf-parser",
 ]
 
@@ -877,6 +878,7 @@ dependencies = [
  "binbun",
  "binbun-ast",
  "binbun-cli",
+ "binbun-debugger",
  "binbun-debuginfo",
  "binbun-decompile",
  "binbun-demangle",
@@ -981,6 +983,7 @@ dependencies = [
  "binbun-x86",
  "blake3",
  "ed25519-dalek",
+ "gdb-remote",
  "postcard",
  "regex",
  "ring",

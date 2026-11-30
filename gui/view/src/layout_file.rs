@@ -49,7 +49,8 @@ use crate::unified::{Expanded, Fold, Layers, UnifiedView};
 pub const FORMAT: i64 = 2;
 
 /// A panel of the right dock as saved: one that restores from the project
-/// alone (the session's panels and Value Origin do not).
+/// alone (the session's panels and Value Origin do not), and the
+/// debugger's (empty until a program runs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavedPanel {
     /// The threads.
@@ -59,15 +60,46 @@ pub enum SavedPanel {
     Review,
     /// The Pathfinder (its question is the project's own file).
     Pathfinder,
+    /// The debugger's Variables.
+    Variables,
+    /// The debugger's Frames.
+    Frames,
+    /// The debugger's Registers.
+    Registers,
+    /// The debugger's Stack.
+    Stack,
+    /// The debugger's Breakpoints.
+    Breakpoints,
+    /// The debugger's Modules.
+    Modules,
 }
 
 impl SavedPanel {
+    /// Every panel saved.
+    const ALL: [Self; 9] = [
+        Self::Threads,
+        Self::Review,
+        Self::Pathfinder,
+        Self::Variables,
+        Self::Frames,
+        Self::Registers,
+        Self::Stack,
+        Self::Breakpoints,
+        Self::Modules,
+    ];
+
     /// Its name in the file.
     fn name(self) -> &'static str {
         match self {
             Self::Threads => "threads",
             Self::Review => "review",
             Self::Pathfinder => "pathfinder",
+            Self::Variables => "variables",
+            Self::Frames => "frames",
+            Self::Registers => "registers",
+            Self::Stack => "stack",
+            Self::Breakpoints => "breakpoints",
+            Self::Modules => "modules",
         }
     }
 
@@ -76,9 +108,7 @@ impl SavedPanel {
         if name == "history" {
             return Some(Self::Review);
         }
-        [Self::Threads, Self::Review, Self::Pathfinder]
-            .into_iter()
-            .find(|panel| panel.name() == name)
+        Self::ALL.into_iter().find(|panel| panel.name() == name)
     }
 }
 
@@ -94,7 +124,7 @@ pub struct SavedHalf {
 
 /// The right dock as saved: its halves (top, then the one stacked under
 /// it), the top half's share of the height while both show, whether it
-/// is shown.
+/// is shown, whether the debugger's panels were laid out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedRight {
     /// The top half, then the bottom one.
@@ -103,6 +133,9 @@ pub struct SavedRight {
     pub split: f32,
     /// Whether it is shown.
     pub shown: bool,
+    /// Whether the debugger's panels were laid out in it (a first
+    /// session's): from then they stay where the person left them.
+    pub debugger: bool,
     /// Whether it was read from a layout saved with the History panel
     /// (`history`): the Review opens on its Changes then. Never written.
     pub from_history: bool,
@@ -421,10 +454,14 @@ fn read_dock(table: &Table) -> Option<DockParts<SavedTab>> {
 }
 
 /// The right dock as written: each half's panels (`top`, `bottom`) and
-/// the one in front, the top half's share, whether it is shown.
+/// the one in front, the top half's share, whether it is shown and the
+/// debugger's panels were laid out.
 fn right_table(right: &SavedRight) -> Table {
     let mut table = Table::new();
     table.insert("shown", toml_edit::value(right.shown));
+    if right.debugger {
+        table.insert("debugger", toml_edit::value(true));
+    }
     table.insert("split", toml_edit::value(rounded(right.split)));
     for (half, key) in right.halves.iter().zip(["top", "bottom"]) {
         let panels: Array = half.panels.iter().map(|p| p.name()).collect();
@@ -438,7 +475,8 @@ fn right_table(right: &SavedRight) -> Table {
 }
 
 /// The right dock read back (a panel it does not know skipped, the one in
-/// front kept among its half's); `None` without a panel.
+/// front kept among its half's); `None` without a panel, unless the
+/// debugger's were laid out.
 fn read_right(table: &Table) -> Option<SavedRight> {
     let names = |key: &str| {
         table
@@ -462,7 +500,11 @@ fn read_right(table: &Table) -> Option<SavedRight> {
         SavedHalf { panels, active }
     };
     let halves = [half("top"), half("bottom")];
-    if halves.iter().all(|half| half.panels.is_empty()) {
+    let debugger = table
+        .get("debugger")
+        .and_then(Item::as_bool)
+        .unwrap_or(false);
+    if !debugger && halves.iter().all(|half| half.panels.is_empty()) {
         return None;
     }
     #[expect(clippy::cast_possible_truncation, reason = "a share of one")]
@@ -476,6 +518,7 @@ fn read_right(table: &Table) -> Option<SavedRight> {
         halves,
         split,
         shown: table.get("shown").and_then(Item::as_bool).unwrap_or(true),
+        debugger,
         from_history,
     })
 }
@@ -1565,8 +1608,9 @@ tabs = [{ kind = "strings" }]
     }
 
     /// The right dock's panels round-trip by half with the one in front,
-    /// its share and whether it is shown; a panel the file does not know
-    /// is skipped, and a dock left without one is none.
+    /// its share, whether it is shown and the debugger's panels were laid
+    /// out; a panel the file does not know is skipped, and a dock left
+    /// without one is none unless the debugger's were laid out.
     #[test]
     fn the_right_dock_round_trips_and_skips_what_it_does_not_know() {
         let mut before = saved();
@@ -1577,12 +1621,13 @@ tabs = [{ kind = "strings" }]
                     active: 1,
                 },
                 SavedHalf {
-                    panels: vec![SavedPanel::Review],
+                    panels: vec![SavedPanel::Review, SavedPanel::Stack],
                     active: 0,
                 },
             ],
             split: 0.375,
             shown: false,
+            debugger: false,
             from_history: false,
         };
         before.right = Some(right.clone());
@@ -1602,8 +1647,18 @@ tabs = [{ kind = "strings" }]
         let none = text
             .replace("\"threads\", ", "")
             .replace("\"pathfinder\"", "")
-            .replace("\"review\"", "");
+            .replace("\"review\", \"stack\"", "");
         assert_eq!(SavedLayout::from_toml(&none).unwrap().right, None);
+
+        // Laid out once, the debugger's panels are not laid out again,
+        // even with every panel closed.
+        let mut laid_out = before.clone();
+        let mut emptied = before.right.clone().unwrap();
+        emptied.debugger = true;
+        emptied.halves = Default::default();
+        laid_out.right = Some(emptied.clone());
+        let after = SavedLayout::from_toml(&laid_out.to_toml()).unwrap();
+        assert_eq!(after.right, Some(emptied));
 
         // A layout saved with the History panel opens the Review in its
         // place (on its Changes), saved as `review` from then on.

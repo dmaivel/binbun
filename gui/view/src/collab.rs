@@ -43,6 +43,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use crate::agents::{self, Agent, Face};
 use crate::banners::{Action, Banner, Button, Kind, Priority, Tone};
 use crate::chat::{self, ChatLink, Coming, Comings};
+use crate::debug_presence::Stopped;
 use crate::talk::{Names, key_place};
 
 /// `key`'s fingerprint, to compare by voice: 20 hexadecimal digits
@@ -952,6 +953,9 @@ pub struct Person {
     pub view_only: Option<String>,
     /// What they say of themselves if they are an agent.
     pub agent: Option<Agent>,
+    /// Where their program stopped (theirs or an agent's, debugged in
+    /// their process), unless stale.
+    pub stop: Option<Stopped>,
 }
 
 impl Person {
@@ -1447,11 +1451,15 @@ pub fn local_full(ms: u64, zone: &TimeZone) -> String {
     })
 }
 
-/// Whom this window follows, and where it last went for them.
+/// Whom this window follows, and where it last went for them. While the
+/// leader's program is stopped in this binary, its stop is where the
+/// window goes (its line shown), not their cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Follow {
     leader: Option<PublicKey>,
     landed: Option<Cursor>,
+    /// The leader's stop in this binary, where it went for it.
+    stop: Option<u64>,
 }
 
 impl Follow {
@@ -1460,27 +1468,63 @@ impl Follow {
         self.leader
     }
 
-    /// Follows `leader` from now: where to go now, their cursor if known.
-    pub fn start(&mut self, leader: PublicKey, cursor: Option<Cursor>) -> Option<Cursor> {
+    /// Follows `leader` from now: where to go now, their stop in this
+    /// binary (`stop`) if they are stopped, else their cursor if known.
+    pub fn start(
+        &mut self,
+        leader: PublicKey,
+        cursor: Option<Cursor>,
+        stop: Option<u64>,
+    ) -> Option<Cursor> {
         self.leader = Some(leader);
         self.landed = None;
+        self.stop = None;
+        if let Some(to) = self.stopped(leader, stop) {
+            return Some(to);
+        }
         self.moved(leader, cursor?)
     }
 
     /// Stops following; whom it followed.
     pub fn stop(&mut self) -> Option<PublicKey> {
         self.landed = None;
+        self.stop = None;
         self.leader.take()
     }
 
     /// `who`'s cursor moved to `cursor`: where to go, if this window
-    /// follows them and it is somewhere else than where it went last.
+    /// follows them, they are not stopped, and it is somewhere else than
+    /// where it went last.
     pub fn moved(&mut self, who: PublicKey, cursor: Cursor) -> Option<Cursor> {
-        if self.leader != Some(who) || self.landed == Some(cursor) {
+        if self.leader != Some(who) || self.stop.is_some() || self.landed == Some(cursor) {
             return None;
         }
         self.landed = Some(cursor);
         Some(cursor)
+    }
+
+    /// `who`'s program is stopped at `stop` in this binary (`None`: it
+    /// runs, ended, or stopped elsewhere): where to go, if this window
+    /// follows them and it is another stop than the one it went to.
+    pub fn stopped(&mut self, who: PublicKey, stop: Option<u64>) -> Option<Cursor> {
+        if self.leader != Some(who) || self.stop == stop {
+            return None;
+        }
+        self.stop = stop;
+        let address = stop?;
+        let cursor = Cursor {
+            place: Place::Listing,
+            address,
+            column: 0,
+            selection: None,
+        };
+        self.landed = Some(cursor);
+        Some(cursor)
+    }
+
+    /// The stop whose line the window shows for its leader, if any.
+    pub fn stop_shown(&self) -> Option<(PublicKey, u64)> {
+        self.leader.zip(self.stop)
     }
 }
 
@@ -2622,7 +2666,7 @@ mod tests {
         };
         let mut follow = Follow::default();
         assert_eq!(follow.moved(key(1), here(5)), None);
-        assert_eq!(follow.start(key(1), Some(here(5))), Some(here(5)));
+        assert_eq!(follow.start(key(1), Some(here(5)), None), Some(here(5)));
         // The same place again (a heartbeat): nowhere to go.
         assert_eq!(follow.moved(key(1), here(5)), None);
         // Someone else's cursor: not followed.
@@ -2630,6 +2674,36 @@ mod tests {
         assert_eq!(follow.moved(key(1), here(6)), Some(here(6)));
         assert_eq!(follow.stop(), Some(key(1)));
         assert_eq!(follow.moved(key(1), here(7)), None);
+    }
+
+    #[test]
+    fn following_one_stopped_goes_to_each_stop_and_not_their_cursor_until_it_runs() {
+        let here = |address| Cursor {
+            place: Place::Listing,
+            address,
+            column: 0,
+            selection: None,
+        };
+        let mut follow = Follow::default();
+        // Starting on one stopped: their stop, not their cursor.
+        assert_eq!(
+            follow.start(key(1), Some(here(5)), Some(0x14ED)),
+            Some(here(0x14ED))
+        );
+        assert_eq!(follow.stop_shown(), Some((key(1), 0x14ED)));
+        // Their cursor moves while they are stopped: the window stays.
+        assert_eq!(follow.moved(key(1), here(6)), None);
+        // The same stop told again: nowhere to go; another stop: there;
+        // someone else's: not followed.
+        assert_eq!(follow.stopped(key(1), Some(0x14ED)), None);
+        assert_eq!(follow.stopped(key(2), Some(0x1500)), None);
+        assert_eq!(follow.stopped(key(1), Some(0x150A)), Some(here(0x150A)));
+        // It runs: no line, their cursor followed again.
+        assert_eq!(follow.stopped(key(1), None), None);
+        assert_eq!(follow.stop_shown(), None);
+        assert_eq!(follow.moved(key(1), here(7)), Some(here(7)));
+        assert_eq!(follow.stop(), Some(key(1)));
+        assert_eq!(follow.stop_shown(), None);
     }
 
     #[test]
@@ -2906,6 +2980,7 @@ mod tests {
             path: None,
             view_only: None,
             agent: None,
+            stop: None,
         };
         let same = [person([1; 32], None)];
         assert_eq!(analysis_banner(Some(&mine), &same, &[], None), None);

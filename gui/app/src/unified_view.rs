@@ -4,7 +4,10 @@
 //! section, a function, a typed global, untyped bytes) that its chevron, a
 //! double-click, Enter, Left and Right fold and open; its layers (the
 //! instructions' bytes, untyped bytes as hex, the file's structure) in the
-//! toolbar. The cursor is a row; the sync group follows its address.
+//! toolbar. The cursor is a row; the sync group follows its address. The
+//! debug column, left of the fold chevrons, carries the pc's arrow (on
+//! the header of a folded card or block hiding it, which a stop coming
+//! into it opens) and the breakpoints; the stop's row takes its band.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -19,6 +22,9 @@ use binbun_gui_view::CTokenKind;
 use binbun_gui_view::cdoc::CDocument;
 use binbun_gui_view::commands::Command;
 use binbun_gui_view::context::Surface;
+use binbun_gui_view::debug_marks::{
+    Arrow as DebugArrow, UnifiedRow, stop_and_caller, unfold_to, unified_row,
+};
 use binbun_gui_view::hex::{CopyFormat, HexImage, Kind, Mode, Overlay, Source};
 use binbun_gui_view::hex_tree::{self, Key};
 use binbun_gui_view::layout::PaneId;
@@ -38,6 +44,7 @@ use gpui_kit::{
 use crate::arrows::{self, GAP, Geometry, Hit, LABEL_SCALE, LANE, StubStyle};
 use crate::collab::token_column;
 use crate::context_menu::OwnItem;
+use crate::debug_column::{Elsewhere, Overview};
 use crate::hex_view::kind_color;
 use crate::highlight::Highlight;
 use crate::icons::icon;
@@ -47,6 +54,7 @@ use crate::search_view::marked;
 use crate::tabs::name_click;
 use crate::theme::{hsla, over, solid, with_alpha};
 use crate::type_field::Place;
+use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::unified_rows::{Header, RowView, row_text};
 use crate::variables_view::RegisterAt;
 use crate::workspace::{ICON, ICON_BUTTON, Link, TabKind, Workspace, f, rows_in};
@@ -75,6 +83,9 @@ pub struct UnifiedUi {
     /// The tree rows' columns by their parent row: its children's widest
     /// name and type (for the document as built).
     columns: RefCell<HashMap<Key, (usize, usize)>>,
+    /// The static address of the debugger's last stop the panes were
+    /// opened to: a stop under the same folded header leaves it folded.
+    stop: Option<u64>,
 }
 
 /// A pane's arrow stubs as drawn: where its gutter starts (the pane's
@@ -119,14 +130,17 @@ pub const FIELD_TYPE_MOST: usize = 24;
 const STRIP_WIDTH: f32 = 180.0;
 /// The overview's width, left of the scrollbar.
 const MINIMAP: f32 = 10.0;
+/// The width of a row's stripe of its kind's colour, at the pane's left
+/// edge: the debug column follows it.
+const STRIPE: f32 = 3.0;
 /// How long the row a jump lands on is lit, fading.
 const LANDING: Duration = Duration::from_millis(900);
 /// How many documents' declarations are remembered as read.
 const HARVESTED: usize = 16;
 
-/// Where a row's parts go, from the pane's left edge: the fold chevrons,
-/// the address, the bytes, the marks (a card's symbol, the branch
-/// arrows) and the text.
+/// Where a row's parts go, from the pane's left edge: the debug column,
+/// the fold chevrons, the address, the bytes, the marks (a card's symbol,
+/// the branch arrows) and the text.
 #[derive(Clone, Copy, Debug)]
 pub struct Columns {
     pub fold: f32,
@@ -746,6 +760,43 @@ impl Workspace {
         }
         self.unified_reflow(id, Some((r, screen)), sources);
         true
+    }
+
+    /// The debugger stopped at static `address` (`None`: a new run): in
+    /// each synced pane showing the unified listing, what hides it opened
+    /// if the stop came into it ([`unfold_to`]).
+    pub fn unified_stop(&mut self, address: Option<u64>) {
+        let Some(address) = address else {
+            self.unified.stop = None;
+            return;
+        };
+        let previous = self.unified.stop.replace(address);
+        let ids: Vec<PaneId> = self
+            .layout
+            .panes()
+            .filter(|pane| pane.synced)
+            .map(|pane| pane.id)
+            .filter(|&id| self.shows_unified(id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Some((doc, listing, image, overlays)) = self.unified_sources() else {
+            return;
+        };
+        let Some((file, _)) = self.session.as_ref().and_then(|s| s.loaded()) else {
+            return;
+        };
+        let inputs = Inputs {
+            overlays: &overlays,
+            listing: &listing,
+            file,
+        };
+        for id in ids {
+            if let Some(state) = self.panes.get_mut(&id) {
+                unfold_to(&doc, &mut state.unified, &inputs, &image, address, previous);
+            }
+        }
     }
 
     /// The row the parent card or tree row of pane `id`'s row `row` is
@@ -1421,10 +1472,10 @@ impl Workspace {
         Some(if row == Some(from) { target } else { source })
     }
 
-    /// Where pane `id`'s rows' parts go: the fold chevrons by the left
-    /// edge, the address (the widest position), the bytes (an
-    /// instruction's first [`BYTES_SHOWN`], if shown), the marks (the
-    /// arrows' width), the text.
+    /// Where pane `id`'s rows' parts go: the debug column by the left
+    /// edge, the fold chevrons, the address (the widest position), the
+    /// bytes (an instruction's first [`BYTES_SHOWN`], if shown), the marks
+    /// (the arrows' width), the text.
     pub fn unified_columns(&self, id: PaneId, sources: &Sources) -> Columns {
         let (_, listing, image, _) = sources;
         let cw = self.char_width.unwrap_or(8.0);
@@ -1433,7 +1484,7 @@ impl Workspace {
             .max(image.prefix_width(Mode::File));
         let shows_bytes = self.panes.get(&id).is_some_and(|s| s.unified.layers.bytes)
             && listing.options().opcode_bytes == 0;
-        let fold = f32::from(self.z(5.0));
+        let fold = f32::from(self.z(STRIPE + DEBUG_COLUMN + 2.0));
         let address = fold + 2.0 * cw;
         let bytes = address + f(digits as u64 + 1) * cw;
         let marks = bytes
@@ -2046,6 +2097,15 @@ impl Workspace {
         );
         let last_pinned = pinned.last().copied();
         let ui = self.ui();
+        // The debugger's: the stop's and the caller line's rows (their own,
+        // else the folded header hiding them).
+        let marked = (listing.as_ref(), sources.2.as_ref(), sources.3.as_slice());
+        let (stop, caller) = stop_and_caller(&self.debug);
+        let mark_row = |a: Option<u64>| a.and_then(|a| unified_row(&sources.0, &flat, a, marked));
+        let (stop_row, caller_row) = (mark_row(stop), mark_row(caller));
+        // The stop of the one followed, in their colour.
+        let followed = self.followed_stop();
+        let followed_row = mark_row(followed.as_ref().map(|f| f.address));
         for (k, y, is_pinned) in entries {
             let Some(row) = flat.rows.get(k) else {
                 break;
@@ -2103,8 +2163,29 @@ impl Workspace {
             if landing.is_some() {
                 window.request_animation_frame();
             }
+            let arrow = if stop_row.map(UnifiedRow::row) == Some(k) {
+                Some(DebugArrow::Stop)
+            } else if caller_row.map(UnifiedRow::row) == Some(k) {
+                Some(DebugArrow::Caller)
+            } else {
+                None
+            };
+            let followed_here = followed
+                .as_ref()
+                .filter(|_| arrow.is_none() && followed_row.map(UnifiedRow::row) == Some(k));
+            // The band only on the row's own: a folded header has the arrow.
+            let band = arrow
+                .filter(|_| [stop_row, caller_row].contains(&Some(UnifiedRow::Own(k))))
+                .and_then(|a| self.debug_band(Some(a)))
+                .or_else(|| {
+                    followed_here
+                        .filter(|_| followed_row == Some(UnifiedRow::Own(k)))
+                        .map(|f| f.band)
+                });
             let background = if let Some(landing) = landing {
                 Some(landing)
+            } else if let Some(band) = band {
+                Some(band)
             } else if k == u.cursor {
                 Some(if focused {
                     theme.active_line
@@ -2166,6 +2247,23 @@ impl Workspace {
                 let editor = solid(theme.editor);
                 background.map_or(editor, |b| over(b, editor))
             });
+            let instruction = if let RowKind::Line(n) = &row.kind {
+                listing
+                    .line(*n)
+                    .filter(|l| l.kind == LineKind::Instruction)
+                    .map(|l| l.address)
+            } else {
+                None
+            };
+            let editor = solid(theme.editor);
+            let ground = background.map_or(editor, |b| over(b, editor));
+            let cell = self.row_debug_cell(
+                (id, k as u64),
+                instruction,
+                (arrow, followed_here),
+                (ui, ground, row_h),
+                cx,
+            );
             let words = self.unified_text_lit(parts, &lit, &marks);
             let words = match frame {
                 Some((k, open)) => ui.frame_row(k, open, words, row_h),
@@ -2191,10 +2289,19 @@ impl Workspace {
                             .left_0()
                             .top_0()
                             .bottom_0()
-                            .w(self.z(3.0))
+                            .w(self.z(STRIPE))
                             .bg(hsla(color)),
                     )
                 })
+                .children(cell.map(|cell| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(self.z(STRIPE))
+                        .w(self.z(DEBUG_COLUMN))
+                        .child(cell)
+                }))
                 .when_some(fold, |d, open| d.child(at(cols.fold).child(chevron(open))))
                 .child(
                     at(cols.address)
@@ -2263,6 +2370,29 @@ impl Workspace {
         let bar = self.scrollbar(id, total, u.cursor as u64, u.scroll.anchor, visible);
         let arrows = self.unified_arrows(id, (&sources, &flat), first..end, cols.marks);
         let minimap = self.unified_minimap(id, &flat, visible, cx);
+        // The pc and the breakpoints on the scrollbar; "pc is elsewhere"
+        // in a pane on its own not showing it.
+        let pc_row = self
+            .debug
+            .pc_address()
+            .and_then(|a| unified_row(&sources.0, &flat, a, marked));
+        let mut overview: Vec<(u64, Overview)> = self
+            .debug
+            .breakpoints
+            .iter()
+            .flat_map(|b| b.addresses.iter().map(move |&a| (a, b.glyph)))
+            .filter_map(|(a, glyph)| {
+                let row = unified_row(&sources.0, &flat, a, marked)?;
+                Some((row.row() as u64, Overview::Breakpoint(glyph)))
+            })
+            .collect();
+        overview.extend(pc_row.map(|r| (r.row() as u64, Overview::Pc)));
+        let elsewhere = self.pc_elsewhere(
+            id,
+            pc_row.map(|r| r.row() as u64),
+            first as u64,
+            self.settings.listing_line_height,
+        );
         pane.children(rows)
             .children(arrows)
             .children(headers)
@@ -2270,6 +2400,17 @@ impl Workspace {
             .children(stuck)
             .children(minimap)
             .child(bar)
+            .children(self.scrollbar_marks(id, total, &overview))
+            .children(elsewhere.map(|at: Elsewhere| {
+                // Under the headers pinned at the top.
+                div()
+                    .absolute()
+                    .top(px(f(pinned.len() as u64) * row_h))
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .child(self.pc_elsewhere_button(id, at, cx))
+            }))
             .into_any_element()
     }
 }

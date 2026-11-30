@@ -31,6 +31,7 @@ pub mod switch;
 pub mod tag;
 pub mod tooltip;
 pub mod tree_row;
+pub mod value;
 
 use gpui_kit::{Pixels, px};
 
@@ -50,6 +51,14 @@ impl Ui {
     /// `v` logical pixels (a [`scale`] constant) at the window's zoom.
     pub fn z(self, v: f32) -> Pixels {
         px(v * self.scale)
+    }
+
+    /// The components at `by` times the window's zoom (a graph's zoom).
+    pub fn scaled(self, by: f32) -> Self {
+        Self {
+            scale: self.scale * by,
+            ..self
+        }
     }
 }
 

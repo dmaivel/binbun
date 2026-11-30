@@ -667,6 +667,7 @@ dependencies = [
  "blake3",
  "cap",
  "ed25519-dalek",
+ "gdb-remote",
  "postcard",
  "regex",
  "ring",

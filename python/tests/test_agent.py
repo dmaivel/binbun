@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,7 +30,10 @@ import pytest
 
 import binbun
 from binbun import _digest
-from conftest import FIXTURE, cli_path
+from conftest import FIXTURE, ROOT, cli_path
+
+DEBUGGEE = ROOT / "tests" / "fixtures" / "debuggee-O0-x86_64.elf"
+REQUEST = b"GET /index.html HTTP/1.0\nHost: binbun\n"
 
 
 class Process:
@@ -223,6 +227,44 @@ def test_a_binary_is_named_by_its_file_name_and_none_named_is_never_ambiguous(
         with binbun.connect() as chosen:
             assert chosen.path in (db.path, second.path)
         assert served.socket != server.socket
+
+
+def until_shown(read: Callable[[], Any], wanted: Callable[[Any], bool], timeout: float = 10.0) -> Any:
+    """What ``read`` gives once ``wanted`` holds of it."""
+    deadline = time.monotonic() + timeout
+    while not wanted(value := read()):
+        assert time.monotonic() < deadline, value
+        time.sleep(0.05)
+    return value
+
+
+@pytest.mark.skipif(sys.platform != "linux" or shutil.which("gdbserver") is None, reason="gdbserver on Linux only")
+def test_the_agents_stop_is_its_presence_until_its_program_runs_on(tmp_path: Path) -> None:
+    with binbun.open(DEBUGGEE, project=tmp_path / "project", debug="none") as db:
+        db.wait(binbun.Stage.CALLERS)
+        count = db.functions.get_by_name("count_request")
+        assert count is not None
+        with db.serve(ui=True) as server:
+            agent = Agent("--socket", server.socket, "--database", db.path, "--agent-name", "Codex")
+            try:
+                done = agent.run(
+                    "from binbun import debugger\n"
+                    f"t = debugger.launch([{str(DEBUGGEE)!r}, 'values'], input={REQUEST!r}, db=db)\n"
+                    "t.signals['SIGALRM'] = 'pass'\n"
+                    f"t.breakpoints.add({count.entry + 0x20:#x})\n"
+                    "t.run().kind"
+                )
+                assert done["ok"] and done["result"] == "'breakpoint'", done
+                # Where it stopped, in the database's binary: no values.
+                stop = until_shown(lambda: server.agents[0]["stop"], lambda s: s is not None)
+                assert stop == {"address": f"{count.entry + 0x20:#x}", "thread": stop["thread"], "reason": "breakpoint"}
+                assert isinstance(stop["thread"], int)
+                # It runs on to its end: no stop shown.
+                assert agent.run("t.breakpoints.clear()\nt.run().kind")["result"] == "'exit'"
+                until_shown(lambda: server.agents[0]["stop"], lambda s: s is None)
+                assert agent.run("t.finish().stdout")["ok"]
+            finally:
+                agent.close()
 
 
 def test_a_traceback_shows_the_cells_frames(agent: Agent) -> None:

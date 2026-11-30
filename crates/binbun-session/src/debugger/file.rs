@@ -6,11 +6,15 @@
 //! with the debugger (an older binbun reads a newer file's fields it
 //! knows, and keeps the rest out).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::project;
+use binbun::decompile::View;
+use binbun_debuginfo::symbols::Identity;
+
+use crate::{Session, project};
 
 /// The version of the file's format, the one read and written.
 const FORMAT: u32 = 1;
@@ -112,14 +116,48 @@ pub struct ModuleId {
     pub build_id: Option<String>,
 }
 
+/// The project's binary as breakpoints are kept by (and as a stop is told
+/// to peers by): its file name and build-id.
+pub fn identity(session: &Session) -> ModuleId {
+    ModuleId {
+        name: project::file_name(session.path()),
+        build_id: build_id(session).map(|id| hex(&id)),
+    }
+}
+
+/// The binary's build-id, if it has one.
+pub(super) fn build_id(session: &Session) -> Option<Vec<u8>> {
+    match Identity::of(session.bytes()?)? {
+        Identity::BuildId(id) => Some(id),
+        Identity::Pdb(_) => None,
+    }
+}
+
+/// `id` in lower-case hexadecimal.
+pub(super) fn hex(id: &[u8]) -> String {
+    id.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
 /// A C line a breakpoint was set on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineRef {
     /// Its function's entry (static).
     #[serde(with = "hex")]
     pub function: u64,
-    /// The line in the function's document, from 0 (`Document::lines`).
+    /// The view of the function's document the line is in (`"exact"` or
+    /// `"reading"`; a file without it, the reading view).
+    #[serde(with = "view", default = "reading")]
+    pub view: View,
+    /// The line in the function's document in [`Self::view`], from 0
+    /// (`Document::lines`).
     pub line: usize,
+}
+
+fn reading() -> View {
+    View::Reading
 }
 
 /// A breakpoint as kept: its module, its static addresses (a C line's
@@ -307,6 +345,35 @@ mod hexes {
     }
 }
 
+/// A view as text: `"exact"`, `"reading"`.
+mod view {
+    use binbun::decompile::View;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `with` calls"
+    )]
+    pub(super) fn serialize<S: Serializer>(view: &View, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match view {
+            View::Exact => "exact",
+            View::Reading => "reading",
+        })
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<View, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "exact" => Ok(View::Exact),
+            "reading" => Ok(View::Reading),
+            other => Err(serde::de::Error::custom(format!(
+                "{other:?} is not a view (\"exact\" or \"reading\")"
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +393,35 @@ mod tests {
     fn another_format_is_refused() {
         assert!(DebuggerFile::parse("format = 2\n").is_err());
         assert!(DebuggerFile::parse("").is_err());
+    }
+
+    #[test]
+    fn a_lines_view_is_kept_and_defaults_to_the_reading_view() {
+        let file = DebuggerFile::parse(
+            "format = 1\n[[breakpoint]]\nmodule = { name = \"a\" }\naddresses = [\"0x10\"]\n\
+             line = { function = \"0x8\", line = 3 }\n",
+        )
+        .unwrap();
+        let line = LineRef {
+            function: 8,
+            view: View::Reading,
+            line: 3,
+        };
+        assert_eq!(file.breakpoints[0].line, Some(line));
+        let mut exact = file;
+        exact.breakpoints[0].line = Some(LineRef {
+            view: View::Exact,
+            ..line
+        });
+        let text = exact.to_toml().unwrap();
+        assert!(text.contains("view = \"exact\""), "{text}");
+        assert_eq!(DebuggerFile::parse(&text).unwrap(), exact);
+        assert!(
+            DebuggerFile::parse(
+                "format = 1\n[[breakpoint]]\nmodule = { name = \"a\" }\naddresses = []\n\
+                 line = { function = \"0x8\", view = \"vague\", line = 3 }\n"
+            )
+            .is_err()
+        );
     }
 }

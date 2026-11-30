@@ -1,7 +1,8 @@
 //! The right dock: the panels beside the code as tabs (Threads, Review,
 //! the session's Chat, Conflicts, Refused changes and Your edits, the
-//! Origin panel, the Pathfinder, the debugger's Frames). One shows at a
-//! time, or two stacked: a tab dragged onto the dock's lower part (or
+//! Origin panel, the Pathfinder, the debugger's Variables, Frames,
+//! Registers, Stack, Breakpoints and Modules). One shows at a time, or
+//! two stacked: a tab dragged onto the dock's lower part (or
 //! Move Below in its menu) makes a half of its own under the first, the
 //! divider between them dragged. A panel reopens in the half it was last
 //! in. The dock's width drags at its left edge; its › hides it with its
@@ -10,9 +11,12 @@
 //! at the strip's end, the one shown always on the strip. A tab's menu
 //! moves it below (or to the other half), closes it or the others.
 //! The panels that restore from the project alone (Threads, Review, the
-//! Pathfinder) are saved with the layout, as they were placed; the
-//! binary's panels close with it. Frames comes on the window's first
-//! debugging session, behind the panel the person is using.
+//! Pathfinder) and the debugger's are saved with the layout, as they were
+//! placed; the binary's panels close with it. The debugger's come on the
+//! binary's first debugging session, Variables, Frames and Breakpoints
+//! over Stack, Registers and Modules, Variables and Stack in front, never
+//! in front of a panel the person is using; from then on they stay where
+//! the person leaves them.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -85,6 +89,13 @@ fn fitting(widths: &[f32], room: f32, more: f32, active: usize) -> Vec<usize> {
     shown
 }
 
+/// The debugger's panels as its first session lays them out: the top
+/// half's, then the bottom's, the first of each in front.
+const DEBUGGER_HALVES: [[Panel; 3]; 2] = [
+    [Panel::Variables, Panel::Frames, Panel::Breakpoints],
+    [Panel::Stack, Panel::Registers, Panel::Modules],
+];
+
 /// A panel of the right dock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Panel {
@@ -100,6 +111,16 @@ pub enum Panel {
     Pathfinder,
     /// The debugged program's frames at its stop.
     Frames,
+    /// The selected frame's variables.
+    Variables,
+    /// The selected frame's registers.
+    Registers,
+    /// The stack from the selected frame's stack pointer up.
+    Stack,
+    /// The breakpoints.
+    Breakpoints,
+    /// The program's modules and memory map.
+    Modules,
 }
 
 impl Panel {
@@ -115,6 +136,11 @@ impl Panel {
             Self::Origin => "Origin",
             Self::Pathfinder => "Pathfinder",
             Self::Frames => "Frames",
+            Self::Variables => "Variables",
+            Self::Registers => "Registers",
+            Self::Stack => "Stack",
+            Self::Breakpoints => "Breakpoints",
+            Self::Modules => "Modules",
         }
     }
 
@@ -130,6 +156,11 @@ impl Panel {
             Self::Origin => IconName::Waypoints,
             Self::Pathfinder => IconName::Route,
             Self::Frames => IconName::Layers,
+            Self::Variables => IconName::Braces,
+            Self::Registers => IconName::Cpu,
+            Self::Stack => IconName::Rows3,
+            Self::Breakpoints => IconName::CircleDot,
+            Self::Modules => IconName::Boxes,
         }
     }
 
@@ -137,20 +168,34 @@ impl Panel {
     /// not dragged.
     fn width(self) -> f32 {
         match self {
-            Self::Threads | Self::Review | Self::Frames => DOCK_WIDTH,
+            Self::Threads
+            | Self::Review
+            | Self::Frames
+            | Self::Variables
+            | Self::Registers
+            | Self::Stack
+            | Self::Breakpoints
+            | Self::Modules => DOCK_WIDTH,
             Self::Session(_) => SESSION_WIDTH,
             Self::Origin => ORIGIN_WIDTH,
             Self::Pathfinder => PATHFINDER_WIDTH,
         }
     }
 
-    /// As saved, if it is: one that restores from the project alone.
+    /// As saved, if it is: one that restores from the project alone, or
+    /// the debugger's.
     fn saved(self) -> Option<SavedPanel> {
         match self {
             Self::Threads => Some(SavedPanel::Threads),
             Self::Review => Some(SavedPanel::Review),
             Self::Pathfinder => Some(SavedPanel::Pathfinder),
-            Self::Session(_) | Self::Origin | Self::Frames => None,
+            Self::Variables => Some(SavedPanel::Variables),
+            Self::Frames => Some(SavedPanel::Frames),
+            Self::Registers => Some(SavedPanel::Registers),
+            Self::Stack => Some(SavedPanel::Stack),
+            Self::Breakpoints => Some(SavedPanel::Breakpoints),
+            Self::Modules => Some(SavedPanel::Modules),
+            Self::Session(_) | Self::Origin => None,
         }
     }
 
@@ -160,6 +205,12 @@ impl Panel {
             SavedPanel::Threads => Self::Threads,
             SavedPanel::Review => Self::Review,
             SavedPanel::Pathfinder => Self::Pathfinder,
+            SavedPanel::Variables => Self::Variables,
+            SavedPanel::Frames => Self::Frames,
+            SavedPanel::Registers => Self::Registers,
+            SavedPanel::Stack => Self::Stack,
+            SavedPanel::Breakpoints => Self::Breakpoints,
+            SavedPanel::Modules => Self::Modules,
         }
     }
 }
@@ -179,8 +230,9 @@ pub struct RightDock {
     halves: [Half; 2],
     split: f32,
     below: HashSet<Panel>,
-    /// The panels offered once ([`RightDock::offer`]).
-    offered: HashSet<Panel>,
+    /// Whether the debugger's panels were laid out
+    /// ([`RightDock::lay_out_debugger`]).
+    debugger: bool,
     /// The dock's bounds as drawn (its divider dragged against them).
     bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -191,7 +243,7 @@ impl Default for RightDock {
             halves: [Half::default(), Half::default()],
             split: 0.5,
             below: HashSet::new(),
-            offered: HashSet::new(),
+            debugger: false,
             bounds: Rc::default(),
         }
     }
@@ -268,24 +320,45 @@ impl RightDock {
         true
     }
 
-    /// Offers panel `panel` once in the dock's life, the first time what
-    /// it shows begins: in front if the dock showed nothing (`shown`
-    /// false), else as a tab behind the panel the person is using (at
-    /// the end of the half it was last in). Whether the dock is to be
-    /// shown.
-    pub fn offer(&mut self, panel: Panel, shown: bool) -> bool {
-        if !self.offered.insert(panel) || self.is_open(panel) {
+    /// The debugger's panels on the binary's first debugging session:
+    /// Variables, Frames and Breakpoints in the top half over Stack,
+    /// Registers and Modules in the bottom one (after the panels there),
+    /// those already open left where they are. Variables and Stack come
+    /// in front, but never of a panel the person is using: in a dock
+    /// shown (`shown`), a half that had panels keeps its front. Once only:
+    /// later sessions leave the panels where the person left them.
+    /// Whether the dock is to be shown.
+    pub fn lay_out_debugger(&mut self, shown: bool) -> bool {
+        if std::mem::replace(&mut self.debugger, true) {
             return false;
         }
-        if !shown {
-            self.open(panel);
-            return true;
+        let in_use = self
+            .halves
+            .each_ref()
+            .map(|half| shown && !half.panels.is_empty());
+        for (h, panels) in DEBUGGER_HALVES.iter().enumerate() {
+            for &panel in panels {
+                if self.is_open(panel) {
+                    continue;
+                }
+                if let Some(half) = self.halves.get_mut(h) {
+                    half.panels.push(panel);
+                }
+                if h == 1 {
+                    self.below.insert(panel);
+                }
+            }
         }
-        let home = self.home(panel);
-        if let Some(half) = self.halves.get_mut(home) {
-            half.panels.push(panel);
+        for (h, panels) in DEBUGGER_HALVES.iter().enumerate() {
+            if in_use.get(h).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some((at, i)) = panels.first().and_then(|&front| self.place(front)) {
+                self.activate(at, i);
+            }
         }
-        false
+        self.settle();
+        !shown
     }
 
     /// Moves panel `panel` into half `to` before its tab `at` (at the end
@@ -382,21 +455,24 @@ impl RightDock {
                 active: before.saturating_sub(1),
             }
         });
-        if halves.iter().all(|half| half.panels.is_empty()) {
+        if !self.debugger && halves.iter().all(|half| half.panels.is_empty()) {
             return None;
         }
         Some(SavedRight {
             halves,
             split: self.split,
             shown,
+            debugger: self.debugger,
             from_history: false,
         })
     }
 
     /// The panels of `saved` put back in their halves after those open
-    /// (a session's), its front ones in front, its share taken.
+    /// (a session's), its front ones in front, its share taken; the
+    /// debugger's panels not laid out again if they were.
     fn restore(&mut self, saved: &SavedRight) {
         self.split = saved.split.clamp(0.2, 0.8);
+        self.debugger = saved.debugger;
         for (h, half) in saved.halves.iter().enumerate() {
             for panel in half.panels.iter().copied().map(Panel::restored) {
                 if self.is_open(panel) {
@@ -450,7 +526,14 @@ impl Workspace {
                 self.review_history();
             }
             Panel::Pathfinder => self.pathfinder_opened(),
-            Panel::Session(_) | Panel::Origin | Panel::Frames => {}
+            Panel::Session(_)
+            | Panel::Origin
+            | Panel::Frames
+            | Panel::Variables
+            | Panel::Registers
+            | Panel::Stack
+            | Panel::Breakpoints
+            | Panel::Modules => {}
         }
     }
 
@@ -473,7 +556,8 @@ impl Workspace {
     }
 
     /// The binary's panels closed with it (or with its analysis made
-    /// again): what they showed is gone. The session's stay.
+    /// again): what they showed is gone. The session's stay. The next
+    /// binary's layout says whether its debugger's panels were laid out.
     pub fn close_binary_panels(&mut self) {
         for panel in [
             Panel::Threads,
@@ -481,9 +565,15 @@ impl Workspace {
             Panel::Origin,
             Panel::Pathfinder,
             Panel::Frames,
+            Panel::Variables,
+            Panel::Registers,
+            Panel::Stack,
+            Panel::Breakpoints,
+            Panel::Modules,
         ] {
             self.close_panel(panel);
         }
+        self.right_dock.debugger = false;
     }
 
     /// Closes panel `panel`; the dock hidden with its last.
@@ -494,7 +584,15 @@ impl Workspace {
         match panel {
             Panel::Origin => self.facts.origin = None,
             Panel::Pathfinder => self.pathfinder_closed(),
-            Panel::Threads | Panel::Review | Panel::Session(_) | Panel::Frames => {}
+            Panel::Threads
+            | Panel::Review
+            | Panel::Session(_)
+            | Panel::Frames
+            | Panel::Variables
+            | Panel::Registers
+            | Panel::Stack
+            | Panel::Breakpoints
+            | Panel::Modules => {}
         }
         if self.right_dock.is_empty() {
             self.right_sidebar = false;
@@ -743,7 +841,12 @@ impl Workspace {
             | Panel::Session(_)
             | Panel::Origin
             | Panel::Pathfinder
-            | Panel::Frames => None,
+            | Panel::Frames
+            | Panel::Variables
+            | Panel::Registers
+            | Panel::Stack
+            | Panel::Breakpoints
+            | Panel::Modules => None,
         };
         for index in shown {
             let Some(&panel) = panels.get(index) else {
@@ -1018,6 +1121,11 @@ impl Workspace {
                 .unwrap_or_else(|| div().into_any_element()),
             Panel::Pathfinder => self.render_pathfinder(cx),
             Panel::Frames => self.render_frames(cx),
+            Panel::Variables => self.render_variables(window, cx),
+            Panel::Registers => self.render_registers(window, cx),
+            Panel::Stack => self.render_stack(window, cx),
+            Panel::Breakpoints => self.render_breakpoints(cx),
+            Panel::Modules => self.render_modules(cx),
         }
     }
 }
@@ -1152,34 +1260,92 @@ mod tests {
         assert!(!dock.stacked());
     }
 
-    /// Frames offered on the window's first session: in front of an empty
-    /// or hidden dock (shown then), behind the panel the person is using
-    /// otherwise; once only, and never reopened once closed.
+    const TOP: [Panel; 3] = [Panel::Variables, Panel::Frames, Panel::Breakpoints];
+    const BOTTOM: [Panel; 3] = [Panel::Stack, Panel::Registers, Panel::Modules];
+
+    /// The first session lays the debugger's panels out in an empty dock:
+    /// Variables, Frames and Breakpoints over Stack, Registers and
+    /// Modules, Variables and Stack in front, the dock shown.
     #[test]
-    fn frames_is_offered_once_and_never_takes_the_front() {
+    fn the_first_session_lays_out_the_debuggers_panels() {
         let mut dock = RightDock::default();
+        assert!(dock.lay_out_debugger(false));
+        assert_eq!(halves(&dock), vec![(TOP.to_vec(), 0), (BOTTOM.to_vec(), 0)]);
+        // A panel closed reopens in its half.
+        dock.close(Panel::Registers);
+        dock.open(Panel::Registers);
+        assert_eq!(
+            halves(&dock)[1],
+            (vec![Panel::Stack, Panel::Modules, Panel::Registers], 2)
+        );
+    }
+
+    /// In a dock the person is using, the panel in front stays in front
+    /// (the debugger's go behind it); a half it did not have comes with
+    /// Stack in front. A hidden dock is not in use: Variables comes in
+    /// front there, the dock shown.
+    #[test]
+    fn a_session_never_takes_the_front_from_a_panel_in_use() {
+        let mut dock = RightDock::default();
+        dock.open(Panel::Threads);
         dock.open(Panel::Review);
-        assert!(!dock.offer(Panel::Frames, true));
-        assert_eq!(halves(&dock)[0], (vec![Panel::Review, Panel::Frames], 0));
-        dock.close(Panel::Frames);
-        assert!(!dock.offer(Panel::Frames, true));
-        assert!(!dock.is_open(Panel::Frames));
+        assert!(!dock.lay_out_debugger(true));
+        let mut top = vec![Panel::Threads, Panel::Review];
+        top.extend(TOP);
+        assert_eq!(halves(&dock), vec![(top, 1), (BOTTOM.to_vec(), 0)]);
 
-        // Nothing shown (a hidden dock): in front, the dock shown.
-        let mut hidden = RightDock::default();
-        hidden.open(Panel::Threads);
-        assert!(hidden.offer(Panel::Frames, false));
-        assert!(hidden.shows(Panel::Frames));
-
-        // It goes behind in the half it was last in.
+        // Both halves in use: both fronts kept.
         let mut stacked = RightDock::default();
         stacked.open(Panel::Threads);
-        stacked.open(Panel::Frames);
-        stacked.move_to(Panel::Frames, 1, 0);
         stacked.open(CHAT);
         stacked.move_to(CHAT, 1, 0);
-        stacked.close(Panel::Frames);
-        assert!(!stacked.offer(Panel::Frames, true));
-        assert_eq!(halves(&stacked)[1], (vec![CHAT, Panel::Frames], 0));
+        assert!(!stacked.lay_out_debugger(true));
+        assert!(stacked.shows(Panel::Threads) && stacked.shows(CHAT));
+        let mut bottom = vec![CHAT];
+        bottom.extend(BOTTOM);
+        assert_eq!(halves(&stacked)[1], (bottom, 0));
+
+        let mut hidden = RightDock::default();
+        hidden.open(Panel::Review);
+        assert!(hidden.lay_out_debugger(false));
+        assert!(hidden.shows(Panel::Variables) && hidden.shows(Panel::Stack));
+    }
+
+    /// Laid out once: later sessions leave the panels where the person
+    /// left them (moved, closed), and a panel open before the first
+    /// session stays where it was. The layout saved says so, even with
+    /// every panel closed.
+    #[test]
+    fn later_sessions_leave_the_panels_where_the_person_left_them() {
+        let mut dock = RightDock::default();
+        dock.open(Panel::Threads);
+        dock.open(Panel::Frames);
+        dock.move_to(Panel::Frames, 1, 0);
+        assert!(!dock.lay_out_debugger(true));
+        assert_eq!(
+            halves(&dock)[0],
+            (
+                vec![Panel::Threads, Panel::Variables, Panel::Breakpoints],
+                0
+            )
+        );
+        assert_eq!(halves(&dock)[1].0[0], Panel::Frames);
+
+        dock.close(Panel::Breakpoints);
+        dock.move_to(Panel::Modules, 0, 0);
+        let before = halves(&dock);
+        assert!(!dock.lay_out_debugger(false));
+        assert_eq!(halves(&dock), before);
+
+        // Saved and restored with every panel closed: not again.
+        for panel in TOP.into_iter().chain(BOTTOM).chain([Panel::Threads]) {
+            dock.close(panel);
+        }
+        let saved = dock.saved(false).unwrap();
+        assert!(saved.debugger);
+        let mut after = RightDock::default();
+        after.restore(&saved);
+        assert!(!after.lay_out_debugger(false));
+        assert!(after.is_empty());
     }
 }

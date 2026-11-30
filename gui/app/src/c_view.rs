@@ -415,6 +415,9 @@ impl Workspace {
         let starting = self.starting_row(id);
         // The others' cursors in a shared session.
         let remote = self.c_carets(&document);
+        // The stop of the one followed, in their colour.
+        let followed = self.followed_stop();
+        let followed_line = self.followed_c_line(followed.as_ref(), &document);
         // The others' selections, then this one's.
         let selections: Vec<((TextPos, TextPos), Hsla)> = self
             .c_selections(&document)
@@ -488,8 +491,13 @@ impl Workspace {
             // The debugger's: the stop's line and a caller's replace the
             // line's own background.
             let arrow = debug.arrow(n);
+            let followed_here = followed
+                .as_ref()
+                .filter(|_| arrow.is_none() && followed_line == Some(n));
             let background = if let Some(band) = self.debug_band(arrow) {
                 Some(band)
+            } else if let Some(stop) = followed_here {
+                Some(stop.band)
             } else if starting == Some(n as u64) {
                 Some(theme.active_line)
             } else {
@@ -812,7 +820,7 @@ impl Workspace {
             let glyph = debug.breakpoints.get(&n).map(|b| b.glyph);
             row = row.children(self.debug_cell(
                 (id, n as u64),
-                arrow,
+                (arrow, followed_here),
                 glyph,
                 settable,
                 (ground, row_h),

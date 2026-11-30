@@ -8,18 +8,22 @@
 //! plain boxes when it would be too small to read; the overview in the
 //! bottom right corner. Only what is on screen is drawn. A right click on
 //! a block's token moves the cursor there and opens its context menu.
+//! Each block's rows carry the debug column at its left edge (the pc's
+//! arrow, breakpoints), the stop's row its band; a stop shows the block
+//! holding the pc whole.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use binbun_gui_view::context::Surface;
+use binbun_gui_view::debug_marks;
 use binbun_gui_view::graph::{
     EdgeKind, Exit, Graph, Growth, Metrics, Point as GPoint, Rect as GRect, Size as GSize,
     TEXT_ZOOM, Target, Viewport, fit_floor, overview_scale,
 };
 use binbun_gui_view::graph_memory::follow;
 use binbun_gui_view::layout::PaneId;
-use binbun_gui_view::listing::{Role, Token};
+use binbun_gui_view::listing::{LineKind, Role, Token};
 use binbun_gui_view::scroll::Wheel;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -33,7 +37,8 @@ use crate::listing_view::tones;
 use crate::panes::measured;
 use crate::scrolling::wheel;
 use crate::tabs::name_click;
-use crate::theme::{Theme, dim, hsla, solid, with_alpha};
+use crate::theme::{Theme, dim, hsla, over, solid, with_alpha};
+use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::workspace::{TabKind, Workspace};
 
 /// The overview's longest side (logical pixels), and its margin.
@@ -41,6 +46,8 @@ const OVERVIEW: f32 = 200.0;
 const OVERVIEW_MARGIN: f32 = 12.0;
 /// How near (screen pixels) a click must be to an edge to take it.
 const EDGE_HIT: f32 = 4.0;
+/// The room (screen pixels) a stop leaves around the block it reveals.
+const STOP_MARGIN: f32 = 24.0;
 
 /// A filled rectangle to paint, relative to the pane.
 #[derive(Clone, Copy, Debug)]
@@ -78,8 +85,9 @@ impl Workspace {
         let db = session.database()?;
         let cursor = self.panes.get(&id)?.listing.cursor;
         let (function, _) = listing.function_of(listing.line(cursor)?.address)?;
+        let gutter = f32::from(self.z(DEBUG_COLUMN));
         self.graphs
-            .get(db, &listing, session.overlay(), function, metrics)
+            .get(db, &listing, session.overlay(), function, metrics, gutter)
     }
 
     /// The size of pane `id` (a guess before it is first drawn).
@@ -236,6 +244,9 @@ impl Workspace {
         // tab's memory says; else following the cursor as little as shows
         // it (a jump in the graph lands on it).
         let arriving = g.function != Some(graph.function) || g.tab.is_none() || g.tab != tab;
+        // A stop: the pc's block shown whole (its line, if taller than the
+        // pane), the cursor moved or not.
+        let stop = known && std::mem::take(&mut g.stop);
         if known && arriving {
             let memory = tab.and_then(|t| self.places.graph_memory(t));
             match (rects, entry) {
@@ -258,10 +269,15 @@ impl Workspace {
             g.tab = tab;
             g.followed = Some(cursor);
             g.landing = false;
-        } else if known && g.followed != Some(cursor) {
+            if stop && let Some((block, line)) = rects {
+                g.view = reveal_stop(g.view, block, line, pane);
+            }
+        } else if known && (g.followed != Some(cursor) || stop) {
             if let Some((block, line)) = rects {
                 g.glide = None;
-                if g.landing {
+                if stop {
+                    g.view = reveal_stop(g.view, block, line, pane);
+                } else if g.landing {
                     g.view.land(block, pane);
                     if block.height * g.view.zoom > pane.height * 2.0 / 3.0 {
                         g.view = follow(g.view, block, line, pane);
@@ -360,7 +376,7 @@ impl Workspace {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(hsla(graph_surfaces(theme).0))
+            .bg(hsla(theme.graph_surfaces().0))
             .rounded_b(self.island_corner())
             .font_family(self.settings.code_font.clone())
             .font_features(self.font_features())
@@ -476,6 +492,12 @@ impl Workspace {
             .size_full(),
         );
         // The blocks on screen.
+        let listing = self.listing.clone();
+        // The stop of the one followed, in their colour.
+        let followed = self.followed_stop();
+        let gutter = graph.gutter * zoom;
+        let cells = self.ui().scaled(zoom);
+        let block_fill = solid(theme.graph_surfaces().1);
         for (b, rect) in layout.nodes.iter().enumerate() {
             let Some(r) = graph.block_rect_in(layout, b) else {
                 continue;
@@ -496,7 +518,7 @@ impl Workspace {
                 .top(px(at.y))
                 .w(px(r.width * zoom))
                 .h(px(r.height * zoom))
-                .bg(hsla(solid(graph_surfaces(theme).1)))
+                .bg(hsla(block_fill))
                 .border_1()
                 .border_color(hsla(border))
                 .overflow_hidden();
@@ -536,7 +558,7 @@ impl Workspace {
                             automatic: false,
                         });
                         let char_w = self.char_width.unwrap_or(8.0) * zoom;
-                        let x = at.x + pad + f(column + 2) * char_w;
+                        let x = at.x + gutter + pad + f(column + 2) * char_w;
                         field_box = Some(self.comment_box(edit, x, at.y + y, row_h));
                     } else {
                         tokens.clear();
@@ -559,31 +581,61 @@ impl Workspace {
                         runs.push(self.text_run(len, c, back));
                     }
                 }
+                // The debugger's: the instruction's arrow and breakpoint in
+                // the column, the stop's or a caller's band over the row.
+                let listing_line = graph.line(b, i);
+                let instruction = listing_line
+                    .and_then(|n| listing.as_ref()?.line(n))
+                    .filter(|l| l.kind == LineKind::Instruction)
+                    .map(|l| l.address);
+                let arrow = instruction.and_then(|a| debug_marks::arrow_at(&self.debug, a));
+                let followed_here = followed
+                    .as_ref()
+                    .filter(|f| arrow.is_none() && instruction == Some(f.address));
+                let band = self.debug_band(arrow).or(followed_here.map(|f| f.band));
                 let mut row = div()
                     .absolute()
                     .top(px(y - 1.0))
                     .left_0()
                     .right_0()
                     .h(px(row_h))
-                    .pl(px(pad - 1.0))
+                    .pl(px(gutter + pad - 1.0))
                     .whitespace_nowrap()
                     .overflow_hidden();
+                let background = band.or_else(|| {
+                    here.then(|| {
+                        if focused {
+                            theme.active_line
+                        } else {
+                            theme.lit()
+                        }
+                    })
+                });
+                if let Some(background) = background {
+                    row = row.bg(hsla(background));
+                }
                 if here {
-                    row = row.bg(hsla(if focused {
-                        theme.active_line
-                    } else {
-                        theme.lit()
-                    }));
                     // The caret at the cursor's token, as in the listing
                     // (not while the comment field takes the typing).
                     if commenting.is_none() {
                         let at_token = line.origin.iter().position(|&from| Some(from) == token);
                         let column = token_column(&line.rendered.tokens, at_token);
                         let char_w = self.char_width.unwrap_or(8.0) * zoom;
-                        let x = pad - 1.0 + f(column as usize) * char_w;
+                        let x = gutter + pad - 1.0 + f(column as usize) * char_w;
                         row = row.child(caret_bar(self.own_caret(focused), (x, 0.0, row_h)));
                     }
                 }
+                let ground = background.map_or(block_fill, |b| over(b, block_fill));
+                let cell = listing_line.and_then(|n| {
+                    self.row_debug_cell(
+                        (id, n),
+                        instruction,
+                        (arrow, followed_here),
+                        (cells, ground, row_h),
+                        cx,
+                    )
+                });
+                row = row.children(cell);
                 node = node.child(row.child(StyledText::new(text).with_runs(runs)));
             }
             root = root.child(node);
@@ -1009,6 +1061,16 @@ fn f(n: usize) -> f32 {
     f32::from(u16::try_from(n).unwrap_or(u16::MAX))
 }
 
+/// `view` moved as little as shows `block` (graph) whole in a `pane`, a
+/// margin around it; a block taller than the pane, its `line`.
+fn reveal_stop(mut view: Viewport, block: GRect, line: GRect, pane: GSize) -> Viewport {
+    if block.height * view.zoom + 2.0 * STOP_MARGIN > pane.height {
+        return follow(view, block, line, pane);
+    }
+    view.reveal(block, pane, STOP_MARGIN);
+    view
+}
+
 /// Whether `a` and `b` overlap.
 fn intersects(a: &GRect, b: &GRect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
@@ -1032,49 +1094,6 @@ fn route_visible(points: &[GPoint], visible: &GRect) -> bool {
         },
         visible,
     )
-}
-
-/// The graph's canvas and its blocks' fill: the canvas the darkest of the
-/// editor's, the panels' and the window's colours, the blocks the
-/// editor's (a block holds code, as a pane of code does), or, where the
-/// editor's is the darkest, the lightest of the others. Blocks stand on a
-/// darker canvas whatever the theme (Dark Modern's panels are darker than
-/// its editor, One Dark's lighter); a theme of one surface colour (Gruvbox
-/// Dark) has its canvas a shade darker than its blocks.
-fn graph_surfaces(theme: &Theme) -> (u32, u32) {
-    let others = [theme.panel, theme.background];
-    let canvas = others
-        .into_iter()
-        .chain([theme.editor])
-        .min_by_key(|&c| brightness(c))
-        .unwrap_or(theme.editor);
-    let block = if brightness(theme.editor) > brightness(canvas) {
-        theme.editor
-    } else {
-        others
-            .into_iter()
-            .max_by_key(|&c| brightness(c))
-            .unwrap_or(theme.panel)
-    };
-    let canvas = if brightness(canvas) < brightness(block) {
-        canvas
-    } else {
-        darker(block, if theme.dark { 80 } else { 94 })
-    };
-    (canvas, block)
-}
-
-/// `colour` with its red, green and blue at `percent` of what they are.
-fn darker(colour: u32, percent: u32) -> u32 {
-    let [red, green, blue, alpha] = colour.to_be_bytes();
-    let scale = |v: u8| u8::try_from(u32::from(v) * percent / 100).unwrap_or(v);
-    u32::from_be_bytes([scale(red), scale(green), scale(blue), alpha])
-}
-
-/// `c`'s brightness (Rec. 709's weights over its red, green and blue).
-fn brightness(c: u32) -> u32 {
-    let [r, g, b, _] = c.to_be_bytes();
-    2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b)
 }
 
 /// An edge's colour by kind: taken the theme's green, not taken its red
@@ -1209,15 +1228,14 @@ fn terminal(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::theme::Themes;
+    use crate::theme::{Themes, brightness};
 
     #[test]
     fn blocks_stand_on_a_darker_canvas_in_every_bundled_theme() {
         let themes = Themes::new(None);
         for listed in themes.list() {
             let theme = themes.load(&listed.name, listed.dark).theme;
-            let (canvas, block) = graph_surfaces(theme);
+            let (canvas, block) = theme.graph_surfaces();
             assert!(
                 brightness(canvas) < brightness(block),
                 "{}: canvas {canvas:08x}, blocks {block:08x}",
@@ -1226,6 +1244,6 @@ mod tests {
         }
         // Dark Modern: the blocks the editor's #1F1F1F on the panels' #181818.
         let modern = themes.load("Dark Modern", true).theme;
-        assert_eq!(graph_surfaces(modern), (0x1818_18ff, 0x1f1f_1fff));
+        assert_eq!(modern.graph_surfaces(), (0x1818_18ff, 0x1f1f_1fff));
     }
 }

@@ -636,6 +636,28 @@ impl Workspace {
         (text, runs)
     }
 
+    /// Line `n` of `document`, trimmed, in the code's colours.
+    pub fn c_line_excerpt(&self, document: &CDocument, n: usize) -> (String, Vec<TextRun>) {
+        let theme = self.theme;
+        let shown = document.shown_line(n, None);
+        let indent = shown.text.len() - shown.text.trim_start().len();
+        let mut runs = Vec::new();
+        for piece in &shown.pieces {
+            let start = piece.range.start.max(indent);
+            if start >= piece.range.end {
+                continue;
+            }
+            let len = piece.range.end - start;
+            let color = piece
+                .span
+                .and_then(|s| document.spans.get(s))
+                .map_or(theme.variable, |span| theme.c(span));
+            runs.push(self.text_run(len, color, None));
+        }
+        let text = shown.text.get(indent..).unwrap_or("").to_owned();
+        (text, runs)
+    }
+
     /// The line standing for `address`: its `function`'s C line in `view`
     /// when that C is here (trimmed, its number from 0 given), else its
     /// listing line without the address prefix; in the code's colours.
@@ -645,28 +667,12 @@ impl Workspace {
         address: u64,
         view: View,
     ) -> (Option<usize>, String, Vec<TextRun>) {
-        let theme = self.theme;
         let document: Option<&Arc<CDocument>> =
             function.and_then(|f| self.session.as_ref()?.document(f, view));
         if let Some(document) = document
             && let Some(n) = document.line_for(address)
         {
-            let shown = document.shown_line(n, None);
-            let indent = shown.text.len() - shown.text.trim_start().len();
-            let mut runs = Vec::new();
-            for piece in &shown.pieces {
-                let start = piece.range.start.max(indent);
-                if start >= piece.range.end {
-                    continue;
-                }
-                let len = piece.range.end - start;
-                let color = piece
-                    .span
-                    .and_then(|s| document.spans.get(s))
-                    .map_or(theme.variable, |span| theme.c(span));
-                runs.push(self.text_run(len, color, None));
-            }
-            let text = shown.text.get(indent..).unwrap_or("").to_owned();
+            let (text, runs) = self.c_line_excerpt(document, n);
             return (Some(n), text, runs);
         }
         let (Some(listing), Some(session)) = (&self.listing, &self.session) else {
@@ -701,7 +707,7 @@ impl Workspace {
                 continue;
             }
             text.push_str(t_text);
-            runs.push(self.text_run(t_text.len(), theme.token(t), None));
+            runs.push(self.text_run(t_text.len(), self.theme.token(t), None));
         }
         (None, text, runs)
     }

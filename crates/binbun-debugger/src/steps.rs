@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use binbun_disasm::x86::Mode;
 use binbun_disasm::{Arch, Flow, decode};
+use gdb_remote::thread::ThreadId;
 
 use crate::Error;
 use crate::breakpoints::{BreakpointId, BreakpointKind};
@@ -40,14 +41,16 @@ pub struct RunTo {
 }
 
 impl Target {
-    /// If the instruction at the stop's pc is a call, the live address of
-    /// the one after it (where the call returns to).
+    /// If the instruction at the pc is a call, the live address of the one
+    /// after it (where the call returns to): the pc of the thread that
+    /// stopped, or of the one [`Self::with_thread`] reads.
     ///
     /// # Errors
     ///
     /// [`Error::Running`], [`Error::Exited`]; else the connection's.
     pub fn call_return(&mut self) -> Result<Option<u64>> {
-        let Some(pc) = self.stopped()?.pc else {
+        self.stopped()?;
+        let Some(pc) = self.read_pc()? else {
             return Ok(None);
         };
         let mut bytes = [0; LONGEST_INSTRUCTION];
@@ -176,11 +179,25 @@ impl Target {
         let thread = self.stopped()?.thread.ok_or(Error::Misuse(
             "the stub did not say which thread stopped: step one by name",
         ))?;
-        match self.call_return()? {
-            Some(after) => {
-                let sp = self.register("rsp")?.and_then(|value| value.to_u64());
-                self.begin_run_to(after, sp).map(Some)
-            }
+        self.begin_step_over_of(thread)
+    }
+
+    /// Resumes the program for one instruction of `thread`, a call run
+    /// whole ([`Self::begin_step_over`]): a run to where it returns with
+    /// the stack pointer `thread` has now, every thread running (`Some`),
+    /// else a step of `thread`'s instruction (`None`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_thread`], [`Self::begin_run_to`] and [`Self::step`].
+    pub fn begin_step_over_of(&mut self, thread: ThreadId) -> Result<Option<RunTo>> {
+        let (after, sp) = self.with_thread(thread, |target| {
+            let after = target.call_return()?;
+            let sp = target.register("rsp")?.and_then(|value| value.to_u64());
+            Ok::<_, Error>((after, sp))
+        })?;
+        match after {
+            Some(after) => self.begin_run_to(after, sp).map(Some),
             None => self.step(thread).map(|()| None),
         }
     }

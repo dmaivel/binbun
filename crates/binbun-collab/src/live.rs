@@ -12,6 +12,20 @@
 //!   the latest winning; a heartbeat ([`What::Here`]) goes every
 //!   [`HEARTBEAT`]; a cursor not heard of for [`GONE`] is stale. Each
 //!   sender numbers its datagrams; older ones are dropped.
+//! - **Stops**: where a participant's program stopped (a debugger's,
+//!   theirs or an agent's: [`Stop`], a module, a static address, a thread
+//!   and a reason's code; no values) is presence too ([`What::Stopped`],
+//!   cleared by [`What::Running`] and by leaving), sent and forwarded
+//!   only to peers whose hello or welcome has [`wire::STOPS`] (an old
+//!   build drops a datagram it cannot decode, but it cannot forward one,
+//!   and on its live lane retries a frame it cannot decode for
+//!   [`KEYS_WAIT`], holding up what follows). Each participant's latest
+//!   presence of each kind is kept for late joiners, so a stop never
+//!   takes the place of the cursor. A stop is said again while it lasts
+//!   by whoever runs the program (a peer every [`HEARTBEAT`], an agent's
+//!   process each time it tells its window) and is shown for [`GONE`]
+//!   after it was last said: a heartbeat, a peer's own or its host's for
+//!   an agent, does not keep it.
 //! - **Who is there and chat** travel on the [`crate::transport::Lane::Live`]
 //!   lane, reliably, each frame `nonce:24 ‖ AEAD(postcard(Said))` under
 //!   the epoch's `live` subkey (no name or chat in plaintext above TLS,
@@ -91,7 +105,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use binbun_bounded::{self as bounded, Bounded, Bounds, Text};
+use binbun_bounded::{self as bounded, Bounded, Bounds, Bytes, Text};
 use binbun_session::identity::Identity;
 use binbun_session::journal::{EngineVersion, PublicKey};
 use binbun_sync::{LinkId, Phase};
@@ -241,6 +255,90 @@ pub enum What {
     Cursor(Cursor),
     /// Leaving.
     Bye,
+    /// Their program stopped here ([`wire::STOPS`]: sent only to peers
+    /// whose hello or welcome has it). Said again while it stays stopped
+    /// by whoever runs the program (a hosting window's heartbeat for its
+    /// agents does not): shown for [`GONE`] after it was last said.
+    Stopped(Stop),
+    /// Their program runs again, or ended: the stop is cleared
+    /// ([`wire::STOPS`], as [`Self::Stopped`]).
+    Running,
+}
+
+impl What {
+    /// Its kind: a participant's latest presence of each kind is kept
+    /// (the heartbeat; the cursor or leaving; the stop).
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Here { .. } => 0,
+            Self::Cursor(_) | Self::Bye => 1,
+            Self::Stopped(_) | Self::Running => 2,
+        }
+    }
+
+    /// Whether it says a stop ([`wire::STOPS`]): a peer without that
+    /// feature is never sent it.
+    fn of_stops(&self) -> bool {
+        self.kind() == 2
+    }
+}
+
+/// The most bytes of a module's file name in a [`Stop`].
+pub const MODULE_NAME: usize = 32;
+
+/// The most bytes of a module's build-id in a [`Stop`] (a longer one is
+/// cut: its first bytes still tell builds apart).
+pub const BUILD_ID: usize = 20;
+
+/// A module of a debugged program as a stop names it: its file name and
+/// its build-id (`NT_GNU_BUILD_ID`), if it has one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Module {
+    /// Its file name, cut to [`MODULE_NAME`] bytes.
+    pub name: Text<MODULE_NAME>,
+    /// Its build-id's first [`BUILD_ID`] bytes.
+    pub build_id: Option<Bytes<BUILD_ID>>,
+}
+
+impl Module {
+    /// The module of file name `name` and build-id `build_id`, each cut to
+    /// its most bytes.
+    pub fn new(name: &str, build_id: Option<&[u8]>) -> Self {
+        Self {
+            name: Text::truncated(name),
+            build_id: build_id
+                .and_then(|id| Bytes::try_from(id.get(..BUILD_ID).unwrap_or(id)).ok()),
+        }
+    }
+}
+
+/// Why a program stopped, as a code: a presence's plaintext holds
+/// [`MAX_PRESENCE`] bytes, too few for a reason's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Reason {
+    /// At its first instruction, as launched.
+    Entry,
+    /// At a breakpoint.
+    Breakpoint,
+    /// A step ended (or a run to a place).
+    Step,
+    /// Interrupted.
+    Pause,
+    /// A signal, by its Linux number (`SIGSEGV` is 11).
+    Signal(u8),
+}
+
+/// Where a participant's program stopped: no values, only the place.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Stop {
+    /// The module the pc is in.
+    pub module: Module,
+    /// The pc's static address in that module.
+    pub address: u64,
+    /// The thread that stopped, if known.
+    pub thread: Option<u64>,
+    /// Why.
+    pub reason: Reason,
 }
 
 /// A presence datagram's plaintext.
@@ -330,6 +428,12 @@ pub struct HostedAgent {
     pub agent: Agent,
     /// Where its code works, if anywhere yet.
     pub cursor: Option<Cursor>,
+    /// Where its program stopped, if it is stopped ([`What::Stopped`]).
+    pub stop: Option<Stop>,
+    /// How many times the agent told its program's state: each new count
+    /// says [`Self::stop`] again (or that it runs), which keeps it shown;
+    /// this window's own heartbeat for the agent does not.
+    pub stop_told: u64,
 }
 
 /// What the live lane carries.
@@ -660,6 +764,10 @@ pub struct Participant {
     /// agent ([`Role::Agent`]); `None` for any other member, whatever
     /// they say.
     pub agent: Option<Agent>,
+    /// Where their program stopped, once told, until it runs again.
+    pub stop: Option<Stop>,
+    /// When the stop was last said (by its own datagrams only).
+    pub stopped: Option<Instant>,
 }
 
 impl Participant {
@@ -667,6 +775,15 @@ impl Participant {
     pub fn live_cursor(&self, now: Instant) -> Option<Cursor> {
         self.cursor
             .filter(|_| now.saturating_duration_since(self.heard) < GONE)
+    }
+
+    /// Where their program stopped, unless the stop was not said again
+    /// for [`GONE`] (their heartbeat, or their host's, does not keep it).
+    pub fn live_stop(&self, now: Instant) -> Option<&Stop> {
+        self.stop.as_ref().filter(|_| {
+            self.stopped
+                .is_some_and(|said| now.saturating_duration_since(said) < GONE)
+        })
     }
 }
 
@@ -681,6 +798,9 @@ pub enum LiveEvent {
     Cursor(PublicKey, Cursor),
     /// A participant's heartbeat: whom they follow.
     Here(PublicKey),
+    /// A participant's program stopped, was said stopped again, or runs
+    /// again.
+    Stopped(PublicKey),
     /// A chat message came (or was sent by this peer).
     Chat(ChatMessage),
     /// The owner removed a chat message (this peer, or another): its id.
@@ -715,6 +835,10 @@ struct Mine {
     pending: bool,
     /// A heartbeat (whom it follows) not sent yet.
     here: bool,
+    /// Where this peer's program stopped, if it is stopped.
+    stop: Option<Stop>,
+    /// Its stop (or that it runs) not sent yet.
+    stop_pending: bool,
     /// When the last presence finished going (to every link), so the
     /// next waits [`EVERY`] from there: the spacing holds on the wire
     /// however long sealing and sending took.
@@ -734,6 +858,8 @@ impl Default for Mine {
             analysis: None,
             pending: false,
             here: false,
+            stop: None,
+            stop_pending: false,
             sent: None,
             seq: 0,
             run: new_run(),
@@ -754,6 +880,12 @@ struct Hosted {
     pending: bool,
     /// A heartbeat not sent yet.
     here: bool,
+    /// Where its program stopped, as it last told.
+    stop: Option<Stop>,
+    /// Its tellings counted ([`HostedAgent::stop_told`]).
+    stop_told: u64,
+    /// Its stop (or that it runs) not sent yet.
+    stop_pending: bool,
     /// Its last datagram's number.
     seq: u32,
     /// Its run ([`Hi::run`]).
@@ -813,12 +945,15 @@ struct Known {
     moved: Option<Instant>,
     following: Option<PublicKey>,
     heard: Instant,
+    /// Where their program stopped and when that was last said.
+    stop: Option<(Stop, Instant)>,
     /// Their run's datagram numbers seen lately (the last taken: its
     /// [`Run`]).
     seen: BTreeSet<u32>,
     /// Their latest presence of each kind taken (cursor or leaving,
-    /// heartbeat), as signed, in the order taken: what this peer gives
-    /// one linking later.
+    /// heartbeat, stop; not that their program runs, which only clears
+    /// it), as signed, in the order taken: what this peer gives one
+    /// linking later.
     said: Vec<Presence>,
     /// Whether they are shown (told, given and forwarded): not while all
     /// that came of them is no newer than what was taken of their run
@@ -839,6 +974,8 @@ impl Known {
             following: self.following,
             heard: self.heard,
             agent: self.hi.agent.clone(),
+            stop: self.stop.as_ref().map(|(stop, _)| stop.clone()),
+            stopped: self.stop.as_ref().map(|&(_, said)| said),
         }
     }
 }
@@ -966,15 +1103,38 @@ impl Inner {
         }
     }
 
-    /// The links up now whose sync reached Reader: the live lanes are
-    /// theirs only.
-    fn live_links(&self) -> Vec<(PublicKey, Arc<dyn Link>)> {
+    /// The links up now whose sync reached Reader (the live lanes are
+    /// theirs only); with `stops`, only those whose peer has
+    /// [`wire::STOPS`].
+    fn live_links(&self, stops: bool) -> Vec<(PublicKey, Arc<dyn Link>)> {
         self.state()
             .links
             .iter()
-            .filter(|(_, link)| link.is_reader())
+            .filter(|(_, link)| link.is_reader() && (!stops || link.features & wire::STOPS != 0))
             .map(|(key, link)| (*key, Arc::clone(&link.link)))
             .collect()
+    }
+
+    /// The features this peer tells in its hello and welcome
+    /// ([`wire::FEATURES`]); none for one a test makes an old build's.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "a test's old build is told by its key")
+    )]
+    pub(crate) fn features(&self) -> u32 {
+        #[cfg(test)]
+        if tests::old(self.me) {
+            return 0;
+        }
+        wire::FEATURES
+    }
+
+    /// Whether the link of `remote` has [`wire::STOPS`].
+    fn has_stops(&self, remote: PublicKey) -> bool {
+        self.state()
+            .links
+            .get(&remote)
+            .is_some_and(|link| link.features & wire::STOPS != 0)
     }
 
     /// This peer's next [`Hi`], signed; `None` before the genesis is held.
@@ -1022,7 +1182,8 @@ impl Inner {
         }
     }
 
-    /// Seals and sends `presence` (signed) to every link.
+    /// Seals and sends `presence` (signed) to every link (a stop only to
+    /// those with [`wire::STOPS`]).
     fn send_presence(&self, presence: &Presence) {
         let Ok(plain) = bounded::encode(presence, MAX_PRESENCE) else {
             return;
@@ -1033,7 +1194,7 @@ impl Inner {
         let Ok(sealed) = crypto::seal_bare(&cipher, &plain) else {
             return;
         };
-        for (_, link) in self.live_links() {
+        for (_, link) in self.live_links(presence.what.of_stops()) {
             // Lost if it cannot go: presence is best effort.
             let _ = link.send_datagram(sealed.clone());
         }
@@ -1041,8 +1202,12 @@ impl Inner {
 
     /// Sends this peer's presence, one datagram per [`EVERY`] at most:
     /// whom it follows when that changed and every [`HEARTBEAT`], else
-    /// its cursor when it moved (the latest one); and as often that of
-    /// each agent it speaks for (its heartbeat, else its cursor).
+    /// its cursor when it moved (the latest one), else its program's stop
+    /// when it changed and every [`HEARTBEAT`] while stopped (or that it
+    /// runs); and as often that of each agent it speaks for (its
+    /// heartbeat, else its cursor, else its stop when the agent told it:
+    /// never on this peer's heartbeat, which would keep a stop of an
+    /// agent gone quiet shown).
     pub(crate) async fn presence(self: Arc<Self>) {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         loop {
@@ -1051,6 +1216,7 @@ impl Inner {
                 _ = heartbeat.tick() => {
                     let mut live = self.live.state();
                     live.mine.here = true;
+                    live.mine.stop_pending |= live.mine.stop.is_some();
                     for hosted in live.hosted.values_mut() {
                         hosted.here = true;
                     }
@@ -1078,6 +1244,9 @@ impl Inner {
                     } else if let (true, Some(cursor)) = (mine.pending, mine.cursor) {
                         mine.pending = false;
                         Some(What::Cursor(cursor))
+                    } else if mine.stop_pending {
+                        mine.stop_pending = false;
+                        Some(mine.stop.clone().map_or(What::Running, What::Stopped))
                     } else {
                         None
                     };
@@ -1092,6 +1261,9 @@ impl Inner {
                             } else if let (true, Some(cursor)) = (hosted.pending, hosted.cursor) {
                                 hosted.pending = false;
                                 What::Cursor(cursor)
+                            } else if hosted.stop_pending {
+                                hosted.stop_pending = false;
+                                hosted.stop.clone().map_or(What::Running, What::Stopped)
                             } else {
                                 return None;
                             };
@@ -1165,7 +1337,7 @@ impl Inner {
                 if self.serving(remote, id) != Some(Phase::Reader) {
                     return Err(Error::new("the live lane's member is no longer served"));
                 }
-                write_frame(&mut *send, &LiveFrame(bounded::Bytes::try_from(sealed)?)).await?;
+                write_frame(&mut *send, &LiveFrame(Bytes::try_from(sealed)?)).await?;
             }
             // The lane was dropped: it fell behind.
             link.close("fell behind the live session");
@@ -1249,6 +1421,9 @@ impl Inner {
     fn greet(&self, remote: PublicKey, generation: u64) -> mpsc::Receiver<Said> {
         let genesis = self.genesis();
         let mine = self.hi();
+        // A stop goes only to a peer that reads one: an old peer holds
+        // up its lane retrying a frame it cannot decode.
+        let stops = self.has_stops(remote);
         let mut guard = self.live.state();
         let live = &mut *guard;
         let mut greeting: Vec<Said> = mine.map(|hi| Said::Hi(Box::new(hi))).into_iter().collect();
@@ -1263,7 +1438,14 @@ impl Inner {
         for (key, known) in &live.participants {
             if known.shown && known.via != remote && *key != remote {
                 greeting.push(Said::Hi(Box::new(known.hi.clone())));
-                greeting.extend(known.said.iter().cloned().map(Said::Presence));
+                greeting.extend(
+                    known
+                        .said
+                        .iter()
+                        .filter(|said| stops || !said.what.of_stops())
+                        .cloned()
+                        .map(Said::Presence),
+                );
             }
         }
         // A removed message goes as its removal, which shows it.
@@ -1403,6 +1585,7 @@ impl Inner {
                 if hi.run != known.hi.run {
                     known.seen.clear();
                     known.said.clear();
+                    known.stop = None;
                 }
                 known.via = remote;
                 known.link = link;
@@ -1423,6 +1606,7 @@ impl Inner {
                         moved: None,
                         following: hi.following,
                         heard: now,
+                        stop: None,
                         seen: BTreeSet::new(),
                         said: Vec::new(),
                         shown: newer_hi,
@@ -1535,6 +1719,12 @@ impl Inner {
     #[expect(clippy::too_many_lines, reason = "each check of a datagram in turn")]
     fn take_presence(&self, remote: PublicKey, presence: &Presence, datagram: Option<&[u8]>) {
         let from = presence.from;
+        // An old build's peer cannot decode a stop: a test's counts it.
+        #[cfg(test)]
+        if presence.what.of_stops() && tests::old(self.me) {
+            tests::undecodable(self.me);
+            return;
+        }
         let ours = |known: &Known| {
             known.via == remote
                 && known.hi.run == presence.run
@@ -1593,11 +1783,17 @@ impl Inner {
             });
             let event = fresh.then(|| {
                 known.heard = Instant::now();
-                let here = matches!(presence.what, What::Here { .. });
+                // One of each kind: a stop never takes the cursor's place.
+                // Leaving ends the stop too; that the program runs only
+                // clears it.
+                let kind = presence.what.kind();
+                let bye = presence.what == What::Bye;
                 known
                     .said
-                    .retain(|said| matches!(said.what, What::Here { .. }) != here);
-                known.said.push(presence.clone());
+                    .retain(|said| said.what.kind() != kind && !(bye && said.what.of_stops()));
+                if presence.what != What::Running {
+                    known.said.push(presence.clone());
+                }
                 match &presence.what {
                     What::Here { following } => {
                         known.following = *following;
@@ -1610,7 +1806,16 @@ impl Inner {
                     }
                     What::Bye => {
                         known.cursor = None;
+                        known.stop = None;
                         LiveEvent::Here(from)
+                    }
+                    What::Stopped(stop) => {
+                        known.stop = Some((stop.clone(), Instant::now()));
+                        LiveEvent::Stopped(from)
+                    }
+                    What::Running => {
+                        known.stop = None;
+                        LiveEvent::Stopped(from)
                     }
                 }
             });
@@ -1622,9 +1827,12 @@ impl Inner {
         if let Some(bytes) = datagram
             && !others.is_empty()
         {
+            let stops = presence.what.of_stops();
             let links = self.state();
             for key in others {
-                if let Some(link) = links.links.get(&key) {
+                if let Some(link) = links.links.get(&key)
+                    && (!stops || link.features & wire::STOPS != 0)
+                {
                     let _ = link.link.send_datagram(bytes.to_vec());
                 }
             }
@@ -1809,6 +2017,23 @@ impl Peer {
         inner.live.moved.notify_one();
     }
 
+    /// Says where this peer's program stopped (`None`: it runs, or
+    /// ended): sent at once, or within [`EVERY`] of the last datagram, to
+    /// the peers with [`wire::STOPS`]; said again every [`HEARTBEAT`]
+    /// while it stays stopped.
+    pub fn set_stop(&self, stop: Option<Stop>) {
+        let inner = self.inner();
+        {
+            let mut live = inner.live.state();
+            if live.mine.stop == stop {
+                return;
+            }
+            live.mine.stop = stop;
+            live.mine.stop_pending = true;
+        }
+        inner.live.moved.notify_one();
+    }
+
     /// Tells every participant this peer's analysis (once made, or made
     /// anew); a debug file's name as plain text ([`ticket::plain_text`]).
     pub fn announce(&self, analysis: Option<Analysis>) {
@@ -1868,6 +2093,15 @@ impl Peer {
                         }),
                     };
                 let key = card.key;
+                // Each telling of the agent's says its stop again.
+                if let Some(hosted) = live.hosted.get_mut(&key)
+                    && hosted.stop_told != agent.stop_told
+                {
+                    hosted.stop.clone_from(&agent.stop);
+                    hosted.stop_told = agent.stop_told;
+                    hosted.stop_pending = true;
+                    moved = true;
+                }
                 let hi = match live.hosted.get_mut(&key) {
                     Some(hosted) if hosted.card == card && hosted.agent == described => {
                         if hosted.cursor != agent.cursor {
@@ -1885,6 +2119,7 @@ impl Peer {
                         hosted.hi(&inner.engine, &genesis)
                     }
                     None => {
+                        moved |= agent.stop.is_some();
                         let mut hosted = Hosted {
                             card,
                             signer: SigningKey::from_bytes(&agent.identity.secret()),
@@ -1892,6 +2127,9 @@ impl Peer {
                             cursor: agent.cursor,
                             pending: false,
                             here: false,
+                            stop_pending: agent.stop.is_some(),
+                            stop: agent.stop,
+                            stop_told: agent.stop_told,
                             seq: 0,
                             run: new_run(),
                             said: 0,
@@ -2021,9 +2259,9 @@ impl Peer {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use binbun_bounded::{self as bounded, Bounded, Text};
@@ -2034,17 +2272,52 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        Agent, Analysis, BACKLOG, CHAT_SEEN, ChatLink, ChatMessage, Cursor, Heard, Hi, LANE_QUEUE,
-        LiveEvent, MAX_CHAT_LINKS, MAX_PRESENCE, MAX_SAID, Place, Presence, Removal, Said,
-        Selection, Signed as _, State, Unlive, What, forward, keep, newer, now_ms, signed_bytes,
+        Agent, Analysis, BACKLOG, BUILD_ID, CHAT_SEEN, ChatLink, ChatMessage, Cursor, GONE, Heard,
+        Hi, HostedAgent, LANE_QUEUE, LiveEvent, MAX_CHAT_LINKS, MAX_PRESENCE, MAX_SAID,
+        MODULE_NAME, Module, Participant, Place, Presence, Reason, Removal, Said, Selection,
+        Signed as _, State, Stop, Unlive, What, forward, keep, newer, now_ms, signed_bytes,
         unsigned,
     };
     use crate::crypto::{self, EpochKey};
     use crate::mem::MemNet;
     use crate::membership::{Membership, Role};
-    use crate::ticket::Card;
+    use crate::ticket::{Card, JoinTicket};
     use crate::wire::{Engine, LIVE_FRAME};
     use crate::{Approver, Config, Peer};
+
+    /// The peers a test makes an old build's, without [`crate::wire::STOPS`]
+    /// ([`super::Inner::features`]), by key.
+    static OLD: Mutex<BTreeSet<PublicKey>> = Mutex::new(BTreeSet::new());
+
+    /// The stops each old build's peer was given, which it could not
+    /// decode.
+    static UNDECODABLE: Mutex<BTreeMap<PublicKey, usize>> = Mutex::new(BTreeMap::new());
+
+    /// Whether the peer of `key` is an old build's.
+    pub(super) fn old(key: PublicKey) -> bool {
+        OLD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key)
+    }
+
+    /// The old build's peer of `key` was given a stop.
+    pub(super) fn undecodable(key: PublicKey) {
+        *UNDECODABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default() += 1;
+    }
+
+    /// The stops the old build's peer of `key` was given.
+    fn undecoded(key: PublicKey) -> usize {
+        UNDECODABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
 
     /// A body to sign is encoded within a live frame or not at all.
     #[test]
@@ -2889,6 +3162,12 @@ mod tests {
             What::Here {
                 following: Some(from),
             },
+            What::Stopped(Stop {
+                module: Module::new(&"m".repeat(MODULE_NAME + 8), Some(&[0xff; 32])),
+                address: u64::MAX,
+                thread: Some(u64::MAX),
+                reason: Reason::Signal(u8::MAX),
+            }),
         ];
         let key = EpochKey::random().unwrap();
         let project = ProjectId([1; 16]);
@@ -2924,5 +3203,295 @@ mod tests {
             assert!(crypto::open_bare(&chat, &sealed).is_none());
         }
         assert!(newer(1, 0) && newer(0, u32::MAX) && !newer(5, 5) && !newer(4, 5));
+    }
+
+    /// A stop at `address`, at a breakpoint.
+    fn stop_at(address: u64) -> Stop {
+        Stop {
+            module: Module::new("debuggee-O0-x86_64.elf", Some(&[0xac; BUILD_ID])),
+            address,
+            thread: Some(4242),
+            reason: Reason::Breakpoint,
+        }
+    }
+
+    /// A cursor at `address` in the listing.
+    fn at(address: u64) -> Cursor {
+        Cursor {
+            place: Place::Listing,
+            address,
+            column: 0,
+            selection: None,
+        }
+    }
+
+    /// `key` as `peer` knows them, if it does.
+    fn seen(peer: &Peer, key: PublicKey) -> Option<Participant> {
+        peer.participants().into_iter().find(|p| p.card.key == key)
+    }
+
+    /// Whether `peer` shows `key` stopped at `stop` now.
+    fn stopped(peer: &Peer, key: PublicKey, stop: Option<&Stop>) -> bool {
+        seen(peer, key).is_some_and(|p| p.live_stop(Instant::now()) == stop)
+    }
+
+    /// The kinds of `key`'s presence `peer` keeps for late joiners.
+    fn kept(peer: &Peer, key: PublicKey) -> Vec<u8> {
+        peer.inner().live.state().participants[&key]
+            .said
+            .iter()
+            .map(|said| said.what.kind())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_keeps_the_cursor_and_running_clears_it() {
+        let ([_, bob_id, _], [ann, bob, mallory]) = three("stop").await;
+        let b = bob_id.public();
+        bob.set_cursor(at(0x1000));
+        until("Ann and Mallory see Bob's cursor", || {
+            [&ann, &mallory]
+                .iter()
+                .all(|peer| seen(peer, b).is_some_and(|p| p.cursor == Some(at(0x1000))))
+        })
+        .await;
+
+        // His program stops: both see it, his cursor where it was, as
+        // shown and as Ann keeps him for a late joiner.
+        let stop = stop_at(0x14ed);
+        bob.set_stop(Some(stop.clone()));
+        until("Ann and Mallory see Bob stopped", || {
+            [&ann, &mallory]
+                .iter()
+                .all(|peer| stopped(peer, b, Some(&stop)))
+        })
+        .await;
+        for peer in [&ann, &mallory] {
+            assert_eq!(seen(peer, b).unwrap().cursor, Some(at(0x1000)));
+        }
+        let mut kinds = kept(&ann, b);
+        // The heartbeat's, if one came yet, aside.
+        kinds.retain(|kind| *kind != 0);
+        kinds.sort_unstable();
+        assert_eq!(kinds, [1, 2], "the cursor and the stop");
+
+        // It runs again: the stop is cleared, the cursor stays.
+        bob.set_stop(None);
+        until("Ann and Mallory see Bob run", || {
+            [&ann, &mallory].iter().all(|peer| {
+                seen(peer, b).is_some_and(|p| p.stop.is_none() && p.cursor == Some(at(0x1000)))
+            })
+        })
+        .await;
+        assert!(
+            !kept(&ann, b).contains(&2),
+            "a late joiner is given the stop"
+        );
+
+        for peer in [ann, bob, mallory] {
+            peer.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_agents_stop_lasts_by_its_tellings_not_its_hosts_heartbeat() {
+        let ([ann_id, _, _], [ann, bob, mallory]) = three("agent-stop").await;
+        let a = ann_id.public();
+        let codex = Identity::ephemeral().unwrap();
+        let c = codex.public();
+        ann.add(&Card::new(&codex, "Codex"), Role::Agent).unwrap();
+        let hosted = |stop: Option<Stop>, stop_told: u64| HostedAgent {
+            identity: codex.clone(),
+            name: "Codex".to_owned(),
+            agent: Agent::default(),
+            cursor: Some(at(0x1130)),
+            stop,
+            stop_told,
+        };
+        ann.host_agents(vec![hosted(None, 0)]);
+        until("Bob sees Codex", || seen(&bob, c).is_some()).await;
+        let stop = stop_at(0x14ed);
+        ann.host_agents(vec![hosted(Some(stop.clone()), 1)]);
+        until("Bob sees Codex stopped", || stopped(&bob, c, Some(&stop))).await;
+
+        // Unsaid for longer than a stop is shown, then a heartbeat of
+        // Codex's from Ann: Codex is still here, its stop no longer shown.
+        let inner = bob.inner();
+        let (run, seq) = {
+            let mut live = inner.live.state();
+            let known = live.participants.get_mut(&c).unwrap();
+            if let Some((_, said)) = &mut known.stop {
+                *said = Instant::now().checked_sub(GONE).unwrap();
+            }
+            let run = known.hi.run;
+            let last = live.runs[&c]
+                .iter()
+                .find(|r| r.id == run)
+                .and_then(|r| r.last)
+                .unwrap();
+            (run, last.wrapping_add(1000))
+        };
+        let genesis = inner.genesis().unwrap();
+        let here = Presence {
+            from: c,
+            run,
+            seq,
+            what: What::Here { following: None },
+            sig: unsigned(),
+        }
+        .signed(&signer(&codex), &genesis)
+        .unwrap();
+        inner.take_presence(a, &here, None);
+        // Ann numbers what she says for Codex on from there.
+        ann.inner().live.state().hosted.get_mut(&c).unwrap().seq = seq;
+        let codex_at_bob = seen(&bob, c).unwrap();
+        assert!(codex_at_bob.live_cursor(Instant::now()).is_some());
+        assert_eq!(codex_at_bob.live_stop(Instant::now()), None);
+
+        // Codex tells its stop again: shown again. Then it runs: cleared.
+        ann.host_agents(vec![hosted(Some(stop.clone()), 2)]);
+        until("Bob sees Codex stopped again", || {
+            stopped(&bob, c, Some(&stop))
+        })
+        .await;
+        ann.host_agents(vec![hosted(None, 3)]);
+        until("Bob sees Codex run", || {
+            seen(&bob, c).is_some_and(|p| p.stop.is_none())
+        })
+        .await;
+
+        for peer in [ann, bob, mallory] {
+            peer.close().await;
+        }
+    }
+
+    /// One in a share of `test`, joining by `ticket` over `net`: an old
+    /// build's if `old`.
+    async fn joined(
+        net: &MemNet,
+        ticket: &JoinTicket,
+        test: &str,
+        name: &str,
+        old: bool,
+    ) -> (Identity, Peer) {
+        let (identity, session) = person(test, name);
+        if old {
+            OLD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(identity.public());
+        }
+        let config = Config {
+            identity: identity.clone(),
+            name: name.to_owned(),
+            approve: None,
+            notify: None,
+            engine: EngineVersion::this(),
+        };
+        let peer = Peer::join(
+            session,
+            Arc::new(net.endpoint(identity.public())),
+            config,
+            ticket,
+        )
+        .await
+        .unwrap();
+        (identity, peer)
+    }
+
+    /// Ann shares (an old build's if `old`), over a new [`MemNet`].
+    async fn shared(test: &str, old: bool) -> (MemNet, JoinTicket, Identity, Peer) {
+        let net = MemNet::new();
+        let (identity, session) = person(test, "ann");
+        if old {
+            OLD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(identity.public());
+        }
+        let editors: Approver = Arc::new(|_| Box::pin(async { Some(Role::Editor) }));
+        let config = Config {
+            identity: identity.clone(),
+            name: "Ann".to_owned(),
+            approve: Some(editors),
+            notify: None,
+            engine: EngineVersion::this(),
+        };
+        let (peer, ticket) =
+            Peer::share(session, Arc::new(net.endpoint(identity.public())), config)
+                .await
+                .unwrap();
+        (net, ticket, identity, peer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_host_neither_is_given_nor_forwards_a_stop_and_keeps_working() {
+        let test = "old-host";
+        let (net, ticket, ann_id, ann) = shared(test, true).await;
+        let (bob_id, bob) = joined(&net, &ticket, test, "Bob", false).await;
+        let (_, cat) = joined(&net, &ticket, test, "Cat", false).await;
+        let b = bob_id.public();
+        until("each knows the others", || {
+            [&ann, &bob, &cat]
+                .iter()
+                .all(|peer| peer.role().is_some() && peer.participants().len() == 2)
+        })
+        .await;
+
+        bob.set_stop(Some(stop_at(0x14ed)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        bob.set_cursor(at(0x1004));
+        bob.chat("stopped", &[], &[]).unwrap();
+        until("Ann and Cat see Bob's cursor and message", || {
+            [&ann, &cat].iter().all(|peer| {
+                seen(peer, b).is_some_and(|p| p.cursor == Some(at(0x1004)))
+                    && peer.chat_log().len() == 1
+            })
+        })
+        .await;
+        // Ann was never sent the stop, and could not pass it on to Cat.
+        assert_eq!(undecoded(ann_id.public()), 0);
+        assert_eq!(seen(&cat, b).unwrap().stop, None);
+
+        for peer in [ann, bob, cat] {
+            peer.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_late_joiner_is_given_no_stop_and_keeps_working() {
+        let test = "old-joiner";
+        let (net, ticket, _, ann) = shared(test, false).await;
+        let (bob_id, bob) = joined(&net, &ticket, test, "Bob", false).await;
+        let b = bob_id.public();
+        until("Ann knows Bob", || seen(&ann, b).is_some()).await;
+        bob.set_cursor(at(0x1000));
+        let stop = stop_at(0x14ed);
+        bob.set_stop(Some(stop.clone()));
+        until("Ann sees Bob stopped at his cursor", || {
+            stopped(&ann, b, Some(&stop))
+                && seen(&ann, b).is_some_and(|p| p.cursor == Some(at(0x1000)))
+                && kept(&ann, b).contains(&2)
+        })
+        .await;
+
+        // Cat, an old build's, joins late: Ann's greeting brings Bob and
+        // his cursor, not his stop; her lane goes on (a message after).
+        let (cat_id, cat) = joined(&net, &ticket, test, "Cat", true).await;
+        until("Cat sees Bob at his cursor", || {
+            seen(&cat, b).is_some_and(|p| p.cursor == Some(at(0x1000)))
+        })
+        .await;
+        bob.chat("still stopped", &[], &[]).unwrap();
+        bob.set_cursor(at(0x1008));
+        until("Cat has the message and Bob's move", || {
+            cat.chat_log().len() == 1 && seen(&cat, b).is_some_and(|p| p.cursor == Some(at(0x1008)))
+        })
+        .await;
+        assert_eq!(undecoded(cat_id.public()), 0);
+        // Ann still shows the stop.
+        assert!(stopped(&ann, b, Some(&stop)));
+
+        for peer in [ann, bob, cat] {
+            peer.close().await;
+        }
     }
 }

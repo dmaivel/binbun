@@ -414,9 +414,44 @@ theme! {
     /// accent at 0x30, its alpha raised until it is a wash step off the
     /// editor and off the stop line, which replaces it on the pc's row).
     origin: "--origin",
+    /// Every other row of a table (Registers, Stack, Modules' regions):
+    /// the panel a small step toward the text (else computed: seen, never
+    /// loud), the text readable on it, the changed wash and the stop
+    /// line apart from it.
+    row_stripe: "--row-stripe",
 }
 
 impl Theme {
+    /// The graph's canvas and its blocks' fill: the canvas the darkest of
+    /// the editor's, the panels' and the window's colours, the blocks the
+    /// editor's (a block holds code, as a pane of code does), or, where the
+    /// editor's is the darkest, the lightest of the others. Blocks stand on
+    /// a darker canvas whatever the theme (Dark Modern's panels are darker
+    /// than its editor, One Dark's lighter); a theme of one surface colour
+    /// (Gruvbox Dark) has its canvas a shade darker than its blocks.
+    pub fn graph_surfaces(&self) -> (u32, u32) {
+        let others = [self.panel, self.background];
+        let canvas = others
+            .into_iter()
+            .chain([self.editor])
+            .min_by_key(|&c| brightness(c))
+            .unwrap_or(self.editor);
+        let block = if brightness(self.editor) > brightness(canvas) {
+            self.editor
+        } else {
+            others
+                .into_iter()
+                .max_by_key(|&c| brightness(c))
+                .unwrap_or(self.panel)
+        };
+        let canvas = if brightness(canvas) < brightness(block) {
+            canvas
+        } else {
+            scaled(block, if self.dark { 80 } else { 94 })
+        };
+        (canvas, block)
+    }
+
     /// The listing's branch-arrow palette, `--arrow-1` to `--arrow-8`:
     /// eight distinct colours of the theme's own, each readable on the
     /// editor, neighbours far apart.
@@ -651,6 +686,19 @@ impl Theme {
 /// How far a switch's knob stands out on its track when off, at least (a
 /// WCAG contrast ratio: what a control's parts need).
 pub const SWITCH_CONTRAST: f64 = 3.0;
+
+/// `c`'s brightness (Rec. 709's weights over its red, green and blue).
+pub(crate) fn brightness(c: u32) -> u32 {
+    let [r, g, b, _] = c.to_be_bytes();
+    2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b)
+}
+
+/// `colour` with its red, green and blue at `percent` of what they are.
+fn scaled(colour: u32, percent: u32) -> u32 {
+    let [red, green, blue, alpha] = colour.to_be_bytes();
+    let scale = |v: u8| u8::try_from(u32::from(v) * percent / 100).unwrap_or(v);
+    u32::from_be_bytes([scale(red), scale(green), scale(blue), alpha])
+}
 
 /// WCAG 2's relative luminance of an opaque colour.
 fn luminance(c: u32) -> f64 {

@@ -5,13 +5,10 @@
 //! binary's; where either has none, the bytes at each breakpoint's address
 //! against the file's.
 
-use std::fmt::Write as _;
-
 use binbun_debugger::Error;
 use binbun_debugger::target::Target;
-use binbun_debuginfo::symbols::Identity;
 
-use super::ModuleId;
+use super::file::build_id;
 use crate::{Session, project};
 
 /// How many bytes at an address are compared with the file's.
@@ -22,6 +19,12 @@ const NOTES_LIMIT: u64 = 4096;
 
 /// The most program headers read.
 const PROGRAM_HEADERS: u16 = 128;
+
+/// A loadable segment's program header type.
+const PT_LOAD: u32 = 1;
+
+/// An ELF image in the program: its slide and build-id, if it has one.
+pub(super) type LiveImage = (u64, Option<Vec<u8>>);
 
 /// What the build-ids say of a module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,37 +38,12 @@ pub(super) enum Verdict {
     Unknown,
 }
 
-/// The project's binary as breakpoints are kept by: its file name and
-/// build-id.
-pub(super) fn identity(session: &Session) -> ModuleId {
-    ModuleId {
-        name: project::file_name(session.path()),
-        build_id: build_id(session).map(|id| hex(&id)),
-    }
-}
-
-/// The binary's build-id, if it has one.
-fn build_id(session: &Session) -> Option<Vec<u8>> {
-    match Identity::of(session.bytes()?)? {
-        Identity::BuildId(id) => Some(id),
-        Identity::Pdb(_) => None,
-    }
-}
-
 /// Why a module is not the binary.
 pub(super) fn another_build(session: &Session) -> String {
     format!(
         "this process runs another build of {}",
         project::file_name(session.path())
     )
-}
-
-/// `id` in lower-case hexadecimal.
-fn hex(id: &[u8]) -> String {
-    id.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
 }
 
 /// Whether the module the program has at `slide` (live less static) is
@@ -125,7 +103,24 @@ pub(super) fn same_bytes(
 /// `header`, its addresses `slide` more than its file's: from its
 /// `PT_NOTE` segments; `None` if it has none, or the header is not a
 /// 64-bit little-endian ELF one.
-fn live_build_id(target: &mut Target, header: u64, slide: u64) -> Result<Option<Vec<u8>>, Error> {
+pub(super) fn live_build_id(
+    target: &mut Target,
+    header: u64,
+    slide: u64,
+) -> Result<Option<Vec<u8>>, Error> {
+    live_image(target, header, Some(slide)).map(|image| image.and_then(|(_, id)| id))
+}
+
+/// The slide (live less static) and build-id of the ELF image whose
+/// header the program has at `header`: `slide` if given, else from the
+/// headers (the header less the address its file's first segment, which
+/// holds it, has); `None` if the header is not a 64-bit little-endian ELF
+/// one, or does not read.
+pub(super) fn live_image(
+    target: &mut Target,
+    header: u64,
+    slide: Option<u64>,
+) -> Result<Option<LiveImage>, Error> {
     let mut ehdr = [0; 64];
     if target.read_memory(header, &mut ehdr)? < ehdr.len()
         || ehdr.get(..6) != Some(b"\x7fELF\x02\x01".as_slice())
@@ -146,7 +141,20 @@ fn live_build_id(target: &mut Target, header: u64, slide: u64) -> Result<Option<
     if target.read_memory(header.wrapping_add(phoff), &mut phdrs)? < phdrs.len() {
         return Ok(None);
     }
-    for phdr in phdrs.as_chunks::<56>().0 {
+    let phdrs = phdrs.as_chunks::<56>().0;
+    let slide = slide.or_else(|| {
+        phdrs
+            .iter()
+            .find(|phdr| {
+                u32_at(phdr.as_slice(), 0) == Some(PT_LOAD) && u64_at(phdr.as_slice(), 8) == Some(0)
+            })
+            .and_then(|phdr| u64_at(phdr.as_slice(), 0x10))
+            .map(|vaddr| header.wrapping_sub(vaddr))
+    });
+    let Some(slide) = slide else {
+        return Ok(None);
+    };
+    for phdr in phdrs {
         const PT_NOTE: u32 = 4;
         if u32_at(phdr, 0) != Some(PT_NOTE) {
             continue;
@@ -158,10 +166,10 @@ fn live_build_id(target: &mut Target, header: u64, slide: u64) -> Result<Option<
         let read = target.read_memory(vaddr.wrapping_add(slide), &mut notes)?;
         notes.truncate(read);
         if let Some(id) = gnu_build_id(&notes) {
-            return Ok(Some(id));
+            return Ok(Some((slide, Some(id))));
         }
     }
-    Ok(None)
+    Ok(Some((slide, None)))
 }
 
 /// The `NT_GNU_BUILD_ID` note's descriptor in `notes`, if one is there.

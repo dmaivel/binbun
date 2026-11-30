@@ -36,9 +36,14 @@ pub const PROTOCOL: u32 = 1;
 /// author's chain).
 pub const LOG: u32 = 2;
 
-/// The features this build has, told in a hello and a welcome: none in
-/// 0.1 (bit 0 will say sets, bit 1 stores).
-pub const FEATURES: u32 = 0;
+/// The feature of stops as presence ([`crate::live::What::Stopped`] and
+/// [`crate::live::What::Running`]): a peer whose hello or welcome lacks it
+/// is never sent one, which it could neither decode nor forward.
+pub const STOPS: u32 = 1 << 2;
+
+/// The features this build has, told in a hello and a welcome: stops
+/// ([`STOPS`]; bit 0 will say sets, bit 1 stores).
+pub const FEATURES: u32 = STOPS;
 
 /// The most bytes of a control frame ([`Control`]): a host reads one
 /// from anyone who dials, before it knows whether they are a member or

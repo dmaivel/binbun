@@ -1,31 +1,38 @@
-//! The Frames panel (a right-dock tab): the stop's thread as a section
-//! header over its frames, innermost first, each a two-line row: its icon
-//! (the stop's arrow, a caller's return, a library), the function in the
+//! The Frames panel (a right-dock tab): each thread a section header over
+//! its frames (the stop's thread first and open, the others folded, their
+//! state at the header's end; a click opens one, its frames read then; a
+//! program of one thread keeps its one header), innermost first, each a
+//! two-line row: its icon (the stop's arrow, a held thread's hollow one,
+//! a caller's return, a library), the function in the
 //! UI font and the offset of its place in the code font, its static
 //! address at the end; under them the code at that place (its C line and
 //! number where binbun has the function decompiled, else the instruction,
 //! in the code's colours) or, outside the binary, the module's path. A
 //! frame unwound the weaker way is tagged. Runs of library frames fold
 //! into one row that opens on a click. A click on a frame selects it and
-//! moves the views to its call (`--debug-frame-line`). The last stop's
+//! moves the views to its call (`--debug-frame-line`); another thread's
+//! makes that thread the one the panels read and the steps step. The last stop's
 //! frames stay greyed while the program runs and after it ended; with no
-//! session, how to start one. The window's first session puts Frames
-//! among the dock's tabs; a stop never takes the front from a panel the
-//! person is using.
+//! session, how to start one. The binary's first session puts Frames
+//! among the dock's tabs with the debugger's other panels; a stop never
+//! takes the front from a panel the person is using.
 
 use binbun_gui_view::FunctionId;
 use binbun_gui_view::View;
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::debug::Fold;
-use binbun_gui_view::debug_frames::{Entry, FrameIcon, FrameRow, FramesBody};
+use binbun_gui_view::debug_frames::{
+    Entry, FrameIcon, FrameRow, FramesBody, ThreadSection, state_why, state_word,
+};
 use binbun_gui_view::debug_marks::Arrow;
 use binbun_gui_view::settings::CView;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, Div, FontWeight, StyledText, div};
+use gpui_kit::{
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, StyledText, TextRun, div,
+};
 
 use crate::icons::icon;
-use crate::right_dock::Panel;
 use crate::sidebar::tabular;
 use crate::theme::hsla;
 use crate::ui::button::Kind;
@@ -38,30 +45,31 @@ use crate::workspace::Workspace;
 const GREYED: f32 = 0.4;
 
 impl Workspace {
-    /// The window's first session puts Frames among the dock's tabs: in
-    /// front if the dock showed nothing, else behind the panel shown.
-    /// Later sessions and stops leave the dock as the person left it. The
-    /// frames' functions' C is asked for, for their rows' code.
+    /// The binary's first session lays out the debugger's panels
+    /// ([`crate::right_dock::RightDock::lay_out_debugger`]), never in
+    /// front of a panel the person is using. Later sessions and stops
+    /// leave the dock as the person left it. The frames' functions' C is
+    /// asked for, for their rows' code.
     pub fn frames_folded(&mut self, fold: &Fold) {
         match fold {
             Fold::Started | Fold::Stopped => {
                 let shown = self.right_sidebar && !self.right_dock.is_empty();
-                if self.right_dock.offer(Panel::Frames, shown) {
+                if self.right_dock.lay_out_debugger(shown) {
                     self.right_sidebar = true;
                 }
             }
-            Fold::Frames => self.ensure_frames_code(),
+            Fold::Frames | Fold::ThreadFrames => self.ensure_frames_code(),
             Fold::Changed | Fold::Running | Fold::Ended | Fold::Refused(..) => {}
         }
     }
 
-    /// Asks for the C of each frame's function in the binary.
+    /// Asks for the C of each frame's function in the binary, every
+    /// thread's read.
     fn ensure_frames_code(&mut self) {
         let view = self.c_view_setting();
         let functions: Vec<FunctionId> = self
             .debug
-            .frames
-            .iter()
+            .all_frames()
             .filter_map(|frame| {
                 let at = frame.call.or(frame.address)?;
                 Some(self.listing.as_ref()?.function_of(at)?.0)
@@ -76,7 +84,7 @@ impl Workspace {
     }
 
     /// The view the C tabs open in.
-    const fn c_view_setting(&self) -> View {
+    pub const fn c_view_setting(&self) -> View {
         match self.settings.c_view {
             CView::Reading => View::Reading,
             CView::Exact => View::Exact,
@@ -100,26 +108,96 @@ impl Workspace {
                 list.child(ui.empty_state(IconName::Layers, sentence, action))
                     .into_any_element()
             }
-            FramesBody::List {
-                thread,
-                entries,
-                live,
-            } => list
-                .child(ui.section_header(thread).in_list().build())
-                .child(ui.rows(entries.into_iter().map(|entry| match entry {
-                    Entry::Frame(row) => self.frame_row(row, live, cx),
-                    Entry::Folded {
-                        first,
-                        count,
-                        module,
-                    } => self.folded_frames(first, count, &module, live, cx),
-                })))
+            FramesBody::List { threads, live } => list
+                .children(
+                    threads
+                        .into_iter()
+                        .map(|section| self.frames_of_thread(section, live, cx)),
+                )
                 .into_any_element(),
         }
     }
 
+    /// A thread's header and, while open, its frames (or why there are
+    /// none). Among several threads the header folds on a click (its
+    /// frames read when opened) and ends in the thread's state.
+    fn frames_of_thread(
+        &self,
+        section: ThreadSection,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ui = self.ui();
+        let theme = self.theme;
+        let ThreadSection {
+            thread,
+            title,
+            state,
+            open,
+            entries,
+            note,
+        } = section;
+        let mut header = ui.section_header(title).in_list();
+        if let Some(open) = open {
+            header = header.folds(open);
+        }
+        if let Some(state) = state {
+            header = header.action(
+                div()
+                    .id("frames-thread-state")
+                    .text_color(hsla(theme.text_placeholder))
+                    .child(state_word(state))
+                    .tooltip(ui.tooltip(state_why(state), None)),
+            );
+        }
+        let header = match (open, thread) {
+            (Some(_), Some(id)) => div()
+                .id("frames-thread")
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.frames_panel.toggle_thread(&this.debug, id);
+                    this.ask_debug_values();
+                    cx.notify();
+                }))
+                .child(header.build())
+                .into_any_element(),
+            _ => header.build().into_any_element(),
+        };
+        let body = match note {
+            Some(note) => Some(
+                ui.list_row("frames-thread-note")
+                    .title(div().text_color(hsla(theme.text_muted)).child(note))
+                    .build()
+                    .into_any_element(),
+            ),
+            None if entries.is_empty() => None,
+            None => Some(
+                ui.rows(entries.into_iter().map(|entry| match entry {
+                    Entry::Frame(row) => self.frame_row(thread, row, live, cx),
+                    Entry::Folded {
+                        first,
+                        count,
+                        module,
+                    } => self.folded_frames(thread, first, count, &module, live, cx),
+                }))
+                .into_any_element(),
+            ),
+        };
+        // Its rows' ids are the thread's own.
+        div()
+            .id(ElementId::NamedInteger(
+                "frames-section".into(),
+                thread.unwrap_or_default(),
+            ))
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(body)
+            .into_any_element()
+    }
+
     /// Run… (the Run dialog), and the key that runs the last program.
-    fn frames_run(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn frames_run(&self, cx: &mut Context<Self>) -> Div {
         let ui = self.ui();
         let again = commands::key_label(&self.keymap, Command::DebugContinue);
         div()
@@ -150,7 +228,8 @@ impl Workspace {
             }))
     }
 
-    /// A frame's icon (14): the stop's arrow in the accent, a caller's
+    /// A frame's icon (14): the stop's arrow in the accent (hollow for a
+    /// held thread's innermost frame, as the views draw it), a caller's
     /// return or a library's package in the muted text (the placeholder's
     /// while greyed, the arrow faded).
     fn frame_icon(&self, kind: FrameIcon, live: bool) -> Div {
@@ -163,6 +242,11 @@ impl Workspace {
             FrameIcon::Stop => self
                 .ui()
                 .pc_arrow(Arrow::Stop, None)
+                .when(!live, |arrow| arrow.opacity(GREYED))
+                .into_any_element(),
+            FrameIcon::Held => self
+                .ui()
+                .pc_arrow(Arrow::Caller, None)
                 .when(!live, |arrow| arrow.opacity(GREYED))
                 .into_any_element(),
             FrameIcon::Caller => {
@@ -179,11 +263,17 @@ impl Workspace {
             .child(glyph)
     }
 
-    /// Frame `row`'s row: its icon; its function (semibold) and offset
-    /// (muted, the code font), a tag if unwound the weaker way, its
-    /// address at the end; under them its code (or module); greyed and
-    /// inert unless `live`.
-    fn frame_row(&self, row: FrameRow, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Frame `row`'s row, of thread `thread`: its icon; its function
+    /// (semibold) and offset (muted, the code font), a tag if unwound the
+    /// weaker way, its address at the end; under them its code (or
+    /// module); greyed and inert unless `live`.
+    fn frame_row(
+        &self,
+        thread: Option<u64>,
+        row: FrameRow,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let ui = self.ui();
         let code_font = self.settings.code_font.clone();
@@ -264,7 +354,7 @@ impl Workspace {
                 if live {
                     summary.cursor_pointer().on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
-                            this.select_debug_frame(index, window, cx);
+                            this.select_debug_frame(thread, index, window, cx);
                         },
                     ))
                 } else {
@@ -278,8 +368,7 @@ impl Workspace {
     /// and text where binbun has its function's C, else its instruction;
     /// in the code font at the cards' size, in the code's colours (the
     /// placeholder's while greyed), ellipsized.
-    fn frame_code(&self, address: u64, live: bool) -> Div {
-        let theme = self.theme;
+    pub fn frame_code(&self, address: u64, live: bool) -> Div {
         let function = self
             .listing
             .as_ref()
@@ -301,6 +390,21 @@ impl Workspace {
             preferred
         };
         let (number, text, runs) = self.excerpt_at(function, address, view);
+        self.code_excerpt(number, text, runs, live)
+    }
+
+    /// A line of code: its C line's number (placeholder, from 0 given),
+    /// if any, and its text in the code font at the cards' size, in the
+    /// code's colours `runs` (the placeholder's unless `live`),
+    /// ellipsized.
+    pub fn code_excerpt(
+        &self,
+        number: Option<usize>,
+        text: String,
+        runs: Vec<TextRun>,
+        live: bool,
+    ) -> Div {
+        let theme = self.theme;
         let shown = if live {
             StyledText::new(text).with_runs(runs)
         } else {
@@ -329,10 +433,11 @@ impl Workspace {
             )
     }
 
-    /// A run of `count` frames of `module` from frame `first`, folded:
-    /// one line, a click opens it.
+    /// A run of `count` frames of `module` from frame `first` of thread
+    /// `thread`, folded: one line, a click opens it.
     fn folded_frames(
         &self,
+        thread: Option<u64>,
         first: usize,
         count: usize,
         module: &str,
@@ -362,7 +467,7 @@ impl Workspace {
                     .cursor_pointer()
                     .tooltip(self.ui().tooltip("Show these frames", None))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.frames_panel.open(&this.debug, first);
+                        this.frames_panel.open(&this.debug, thread, first);
                         cx.notify();
                     }))
             })

@@ -38,6 +38,8 @@ x25519-dalek.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 binbun-debugger.workspace = true
 binbun-x86.workspace = true
+# A thread named by the debugger's requests, as the stub names it.
+gdb-remote.workspace = true
 
 # The build's stamp: a hash of the engine's source (`build.rs`).
 [build-dependencies]

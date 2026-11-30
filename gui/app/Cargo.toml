@@ -26,6 +26,8 @@ gpui-kit.workspace = true
 jiff.workspace = true
 qrcode.workspace = true
 tokio = { workspace = true, optional = true }
+# `BINBUN_RIG_DEBUG`'s plan (debug builds: `rig_debug.rs`).
+toml_edit.workspace = true
 ttf-parser.workspace = true
 
 # `BINBUN_FRAME_TRACE`'s CPU time of each frame (the thread's clock).

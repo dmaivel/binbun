@@ -182,6 +182,13 @@ impl TreeRow {
         });
         #[expect(clippy::cast_precision_loss, reason = "a tree's depth")]
         let indent = INDENT * depth as f32;
+        let name = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .children(name);
         div()
             .id(id)
             .relative()
@@ -210,15 +217,7 @@ impl TreeRow {
                     .items_center()
                     .gap(ui.z(ICON_GAP))
                     .children(glyph.map(|g| div().flex().flex_none().size(ui.z(ICON)).child(g)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .children(name),
-                    )
+                    .child(name)
                     .children(end.map(|end| {
                         div()
                             .flex_none()

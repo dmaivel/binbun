@@ -413,7 +413,9 @@ impl Workspace {
     }
 
     /// A run control: `command`'s icon `glyph`, its state under `facts`
-    /// (a disabled one's tooltip saying why), its keys in its tooltip.
+    /// (a disabled one's tooltip saying why), its keys in its tooltip; a
+    /// step's names the thread it steps where that is not the one that
+    /// stopped (`Step Over · thread 2`).
     fn debug_control(
         &self,
         command: Command,
@@ -424,9 +426,19 @@ impl Workspace {
         let ui = self.ui();
         let state = commands::state(command, facts);
         let title = commands::title(command, facts);
+        let stepped = matches!(
+            command,
+            Command::StepOver | Command::StepInto | Command::StepOut | Command::RunToCursor
+        )
+        .then(|| self.debug.step_thread_said())
+        .flatten();
+        let title = match stepped {
+            Some(thread) => format!("{title} · {thread}"),
+            None => title.to_owned(),
+        };
         let said = match commands::reason(command, facts).filter(|_| !state.enabled) {
             Some(reason) => format!("{title}: {reason}"),
-            None => title.to_owned(),
+            None => title,
         };
         let id = commands::lookup(command).map_or("debug-control", |info| info.id);
         ui.icon_button(id, glyph)

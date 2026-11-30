@@ -790,7 +790,9 @@ impl Target {
             return Err(Error::Unsupported("frames off x86-64"));
         }
         let registers = match thread {
-            Some(thread) if Some(thread) != stopped => self.registers_of(thread, stopped)?,
+            Some(thread) if Some(thread) != stopped => {
+                self.with_thread(thread, Self::frame_registers)?
+            }
             Some(_) | None => self.frame_registers()?,
         };
         let (modules, has_main) = self.placed()?;
@@ -814,25 +816,42 @@ impl Target {
         Ok(registers)
     }
 
-    /// `thread`'s registers: register requests sent to it (`Hg`), then
-    /// back to the thread that stopped (any, if the stub did not say).
-    fn registers_of(&mut self, thread: ThreadId, stopped: Option<ThreadId>) -> Result<Registers> {
+    /// Runs `read` with the stub's register requests going to `thread`
+    /// (`Hg`), then back to the thread that stopped (any, if the stub did
+    /// not say): the registers `read` reads ([`Self::register`], the
+    /// frames of no thread named) are `thread`'s. The registers read are
+    /// dropped on each switch; memory is the process's, shared.
+    ///
+    /// # Errors
+    ///
+    /// `read`'s; [`Error::Refused`] if the stub refuses to select
+    /// `thread`; [`Error::Running`], [`Error::Exited`]; else the
+    /// connection's.
+    pub fn with_thread<T, E: From<Error>>(
+        &mut self,
+        thread: ThreadId,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let stopped = self.stopped()?.thread;
+        if Some(thread) == stopped {
+            return read(self);
+        }
         let select = |thread| Request::SetThread {
             op: ThreadOp::General,
             thread,
         };
         self.ask(&select(thread))?;
         self.registers = RegisterCache::default();
-        let registers = self.frame_registers();
+        let result = read(self);
         let back = stopped.unwrap_or(ThreadId {
             process: None,
             thread: Id::Any,
         });
         let back = self.ask(&select(back));
         self.registers = RegisterCache::default();
-        let registers = registers?;
+        let result = result?;
         back?;
-        Ok(registers)
+        Ok(result)
     }
 
     /// The modules whose files read, placed: the main image first if its

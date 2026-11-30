@@ -66,6 +66,7 @@ use binbun_gui_view::collab::{
     fingerprint, link_text, local_clock, remove_chat, resolved_row, shown_name, size_text,
 };
 use binbun_gui_view::commands::Command;
+use binbun_gui_view::debug_presence::Stopped;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{Listing, Overlay};
 use binbun_gui_view::projects::{SharedBy, project_title, share_of};
@@ -115,8 +116,11 @@ use crate::workspace::{ICON_BUTTON, TITLE_PAD, TabKind, Workspace, titled_file, 
 
 #[path = "presence.rs"]
 mod presence;
+#[path = "stop_presence.rs"]
+mod stop_presence;
 
 pub use presence::{TickStyle, c_column, caret_bar, caret_wash, selection_wash, token_column};
+pub use stop_presence::FollowedStop;
 
 /// The chat lines kept (as the peer keeps them).
 const CHAT: usize = 100;
@@ -412,6 +416,12 @@ pub struct CollabUi {
     /// The agents connected to this window (`binbun mcp`): among the
     /// people, in a session or not.
     agents: Vec<Person>,
+    /// How many times each agent connected told its debugger's stop (a
+    /// new count says it again to the others).
+    stops_told: HashMap<PublicKey, u64>,
+    /// Where this window's own program stopped, as last said to the
+    /// others.
+    own_stop: Option<Stopped>,
     /// The agents this install signs for (the session's), by key: their
     /// names.
     local_agents: Vec<(PublicKey, String)>,
@@ -1434,6 +1444,18 @@ impl Workspace {
         self.collab.members = members;
         self.collab.recolour();
         self.note_comings_and_goings(&before);
+        // Following someone stopped: their stop is where to go.
+        let leader = self
+            .collab
+            .follow
+            .leader()
+            .and_then(|key| self.collab.people.iter().find(|p| p.key == key))
+            .map(|p| (p.key, p.stop.as_ref().and_then(Stopped::in_binary)));
+        if let Some((key, stop)) = leader
+            && let Some(to) = self.collab.follow.stopped(key, stop)
+        {
+            self.land_on(to);
+        }
         if self.collab.live() && self.collab.known.is_none() {
             self.load_known();
         }
@@ -1461,8 +1483,10 @@ impl Workspace {
         let Some((_, ui, _)) = &self.served else {
             return;
         };
-        let agents: Vec<Person> = ui
-            .agents()
+        let binary = self.session.as_ref().map(|s| project::file_name(s.path()));
+        let here = ui.agents();
+        self.collab.stops_told = here.iter().map(|a| (a.key, a.stop_told)).collect();
+        let agents: Vec<Person> = here
             .into_iter()
             .map(|here| Person {
                 key: here.key,
@@ -1481,6 +1505,14 @@ impl Workspace {
                 view_only: None,
                 agent: Some(Agent {
                     version: here.version,
+                }),
+                // A program run without the database names its binary by
+                // its file name.
+                stop: here.stop.map(|mut stop| {
+                    if stop.module.is_some() && stop.module == binary {
+                        stop.module = None;
+                    }
+                    stop
                 }),
             })
             .collect();
@@ -1591,13 +1623,35 @@ impl Workspace {
         let (Some(net), Some(session)) = (&self.collab.net, &self.session) else {
             return;
         };
-        let agents: Vec<(Identity, Person)> = self
+        let agents: Vec<(Identity, Person, u64)> = self
             .collab
             .agents
             .iter()
-            .filter_map(|agent| Some((session.agent_identity(agent.key)?, agent.clone())))
+            .filter_map(|agent| {
+                let told = self.collab.stops_told.get(&agent.key).copied();
+                Some((
+                    session.agent_identity(agent.key)?,
+                    agent.clone(),
+                    told.unwrap_or(0),
+                ))
+            })
             .collect();
         net.host_agents(&agents);
+        // A peer started after the stop says it too.
+        net.set_stop(self.collab.own_stop.as_ref());
+    }
+
+    /// Tells the others where this window's own program stopped (none
+    /// while it runs, or once it ended), if that changed: their cards say
+    /// it, and following this person shows its line.
+    pub(crate) fn publish_stop(&mut self, stop: Option<Stopped>) {
+        if self.collab.own_stop == stop {
+            return;
+        }
+        if let Some(net) = &self.collab.net {
+            net.set_stop(stop.as_ref());
+        }
+        self.collab.own_stop = stop;
     }
 
     /// Tells the server the people as this window knows them
@@ -1846,13 +1900,21 @@ impl Workspace {
         }
     }
 
-    /// Follows `key` (their cursor now, if known), or stops if already.
+    /// Follows `key` (their stop now if they are stopped in this binary,
+    /// else their cursor, if known), or stops if already.
     fn follow_person(&mut self, key: PublicKey, cursor: Option<Cursor>) {
         if self.collab.follow.leader() == Some(key) {
             self.unfollow();
             return;
         }
-        let to = self.collab.follow.start(key, cursor);
+        let stop = self
+            .collab
+            .people
+            .iter()
+            .find(|p| p.key == key)
+            .and_then(|p| p.stop.as_ref())
+            .and_then(Stopped::in_binary);
+        let to = self.collab.follow.start(key, cursor, stop);
         let name = shown_name(&self.person_name(key));
         trace!("collab: following {name} at {} ms", unix_ms());
         self.collab.notice = Some((format!("Following {name}"), Instant::now()));

@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use binbun_gui_view::agents::HARNESSES;
-use binbun_gui_view::collab::{Avatar, Colours};
+use binbun_gui_view::collab::{Avatar, Colours, avatar_rgb};
 use binbun_session::journal::PublicKey;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
@@ -17,7 +17,7 @@ use gpui_kit::{
     SharedString, Window, div, px,
 };
 
-use super::breakpoint::{self, Arrow, Breakpoint};
+use super::breakpoint::{self, Arrow, Breakpoint, Pointer};
 use super::button::Kind;
 use super::popover::Dismiss;
 use super::scale::{
@@ -28,9 +28,10 @@ use super::switch::switch;
 use super::tag::Tone;
 use super::tooltip::Tip;
 use super::tree_row::Disclosure;
+use super::value::{Size, ValueState};
 use crate::context_menu::OwnItem;
 use crate::icons::icon;
-use crate::theme::{hsla, over};
+use crate::theme::{derive, hsla, over, solid};
 use crate::workspace::Workspace;
 
 /// Whether the gallery shows (`BINBUN_UI_GALLERY` set).
@@ -591,12 +592,46 @@ impl Workspace {
             .gap(ui.z(space::S8))
             .child(statuses)
             .child(tags)
+            .child(self.gallery_values())
             .child(self.gallery_code_marks())
             .child(sizes)
             .child(brands)
             .child(named)
             .child(piles);
         self.gallery_section("Statuses, tags, avatars", body)
+    }
+
+    /// A value (`ui::value`) in each state, on the panel and in a pane's
+    /// size on the editor: as read, changed, the last stop's (plain and
+    /// changed), nothing to show.
+    fn gallery_values(&self) -> Div {
+        let ui = self.ui();
+        let font = self.settings.code_font.clone();
+        let states = [
+            ("98", ValueState::Plain),
+            ("150", ValueState::Changed),
+            ("98", ValueState::Stale { changed: false }),
+            ("150", ValueState::Stale { changed: true }),
+            ("not live here", ValueState::Absent),
+        ];
+        let row = |size: Size| {
+            div()
+                .flex()
+                .items_center()
+                .gap(ui.z(space::S12))
+                .children(states.map(|(text, state)| ui.value(text, state, font.clone(), size)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui.z(space::S6))
+            .child(row(Size::Panel))
+            .child(
+                row(Size::Pane(self.settings.code_font_size))
+                    .p(ui.z(space::S6))
+                    .rounded(ui.z(RADIUS))
+                    .bg(hsla(self.theme.editor)),
+            )
     }
 
     /// The code's marks on the code's surface: a thread unread, seen,
@@ -732,7 +767,67 @@ impl Workspace {
             .text_size(px(self.code_size()))
             .line_height(px(row_h))
             .children(lines.into_iter().zip(DEBUG_CODE).map(row));
-        let glyphs = div()
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(ui.z(space::S8))
+            .child(rows.child(self.gallery_followed_stop(row_h)))
+            .child(self.gallery_debug_glyphs());
+        self.gallery_section("Debugging", body)
+    }
+
+    /// Someone else's stop, followed: its line in their colour (a line
+    /// wash of it), the stop's arrow in it with their face, `row_h` tall.
+    fn gallery_followed_stop(&self, row_h: f32) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let ink = |text: &str, color: u32| div().text_color(hsla(color)).child(text.to_owned());
+        let codex = &faces()[1];
+        let theirs = (avatar_rgb(codex.slot, theme.dark) << 8) | 0xff;
+        let band = derive::someones_line(theme, solid(theme.editor), theirs);
+        div()
+            .h(px(row_h))
+            .flex()
+            .items_center()
+            .bg(hsla(band))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(ui.z(breakpoint::COLUMN))
+                    .h(px(row_h))
+                    .children(ui.debug_cell_in(
+                        Some(Pointer::Theirs(codex)),
+                        None,
+                        false,
+                        band,
+                        row_h,
+                    )),
+            )
+            .child(ink("14ED  ", theme.text_muted))
+            .child(ink(&format!("{:<22}", "mov  rax, [rbp-18h]"), theme.text))
+            .child(ink("; someone's stop, followed", theme.text_placeholder))
+    }
+
+    /// A breakpoint's glyph in every state, and an avatar's debugging
+    /// badge.
+    fn gallery_debug_glyphs(&self) -> Div {
+        let ui = self.ui();
+        let theme = self.theme;
+        let codex = &faces()[1];
+        let stopped = div()
+            .flex()
+            .items_center()
+            .gap(ui.z(AVATAR_GAP))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(ui.avatar(codex, face::POST))
+                    .child(ui.stop_badge_of(codex, face::POST, theme.editor)),
+            )
+            .child("Stopped");
+        div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -749,14 +844,8 @@ impl Workspace {
                     .items_center()
                     .child(ui.breakpoint(state, theme.editor))
                     .child(format!("{state:?}"))
-            }));
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(ui.z(space::S8))
-            .child(rows)
-            .child(glyphs);
-        self.gallery_section("Debugging", body)
+            }))
+            .child(stopped)
     }
 
     /// Switches, checkboxes, radios and setting rows.

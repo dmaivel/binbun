@@ -366,9 +366,16 @@ fn role_items(key: PublicKey, current: Option<Role>, agent: bool) -> Vec<OwnItem
 }
 
 /// The tooltip of `person`'s face in the title bar's pile: `Ann —
-/// editor`, `Codex 0.42 — agent`, `, followed` after it while they are.
+/// editor`, `Codex 0.42 — agent`, `, debugging` after it while their
+/// program is stopped, `, followed` while they are.
 fn pile_tip(person: &Person, followed: bool) -> String {
+    let debugging = if person.stop.is_some() {
+        ", debugging"
+    } else {
+        ""
+    };
     let followed = if followed { ", followed" } else { "" };
+    let followed = format!("{debugging}{followed}");
     match &person.agent {
         Some(agent) => format!(
             "{}{} \u{2014} {}{followed}",
@@ -655,6 +662,7 @@ impl Workspace {
                 let tip = pile_tip(person, leader == Some(key));
                 div()
                     .id(("avatar", i))
+                    .relative()
                     .flex_none()
                     .rounded_full()
                     .border(self.z(RING))
@@ -681,6 +689,7 @@ impl Workspace {
                         cx.notify();
                     }))
                     .child(ui.avatar(&person.avatar(&self.collab.colours), face::POST))
+                    .children(self.stop_badge(person, face::POST, theme.background))
                     .into_any_element()
             })
             .collect();
@@ -955,7 +964,7 @@ impl Workspace {
 
     /// A person's card's properties: their fingerprint in the code font,
     /// their version (in the warning's colour if another build), why they
-    /// are view-only if they are.
+    /// are view-only if they are, where their program stopped if it is.
     fn person_card_properties(&self, person: &Person) -> Div {
         let theme = self.theme;
         let (_, version, other) = card_header(person);
@@ -990,6 +999,10 @@ impl Workspace {
                     .view_only
                     .clone()
                     .map(|why| self.person_card_property("View-only", small(theme.warning, why))),
+            )
+            .children(
+                self.stop_text(person)
+                    .map(|text| self.person_card_property("Debugger", small(theme.text, text))),
             )
     }
 
@@ -3180,6 +3193,7 @@ mod tests {
             path: None,
             view_only: None,
             agent,
+            stop: None,
         }
     }
 

@@ -232,7 +232,12 @@ command_actions!(
     DebugRestart,
     DebugTerminate,
     DebugDetach,
+    Variables,
     Frames,
+    Registers,
+    Stack,
+    Breakpoints,
+    Modules,
 );
 
 /// Every open window's workspace.

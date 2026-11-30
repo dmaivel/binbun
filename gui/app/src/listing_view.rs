@@ -171,6 +171,8 @@ impl Workspace {
         let cursor_address = listing.line(state.listing.cursor).map(|l| l.address);
         // The others' cursors in a shared session.
         let remote = self.listing_carets(&listing);
+        // The stop of the one followed, in their colour.
+        let followed = self.followed_stop();
         let mut carets: Vec<AnyElement> = Vec::new();
         let mut own = None;
         // The lit area: the function under the cursor.
@@ -318,8 +320,12 @@ impl Workspace {
             // The debugger's: the stop's row and a caller's replace the
             // row's own background.
             let (arrow, glyph, settable) = self.listing_debug(&listing, n);
+            let followed_here =
+                Self::followed_on_row(followed.as_ref(), &listing, n).filter(|_| arrow.is_none());
             let mut background = if let Some(band) = self.debug_band(arrow) {
                 Some(band)
+            } else if let Some(stop) = followed_here {
+                Some(stop.band)
             } else if starting == Some(n) {
                 Some(theme.active_line)
             } else if n == state.listing.cursor {
@@ -507,7 +513,13 @@ impl Workspace {
                 row = row.children(self.bookmark_marks(colors, row_h, column));
             }
             // The pc's arrow and the breakpoint, in the debug column.
-            row = row.children(self.debug_cell((id, n), arrow, glyph, settable, (ground, row_h)));
+            row = row.children(self.debug_cell(
+                (id, n),
+                (arrow, followed_here),
+                glyph,
+                settable,
+                (ground, row_h),
+            ));
             // The line's threads and findings, in the mark column.
             if let Some(mark) = mark {
                 let at = gpui_kit::point(origin.x + self.z(DEBUG_COLUMN), origin.y + px(y));

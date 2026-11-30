@@ -69,17 +69,22 @@ pub struct Graph {
     pub lines: Vec<Vec<BlockLine>>,
     /// The text metrics it was laid out with.
     pub metrics: Metrics,
+    /// The debug column's width at each block's left edge (zoom 1): the
+    /// lines start past it and the block's padding.
+    pub gutter: f32,
 }
 
 impl Graph {
     /// The graph of `function`, its lines from `listing` under `overlay`,
-    /// laid out for `metrics`.
+    /// laid out for `metrics`, each block `gutter` wider for its debug
+    /// column.
     pub fn build(
         db: &Database<'_>,
         listing: &Listing,
         overlay: &Overlay,
         function: FunctionId,
         metrics: Metrics,
+        gutter: f32,
     ) -> Option<Self> {
         let model = FunctionGraph::build(db, listing.lines(), function)?;
         let lines: Vec<Vec<BlockLine>> = model
@@ -107,7 +112,11 @@ impl Graph {
                     })
                     .max()
                     .unwrap_or(0);
-                metrics.size(chars, lines.len(), block.exit)
+                let size = metrics.size(chars, lines.len(), block.exit);
+                Size {
+                    width: size.width + gutter,
+                    ..size
+                }
             })
             .collect();
         let spacing = Spacing {
@@ -122,6 +131,7 @@ impl Graph {
             layout,
             lines,
             metrics,
+            gutter,
         })
     }
 
@@ -214,8 +224,15 @@ impl Graph {
             }
             let lines = self.model.blocks.get(b)?.lines.len();
             let i = index((p.y - r.y - m.padding) / m.line_height).min(lines.saturating_sub(1));
-            let col = index((p.x - r.x - m.padding) / m.char_width);
+            let col = index((p.x - r.x - self.gutter - m.padding) / m.char_width);
             Some((b, i, col))
+        })
+    }
+
+    /// Whether `p` (graph coordinates) is in block `b`'s debug column.
+    pub fn in_gutter(&self, b: usize, p: Point) -> bool {
+        self.block_rect(b).is_some_and(|r| {
+            p.x >= r.x && p.x < r.x + self.gutter && p.y >= r.y && p.y < r.bottom()
         })
     }
 
@@ -331,7 +348,7 @@ fn distance(p: Point, a: Point, b: Point) -> f32 {
 #[derive(Debug, Default)]
 pub struct Graphs {
     graphs: HashMap<FunctionId, Arc<Graph>>,
-    made_for: Option<(usize, Overlay, Metrics)>,
+    made_for: Option<(usize, Overlay, Metrics, f32)>,
 }
 
 impl Graphs {
@@ -344,20 +361,23 @@ impl Graphs {
         overlay: &Overlay,
         function: FunctionId,
         metrics: Metrics,
+        gutter: f32,
     ) -> Option<Arc<Graph>> {
-        let key = (Arc::as_ptr(listing).addr(), overlay, metrics);
+        let key = (Arc::as_ptr(listing).addr(), overlay, metrics, gutter);
         if self
             .made_for
             .as_ref()
-            .is_none_or(|(l, o, m)| (*l, o, *m) != key)
+            .is_none_or(|(l, o, m, g)| (*l, o, *m, *g) != key)
         {
             self.graphs.clear();
-            self.made_for = Some((key.0, overlay.clone(), metrics));
+            self.made_for = Some((key.0, overlay.clone(), metrics, gutter));
         }
         if let Some(g) = self.graphs.get(&function) {
             return Some(Arc::clone(g));
         }
-        let g = Arc::new(Graph::build(db, listing, overlay, function, metrics)?);
+        let g = Arc::new(Graph::build(
+            db, listing, overlay, function, metrics, gutter,
+        )?);
         self.graphs.insert(function, Arc::clone(&g));
         Some(g)
     }
@@ -513,6 +533,10 @@ impl Viewport {
 
 /// A pane's graph mode.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent states: shown, how the cursor came, a drag"
+)]
 pub struct GraphPane {
     /// The pane shows the graph (else the listing).
     pub on: bool,
@@ -533,6 +557,9 @@ pub struct GraphPane {
     pub followed: Option<u64>,
     /// The cursor came by a jump: land on it rather than just reveal it.
     pub landing: bool,
+    /// The cursor came by the debugger's stop: the pc's block revealed
+    /// whole (its line, where the block is taller than the pane).
+    pub stop: bool,
     /// The pointer's last place while panning by drag (screen).
     pub drag: Option<Point>,
     /// The overview is being dragged.
@@ -767,6 +794,7 @@ mod tests {
             &Overlay::default(),
             function,
             Metrics::default(),
+            0.0,
         )
         .unwrap();
         let overlaps = |layout: &Layout| {

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use binbun_gui_view::chat::ChatLink;
 use binbun_gui_view::collab::{Analysis, ChatLine, Cursor, Fetching, Offered, Person, Role};
+use binbun_gui_view::debug_presence::Stopped;
 use binbun_gui_view::session::Wake;
 use binbun_gui_view::settings::CollabRelay;
 use binbun_gui_view::sharing::Listed;
@@ -318,7 +319,12 @@ impl Net {
     }
 
     /// Never reached.
-    pub fn host_agents(&self, _: &[(Identity, Person)]) {
+    pub fn host_agents(&self, _: &[(Identity, Person, u64)]) {
+        match self.0 {}
+    }
+
+    /// Never reached.
+    pub fn set_stop(&self, _: Option<&Stopped>) {
         match self.0 {}
     }
 
