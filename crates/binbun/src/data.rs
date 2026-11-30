@@ -28,10 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use binbun_decompile::data::{Data, Object};
-use binbun_loader::{Image, Import, Section, SymbolKind};
+use binbun_loader::{Format, Image, Import, Machine, Section, SymbolKind};
 use binbun_print::c::{Image as Printing, ThreadPointer, Unlifted};
 use binbun_semantics::ir::RegisterId;
 use binbun_ssa::constant::ReadOnly as _;
+use binbun_ssa::stack::{Named, Protector};
 
 use crate::lift::{ImageEnvironment, disassemble, unlifted};
 use crate::memory::ImageMemory;
@@ -137,6 +138,8 @@ pub struct ImageData<'a> {
     long_width: u16,
     /// The register the convention keeps the thread pointer in.
     thread_register: Option<RegisterId>,
+    /// Its stack protector, as its names say.
+    protector: Protector,
 }
 
 impl<'a> ImageData<'a> {
@@ -162,6 +165,7 @@ impl<'a> ImageData<'a> {
             .chain(code_data.iter().map(|(&start, &end)| start..end))
             .collect();
         sections.sort_by_key(|range| (range.start, range.end));
+        let protector = protector(image, &names);
         for import in &image.imports {
             names
                 .entry(import.slot)
@@ -189,6 +193,7 @@ impl<'a> ImageData<'a> {
                 .and_then(|environment| {
                     convention(image, environment.declarations()).thread_pointer
                 }),
+            protector,
         };
         let mut candidates: Vec<(u64, u64)> = image
             .symbols
@@ -236,6 +241,11 @@ impl<'a> ImageData<'a> {
     /// start to end.
     pub fn code_data(&self) -> &BTreeMap<u64, u64> {
         &self.code_data
+    }
+
+    /// The image's stack protector, as its names say ([`protector`]).
+    pub fn protector(&self) -> &Protector {
+        &self.protector
     }
 
     /// The byte at `address`, if the program cannot change it and the
@@ -291,6 +301,44 @@ fn import_name(import: &Import) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+/// The stack protector of `image`, its addresses named by `names`: the
+/// failure function (`__stack_chk_fail`, and glibc's local alias
+/// `__stack_chk_fail_local`) and the guard variable (`__stack_chk_guard`)
+/// at the addresses so named and the import slots of those names; the
+/// guard in the thread's control block where GCC's default
+/// (`-mstack-protector-guard=tls`) reads it on ELF: `fs:0x28` on
+/// x86-64, `gs:0x14` on x86.
+fn protector(image: &Image<'_>, names: &BTreeMap<u64, String>) -> Protector {
+    let lookup = |wanted: &[&str]| {
+        let mut slots: Vec<u64> = image
+            .imports
+            .iter()
+            .filter(|import| wanted.contains(&import.name.as_str()))
+            .map(|import| import.slot)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Named {
+            addresses: names
+                .iter()
+                .filter(|(_, name)| wanted.contains(&name.as_str()))
+                .map(|(&address, _)| address)
+                .collect(),
+            slots,
+        }
+    };
+    let thread = match image.machine {
+        Machine::X86_64 => Some(0x28),
+        Machine::X86 => Some(0x14),
+        Machine::Aarch64 | Machine::Arm | Machine::Other => None,
+    };
+    Protector {
+        fail: lookup(&["__stack_chk_fail", "__stack_chk_fail_local"]),
+        guard: lookup(&["__stack_chk_guard"]),
+        thread: thread.filter(|_| image.format == Format::Elf),
+    }
 }
 
 impl Data for ImageData<'_> {

@@ -35,8 +35,10 @@
 //! slot holds a mapped address; [`AssumeDereferenced`] is the reading
 //! view's assumption that every address the function dereferences is,
 //! [`AssumeAligned`] its assumption that the stack pointer is aligned at
-//! entry as AAPCS64 says and [`AssumeAuthenticated`] its assumption that
-//! a return address signed with pointer authentication authenticates;
+//! entry as AAPCS64 says, [`AssumeAuthenticated`] its assumption that
+//! a return address signed with pointer authentication authenticates and
+//! [`AssumeStackProtector`] its assumption that a stack-protector check
+//! passes;
 //! [`TailJumps`] keeps a jump out of the function to a computed address
 //! a tail call only where the ABI's conditions for one hold.
 
@@ -48,7 +50,7 @@ use binbun_semantics::bits::Bits;
 use binbun_semantics::core::pass::{Analyses, Analysis, Changed, Cx, Pass, Refusal};
 use binbun_semantics::ir::{Binary, Declarations, IntrinsicId, RegisterId, Trap};
 
-use crate::condition::defining;
+use crate::condition::{Relation, comparison, defining};
 use crate::constant::{Constants, ReadOnly};
 use crate::graph;
 use crate::ir::{BlockId, Definition, Function, Inst, InstId, Op, Target, Terminator, Type, Value};
@@ -1305,6 +1307,229 @@ fn xor_masked(
             (mask.width() == 64).then(|| (pointer, code, mask.low_u64()))
         })
     })
+}
+
+/// What an image's stack protector (GCC's and Clang's
+/// `-fstack-protector`) is made of, as its names say: the guard a
+/// protected function copies into its frame at entry and compares the
+/// copy with before it returns, and the function it calls when the two
+/// differ.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Protector {
+    /// The function a failed check calls (`__stack_chk_fail`).
+    pub fail: Named,
+    /// The guard where a variable holds it (`__stack_chk_guard`: AArch64
+    /// glibc, Mach-O).
+    pub guard: Named,
+    /// The guard's offset from the thread pointer
+    /// ([`L1Env::thread_pointer`]) where the thread's control block holds
+    /// it (x86-64 glibc and musl: `fs:0x28`).
+    pub thread: Option<i64>,
+}
+
+/// Where a function or variable an image names is: its addresses, and
+/// the pointer slots that hold its address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    /// Its addresses (a function's entry and its thunks' entries), sorted.
+    pub addresses: Vec<u64>,
+    /// The pointer slots holding its address (its import slots), sorted.
+    pub slots: Vec<u64>,
+}
+
+impl Named {
+    /// Whether `value` of `function` is its address: a constant among its
+    /// addresses, or a load as wide as the value of a constant address
+    /// among its slots.
+    fn is_address(&self, function: &Function, constants: &Constants, value: Value) -> bool {
+        let among = |list: &[u64], value: Value| {
+            constants.constant(value).is_some_and(|bits| {
+                bits.width() <= 64 && list.binary_search(&bits.low_u64()).is_ok()
+            })
+        };
+        if among(&self.addresses, value) {
+            return true;
+        }
+        let Some(&Op::Load { address, bytes, .. }) = defining(function, value) else {
+            return false;
+        };
+        function.ty(value) == Some(Type::Bits(bytes.saturating_mul(8)))
+            && among(&self.slots, address)
+    }
+}
+
+/// The pass `assume-stack-protector`, the reading view's assumption that
+/// a function's stack-protector check passes: the canary it copied from
+/// the guard at entry still equals the guard when it checks it before
+/// returning (no write past a buffer reached it). Every branch on whether
+/// the guard read again ([`Protector`]: a load at its offset from the
+/// thread pointer's entry value, at its address, or at the address a
+/// slot of it holds) equals a load from the function's own frame (below
+/// the entry stack pointer), whose unequal way reaches a call of the
+/// failure function (`__stack_chk_fail`) that does not return
+/// ([`Terminator::Stop`]), through blocks without effects but stores
+/// that jump, becomes a jump the equal way. MSVC's check is a call
+/// (`__security_check_cookie`), no branch, and is left alone.
+///
+/// Not part of decompilation's exact pipeline, as [`AssumeDereferenced`].
+/// Preserves nothing, as [`AssumeCanonical`]. Fuel: a unit per block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssumeStackProtector<'a> {
+    protector: &'a Protector,
+    folded: Vec<u64>,
+}
+
+impl<'a> AssumeStackProtector<'a> {
+    /// The pass, for an image whose stack protector is `protector`.
+    pub fn new(protector: &'a Protector) -> Self {
+        Self {
+            protector,
+            folded: Vec::new(),
+        }
+    }
+
+    /// The checks its runs have folded, one each, in order: the address
+    /// of the machine instruction that branches on each.
+    pub fn folded(&self) -> &[u64] {
+        &self.folded
+    }
+}
+
+impl<'e> Pass<Function, L1Env<'e>> for AssumeStackProtector<'_> {
+    fn name(&self) -> &'static str {
+        "assume-stack-protector"
+    }
+
+    fn run(
+        &mut self,
+        function: &mut Function,
+        cx: &mut Cx<'_, Function, L1Env<'e>>,
+    ) -> Result<Changed, Refusal> {
+        cx.fuel.spend(blocks(function))?;
+        let protector = self.protector;
+        if protector.fail.addresses.is_empty() && protector.fail.slots.is_empty() {
+            return Ok(Changed::No);
+        }
+        let constants = cx.analysis::<Constants>(function);
+        // The stack and the offsets from the thread pointer, computed at
+        // the first branch to a failure.
+        let mut stack = None;
+        let mut thread: Option<Vec<Offset>> = None;
+        let mut taken: Vec<(usize, Target, u64)> = Vec::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            let Terminator::Branch {
+                condition,
+                then,
+                otherwise,
+            } = &block.terminator
+            else {
+                continue;
+            };
+            let Some(compared) = comparison(function, &constants, *condition) else {
+                continue;
+            };
+            let (fail, good) = if compared.relation == Relation::Ne {
+                (then, otherwise)
+            } else if compared.relation == Relation::Eq {
+                (otherwise, then)
+            } else {
+                continue;
+            };
+            if !fails(function, &constants, &protector.fail, fail.block) {
+                continue;
+            }
+            let (a, b) = unxored(function, &constants, compared.left, compared.right);
+            let frame = stack.get_or_insert_with(|| cx.analysis::<Stack>(function));
+            let mut guard = |x: Value| {
+                let Some(&Op::Load { address, .. }) = defining(function, x) else {
+                    return false;
+                };
+                protector.guard.is_address(function, &constants, address)
+                    || protector.thread.zip(cx.env.thread_pointer).is_some_and(
+                        |(offset, register)| {
+                            let offsets = thread.get_or_insert_with(|| {
+                                let base = entry_value(function, register);
+                                let predecessors = graph::predecessors(function);
+                                offsets_from(function, &constants, base, &predecessors)
+                            });
+                            get(offsets, address) == Offset::Known(offset)
+                        },
+                    )
+            };
+            let saved = |x: Value| {
+                matches!(defining(function, x), Some(&Op::Load { address, .. })
+                    if frame.offset(address).is_some_and(|offset| offset < 0))
+            };
+            if (guard(a) && saved(b)) || (guard(b) && saved(a)) {
+                taken.push((index, good.clone(), block.end));
+            }
+        }
+        for &(index, ref target, at) in &taken {
+            if let Some(block) = function.blocks.get_mut(index) {
+                block.terminator = Terminator::Jump(target.clone());
+            }
+            self.folded.push(at);
+        }
+        Ok(Changed::from(!taken.is_empty()))
+    }
+}
+
+/// The operands `left` and `right` of an equality compare, or `a` and
+/// `b` where `left` is `a ^ b` and `right` is 0 (`xor` then a test of
+/// the zero flag).
+fn unxored(
+    function: &Function,
+    constants: &Constants,
+    left: Value,
+    right: Value,
+) -> (Value, Value) {
+    if constants.constant(right).is_some_and(|bits| bits.is_zero())
+        && let Some(&Op::Binary(Binary::Xor, a, b)) = defining(function, left)
+    {
+        (a, b)
+    } else {
+        (left, right)
+    }
+}
+
+/// Whether control from the start of `block` reaches a call of `fail`
+/// that does not return, by the rules of [`AssumeStackProtector`]: at
+/// most [`GUARDS`] blocks, all but the last without calls, system calls,
+/// intrinsics or landings and ending in a jump, the last with that call
+/// as its only one of those, ending in [`Terminator::Stop`].
+fn fails(function: &Function, constants: &Constants, fail: &Named, mut block: BlockId) -> bool {
+    for _ in 0..GUARDS {
+        let Some(current) = function.block(block) else {
+            return false;
+        };
+        let mut effects = current
+            .insts
+            .iter()
+            .filter_map(|&id| function.inst(id))
+            .filter(|inst| {
+                matches!(
+                    inst.op,
+                    Op::Call { .. }
+                        | Op::SystemCall { .. }
+                        | Op::Intrinsic { .. }
+                        | Op::Landing { .. }
+                )
+            });
+        let first = effects.next();
+        if let Terminator::Jump(target) = &current.terminator
+            && first.is_none()
+        {
+            block = target.block;
+            continue;
+        }
+        return current.terminator == Terminator::Stop
+            && effects.next().is_none()
+            && first.is_some_and(|inst| {
+                matches!(inst.op, Op::Call { target, .. }
+                    if fail.is_address(function, constants, target))
+            });
+    }
+    false
 }
 
 /// The machine instruction address `value` is computed at, if an

@@ -244,6 +244,7 @@ fn facts(
         "float_controls",
         "float_results",
         "empty_x87",
+        "stack_protector",
     ];
     let mut sites = assumed.sites.iter();
     let mut assumptions = Vec::new();

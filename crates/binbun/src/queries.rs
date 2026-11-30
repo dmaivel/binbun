@@ -88,7 +88,7 @@ pub fn lower_prepared(
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
     let prepared = match view {
         View::Exact => prepared,
-        View::Reading => reading_l1(image, &prepared, disabled)?.0,
+        View::Reading => reading_l1(image, database.data().protector(), &prepared, disabled)?.0,
     };
     let entry = prepared.l1.entry;
     let prototypes = database.prototypes();

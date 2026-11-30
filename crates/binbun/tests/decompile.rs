@@ -1918,6 +1918,24 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
     }
 }
 
+/// `local_array` (`tests/fixtures/arrays.c`, GCC `-O2`) has a stack
+/// protector: it copies the guard (`fs:0x28`) into its frame at entry and
+/// calls `__stack_chk_fail` if the copy differs before it returns. The
+/// exact C keeps the check; the reading view assumes it passes, says so
+/// in its header, and has no call.
+#[test]
+fn the_reading_view_assumes_the_stack_protector_check_passes() {
+    let x64 = fixture("arrays-x86_64.elf");
+    let exact = bare_c_in(&x64, "local_array", View::Exact);
+    assert!(exact.contains("__stack_chk_fail()"), "{exact}");
+    let reading = bare_c_in(&x64, "local_array", View::Reading);
+    assert!(!reading.contains("__stack_chk_fail"), "{reading}");
+    assert!(
+        reading.contains("1stack-protectorcheckassumed"),
+        "{reading}"
+    );
+}
+
 /// `tests/fixtures/counters-x86_64.s`: a loop's offset in bytes, stepped
 /// by the size of the elements it reads and writes (up from 0, and down
 /// from `n << 3`), is a count of the elements: the elements are

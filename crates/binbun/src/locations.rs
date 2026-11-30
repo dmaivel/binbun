@@ -196,6 +196,7 @@ impl Database<'_> {
             self.program(),
             id,
             self.summaries(),
+            self.data().protector(),
             disabled,
             view,
         )

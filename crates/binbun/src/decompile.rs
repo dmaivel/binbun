@@ -55,7 +55,8 @@ use binbun_ssa::implied::FoldImplied;
 use binbun_ssa::ir::Function;
 use binbun_ssa::pass::{self as l1, L1Env};
 use binbun_ssa::stack::{
-    AssumeAligned, AssumeAuthenticated, AssumeCanonical, AssumeDereferenced, TailJumps,
+    AssumeAligned, AssumeAuthenticated, AssumeCanonical, AssumeDereferenced, AssumeStackProtector,
+    Protector, TailJumps,
 };
 
 use crate::data::ImageData;
@@ -134,7 +135,7 @@ pub enum View {
 
 impl View {
     /// The reading view's assumptions, as its C states them.
-    pub const ASSUMPTIONS: &'static str = "every address a function dereferences (loads from, stores to, calls or jumps to) is canonical, and aligned for the type it is read or written as; the stack pointer is aligned at entry as the ABI says (AArch64); a return address signed with pointer authentication authenticates (AArch64); floating-point instructions run with the controls a process starts with (to nearest, every exception masked, no flush to zero, denormals as they are) unless the function loads the control register itself, a NaN is not told from another and a float converted to an integer is in its range; the x87 register stack is empty at a function's entry, TOP 0, and the x87 unit holds no argument (x86-64); a futex operation made of a constant and another value has the constant's command, the other value giving only its private and clock flags (Linux); no code steps back from an address of a function's stack frame that the function passes or stores to the frame's bytes below it (as container_of does); a register a function must keep, and saves and restores, holds no argument; an argument register a function only passes on as it found it holds no argument where the function's declaration places no parameter in it, where some call of the program leaves it undefined, or where it goes past a variadic function's named parameters, to an undeclared import, or to a call through a pointer after the last argument that call sets, and no call sets it";
+    pub const ASSUMPTIONS: &'static str = "every address a function dereferences (loads from, stores to, calls or jumps to) is canonical, and aligned for the type it is read or written as; the stack pointer is aligned at entry as the ABI says (AArch64); a return address signed with pointer authentication authenticates (AArch64); floating-point instructions run with the controls a process starts with (to nearest, every exception masked, no flush to zero, denormals as they are) unless the function loads the control register itself, a NaN is not told from another and a float converted to an integer is in its range; the x87 register stack is empty at a function's entry, TOP 0, and the x87 unit holds no argument (x86-64); a function the stack protector guards finds the canary it saved at entry unchanged when it checks it before returning (no write past a buffer reaches it), so it never calls __stack_chk_fail; a futex operation made of a constant and another value has the constant's command, the other value giving only its private and clock flags (Linux); no code steps back from an address of a function's stack frame that the function passes or stores to the frame's bytes below it (as container_of does); a register a function must keep, and saves and restores, holds no argument; an argument register a function only passes on as it found it holds no argument where the function's declaration places no parameter in it, where some call of the program leaves it undefined, or where it goes past a variadic function's named parameters, to an undeclared import, or to a call through a pointer after the last argument that call sets, and no call sets it";
 
     /// Whether the view assumes that an argument register a function
     /// only passes on as it found it holds no argument where the
@@ -518,10 +519,11 @@ pub struct Assumed {
     /// Each check, one each, in order: the canonical-address checks, the
     /// stack-alignment checks, the return addresses' authentications,
     /// then the instructions whose floating-point controls and whose
-    /// floating-point results were assumed, and those reading the x87
-    /// stack's state at entry; each by the address of the machine
-    /// instruction it guards or is part of (where the exact C has the
-    /// check).
+    /// floating-point results were assumed, those reading the x87
+    /// stack's state at entry, and the stack-protector checks; each by
+    /// the address of the machine instruction it guards or is part of
+    /// (where the exact C has the check; a stack-protector check: its
+    /// branch).
     pub sites: Vec<u64>,
     /// How many of them are canonical-address checks
     /// ([`AssumeDereferenced`]), stack-alignment checks
@@ -529,9 +531,10 @@ pub struct Assumed {
     /// ([`AssumeAuthenticated`]), instructions run under the default
     /// floating-point controls ([`AssumeFloatControls`]), instructions
     /// whose NaN or converted integer is the operation's own
-    /// ([`AssumeFloatResults`]) and instructions reading an empty x87
-    /// stack ([`AssumeEmptyX87`]), in that order.
-    pub kinds: [usize; 6],
+    /// ([`AssumeFloatResults`]), instructions reading an empty x87
+    /// stack ([`AssumeEmptyX87`]) and stack-protector checks
+    /// ([`AssumeStackProtector`]), in that order.
+    pub kinds: [usize; 7],
 }
 
 impl Assumed {
@@ -738,7 +741,7 @@ pub fn decompile(
     let declarations = environment.declarations();
     let (prepared, assumed) = match options.view {
         View::Exact => (prepared, Assumed::default()),
-        View::Reading => reading_l1(image, &prepared, &options.disabled)?,
+        View::Reading => reading_l1(image, data.protector(), &prepared, &options.disabled)?,
     };
     let (mut l2, mapping, lowered) =
         lower_function(image, &prepared, interfaces, prototypes, data)?;
@@ -835,6 +838,7 @@ pub fn reading_comment(assumed: &Assumed) -> String {
             "instruction's empty x87 stack",
             "instructions' empty x87 stack",
         ),
+        ("stack-protector check", "stack-protector checks"),
     ];
     let parts: Vec<String> = assumed
         .kinds
@@ -1148,7 +1152,8 @@ pub(crate) fn lift_l1(
 
 /// Function `id` of `program` (recovered from `image`) in L1 as its
 /// decompilation in `view` has it ([`decompile_l1`], then
-/// [`reading_l1`] in the reading view; the passes `disabled`), lifted
+/// [`reading_l1`] in the reading view, the image's stack protector
+/// `protector`; the passes `disabled`), lifted
 /// with every register recorded ([`lift_function_recorded`]): the same
 /// L1, with its
 /// [`recording`](Function::recording) kept current through the passes.
@@ -1161,6 +1166,7 @@ pub(crate) fn recorded_l1(
     program: &Program,
     id: FunctionId,
     summaries: &Summaries,
+    protector: &Protector,
     disabled: &[String],
     view: View,
 ) -> Result<Prepared, String> {
@@ -1169,7 +1175,7 @@ pub(crate) fn recorded_l1(
     let prepared = exact_l1(image, l1, disabled, false)?.0;
     match view {
         View::Exact => Ok(prepared),
-        View::Reading => Ok(reading_l1(image, &prepared, disabled)?.0),
+        View::Reading => Ok(reading_l1(image, protector, &prepared, disabled)?.0),
     }
 }
 
@@ -1245,7 +1251,8 @@ fn l1_manager<'e>(
 }
 
 /// The reading view's L1 ([`View::Reading`]) of a function `prepared` (of
-/// `image`, by [`decompile_l1`]), the passes `disabled`: its L1 under the
+/// `image`, whose stack protector is `protector`, by [`decompile_l1`]),
+/// the passes `disabled`: its L1 under the
 /// reading view's assumptions ([`AssumeDereferenced`]: every branch on a
 /// canonical-address check that guards an access goes the canonical
 /// way; [`AssumeAligned`]: the stack pointer at entry is aligned as
@@ -1256,13 +1263,15 @@ fn l1_manager<'e>(
 /// process starts with wherever the function has not loaded them;
 /// [`AssumeFloatResults`]: a NaN is not told from another and a float
 /// converted to an integer is in its range; [`AssumeEmptyX87`]: the x87
-/// stack is empty at entry with TOP 0), then [`FoldBranches`]
+/// stack is empty at entry with TOP 0; [`AssumeStackProtector`]: a
+/// stack-protector check passes, the canary unchanged), then [`FoldBranches`]
 /// again, with the facts lowering reads; and the checks it assumed
 /// ([`Assumed`]). The interfaces stay the exact L1's.
 ///
 /// Every run of the original L1 that takes no fault the first three
-/// rule out runs the same in this L1 (a folded branch goes where it
-/// went). The floating-point ones settle values too: a run under other
+/// rule out and whose canary checks pass runs the same in this L1 (a
+/// folded branch goes where it went). The floating-point ones settle
+/// values too: a run under other
 /// controls, or one that converts a float out of range, computes
 /// something else, and a NaN this L1 gives is the operation's where the
 /// original's is an operand's. L2 that agrees with this L1 agrees with
@@ -1275,10 +1284,11 @@ fn l1_manager<'e>(
 /// A pass leaves L1 failing its verifier.
 pub fn reading_l1(
     image: &Image<'_>,
+    protector: &Protector,
     prepared: &Prepared,
     disabled: &[String],
 ) -> Result<(Prepared, Assumed), String> {
-    let (reading, assumed, _) = reading_l1_recorded(image, prepared, disabled, false)?;
+    let (reading, assumed, _) = reading_l1_recorded(image, protector, prepared, disabled, false)?;
     Ok((reading, assumed))
 }
 
@@ -1290,6 +1300,7 @@ pub fn reading_l1(
 /// As for [`reading_l1`].
 pub(crate) fn reading_l1_recorded(
     image: &Image<'_>,
+    protector: &Protector,
     prepared: &Prepared,
     disabled: &[String],
     record: bool,
@@ -1326,6 +1337,10 @@ pub(crate) fn reading_l1_recorded(
     manager
         .run(&mut x87, &mut l1, &env)
         .map_err(|broken| fails("L1", &broken))?;
+    let mut protected = AssumeStackProtector::new(protector);
+    manager
+        .run(&mut protected, &mut l1, &env)
+        .map_err(|broken| fails("L1", &broken))?;
     manager
         .run(&mut FoldBranches, &mut l1, &env)
         .map_err(|broken| fails("L1", &broken))?;
@@ -1354,6 +1369,7 @@ pub(crate) fn reading_l1_recorded(
         controls.folded(),
         results.folded(),
         x87.folded(),
+        protected.folded(),
     ];
     let assumed = Assumed {
         sites: groups.concat(),

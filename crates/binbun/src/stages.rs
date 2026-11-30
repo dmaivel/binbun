@@ -473,8 +473,13 @@ impl Maker<'_, '_> {
         );
         let mut assumed = Assumed::default();
         if self.options.view == View::Reading {
-            let (reading, folded, recorded) =
-                reading_l1_recorded(image, &prepared, disabled, true)?;
+            let (reading, folded, recorded) = reading_l1_recorded(
+                image,
+                database.data().protector(),
+                &prepared,
+                disabled,
+                true,
+            )?;
             let exact = prepared.passes.len();
             pass_counts.extend(counts(
                 Level::L1,
@@ -1090,6 +1095,9 @@ fn l1_reason(pass: &str) -> Option<&'static str> {
         "assume-empty-x87-stack" => {
             Some("the reading view's assumption: the x87 stack is empty at entry, TOP 0")
         }
+        "assume-stack-protector" => Some(
+            "the reading view's assumption: the stack protector's canary is unchanged, the check passes",
+        ),
         "fold-branches" => Some("the condition is constant: the branch goes one way"),
         "fold-implied-branches" => {
             Some("an earlier test of the same value decides it: the branch goes one way")

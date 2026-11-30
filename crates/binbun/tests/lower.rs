@@ -395,7 +395,7 @@ impl Corpus<'_> {
         let reading;
         let prepared = match self.view {
             View::Exact => prepared,
-            View::Reading => match reading_l1(image, prepared, &[]) {
+            View::Reading => match reading_l1(image, self.data.protector(), prepared, &[]) {
                 Ok((assumed, _)) => {
                     reading = assumed;
                     &reading

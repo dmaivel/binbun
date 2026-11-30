@@ -895,7 +895,8 @@ class Assumption(NamedTuple):
     """A check the reading view assumed away, by the instruction it guards
     or is part of: ``kind`` ``"dereferenced"`` (an address is canonical),
     ``"aligned"`` (the stack is), ``"authenticated"`` (a return address
-    is), ``"float_controls"``, ``"float_results"`` or ``"empty_x87"``."""
+    is), ``"float_controls"``, ``"float_results"``, ``"empty_x87"`` or
+    ``"stack_protector"`` (a canary check passes, by its branch)."""
 
     kind: str
     address: int
