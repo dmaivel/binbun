@@ -27,6 +27,10 @@
 //! is one block's decision as a whole (no `&&`, `||` split across
 //! blocks), and its arms go to code (not another joined test, nor a
 //! `Try`'s dispatch).
+//! Some of its blocks may stand crossed
+//! ([`Provenance::crossed`](binbun_ast::ir::Provenance::crossed): each
+//! deciding the complement, its ways the `if`'s the other way round),
+//! as the statement's provenance records ([`Graph::crossed`]).
 //!
 //! Exceptions: a statement that may unwind ([`itanium::unwinds`]: but
 //! for calls to functions declared never to throw) in a `Try`'s body is its
@@ -142,6 +146,9 @@ pub struct Graph {
     /// The blocks each joined test (an `if` naming several, in their
     /// order) stands for, by its decision: its node's block is the first.
     pub joined: BTreeMap<NodeId, Vec<BlockId>>,
+    /// The blocks of each joined test that stand for it crossed
+    /// (`Provenance::crossed`), by its decision; none where none do.
+    pub crossed: BTreeMap<NodeId, BTreeSet<BlockId>>,
 }
 
 /// Where control goes from a block (or from the body's start).
@@ -196,6 +203,8 @@ pub struct Flow {
 pub struct Joined {
     /// The blocks it stands for, in their order.
     pub blocks: Vec<BlockId>,
+    /// Those of them it stands for crossed ([`Graph::crossed`]).
+    pub crossed: BTreeSet<BlockId>,
     /// Where it goes if its condition holds, then if not.
     pub ways: [Successor; 2],
 }
@@ -253,6 +262,7 @@ impl Graph {
             absorbed: BTreeSet::new(),
             optional: BTreeMap::new(),
             joined: BTreeMap::new(),
+            crossed: BTreeMap::new(),
         };
         builder.labels(&function.body, 0)?;
         let entry = builder.block(&function.body, EXIT, 0)?;
@@ -262,6 +272,7 @@ impl Graph {
             absorbed: builder.absorbed,
             optional: builder.optional,
             joined: builder.joined,
+            crossed: builder.crossed,
         })
     }
 
@@ -319,6 +330,7 @@ impl Graph {
                 continue;
             };
             let blocks = self.joined.get(&node).cloned().unwrap_or_default();
+            let crossed = self.crossed.get(&node).cloned().unwrap_or_default();
             let successors = self.node(node).map_or(&[][..], |n| n.successors.as_slice());
             let [then, otherwise] = successors else {
                 return Err(format!("joined test {} has not two ways", node.0));
@@ -337,7 +349,14 @@ impl Graph {
                 }
                 *way = self.successor(to)?;
             }
-            joined.insert(node, Joined { blocks, ways });
+            joined.insert(
+                node,
+                Joined {
+                    blocks,
+                    crossed,
+                    ways,
+                },
+            );
         }
         Ok(Flow {
             start,
@@ -555,6 +574,8 @@ struct Builder<'a> {
     optional: BTreeMap<NodeId, NodeId>,
     /// The blocks each joined test stands for.
     joined: BTreeMap<NodeId, Vec<BlockId>>,
+    /// The blocks of each joined test that stand for it crossed.
+    crossed: BTreeMap<NodeId, BTreeSet<BlockId>>,
 }
 
 /// The two blocks a loop statement's `origins` name, if two: the one
@@ -990,6 +1011,22 @@ impl<'a> Builder<'a> {
             block: first,
         });
         self.set(node, vec![then, otherwise]);
+        let crossed: BTreeSet<BlockId> = self
+            .function
+            .provenance
+            .crossed(id)
+            .iter()
+            .copied()
+            .collect();
+        if let Some(stray) = crossed.iter().find(|block| !blocks.contains(block)) {
+            return Err(format!(
+                "s{}: block {} stands for the joined test crossed, not at all",
+                id.0, stray.0
+            ));
+        }
+        if !crossed.is_empty() {
+            self.crossed.insert(node, crossed);
+        }
         self.joined.insert(node, blocks);
         Ok(Some(node))
     }

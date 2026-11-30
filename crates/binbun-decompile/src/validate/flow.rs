@@ -72,23 +72,36 @@
 //!   block's own decision.
 //! - Every block so entered branches, and its ways, contracted as above,
 //!   are the test's ways **in order**: where it goes if its condition
-//!   holds, then if not, all of the blocks one way round (the test's
-//!   condition, or all of them its negation); a block with the same two
-//!   targets the other way round is refused, since one condition cannot
-//!   be both.
+//!   holds, then if not; crossed for a block the statement's provenance
+//!   records as standing for it crossed
+//!   ([`Provenance::crossed`](binbun_ast::ir::Provenance::crossed): it
+//!   decides the complement, so its `then` is the test's `else`). All of
+//!   the blocks so mapped go one way round (the test's condition, or all
+//!   of them its negation, as structuring may negate the `if`); a block
+//!   whose two targets are the other way round from what its record says
+//!   is refused, since one condition cannot be both.
 //! - The code on each way is the same for every block: the blocks L2 has
 //!   no node of that a way passes on its way (contracted) and that do
-//!   something (have instructions) are the same blocks for each. The
-//!   values each passes its target (block arguments) are not compared:
-//!   one block's are not another's, and whether L2's copies on the
-//!   shared way are each block's is the differential check's.
+//!   something are the same blocks for each. A passed block does nothing
+//!   when every instruction of it computes a value alone (no load,
+//!   store, call, system call, intrinsic or landing) and none of those
+//!   values is used anywhere else (no other block's instruction, no
+//!   decision, no argument passed on, no exit state): the exact view's
+//!   check that a constant jump target is canonical, its trap branch
+//!   folded, which each duplicated path has a copy of; a block with no
+//!   instructions. A block that loads, stores, calls, or decides on a
+//!   value (a branch L2 has no node of whose ways meet) does something.
+//!   The values each block passes its target (block arguments) are not
+//!   compared: one block's are not another's, and whether L2's copies on
+//!   the shared way are each block's is the differential check's.
 //!
 //! This proves that every path of L2 through the test is a path of L1
 //! through the block it stands for there, with that block's targets in
-//! its order. It does not prove the blocks test the same thing: which
-//! value a decision tests is not control flow, and the test's one
-//! condition is each block's only if the differential check, running
-//! paths through each, finds no difference.
+//! the order its record says. It does not prove the blocks test the same
+//! thing, nor that a crossed block tests the complement: which value a
+//! decision tests is not control flow, and the test's one condition is
+//! each block's (or its complement, crossed) only if the differential
+//! check, running paths through each, finds no difference.
 //!
 //! A computed jump read back from its table as a switch whose cases are
 //! every value it is reached with
@@ -104,7 +117,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use binbun_ast::ir::Function as Ast;
-use binbun_ssa::ir::{BlockId, Definition, Function, Op, Terminator, Value};
+use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Value};
 use binbun_ssa::jump::Switches;
 
 use super::Mismatch;
@@ -339,6 +352,13 @@ impl L1<'_> {
                     message: "a joined test stands for it, and it does not branch".to_string(),
                 });
             };
+            // A block standing crossed goes where its condition fails as
+            // the test goes where its condition holds.
+            let (yes, no) = if joined.crossed.contains(&block) {
+                (no, yes)
+            } else {
+                (yes, no)
+            };
             let ways = |target: BlockId| -> Result<BTreeSet<Successor>, Mismatch> {
                 match &self.contract(target)?[..] {
                     [ways] => Ok(ways.clone()),
@@ -420,9 +440,10 @@ impl L1<'_> {
         })
     }
 
-    /// The blocks with instructions that control going to `block` passes,
-    /// in order, before it comes to one L2 has a node of: those that only
-    /// pass it on ([`Self::passes_on`]), at most [`MEET`].
+    /// The blocks that do something ([`Self::inert`]) that control going
+    /// to `block` passes, in order, before it comes to one L2 has a node
+    /// of: those that only pass it on ([`Self::passes_on`]), at most
+    /// [`MEET`].
     fn code_on(&self, block: BlockId) -> Vec<BlockId> {
         let mut code = Vec::new();
         let mut passed = BTreeSet::new();
@@ -434,7 +455,7 @@ impl L1<'_> {
             let Some(own) = self.function.block(at) else {
                 break;
             };
-            if !own.insts.is_empty() {
+            if !self.inert(at) {
                 code.push(at);
             }
             match self.passes_on(at, &own.terminator) {
@@ -443,6 +464,70 @@ impl L1<'_> {
             }
         }
         code
+    }
+
+    /// Whether block `id` does nothing: every instruction of it computes a
+    /// value alone (no load, store, call, system call, intrinsic or
+    /// landing), and none of those values is used past its instructions:
+    /// by no other block's instruction, no terminator (its own included:
+    /// no decision on them, no argument passed on) and no exit state. What
+    /// such a block computes reaches nothing, whichever way it is passed
+    /// (the exact view's check that a constant jump target is canonical,
+    /// its trap branch folded; a block of no instructions).
+    fn inert(&self, id: BlockId) -> bool {
+        let l1 = self.function;
+        let Some(block) = l1.block(id) else {
+            return false;
+        };
+        let mut results = BTreeSet::new();
+        for inst in block.insts.iter().filter_map(|&inst| l1.inst(inst)) {
+            match inst.op {
+                Op::Const(_)
+                | Op::Undefined(..)
+                | Op::Unary(..)
+                | Op::Binary(..)
+                | Op::Flag(..)
+                | Op::Extract { .. }
+                | Op::Concat { .. }
+                | Op::Extend { .. }
+                | Op::Select { .. }
+                | Op::Lanes { .. }
+                | Op::Float { .. } => results.extend(inst.results.iter().copied()),
+                Op::Load { .. }
+                | Op::Store { .. }
+                | Op::Intrinsic { .. }
+                | Op::Call { .. }
+                | Op::SystemCall { .. }
+                | Op::Landing { .. } => return false,
+            }
+        }
+        if results.is_empty() {
+            return true;
+        }
+        let own: BTreeSet<InstId> = block.insts.iter().copied().collect();
+        let used_by_insts = (0..l1.insts.len()).any(|index| {
+            let inst = InstId(u32::try_from(index).unwrap_or(u32::MAX));
+            !own.contains(&inst)
+                && l1.inst(inst).is_some_and(|inst| {
+                    inst.op
+                        .operands()
+                        .iter()
+                        .chain(inst.op.inputs())
+                        .any(|value| results.contains(value))
+                })
+        });
+        let used_by_terminators = l1.blocks.iter().any(|block| {
+            let terminator = &block.terminator;
+            terminator
+                .operands()
+                .chain(
+                    terminator
+                        .targets()
+                        .flat_map(|target| target.arguments.iter().copied()),
+                )
+                .any(|value| results.contains(&value))
+        });
+        !used_by_insts && !used_by_terminators
     }
 
     fn terminator(&self, id: BlockId) -> Result<&Terminator, Mismatch> {

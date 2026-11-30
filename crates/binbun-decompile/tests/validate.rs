@@ -21,7 +21,7 @@ use binbun_decompile::validate::{
     shaped_states, structure as check,
 };
 use binbun_semantics::bits::Bits;
-use binbun_semantics::ir::{Binary, RegisterId};
+use binbun_semantics::ir::{Binary, RegisterId, Unary};
 use binbun_semantics::{Declarations, RegisterInfo};
 use binbun_ssa::ir::{
     self, Block, BlockId, Definition, Function, Inst, InstId, Op, State, Target, Terminator, Type,
@@ -1278,18 +1278,26 @@ enum Duplicate {
     ExtraCopy,
     /// Never reached: block 3 goes on to block 7, past it.
     Unreached,
+    /// The complement (`!c`), its targets exchanged: the same as `j`'s
+    /// test, crossed.
+    Complement,
+    /// Its true edge passes block 9 on the way to block 6, whose only
+    /// instructions check a constant jump target (as the exact view's
+    /// canonical-address check does, its trap branch folded): nothing.
+    Inert,
 }
 
 /// A test GCC duplicated into two predecessors. Blocks: 0 → 1; 1: `a ==
 /// 0` ? 2 : 3; 2 stores 1 at [`GLOBAL`], → 4; 3 stores 2, → 5; 4 (`j`):
 /// `c` ? 6 : 7; 5 (`k`): `c` ? 6 : 7, or as `duplicate` says; 6 returns
-/// `a`, 7 returns `b`; with an extra copy, 8 stores 9 and goes to 6.
+/// `a`, 7 returns `b`; with an extra copy, 8 stores 9 and goes to 6;
+/// with an inert block, 9 computes values nothing reads and goes to 6.
 fn joined_l1(duplicate: Duplicate) -> Function {
     let (mut l1, parameters) = L1::new();
     let zero = l1.constant(32, 0);
     let first = l1.pure(Op::Binary(Binary::Eq, parameters[0], zero), 1);
     let blocks: Vec<(BlockId, [ir::Value; 5])> =
-        (0..7).map(|n| l1.block(0x1010 + n * 0x10)).collect();
+        (0..8).map(|n| l1.block(0x1010 + n * 0x10)).collect();
     let [
         (one, one_in),
         (two, two_in),
@@ -1298,6 +1306,7 @@ fn joined_l1(duplicate: Duplicate) -> Function {
         (holds, holds_in),
         (fails, fails_in),
         (extra, extra_in),
+        (inert, inert_in),
     ] = blocks.try_into().unwrap();
     l1.terminate(Terminator::Branch {
         condition: first,
@@ -1331,6 +1340,7 @@ fn joined_l1(duplicate: Duplicate) -> Function {
         arguments[4] = memory;
         l1.terminate(Terminator::Jump(target(next, &arguments)));
     }
+    constant_target_check(&mut l1, inert, holds, &inert_in);
     l1.terminate_in(
         first_test,
         Terminator::Branch {
@@ -1340,16 +1350,23 @@ fn joined_l1(duplicate: Duplicate) -> Function {
         },
     );
     l1.current = second_test;
-    let condition = if duplicate == Duplicate::OtherFlag {
-        let zero = l1.constant(32, 0);
-        l1.pure(Op::Binary(Binary::Eq, second_in[1], zero), 1)
-    } else {
-        second_in[3]
+    let condition = match duplicate {
+        Duplicate::OtherFlag => {
+            let zero = l1.constant(32, 0);
+            l1.pure(Op::Binary(Binary::Eq, second_in[1], zero), 1)
+        }
+        Duplicate::Complement => l1.pure(Op::Unary(Unary::Not, second_in[3]), 1),
+        Duplicate::Same
+        | Duplicate::Swapped
+        | Duplicate::ExtraCopy
+        | Duplicate::Unreached
+        | Duplicate::Inert => second_in[3],
     };
     let (then, otherwise) = match duplicate {
         Duplicate::Same | Duplicate::OtherFlag | Duplicate::Unreached => (holds, fails),
-        Duplicate::Swapped => (fails, holds),
+        Duplicate::Swapped | Duplicate::Complement => (fails, holds),
         Duplicate::ExtraCopy => (extra, fails),
+        Duplicate::Inert => (inert, fails),
     };
     l1.terminate(Terminator::Branch {
         condition,
@@ -1365,6 +1382,32 @@ fn joined_l1(duplicate: Duplicate) -> Function {
     l1.f
 }
 
+/// Makes `block` (of parameters `input`) check that the constant jump
+/// target 0x5241f is canonical, as the exact view's L1 does, its trap
+/// branch folded: values nothing reads; then go on to `next`.
+fn constant_target_check(l1: &mut L1, block: BlockId, next: BlockId, input: &[ir::Value]) {
+    l1.current = block;
+    let jump = l1.constant(64, 0x5241f);
+    let low = l1.pure(
+        Op::Extract {
+            value: jump,
+            offset: 0,
+            width: 48,
+        },
+        48,
+    );
+    let extended = l1.pure(
+        Op::Extend {
+            signed: true,
+            value: low,
+            width: 64,
+        },
+        64,
+    );
+    l1.pure(Op::Binary(Binary::Ne, extended, jump), 1);
+    l1.terminate(Terminator::Jump(target(next, input)));
+}
+
 /// How an L2 of [`joined_l1`] enters its joined test.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -1372,6 +1415,9 @@ enum Entry {
     Faithful,
     /// From block 1's two ways, blocks 2 and 3 left after the end.
     Direct,
+    /// From blocks 2 and 3, block 5 (`k`) recorded as standing for the
+    /// test crossed.
+    Crossed,
 }
 
 /// `if (a == 0) { store 1 } else { store 2 } if (c) return a; else
@@ -1407,7 +1453,10 @@ fn joined_l2(entry: Entry) -> Ast {
         &[Origin::Block(BlockId(4)), Origin::Block(BlockId(5))],
     );
     let body = match entry {
-        Entry::Faithful => {
+        Entry::Faithful | Entry::Crossed => {
+            if entry == Entry::Crossed {
+                l2.f.provenance.set_crossed(joined, &[BlockId(5)]);
+            }
             let decision = decide(&mut l2, first, vec![one], vec![two]);
             vec![decision, joined]
         }
@@ -1466,7 +1515,17 @@ fn the_differential_catches_a_joined_test_of_another_flag() {
     let l2 = joined_l2(Entry::Faithful);
     let other = joined_l1(Duplicate::OtherFlag);
     structure(&other, &l2).unwrap();
-    let mapping = Mapping {
+    let mapping = joined_mapping();
+    let faithful = run(&joined_l1(Duplicate::Same), &l2, &mapping);
+    assert!(faithful.passed(), "{:?}", faithful.differences);
+    let report = run(&other, &l2, &mapping);
+    assert!(!report.passed(), "{report:?}");
+}
+
+/// The mapping of [`joined_l1`]'s parameters `a`, `b` and `c`, and its
+/// result in `a`.
+fn joined_mapping() -> Mapping {
+    Mapping {
         parameters: vec![
             Source::Register(whole(A, 32)),
             Source::Register(whole(B, 32)),
@@ -1474,11 +1533,41 @@ fn the_differential_catches_a_joined_test_of_another_flag() {
         ],
         returns: vec![whole(A, 32)],
         ..Mapping::default()
-    };
-    let faithful = run(&joined_l1(Duplicate::Same), &l2, &mapping);
+    }
+}
+
+/// `k` testing `!c` with its targets exchanged is the joined test
+/// crossed: taken where the `if` records it so, refused where it does
+/// not, and a straight `k` recorded crossed is refused too. That `k`'s
+/// test is the complement is the differential's to find: it agrees with
+/// `!c`, and catches `c` with the targets exchanged.
+#[test]
+fn structure_takes_a_duplicate_crossed_where_the_test_records_it() {
+    let crossed = joined_l2(Entry::Crossed);
+    let complement = joined_l1(Duplicate::Complement);
+    structure(&complement, &crossed).unwrap();
+    let mismatch = structure(&complement, &joined_l2(Entry::Faithful)).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(5)), "{mismatch}");
+    assert!(mismatch.message.contains("other way"), "{mismatch}");
+    let mismatch = structure(&joined_l1(Duplicate::Same), &crossed).unwrap_err();
+    assert!(mismatch.message.contains("other way"), "{mismatch}");
+    let faithful = run(&complement, &crossed, &joined_mapping());
     assert!(faithful.passed(), "{:?}", faithful.differences);
-    let report = run(&other, &l2, &mapping);
+    let swapped = joined_l1(Duplicate::Swapped);
+    structure(&swapped, &crossed).unwrap();
+    let report = run(&swapped, &crossed, &joined_mapping());
     assert!(!report.passed(), "{report:?}");
+}
+
+/// A way passing a block whose instructions compute values nothing
+/// reads is the same as one passing nothing; one passing a block that
+/// stores is not.
+#[test]
+fn structure_sees_through_a_passed_block_that_does_nothing() {
+    let l2 = joined_l2(Entry::Faithful);
+    structure(&joined_l1(Duplicate::Inert), &l2).unwrap();
+    let mismatch = structure(&joined_l1(Duplicate::ExtraCopy), &l2).unwrap_err();
+    assert!(mismatch.message.contains("block 8"), "{mismatch}");
 }
 
 /// A pointer register `p` and the stack pointer, 64 bits each.

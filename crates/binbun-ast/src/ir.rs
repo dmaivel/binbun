@@ -780,7 +780,9 @@ pub enum Stmt {
 /// of callee-saved registers, the stack pointer lowered, the frame
 /// pointer set), which its signature stands for, and its exit's (the
 /// epilogue: the restores and the stack pointer raised), which its
-/// closing brace stands for.
+/// closing brace stands for. And of each joined test (an `if` standing
+/// for several blocks, [`Origin::Block`]), the blocks it stands for
+/// crossed ([`Provenance::crossed`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
     exprs: Vec<Span>,
@@ -788,6 +790,7 @@ pub struct Provenance {
     origins: Vec<Origin>,
     entry: Vec<Origin>,
     exit: Vec<Origin>,
+    crossed: BTreeMap<StmtId, Vec<BlockId>>,
 }
 
 /// A range of [`Provenance::origins`].
@@ -1538,6 +1541,29 @@ impl Provenance {
     pub fn absorb_stmt(&mut self, id: StmtId, folded: &[Origin]) {
         if let Some(merged) = absorbed(self.stmt(id), folded) {
             self.set_stmt(id, &merged);
+        }
+    }
+
+    /// The blocks `if` statement `id`, a joined test (naming several
+    /// blocks, [`Origin::Block`]), stands for crossed: each of them
+    /// decides the complement of its condition, so where it goes if its
+    /// own condition holds is the `if`'s `else`, and where it goes if not
+    /// the `if`'s `then`. None by default (every block straight).
+    pub fn crossed(&self, id: StmtId) -> &[BlockId] {
+        self.crossed.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Makes `blocks` the blocks `if` statement `id` stands for crossed
+    /// ([`crossed`](Self::crossed)); none clears the record. A pass
+    /// that replaces the statement gives its replacement the same record,
+    /// as it gives it the same origins; one that negates the condition and
+    /// exchanges the arms keeps it as it is (every block then goes the
+    /// other way round alike).
+    pub fn set_crossed(&mut self, id: StmtId, blocks: &[BlockId]) {
+        if blocks.is_empty() {
+            self.crossed.remove(&id);
+        } else {
+            self.crossed.insert(id, blocks.to_vec());
         }
     }
 
