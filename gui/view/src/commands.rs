@@ -128,6 +128,9 @@ pub enum Command {
     SplitDown,
     /// Shows or hides the left sidebar.
     ToggleLeftSidebar,
+    /// Opens the left sidebar's filter field, the sidebar shown and
+    /// focused.
+    FilterSidebar,
     /// Shows or hides the right dock (its panels kept).
     ToggleRightSidebar,
     /// Shows the bottom dock with the Python console or the terminal used
@@ -1526,6 +1529,14 @@ pub const COMMANDS: &[Info] = &[
         Scope::Find,
     ),
     info(
+        C::FilterSidebar,
+        "search.filter_sidebar",
+        "Filter Sidebar",
+        Some(M::Search),
+        &["secondary-k f"],
+        Window,
+    ),
+    info(
         C::SearchEverywhere,
         "search.everywhere",
         "Search Everywhere…",
@@ -2333,6 +2344,7 @@ const ICONS: &[(Command, &str)] = &[
     (C::ShowInIr, "layers"),
     (C::SplitRight, "columns-2"),
     (C::ToggleLeftSidebar, "panel-left"),
+    (C::FilterSidebar, "search"),
     (C::ToggleRightSidebar, "panel-right"),
     (C::ToggleConsole, "square-terminal"),
     (C::NewTerminal, "plus"),
@@ -2855,7 +2867,9 @@ fn state_of(command: Command, facts: &Facts) -> State {
         // The start page has no panes to open it in.
         | C::NewTerminal
         | C::NewAgent
-        | C::ToggleAgents => on(facts.open),
+        | C::ToggleAgents
+        // The map is the open binary's.
+        | C::FilterSidebar => on(facts.open),
         // The project is known once the image is parsed (its key read).
         // Bytes are searched once the image is parsed too.
         C::ExportProject | C::SearchBytes => on(facts.open && facts.stage >= 1),
@@ -3891,6 +3905,7 @@ mod tests {
             Command::SwitchView,
             Command::MoveDown,
             Command::ToggleLeftSidebar,
+            Command::FilterSidebar,
             Command::ToggleReadingView,
             Command::ToggleSync,
         ] {

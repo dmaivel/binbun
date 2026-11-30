@@ -10,7 +10,8 @@
 //!
 //! [`Map::build`] makes the tree from an [`Input`] (filled from the
 //! session by [`input`]); [`Map::rows`] flattens it into the rows shown,
-//! from the folders the user opened and the filter typed.
+//! from the folders the user opened and the filter typed ([`Filter`]: the
+//! sidebar's field, hidden at rest).
 //!
 //! What the engine gives: sections, functions (C++ ones demangled from
 //! their Itanium manglings and grouped by scope; with their source files
@@ -404,6 +405,13 @@ impl Map {
     /// How many nodes there are.
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// What the filter's field says while a filter is set: how many rows
+    /// matched (`rows`, as [`Map::rows`] gave them) of every node it
+    /// looks at (all but the root), "12 of 340".
+    pub fn match_count(&self, rows: &[Row]) -> String {
+        format!("{} of {}", matched(rows), self.len().saturating_sub(1))
     }
 
     /// Whether the tree is empty (never built).
@@ -828,9 +836,86 @@ fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
 }
 
 /// How many of `rows` (as [`Map::rows`] gave them) the filter matched,
-/// folders and items: what its field says.
+/// folders and items ([`Map::match_count`]).
 pub fn matched(rows: &[Row]) -> usize {
     rows.iter().filter(|r| !r.positions.is_empty()).count()
+}
+
+/// The sidebar's filter: what is typed and whether its field shows. At
+/// rest (nothing typed) the field is hidden. `Ctrl+F` or Filter Sidebar
+/// opens it empty; a character typed in the tree opens it with that
+/// character. While a filter is set it shows, wherever the focus is (a
+/// filtered tree never looks like the whole binary); Escape clears it
+/// and hides it, and an emptied field hides once the focus leaves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    query: String,
+    open: bool,
+}
+
+impl Filter {
+    /// What is typed.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Whether its field shows: opened, or a filter set.
+    pub fn shown(&self) -> bool {
+        self.open || !self.query.is_empty()
+    }
+
+    /// `Ctrl+F` or Filter Sidebar: the field shown, what was typed kept.
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// `text` typed while the tree has the keys (a key's character):
+    /// added to the filter, the field opened, unless it is a control
+    /// character, or blank while the field is hidden (a space opens
+    /// nothing). Whether it took it.
+    pub fn type_text(&mut self, text: &str) -> bool {
+        if text.is_empty()
+            || text.chars().any(char::is_control)
+            || (!self.shown() && text.chars().all(char::is_whitespace))
+        {
+            return false;
+        }
+        self.open = true;
+        self.query.push_str(text);
+        true
+    }
+
+    /// Backspace: the last character gone while the field shows (which
+    /// stays, emptied). Whether it took it.
+    pub fn backspace(&mut self) -> bool {
+        if !self.shown() {
+            return false;
+        }
+        self.query.pop();
+        true
+    }
+
+    /// Escape: a field shown is cleared and hidden (true); at rest Escape
+    /// is the tree's (false).
+    pub fn escape(&mut self) -> bool {
+        let shown = self.shown();
+        self.clear();
+        shown
+    }
+
+    /// Cleared and hidden (a folder opened by a click).
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.open = false;
+    }
+
+    /// The focus left the sidebar: an empty field hides; a filter set
+    /// keeps it.
+    pub fn leave(&mut self) {
+        if self.query.is_empty() {
+            self.open = false;
+        }
+    }
 }
 
 /// The C++ classes of `db`'s image (from RTTI), by name: the map's types.
@@ -1088,8 +1173,8 @@ mod tests {
     use binbun_session::journal::PublicKey;
 
     use super::{
-        Function, Group, Import, Input, Item, Kind, Map, Row, Shelf, TypeNames, demangle, matched,
-        person_key, split_scope,
+        Filter, Function, Group, Import, Input, Item, Kind, Map, Row, Shelf, TypeNames, demangle,
+        matched, person_key, split_scope,
     };
 
     #[test]
@@ -1575,11 +1660,64 @@ mod tests {
         );
         // The field counts what matched: items and folders alike.
         assert_eq!(matched(&rows), 3);
+        // Of every node but the root: the input's 15 folders and items,
+        // and the empty Sections, Imports, Exports and Types.
+        assert_eq!(map.match_count(&rows), "3 of 19");
         let rows = map.rows(&HashSet::<String>::new(), "glob");
         assert_eq!(shown(&map, &rows), ["a.out", "  Data", "    Globals"]);
         // A folder matched by its own name holds no matching item.
         assert_eq!(rows[2].matches, Some(0));
         assert_eq!(matched(&rows), 1);
+    }
+
+    #[test]
+    fn the_filter_field_is_hidden_at_rest_and_opened_by_ctrl_f() {
+        let mut filter = Filter::default();
+        assert!(!filter.shown());
+        filter.open();
+        assert!(filter.shown());
+        assert_eq!(filter.query(), "");
+        // Emptied and left: hidden.
+        filter.leave();
+        assert!(!filter.shown());
+        // Escape in it clears and hides it; at rest Escape is the tree's.
+        filter.open();
+        assert!(filter.type_text("ab"));
+        assert!(filter.escape());
+        assert!(!filter.shown());
+        assert_eq!(filter.query(), "");
+        assert!(!filter.escape());
+    }
+
+    #[test]
+    fn typing_in_the_tree_opens_the_field_with_the_character() {
+        let mut filter = Filter::default();
+        // Backspace and a space at rest are not the filter's.
+        assert!(!filter.backspace());
+        assert!(!filter.type_text(" "));
+        assert!(!filter.type_text("\u{8}"));
+        assert!(!filter.shown());
+        assert!(filter.type_text("m"));
+        assert!(filter.shown());
+        assert!(filter.type_text(" "));
+        assert!(filter.type_text("a"));
+        assert_eq!(filter.query(), "m a");
+        // A filter set keeps the field when the focus leaves.
+        filter.leave();
+        assert!(filter.shown());
+        // Emptied, it stays while the tree has the keys, then hides.
+        for _ in 0..3 {
+            assert!(filter.backspace());
+        }
+        assert_eq!(filter.query(), "");
+        assert!(filter.shown());
+        assert!(filter.backspace());
+        filter.leave();
+        assert!(!filter.shown());
+        // A click opening a folder clears and hides it.
+        filter.type_text("x");
+        filter.clear();
+        assert!(!filter.shown());
     }
 
     /// A synthesised struct of key `key`, born in `main`.

@@ -24,7 +24,7 @@ use binbun_gui_view::history::{Location, Trails};
 use binbun_gui_view::ir::IrPane;
 use binbun_gui_view::layout::{Axis, Direction, Layout, PaneId, TabId};
 use binbun_gui_view::listing::{Listing, Numbers as ListingNumbers, Options as ListingOptions};
-use binbun_gui_view::map::{Map, Row as MapRow, TypeNames};
+use binbun_gui_view::map::{Filter as MapFilter, Map, Row as MapRow, TypeNames};
 use binbun_gui_view::number::{Radix, Written};
 use binbun_gui_view::peek::Peek;
 use binbun_gui_view::projects::{self, ProjectRow, may_have_several, project_title};
@@ -429,11 +429,9 @@ pub struct Sidebar {
     pub map: Map,
     /// The keys of the open folders.
     pub open: HashSet<String>,
-    /// The filter typed while it has the focus.
-    pub query: String,
-    /// Whether its filter field is open (`Ctrl+F` in it): shown while it
-    /// has the focus, empty or not, until Escape closes it.
-    pub filtering: bool,
+    /// The filter typed while it has the focus, and whether its field
+    /// shows.
+    pub filter: MapFilter,
     /// The rows shown.
     pub rows: Vec<MapRow>,
     /// The selected row.
@@ -2762,6 +2760,7 @@ impl Workspace {
                     self.focus_pane(id, window, cx);
                 }
             }
+            Command::FilterSidebar => self.filter_sidebar(window, cx),
             Command::ToggleRightSidebar => self.toggle_right_dock(),
             Command::ToggleConsole => self.toggle_console(window, cx),
             Command::ToggleBottomDock => self.toggle_bottom_dock(window, cx),

@@ -8,13 +8,16 @@
 //! fill, and the focus ring only while the map has the keys (else the
 //! row selected is the cursor's function). Folders open and close in
 //! place. Keyboard first: arrows move, Left and Right close and open,
-//! Enter goes there (or opens the folder). The filter's field is always
-//! at the top, its keys at its right; typing filters (`Ctrl+F` or a click
-//! on the field gives it the caret first, empty): the matched letters in
-//! the text accent, each counted folder saying how many of its items
-//! match ("1 of 16"), the field how many rows matched. Escape clears the
-//! filter, then takes the caret from the field, then gives the focus back
-//! to the code. A click opens an
+//! Enter goes there (or opens the folder). The filter's field is hidden at
+//! rest ([`map::Filter`]): `Ctrl+F` or Filter Sidebar opens it at the top,
+//! empty, with the caret; a character typed in the tree (one the tree's
+//! keys and the key map leave alone) opens it with that character. The
+//! matched letters in the text accent, each counted folder saying how
+//! many of its items match ("1 of 16"), the field how many rows matched
+//! of all ("12 of 340"); it stays while a filter is set, wherever the
+//! focus goes. Escape in it clears the filter and hides it, the tree
+//! keeping the focus; emptied and left, it hides. Escape at rest gives
+//! the focus back to the code. A click opens an
 //! item in the code pane's preview tab, the focus kept here (a double
 //! click pins it and gives it the focus; Ctrl+click or a middle click: a
 //! new tab). The bookmarks are a folder pinned at the top (Delete removes
@@ -29,7 +32,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::map::{self, Group, Input, Kind, Map};
 use binbun_gui_view::scroll::Scroller;
 use binbun_gui_view::session::Session;
@@ -96,8 +98,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             map: Map::default(),
             open: Map::default_open(),
-            query: String::new(),
-            filtering: false,
+            filter: map::Filter::default(),
             rows: Vec::new(),
             selected: 0,
             scroll: Scroller::default(),
@@ -176,7 +177,7 @@ impl Workspace {
             return;
         };
         let was = s.rows.get(s.selected).map(|r| r.node);
-        s.rows = s.map.rows(&s.open, &s.query);
+        s.rows = s.map.rows(&s.open, s.filter.query());
         s.selected = was
             .and_then(|n| s.rows.iter().position(|r| r.node == n))
             .unwrap_or(s.selected)
@@ -237,9 +238,7 @@ impl Workspace {
             if !s.open.remove(&node.key) {
                 s.open.insert(node.key.clone());
             }
-            if !s.query.is_empty() {
-                s.query.clear();
-            }
+            s.filter.clear();
             self.layout_map();
         } else if let Some(address) = node.address {
             // Where the lists open, whichever pane had the focus: the
@@ -317,10 +316,12 @@ impl Workspace {
         } else {
             s.open.insert(node.key.clone());
         }
-        s.query.clear();
+        s.filter.clear();
         self.layout_map();
     }
 
+    /// The tree's keys; what they leave (a character typed, Backspace and
+    /// Escape while the field shows) is the filter's.
     fn map_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let rows = usize::try_from(self.sidebar_rows()).unwrap_or(10);
         let m = e.keystroke.modifiers;
@@ -331,8 +332,7 @@ impl Workspace {
             return;
         };
         let last = s.rows.len().saturating_sub(1);
-        let filtered = !s.query.is_empty();
-        let field = s.filtering;
+        let filtered = !s.filter.query().is_empty();
         let page = rows.saturating_sub(1).max(1);
         let select = |this: &mut Self, to: &dyn Fn(usize) -> usize| {
             if let Some(s) = &mut this.sidebar {
@@ -353,36 +353,32 @@ impl Workspace {
                 let k = s.selected;
                 self.map_activate(k, Opening::Linked { focus: true }, window, cx);
             }
-            "escape" if !filtered && !field => {
-                let to = self.layout.focused();
-                self.focus_pane(to, window, cx);
-            }
-            "escape" if !filtered => {
-                if let Some(s) = &mut self.sidebar {
-                    s.filtering = false;
+            "escape" => {
+                if !self.sidebar.as_mut().is_some_and(|s| s.filter.escape()) {
+                    let to = self.layout.focused();
+                    self.focus_pane(to, window, cx);
+                } else if filtered {
+                    self.select_first_match();
                 }
             }
-            "escape" | "backspace" => {
-                if let Some(s) = &mut self.sidebar {
-                    if e.keystroke.key == "escape" {
-                        s.query.clear();
-                    } else {
-                        s.query.pop();
-                    }
+            "backspace" => {
+                if !self.sidebar.as_mut().is_some_and(|s| s.filter.backspace()) {
+                    return;
                 }
-                self.select_first_match();
+                if filtered {
+                    self.select_first_match();
+                }
             }
             _ => {
-                let Some(text) = e
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-                else {
+                let Some(text) = e.keystroke.key_char.as_deref() else {
                     return;
                 };
-                if let Some(s) = &mut self.sidebar {
-                    s.query.push_str(text);
+                if !self
+                    .sidebar
+                    .as_mut()
+                    .is_some_and(|s| s.filter.type_text(text))
+                {
+                    return;
                 }
                 self.select_first_match();
             }
@@ -527,11 +523,22 @@ impl Workspace {
             .is_some_and(|s| s.focus.is_focused(window))
     }
 
-    /// `Ctrl+F` in the map: its filter's field takes the caret.
+    /// `Ctrl+F` in the map: its filter's field opens, with the caret.
     pub fn open_map_filter(&mut self) {
         if let Some(s) = &mut self.sidebar {
-            s.filtering = true;
+            s.filter.open();
         }
+    }
+
+    /// Filter Sidebar: the sidebar shown and focused, its filter's field
+    /// open.
+    pub fn filter_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_sidebar = true;
+        self.open_map_filter();
+        if let Some(s) = &self.sidebar {
+            window.focus(&s.focus, cx);
+        }
+        cx.notify();
     }
 
     fn reveal_selected(&mut self, rows: usize) {
@@ -558,6 +565,12 @@ impl Workspace {
         let ui = self.ui();
         let theme = self.theme;
         let rows = usize::try_from(self.sidebar_rows()).unwrap_or(0);
+        // The focus elsewhere: an emptied field hides.
+        if let Some(s) = &mut self.sidebar
+            && !s.focus.is_focused(window)
+        {
+            s.filter.leave();
+        }
         let Some(sidebar) = &self.sidebar else {
             return div().into_any_element();
         };
@@ -644,7 +657,7 @@ impl Workspace {
             .capture_key_down(
                 cx.listener(|this, e: &KeyDownEvent, window, cx| this.map_keys(e, window, cx)),
             )
-            .child(self.map_filter(focused, cx))
+            .children(sidebar.filter.shown().then(|| self.map_filter(focused, cx)))
             .child(list)
             .into_any_element()
     }
@@ -723,24 +736,18 @@ impl Workspace {
         }
     }
 
-    /// The filter's field, always there: its caret while the map has the
-    /// focus (`focused`) and is filtering; its keys at rest, how many
-    /// match while filtering. A click on it gives it the caret.
+    /// The filter's field, while it shows: its caret while the map has
+    /// the focus (`focused`), how many rows match of all while a filter
+    /// is set. A click on it gives it the caret.
     fn map_filter(&self, focused: bool, cx: &mut Context<Self>) -> Div {
         let Some(sidebar) = &self.sidebar else {
             return div();
         };
-        let end = if sidebar.query.is_empty() {
-            commands::key_label(&self.keymap, Command::Find)
-        } else {
-            Some(match map::matched(&sidebar.rows) {
-                1 => "1 match".to_owned(),
-                n => format!("{n} matches"),
-            })
-        };
+        let query = sidebar.filter.query();
+        let end = (!query.is_empty()).then(|| sidebar.map.match_count(&sidebar.rows));
         self.ui()
-            .filter_field(sidebar.query.clone(), "Filter")
-            .caret(focused && (sidebar.filtering || !sidebar.query.is_empty()))
+            .filter_field(query.to_owned(), "Filter")
+            .caret(focused)
             .end(end)
             .build()
             .on_mouse_down(

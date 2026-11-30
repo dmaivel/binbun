@@ -1,11 +1,10 @@
 //! A list's filter field, typed into from its list (the sidebar's map):
 //! the search icon, the query (else the placeholder), the caret while the
-//! list has the keys and is filtering, and at the right in the
-//! placeholder's colour what it says at rest (its keys) or while
-//! filtering (how many match). A field at rest: the editor's fill and the
-//! control edge; with the caret, the focus ring. It sits in a toolbar at
-//! its list's top, a separator under it, the same inset from the
-//! toolbar's every edge (`CONTROL_INSET`).
+//! list has the keys, and at the right in the placeholder's colour how
+//! many match while filtering ("12 of 340"). Without the caret: the
+//! editor's fill and the control edge; with it, the focus ring. It sits
+//! in a toolbar at its list's top, a separator under it, the same inset
+//! from the toolbar's every edge (`CONTROL_INSET`).
 //!
 //! A field typed into itself (the settings' search) holds its caller's
 //! input instead ([`FilterField::input`]): the focus ring while it has
@@ -60,15 +59,13 @@ impl Ui {
 }
 
 impl FilterField {
-    /// It has the caret (its list has the keys and is filtering): the
-    /// focus ring.
+    /// It has the caret (its list has the keys): the focus ring.
     pub const fn caret(mut self, caret: bool) -> Self {
         self.caret = caret;
         self
     }
 
-    /// What it says at its right: its keys at rest, how many match while
-    /// filtering.
+    /// What it says at its right: how many match while filtering.
     pub fn end(mut self, end: Option<impl Into<SharedString>>) -> Self {
         self.end = end.map(Into::into);
         self

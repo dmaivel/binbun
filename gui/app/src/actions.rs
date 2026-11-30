@@ -97,6 +97,7 @@ command_actions!(
     SplitRight,
     SplitDown,
     ToggleLeftSidebar,
+    FilterSidebar,
     ToggleRightSidebar,
     ToggleConsole,
     ToggleBottomDock,

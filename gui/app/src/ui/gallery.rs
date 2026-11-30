@@ -460,11 +460,10 @@ impl Workspace {
         let tree = div()
             .flex()
             .flex_col()
-            .child(ui.filter_field("", "Filter").end(Some("Ctrl-F")).build())
+            .child(ui.filter_field("", "Filter").caret(true).build())
             .child(
                 ui.filter_field("sum", "Filter")
-                    .caret(true)
-                    .end(Some("1 match"))
+                    .end(Some("1 of 340"))
                     .build(),
             )
             .child(
