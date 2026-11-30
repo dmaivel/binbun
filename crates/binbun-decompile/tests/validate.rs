@@ -27,10 +27,11 @@ use binbun_ssa::ir::{
     self, Block, BlockId, Definition, Function, Inst, InstId, Op, State, Target, Terminator, Type,
     Unknown, ValueInfo,
 };
+use binbun_ssa::jump::Switches;
 
-/// The structure check where no exceptions are known.
+/// The structure check where no exceptions and no switches are known.
 fn structure(l1: &Function, l2: &Ast) -> Result<(), Mismatch> {
-    check(l1, l2, &NONE)
+    check(l1, l2, &NONE, &Switches::default())
 }
 
 /// `a`, `b` (32 bits), the stack pointer `sp`, and a flag `c`.

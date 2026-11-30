@@ -246,6 +246,12 @@
 #                      library (resolve-aarch64-lib.s, deleted after the
 #                      link): PLT and GOT calls to imports, switch tables
 #
+# and from switch-aarch64.s:
+#
+#   switch-aarch64.elf  clang and ld.lld, static: a switch table whose
+#                      guard is a condition made a number (`cset`) and
+#                      tested again (`tbnz` of its bit 0)
+#
 # and from mangled-aarch64.s:
 #
 #   mangled-aarch64.elf  clang and ld.lld, static: functions with Itanium
@@ -563,6 +569,9 @@ ld.lld -shared -soname libresolve.so -o libresolve.so resolve-aarch64-lib.o
 clang --target=aarch64-linux-gnu -c -o resolve-aarch64.o resolve-aarch64.s
 ld.lld -z now -e _start -o resolve-aarch64.elf resolve-aarch64.o libresolve.so
 rm resolve-aarch64-lib.o libresolve.so resolve-aarch64.o
+clang --target=aarch64-linux-gnu -c -o switch-aarch64.o switch-aarch64.s
+ld.lld -static -e _start -o switch-aarch64.elf switch-aarch64.o
+rm switch-aarch64.o
 clang --target=aarch64-linux-gnu -c -o mangled-aarch64.o mangled-aarch64.s
 ld.lld -static -e _start -o mangled-aarch64.elf mangled-aarch64.o
 rm mangled-aarch64.o

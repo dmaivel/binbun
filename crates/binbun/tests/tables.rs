@@ -1,6 +1,7 @@
 //! Jump tables resolved during recovery: the PE fixture's (MinGW's runtime
 //! has three switches compiled to tables of 32-bit offsets in `.rdata`),
-//! and libc's whose end is inferred.
+//! and libc's whose end is inferred; and decompiled as switches on the
+//! value that chooses the entry.
 
 #![allow(
     clippy::unwrap_used,
@@ -8,12 +9,81 @@
     reason = "test helpers fail loudly"
 )]
 
+use binbun::Database;
 use binbun::analysis::{Seeds, analyse, type_library};
+use binbun::decompile::{Options, View};
+use binbun::queries::verify::{self, Verdict};
 use binbun_loader::Image;
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// The reading C of `function` in `data`, without white space, and
+/// whether it agrees with its L1 in each view.
+fn switch_c(data: &[u8], function: &str) -> String {
+    let image = Image::parse(data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let id = database.find_function(function).unwrap();
+    for view in [View::Exact, View::Reading] {
+        let options = verify::Options {
+            view,
+            ..verify::Options::default()
+        };
+        let verdict = verify::verify(&database, id, &options).verdict;
+        assert!(
+            matches!(verdict, Verdict::Agreed(_)),
+            "{function}: {verdict:?}"
+        );
+    }
+    let options = Options {
+        style: Some("kr".to_owned()),
+        view: View::Reading,
+        ..Options::default()
+    };
+    let c = database.decompile(id, &options).result.unwrap().c.unwrap();
+    c.text.split_whitespace().collect()
+}
+
+/// MinGW's `_matherr` switches on the exception's type, a guard and a
+/// table: the C switches on that type, with its values as the cases, not
+/// on the address the table computes, and neither reads the table nor
+/// the type again to keep their faults (they cannot fault).
+#[test]
+fn a_table_is_a_switch_on_its_index() {
+    let c = switch_c(&fixture("program-x86_64.exe"), "_matherr");
+    assert!(c.contains("<=6){switch(v"), "{c}");
+    for case in ["case0:", "case1:", "case6:"] {
+        assert!(c.contains(case), "{c}");
+    }
+    // The type read again, and the table's entry, kept only for a fault.
+    for not in [
+        "case0x",
+        "binbun_unresolved_jump",
+        "(void)*(volatileuint32_t*)a1;",
+        "(void)*(volatileint32_t*)",
+    ] {
+        assert!(!c.contains(not), "{c}");
+    }
+}
+
+/// A guard made a number and tested again (`tests/fixtures/switch-aarch64.s`:
+/// AArch64's `cset w9, hi`, then `tbnz w9, #0`) bounds the table as the
+/// comparison would: the jump resolves, and the C switches on the
+/// character (`c - 'a'` was the index), the guard's own way the rest.
+#[test]
+fn a_boolean_guard_bounds_its_table() {
+    let c = switch_c(&fixture("switch-aarch64.elf"), "pick");
+    for case in [
+        "if(a1-97U<=21){switch(a1){",
+        "case97:case115:return1;",
+        "case98:case108:return2;",
+        "case99:case109:case118:return3;}}return0;",
+    ] {
+        assert!(c.contains(case), "{c}");
+    }
+    assert!(!c.contains("binbun_unresolved_jump"), "{c}");
 }
 
 #[test]

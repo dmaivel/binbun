@@ -261,6 +261,7 @@ use binbun_semantics::ir::RegisterId;
 use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::{Function, Value};
+use binbun_ssa::jump::Switches;
 use binbun_ssa::pass::L1Env;
 use binbun_ssa::stack::Stack;
 
@@ -917,6 +918,8 @@ pub struct Facts {
     pub stack: Rc<Stack>,
     /// The dominator tree.
     pub dominators: Rc<Dominators>,
+    /// The computed jumps read as switches.
+    pub switches: Rc<Switches>,
     /// Whether the L1 these are the analyses of is well formed (passes
     /// its verifier), once lowering has checked it (it checks first): a
     /// function lowered again (each round of finding its interface, then
@@ -929,11 +932,17 @@ pub struct Facts {
 
 impl Facts {
     /// The facts made of these analyses, the L1 not checked yet.
-    pub fn new(constants: Rc<Constants>, stack: Rc<Stack>, dominators: Rc<Dominators>) -> Self {
+    pub fn new(
+        constants: Rc<Constants>,
+        stack: Rc<Stack>,
+        dominators: Rc<Dominators>,
+        switches: Rc<Switches>,
+    ) -> Self {
         Self {
             constants,
             stack,
             dominators,
+            switches,
             well_formed: OnceCell::new(),
             start: OnceCell::new(),
         }
@@ -947,6 +956,7 @@ impl Facts {
         env: &L1Env<'e>,
     ) -> Self {
         Self::new(
+            manager.analysis(function, env),
             manager.analysis(function, env),
             manager.analysis(function, env),
             manager.analysis(function, env),

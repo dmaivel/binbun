@@ -18,6 +18,7 @@ use binbun_semantics::core::pass::PassStats;
 use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::Function;
+use binbun_ssa::jump::Switches;
 use binbun_ssa::stack::Stack;
 
 use super::callers::Callers;
@@ -194,6 +195,8 @@ pub(super) struct Moved {
     stack: Stack,
     /// Its dominator tree.
     dominators: Dominators,
+    /// Its computed jumps read as switches.
+    switches: Switches,
 }
 
 impl Moved {
@@ -210,6 +213,7 @@ impl Moved {
             constants,
             stack,
             dominators,
+            switches,
             ..
         } = facts;
         Self {
@@ -219,6 +223,7 @@ impl Moved {
             constants: Rc::unwrap_or_clone(constants),
             stack: Rc::unwrap_or_clone(stack),
             dominators: Rc::unwrap_or_clone(dominators),
+            switches: Rc::unwrap_or_clone(switches),
         }
     }
 
@@ -230,6 +235,7 @@ impl Moved {
                 Rc::new(self.constants),
                 Rc::new(self.stack),
                 Rc::new(self.dominators),
+                Rc::new(self.switches),
             ),
             passes: self.passes,
             analyses: self.analyses,

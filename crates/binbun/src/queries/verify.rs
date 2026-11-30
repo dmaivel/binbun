@@ -315,7 +315,7 @@ fn verify_lowered(
     };
     let verdict = match setup.and_then(|setup| fitting.map(|()| setup)) {
         Ok(setup) => check_cancellable(
-            &lowered.prepared.l1,
+            &lowered.prepared,
             &lowered.l2,
             &lowered.mapping,
             &Checks {
@@ -368,29 +368,32 @@ impl std::fmt::Debug for Checks<'_> {
     }
 }
 
-/// `l2` (with its `mapping`) checked against `l1`: the structure check,
-/// then the differential from `checks.states` random states of
+/// `l2` (with its `mapping`) checked against its `prepared` L1: the
+/// structure check (its switches saying which computed jumps have no
+/// unknown target), then the differential from `checks.states` random
+/// states of
 /// `checks.seed` and, after them, `checks.shaped` states shaped by the
 /// function's types ([`shaped_states`]). The first state that differs is
 /// the counterexample; a function every state of which is skipped is not
 /// checkable, and where every one ran out of fuel, not conclusive at
 /// that fuel.
-pub fn check(l1: &Function, l2: &Ast, mapping: &Mapping, checks: &Checks<'_>) -> Verdict {
+pub fn check(prepared: &Prepared, l2: &Ast, mapping: &Mapping, checks: &Checks<'_>) -> Verdict {
     let never = AtomicBool::new(false);
-    check_cancellable(l1, l2, mapping, checks, &never)
+    check_cancellable(prepared, l2, mapping, checks, &never)
         .unwrap_or_else(|| Verdict::NotCheckable(String::new()))
 }
 
 /// [`check`], stopped once `cancel` is set (between states and inside
 /// L2's runs): `None` if it was, else the verdict [`check`] gives.
 pub fn check_cancellable(
-    l1: &Function,
+    prepared: &Prepared,
     l2: &Ast,
     mapping: &Mapping,
     checks: &Checks<'_>,
     cancel: &AtomicBool,
 ) -> Option<Verdict> {
-    if let Err(mismatch) = structure(l1, l2, checks.exceptions) {
+    let l1 = &prepared.l1;
+    if let Err(mismatch) = structure(l1, l2, checks.exceptions, &prepared.facts.switches) {
         return Some(Verdict::Differs(Difference::Structure(mismatch)));
     }
     let mut states = random_states(checks.setup, checks.states, checks.seed);

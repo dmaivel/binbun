@@ -182,7 +182,7 @@ fn lowered(l1: &Function) -> Ast {
     };
     let facts = Facts::of(&mut Manager::new(Fuel::new(0)), l1, &env);
     let (l2, mapping) = lower(l1, &facts, &context).unwrap();
-    structure(l1, &l2, &NONE).unwrap();
+    structure(l1, &l2, &NONE, &facts.switches).unwrap();
     let setup = Setup {
         declarations: &DECLARATIONS,
         stack_pointer: SP,

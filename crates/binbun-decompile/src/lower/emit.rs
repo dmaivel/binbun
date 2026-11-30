@@ -22,6 +22,7 @@ use binbun_semantics::bits::Bits;
 use binbun_semantics::ir::{Binary, FloatOp, FloatOutput, LaneOp, RegisterId};
 use binbun_ssa::condition::{FloatRelation, Relation};
 use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Target, Terminator, Unknown, Value};
+use binbun_ssa::jump::Switch;
 
 use super::calls::{Callee, classed, integer_class, vector_class};
 use super::facts::{Def, Kind, Lowering, Site};
@@ -2570,6 +2571,10 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     /// A switch over computed address `address` of block `id` to
     /// `targets` (by their blocks' addresses), its default an
     /// `UnresolvedJump` escape; that escape alone where none is known.
+    /// A jump read back from its table ([`Lowering::switches`]) is a
+    /// switch on the value that chooses the entry instead, each target's
+    /// arm its cases; its default unreachable where a guard leaves the
+    /// jump no other value, else the escape.
     fn switch(
         &mut self,
         id: BlockId,
@@ -2578,6 +2583,9 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         at: Origin,
     ) -> Result<StmtId, LowerError> {
         let lw = self.lw;
+        if let Some(switch) = lw.switches.get(id) {
+            return self.table_switch(id, switch, address, targets, at);
+        }
         let scrutinee = self.expr(address);
         let escape = self.stmt(
             Stmt::Escape {
@@ -2615,6 +2623,88 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             body: vec![escape],
             fallthrough: false,
         });
+        Ok(self.stmt(Stmt::Switch { scrutinee, arms }, &[at]))
+    }
+
+    /// [`Self::switch`] of a jump read back from its table as `switch`:
+    /// on its value, an arm per target with the values that go there (in
+    /// order, the arms by their first). Where its cases are every value
+    /// the jump is reached with, the arm of the block the guard sends the
+    /// other values to is the default (for those values too: they never
+    /// come here); without one, the default is unreachable.
+    fn table_switch(
+        &mut self,
+        id: BlockId,
+        switch: &Switch,
+        address: Value,
+        targets: &[Target],
+        at: Origin,
+    ) -> Result<StmtId, LowerError> {
+        let lw = self.lw;
+        let scrutinee = self.expr(switch.value);
+        let width = self.width_of(scrutinee);
+        let outside = switch.outside.filter(|_| switch.exhaustive);
+        let mut arms = Vec::new();
+        let mut seen = BTreeSet::new();
+        for target in targets {
+            let to = lw.l1.block(target.block).map_or(0, |b| b.address);
+            if !seen.insert(to) {
+                return Err(LowerError::Malformed(format!(
+                    "block {}: two targets of its computed jump at {to:#x}",
+                    id.0
+                )));
+            }
+            let mut values: Vec<u64> = switch
+                .cases
+                .iter()
+                .filter(|&&(_, target)| target == to)
+                .map(|&(value, _)| value)
+                .collect();
+            values.sort_unstable();
+            let body = self.edge(target);
+            arms.push((values, body, outside == Some(to)));
+        }
+        // The default last.
+        arms.sort_by_key(|(values, _, default)| (*default, values.first().copied()));
+        let default = if arms.iter().any(|&(_, _, default)| default) {
+            None
+        } else if switch.exhaustive {
+            Some(self.stmt(Stmt::Unreachable, &[at]))
+        } else {
+            let operand = self.expr(address);
+            Some(self.stmt(
+                Stmt::Escape {
+                    kind: Escape::UnresolvedJump,
+                    operands: vec![operand],
+                    results: Vec::new(),
+                },
+                &[at],
+            ))
+        };
+        let mut arms: Vec<Arm> = arms
+            .into_iter()
+            .map(|(values, body, default)| Arm {
+                values: if default {
+                    Vec::new()
+                } else {
+                    values
+                        .into_iter()
+                        .map(|value| Bits::from_u64(width, value))
+                        .collect()
+                },
+                default,
+                body,
+                fallthrough: false,
+            })
+            .collect();
+        if let Some(default) = default {
+            arms.push(Arm {
+                values: Vec::new(),
+                default: true,
+                body: vec![default],
+                fallthrough: false,
+            });
+        }
         Ok(self.stmt(Stmt::Switch { scrutinee, arms }, &[at]))
     }
 

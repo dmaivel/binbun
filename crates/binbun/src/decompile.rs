@@ -752,7 +752,7 @@ pub fn decompile(
         ..
     } = l2_passes(&mut l2, &env, &options.disabled)?;
     names::name(&mut l2, prototypes);
-    let structure = validate::structure(&prepared.l1, &l2, exceptions)
+    let structure = validate::structure(&prepared.l1, &l2, exceptions, &prepared.facts.switches)
         .err()
         .map(|mismatch| mismatch.to_string());
     let stats = Stats {

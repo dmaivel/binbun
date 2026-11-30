@@ -142,7 +142,7 @@ fn a_forced_difference_is_a_counterexample_that_reproduces() {
     };
     let l1 = &lowered.prepared.l1;
     assert!(matches!(
-        check(l1, &lowered.l2, &lowered.mapping, &checks),
+        check(&lowered.prepared, &lowered.l2, &lowered.mapping, &checks),
         Verdict::Agreed(_)
     ));
     // Every returned value plus one.
@@ -161,7 +161,7 @@ fn a_forced_difference_is_a_counterexample_that_reproduces() {
         }
     }
     let Verdict::Differs(Difference::Run(counterexample)) =
-        check(l1, &broken, &lowered.mapping, &checks)
+        check(&lowered.prepared, &broken, &lowered.mapping, &checks)
     else {
         panic!("no counterexample");
     };
@@ -247,7 +247,7 @@ fn a_forced_wrong_assignment_is_located_at_its_statement() {
             let one = broken.add_expr(Expr::Const(Bits::from_u64(width, 1)));
             let sum = broken.add_expr(Expr::Binary(Binary::Add, value, one));
             broken.stmts[id.0 as usize] = Stmt::Assign { place, value: sum };
-            let verdict = check(&lowered.prepared.l1, &broken, &lowered.mapping, &checks);
+            let verdict = check(&lowered.prepared, &broken, &lowered.mapping, &checks);
             if let Verdict::Differs(Difference::Run(counterexample)) = verdict {
                 let (at, value, ..) = counterexample.divergence.unwrap().assignment.unwrap();
                 assert_eq!(at, id, "{name}");

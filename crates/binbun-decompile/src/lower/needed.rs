@@ -642,7 +642,13 @@ impl Lowering<'_, '_> {
                 Vec::new()
             }
             Terminator::Branch { condition, .. } => vec![full(*condition)],
-            Terminator::IndirectJump { address, .. } => vec![full(*address)],
+            // A switch reads the value it is on; the address only for the
+            // values its cases leave out.
+            Terminator::IndirectJump { address, .. } => match self.switches.get(block) {
+                Some(switch) if switch.exhaustive => vec![full(switch.value)],
+                Some(switch) => vec![full(switch.value), full(*address)],
+                None => vec![full(*address)],
+            },
             Terminator::Return { address, state } => {
                 let mut uses: Vec<Use> = self
                     .returns
@@ -670,11 +676,18 @@ impl Lowering<'_, '_> {
     }
 
     /// Whether load `inst` is of memory other than the frame's locals and
-    /// stack parameters and the slots of fixed imports (kept for its fault
-    /// even if unused; the loader maps a fixed import's slot, so reading
-    /// it cannot fault).
+    /// stack parameters, the slots of fixed imports and a switch's table
+    /// (kept for its fault even if unused; the loader maps a fixed
+    /// import's slot and a table read before the program runs, so reading
+    /// them cannot fault).
     fn memory_load(&self, inst: InstId) -> bool {
-        !self.frame.accesses.contains_key(&inst) && self.fixed_slot_of(inst).is_none()
+        !self.frame.accesses.contains_key(&inst)
+            && self.fixed_slot_of(inst).is_none()
+            && !self
+                .l1
+                .inst(inst)
+                .and_then(|i| i.results.first())
+                .is_some_and(|&result| self.switches.reads_table(result))
     }
 
     /// What is needed: from the effects, conditions, jumps and the return

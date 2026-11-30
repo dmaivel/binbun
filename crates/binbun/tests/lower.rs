@@ -449,7 +449,7 @@ impl Corpus<'_> {
         }
         tally.used += used_variables(&l2);
         let start = Instant::now();
-        if let Err(mismatch) = structure(l1, &l2, &self.exceptions) {
+        if let Err(mismatch) = structure(l1, &l2, &self.exceptions, &prepared.facts.switches) {
             tally
                 .structure
                 .push(format!("{path} {entry:#x}: {mismatch}"));

@@ -59,6 +59,13 @@
 //! Which way a decision goes (`then` or `else`) is not compared: a
 //! condition may be negated by structuring; the differential check
 //! catches a swapped branch.
+//!
+//! A computed jump read back from its table as a switch whose cases are
+//! every value it is reached with
+//! ([`Switch::exhaustive`](binbun_ssa::jump::Switch::exhaustive)) has no
+//! unknown target: it goes to its targets, and to the exit only if L2
+//! says so (a default that cannot run, `Unreachable`), not where L2's
+//! default is one of its targets.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -68,6 +75,7 @@ use alloc::vec::Vec;
 
 use binbun_ast::ir::Function as Ast;
 use binbun_ssa::ir::{BlockId, Definition, Function, Op, Terminator, Value};
+use binbun_ssa::jump::Switches;
 
 use super::Mismatch;
 use super::graph::{Graph, Successor};
@@ -75,13 +83,18 @@ use crate::itanium::Exceptions;
 
 /// Checks that `l2`'s control flow is `l1`'s CFG, block by block, through
 /// the blocks of its provenance; `exceptions` say which calls resume
-/// unwinding.
+/// unwinding, `switches` which computed jumps have no unknown target.
 ///
 /// # Errors
 ///
 /// The first difference: L2's graph cannot be built, the start differs,
 /// the blocks reached differ, or a block's successors differ.
-pub fn structure(l1: &Function, l2: &Ast, exceptions: &Exceptions) -> Result<(), Mismatch> {
+pub fn structure(
+    l1: &Function,
+    l2: &Ast,
+    exceptions: &Exceptions,
+    switches: &Switches,
+) -> Result<(), Mismatch> {
     let fail = |message| Mismatch {
         block: None,
         message,
@@ -94,6 +107,7 @@ pub fn structure(l1: &Function, l2: &Ast, exceptions: &Exceptions) -> Result<(),
         present: &present,
         absorbed: &graph.absorbed,
         exceptions,
+        switches,
     };
     let start = expected.contract(BlockId(0))?;
     let [start] = &start[..] else {
@@ -114,11 +128,11 @@ pub fn structure(l1: &Function, l2: &Ast, exceptions: &Exceptions) -> Result<(),
                 message: "reached in L2, not in L1".to_string(),
             });
         };
-        if let Some(extra) = region
-            .successors
-            .iter()
-            .find(|&successor| !own.iter().any(|ways| ways.contains(successor)))
-        {
+        if let Some(extra) = region.successors.iter().find(|&successor| {
+            let allowed = own.iter().any(|ways| ways.contains(successor))
+                || (*successor == Successor::Exit && exhaustive(switches, region.block));
+            !allowed
+        }) {
             return Err(Mismatch {
                 block: Some(region.block),
                 message: format!("L2 goes to {} where L1 does not", describe(*extra)),
@@ -156,6 +170,12 @@ fn describe(successor: Successor) -> String {
     }
 }
 
+/// Whether `block` ends in a computed jump whose switch has every value it
+/// is reached with among its cases.
+fn exhaustive(switches: &Switches, block: BlockId) -> bool {
+    switches.get(block).is_some_and(|switch| switch.exhaustive)
+}
+
 /// One of `ways`, which an entry may go to for one L1 successor.
 fn describe_any(ways: &BTreeSet<Successor>) -> String {
     let mut text = String::new();
@@ -183,6 +203,7 @@ struct L1<'a> {
     /// targets.
     absorbed: &'a BTreeSet<BlockId>,
     exceptions: &'a Exceptions,
+    switches: &'a Switches,
 }
 
 impl L1<'_> {
@@ -502,6 +523,7 @@ impl L1<'_> {
                 own.extend(self.contract(target.block)?);
             }
             match terminator {
+                Terminator::IndirectJump { .. } if exhaustive(self.switches, id) => {}
                 Terminator::IndirectJump { .. }
                 | Terminator::Return { .. }
                 | Terminator::Leave { .. }

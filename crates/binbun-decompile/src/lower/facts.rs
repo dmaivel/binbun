@@ -15,6 +15,7 @@ use binbun_semantics::ir::{Binary, RegisterId};
 use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::{Dominators, predecessors};
 use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Type, Unknown, Value};
+use binbun_ssa::jump::Switches;
 use binbun_ssa::stack::Stack;
 
 use super::atomic::Atomics;
@@ -187,6 +188,8 @@ pub(super) struct Lowering<'a, 'c> {
     pub(super) constants: &'a Constants,
     pub(super) stack: &'a Stack,
     pub(super) dominators: &'a Dominators,
+    /// The computed jumps read as switches.
+    pub(super) switches: &'a Switches,
     pub(super) preds: Vec<Vec<(BlockId, usize)>>,
     /// Each value's definition.
     pub(super) defs: Vec<Def>,
@@ -296,6 +299,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             constants: _,
             stack: _,
             dominators: _,
+            switches: _,
             preds,
             defs,
             canon,
@@ -395,6 +399,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             constants: &facts.constants,
             stack: &facts.stack,
             dominators: &facts.dominators,
+            switches: &facts.switches,
             preds,
             defs,
             canon,
@@ -463,6 +468,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             constants: &facts.constants,
             stack: &facts.stack,
             dominators: &facts.dominators,
+            switches: &facts.switches,
             preds,
             defs: vec![Def::NONE; l1.values.len()],
             canon: (0..l1.values.len())

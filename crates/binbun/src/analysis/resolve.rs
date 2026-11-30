@@ -16,7 +16,7 @@ use binbun_semantics::core::Memory as _;
 use binbun_semantics::ir::Binary;
 use binbun_ssa::condition::defining;
 use binbun_ssa::constant::{Constants, propagate};
-use binbun_ssa::jump::{self, Bound, Entry, Facts};
+use binbun_ssa::jump::{self, Bound, Entry, Facts, LIMIT};
 use binbun_ssa::stack::Stack;
 use binbun_ssa::{BlockId, Code, Function, Instruction, Op, Terminator, Value, build};
 use binbun_x86::{Mode, X86 as Decoder};
@@ -25,9 +25,6 @@ use crate::cfg::{Block, Resolver, Table};
 use crate::lift::{ImageEnvironment, code_with, lift_instruction};
 use crate::memory::ImageMemory;
 use crate::strings;
-
-/// The most cases a table may have.
-const LIMIT: u64 = 4096;
 
 /// How many views of a loaded value [`slot`] looks through.
 const VIEWS: u32 = 8;
