@@ -260,6 +260,12 @@
 #                      guard is a condition made a number (`cset`) and
 #                      tested again (`tbnz` of its bit 0)
 #
+# and from switch-x86_64.s:
+#
+#   switch-x86_64.elf  clang and ld.lld, static: a switch table on a
+#                      character, its index the low byte of the character
+#                      less 'a'
+#
 # and from mangled-aarch64.s:
 #
 #   mangled-aarch64.elf  clang and ld.lld, static: functions with Itanium
@@ -582,6 +588,9 @@ rm resolve-aarch64-lib.o libresolve.so resolve-aarch64.o
 clang --target=aarch64-linux-gnu -c -o switch-aarch64.o switch-aarch64.s
 ld.lld -static -e _start -o switch-aarch64.elf switch-aarch64.o
 rm switch-aarch64.o
+clang --target=x86_64-linux-gnu -c -o switch-x86_64.o switch-x86_64.s
+ld.lld -static -e _start -o switch-x86_64.elf switch-x86_64.o
+rm switch-x86_64.o
 clang --target=aarch64-linux-gnu -c -o mangled-aarch64.o mangled-aarch64.s
 ld.lld -static -e _start -o mangled-aarch64.elf mangled-aarch64.o
 rm mangled-aarch64.o

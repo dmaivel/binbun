@@ -300,6 +300,7 @@ impl Lowering<'_, '_> {
             slot_of: &self.frame.accesses,
             stores: self.lowered_stores(),
             conditions: self.conditions(),
+            switches: self.switches,
             calls: self.typing_calls(&parts),
             parameters: self.typing_parameters(&parts),
             returns,

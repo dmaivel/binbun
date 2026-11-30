@@ -86,6 +86,27 @@ fn a_boolean_guard_bounds_its_table() {
     assert!(!c.contains("binbun_unresolved_jump"), "{c}");
 }
 
+/// A table on the low byte of a character less 'a' (`tests/fixtures/
+/// switch-x86_64.s`: `lea edx, [rax - 0x61]; cmp dl, 21; movzx edx, dl`)
+/// is a switch on the character, and its cases, tested only for
+/// characters, are written as characters; the entries going where the
+/// guard sends the other values are its default.
+#[test]
+fn a_switch_on_a_character_has_character_cases() {
+    let c = switch_c(&fixture("switch-x86_64.elf"), "kind");
+    for case in [
+        "switch(v2){",
+        "case'a':case's':return1;",
+        "case'b':case'l':return2;",
+        "case'c':case'm':case'v':return3;}}return0;",
+    ] {
+        assert!(c.contains(case), "{c}");
+    }
+    for not in ["case'd':", "binbun_unreachable", "binbun_unresolved_jump"] {
+        assert!(!c.contains(not), "{c}");
+    }
+}
+
 #[test]
 fn switch_tables_resolve_and_jumps_through_pointers_stay_unresolved() {
     let data = fixture("program-x86_64.exe");

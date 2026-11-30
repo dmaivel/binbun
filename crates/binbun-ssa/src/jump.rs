@@ -308,13 +308,14 @@ fn switch(facts: Facts<'_>, memory: &dyn ReadOnly, block: BlockId) -> Option<Swi
     if entries.iter().copied().collect::<BTreeSet<u64>>() != known {
         return None;
     }
-    let Some(Type::Bits(width)) = function.ty(table.index) else {
+    let high = table
+        .low
+        .checked_add(u64::try_from(entries.len()).ok()?.checked_sub(1)?)?;
+    let (value, delta) = rebase(facts, table.index, high);
+    let Some(Type::Bits(width)) = function.ty(value) else {
         return None;
     };
-    let mask = 1u64
-        .checked_shl(u32::from(width))
-        .map_or(u64::MAX, |n| n - 1);
-    let (value, delta) = rebase(facts, table.index);
+    let mask = all_ones(width);
     let cases = (table.low..)
         .zip(entries)
         .map(|(index, target)| (index.wrapping_add(delta) & mask, target))
@@ -325,21 +326,26 @@ fn switch(facts: Facts<'_>, memory: &dyn ReadOnly, block: BlockId) -> Option<Swi
         exhaustive,
         outside: table
             .outside
-            .and_then(|outside| function.block(onward(function, outside)))
+            .and_then(|outside| function.block(onward(facts, outside)))
             .map(|b| b.address),
         loads,
     })
 }
 
 /// Where control entering `block` goes past blocks that only jump on,
-/// constants aside (a branch's edge into the code it names, with its
-/// address), at most [`DEPTH`] of them.
-fn onward(function: &Function, block: BlockId) -> BlockId {
+/// values known to be constants aside (a branch's edge into the code it
+/// names, with its address and the check that it is canonical), at most
+/// [`DEPTH`] of them.
+fn onward(facts: Facts<'_>, block: BlockId) -> BlockId {
+    let function = facts.function;
     let only_constants = |b: &Block| {
         b.insts.iter().all(|&inst| {
-            function
-                .inst(inst)
-                .is_some_and(|i| matches!(i.op, Op::Const(_)))
+            function.inst(inst).is_some_and(|i| {
+                !i.results.is_empty()
+                    && i.results
+                        .iter()
+                        .all(|&result| facts.constants.constant(result).is_some())
+            })
         })
     };
     let mut at = block;
@@ -358,20 +364,89 @@ fn onward(function: &Function, block: BlockId) -> BlockId {
 /// `index` as a value of its width it is a constant away from, and that
 /// constant: `x - c` is `x` where `x` is the index plus `c`, `x + c` is
 /// `x` where `x` is the index minus `c`; any other is itself, plus 0.
-fn rebase(facts: Facts<'_>, index: Value) -> (Value, u64) {
+/// So are the low bits of one, zero-extended or not where every index up
+/// to `high` (the table's last) is a value of the narrower width (x86-64's
+/// `lea edx, [r8 - 33]; cmp dl, 86; movzx edx, dl`): `x` is then the
+/// value of that width the sum's operand is an extension of (or the low
+/// bits of), the index plus `c` modulo the width, one to one.
+fn rebase(facts: Facts<'_>, index: Value, high: u64) -> (Value, u64) {
+    let function = facts.function;
     let index = plain(facts, index);
     let constant = |value: Value| facts.constants.constant(value).map(|bits| bits.low_u64());
-    match defining(facts.function, index) {
+    let offset = |value: Value| match defining(function, value) {
         Some(&Op::Binary(Binary::Sub, x, c)) if constant(x).is_none() => {
-            constant(c).map_or((index, 0), |c| (plain(facts, x), c))
+            constant(c).map(|c| (x, c))
         }
         Some(&Op::Binary(Binary::Add, x, y)) => match (constant(x), constant(y)) {
-            (None, Some(c)) => (plain(facts, x), c.wrapping_neg()),
-            (Some(c), None) => (plain(facts, y), c.wrapping_neg()),
-            (Some(_), Some(_)) | (None, None) => (index, 0),
+            (None, Some(c)) => Some((x, c.wrapping_neg())),
+            (Some(c), None) => Some((y, c.wrapping_neg())),
+            (Some(_), Some(_)) | (None, None) => None,
         },
-        Some(_) | None => (index, 0),
+        Some(_) | None => None,
+    };
+    if let Some((x, c)) = offset(index) {
+        return (plain(facts, x), c);
     }
+    let mut narrow = index;
+    for _ in 0..DEPTH {
+        let Some(&Op::Extend {
+            signed: false,
+            value: inner,
+            ..
+        }) = defining(function, narrow)
+        else {
+            break;
+        };
+        let Some(Type::Bits(width)) = function.ty(inner) else {
+            break;
+        };
+        if high > all_ones(width) {
+            break;
+        }
+        narrow = facts.stack.resolve(function, inner);
+    }
+    if let Some(Type::Bits(width)) = function.ty(narrow)
+        && high <= all_ones(width)
+        && let Some((x, c)) = offset(low_bits(facts, narrow, width))
+        && let x = low_bits(facts, x, width)
+        && function.ty(x) == Some(Type::Bits(width))
+        && constant(x).is_none()
+    {
+        return (x, c & all_ones(width));
+    }
+    (index, 0)
+}
+
+/// The value nearest `value`'s definition whose low `width` bits are
+/// `value`'s: through extensions and low parts that keep `width` bits or
+/// more.
+fn low_bits(facts: Facts<'_>, value: Value, width: u16) -> Value {
+    let function = facts.function;
+    let mut value = facts.stack.resolve(function, value);
+    for _ in 0..DEPTH {
+        let Some(
+            &(Op::Extend { value: inner, .. }
+            | Op::Extract {
+                value: inner,
+                offset: 0,
+                ..
+            }),
+        ) = defining(function, value)
+        else {
+            break;
+        };
+        if !matches!(function.ty(inner), Some(Type::Bits(bits)) if bits >= width) {
+            break;
+        }
+        value = facts.stack.resolve(function, inner);
+    }
+    value
+}
+
+/// The largest value of `width` bits.
+fn all_ones(width: u16) -> u64 {
+    1u64.checked_shl(u32::from(width))
+        .map_or(u64::MAX, |n| n - 1)
 }
 
 /// A value `address` depends on that is zero-extended from at most

@@ -13,6 +13,7 @@ use binbun_ssa::condition::{Relation, comparison, float_relation};
 use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Type as L1Type, Value, ValueInfo};
+use binbun_ssa::jump::Switches;
 use binbun_typeinfer::{
     Atom, Code, Evidence, Field, Format, Pointer, Record, Side, Strength, System, Term, Var,
 };
@@ -163,6 +164,8 @@ pub(crate) struct View<'a> {
     /// The conditions of branches and selects (canonical; lowering reads
     /// them back as comparisons, so most are not kept themselves).
     pub(crate) conditions: Vec<Value>,
+    /// The computed jumps read as switches.
+    pub(crate) switches: &'a Switches,
     /// The calls and tail calls.
     pub(crate) calls: Vec<Call>,
     /// The parameters, in order.
@@ -1096,12 +1099,23 @@ impl Generator<'_, '_> {
     /// && p[1] == 0` is text; a flag byte tested for 64 alone is not
     /// taken for `'@'`), and the bytes those are merged from (a loop's
     /// character is each load it holds). Every comparison of the
-    /// function is read, kept as a variable or not.
+    /// function is read, kept as a variable or not, and every switch's
+    /// cases: each is a test of the value switched on, save those going
+    /// where the guard sends every other value (a table's holes).
     fn find_texts(&mut self) {
         let view = self.view;
         // Per byte: the characters it is tested for, and whether it is
         // tested for anything else.
         let mut tested: BTreeMap<Value, (BTreeSet<u8>, bool)> = BTreeMap::new();
+        let mut test = |byte: Value, bits: u64, wide: bool| {
+            let (characters, others) = tested.entry(byte).or_default();
+            match u8::try_from(bits) {
+                Ok(code) if !wide && matches!(code, 0 | b'\t' | b'\n' | b'\r' | 0x20..=0x7e) => {
+                    characters.insert(code);
+                }
+                Ok(_) | Err(_) => *others = true,
+            }
+        };
         for inst in &view.l1.insts {
             let Some(&condition) = inst.results.first() else {
                 continue;
@@ -1122,15 +1136,20 @@ impl Generator<'_, '_> {
                 let Some(byte) = self.byte_of(value) else {
                     continue;
                 };
-                let (characters, others) = tested.entry(byte).or_default();
-                match u8::try_from(bits.low_u64()) {
-                    Ok(code)
-                        if bits.width() <= 64
-                            && matches!(code, 0 | b'\t' | b'\n' | b'\r' | 0x20..=0x7e) =>
-                    {
-                        characters.insert(code);
-                    }
-                    Ok(_) | Err(_) => *others = true,
+                test(byte, bits.low_u64(), bits.width() > 64);
+            }
+        }
+        for index in 0..view.l1.blocks.len() {
+            let block = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            let Some(switch) = view.switches.get(block) else {
+                continue;
+            };
+            let Some(byte) = self.byte_of(switch.value) else {
+                continue;
+            };
+            for &(case, target) in &switch.cases {
+                if switch.outside != Some(target) {
+                    test(byte, case, false);
                 }
             }
         }
