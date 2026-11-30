@@ -60,6 +60,36 @@
 //! condition may be negated by structuring; the differential check
 //! catches a swapped branch.
 //!
+//! A joined test ([`Graph::joined`](super::graph::Graph::joined): one
+//! `if` standing for several blocks that test the same thing, a test the
+//! compiler duplicated into each path to it) is each of its blocks in
+//! turn, as the path into it says:
+//!
+//! - Each entry into it from another block's code (or a decision) goes
+//!   to exactly one of its blocks in L1: that one is the block it enters
+//!   (an entry whose block goes to none of them, or to more than one, is
+//!   refused); the code of one of its blocks running into it is that
+//!   block's own decision.
+//! - Every block so entered branches, and its ways, contracted as above,
+//!   are the test's ways **in order**: where it goes if its condition
+//!   holds, then if not, all of the blocks one way round (the test's
+//!   condition, or all of them its negation); a block with the same two
+//!   targets the other way round is refused, since one condition cannot
+//!   be both.
+//! - The code on each way is the same for every block: the blocks L2 has
+//!   no node of that a way passes on its way (contracted) and that do
+//!   something (have instructions) are the same blocks for each. The
+//!   values each passes its target (block arguments) are not compared:
+//!   one block's are not another's, and whether L2's copies on the
+//!   shared way are each block's is the differential check's.
+//!
+//! This proves that every path of L2 through the test is a path of L1
+//! through the block it stands for there, with that block's targets in
+//! its order. It does not prove the blocks test the same thing: which
+//! value a decision tests is not control flow, and the test's one
+//! condition is each block's only if the differential check, running
+//! paths through each, finds no difference.
+//!
 //! A computed jump read back from its table as a switch whose cases are
 //! every value it is reached with
 //! ([`Switch::exhaustive`](binbun_ssa::jump::Switch::exhaustive)) has no
@@ -78,7 +108,7 @@ use binbun_ssa::ir::{BlockId, Definition, Function, Op, Terminator, Value};
 use binbun_ssa::jump::Switches;
 
 use super::Mismatch;
-use super::graph::{Graph, Successor};
+use super::graph::{Flow, Graph, Joined, NodeId, Region, Successor};
 use crate::itanium::Exceptions;
 
 /// Checks that `l2`'s control flow is `l1`'s CFG, block by block, through
@@ -121,14 +151,30 @@ pub fn structure(
         )));
     }
     let expected = expected.successors(start)?;
+    let l1 = L1 {
+        function: l1,
+        present: &present,
+        absorbed: &graph.absorbed,
+        exceptions,
+        switches,
+    };
+    // The blocks each joined test is entered as.
+    let mut entered: BTreeMap<NodeId, BTreeSet<BlockId>> = BTreeMap::new();
+    let mut found: BTreeSet<BlockId> = BTreeSet::new();
     for region in &flow.regions {
+        // A joined test entered alone: as each block it is entered as.
+        if region.decision == Some(region.entry) {
+            continue;
+        }
         let Some(own) = expected.get(&region.block) else {
             return Err(Mismatch {
                 block: Some(region.block),
                 message: "reached in L2, not in L1".to_string(),
             });
         };
-        if let Some(extra) = region.successors.iter().find(|&successor| {
+        found.insert(region.block);
+        let successors = enter(&flow, region, own, &mut entered)?;
+        if let Some(extra) = successors.iter().find(|&successor| {
             let allowed = own.iter().any(|ways| ways.contains(successor))
                 || (*successor == Successor::Exit && exhaustive(switches, region.block));
             !allowed
@@ -140,7 +186,7 @@ pub fn structure(
         }
         if let Some(missing) = own
             .iter()
-            .find(|ways| ways.is_disjoint(&region.successors) && ways.is_disjoint(&region.optional))
+            .find(|ways| ways.is_disjoint(&successors) && ways.is_disjoint(&region.optional))
         {
             return Err(Mismatch {
                 block: Some(region.block),
@@ -152,8 +198,14 @@ pub fn structure(
             });
         }
     }
-    let found = flow.blocks();
-    if let Some(block) = expected.keys().find(|block| !found.contains_key(block)) {
+    for (node, blocks) in &entered {
+        let Some(joined) = flow.joined.get(node) else {
+            continue;
+        };
+        l1.joined(joined, blocks)?;
+        found.extend(blocks);
+    }
+    if let Some(block) = expected.keys().find(|block| !found.contains(block)) {
         return Err(Mismatch {
             block: Some(*block),
             message: "reached in L1, not in L2".to_string(),
@@ -168,6 +220,63 @@ fn describe(successor: Successor) -> String {
         Successor::Exit => "the exit".to_string(),
         Successor::Spin => "a loop of no block".to_string(),
     }
+}
+
+/// `region`'s successors (its block's successors in L1 are `own`), each
+/// joined test it goes to ([`Region::joined`]) as the one block of it L1
+/// goes to; the blocks each joined test is so entered as, and the one its
+/// own block's code runs into it as, added to `entered`.
+///
+/// # Errors
+///
+/// L1 goes to none of a joined test's blocks, or to more than one.
+fn enter(
+    flow: &Flow,
+    region: &Region,
+    own: &[BTreeSet<Successor>],
+    entered: &mut BTreeMap<NodeId, BTreeSet<BlockId>>,
+) -> Result<BTreeSet<Successor>, Mismatch> {
+    let mut successors = region.successors.clone();
+    for node in &region.joined {
+        let blocks = flow
+            .joined
+            .get(node)
+            .map_or(&[][..], |joined| joined.blocks.as_slice());
+        let chosen: Vec<BlockId> = blocks
+            .iter()
+            .copied()
+            .filter(|&block| {
+                own.iter()
+                    .any(|ways| ways.contains(&Successor::Block(block)))
+            })
+            .collect();
+        let [block] = chosen[..] else {
+            let how = if chosen.is_empty() {
+                "none"
+            } else {
+                "more than one"
+            };
+            return Err(Mismatch {
+                block: Some(region.block),
+                message: format!(
+                    "L2 goes to the test of blocks {} where L1 goes to {how} of them",
+                    list(blocks)
+                ),
+            });
+        };
+        successors.insert(Successor::Block(block));
+        entered.entry(*node).or_default().insert(block);
+    }
+    if let Some(node) = region.decision {
+        entered.entry(node).or_default().insert(region.block);
+    }
+    Ok(successors)
+}
+
+/// `blocks`' numbers, `, `-separated.
+fn list(blocks: &[BlockId]) -> String {
+    let numbers: Vec<String> = blocks.iter().map(|block| block.0.to_string()).collect();
+    numbers.join(", ")
 }
 
 /// Whether `block` ends in a computed jump whose switch has every value it
@@ -207,6 +316,135 @@ struct L1<'a> {
 }
 
 impl L1<'_> {
+    /// Checks the blocks a joined test is entered as (`blocks`, of
+    /// `joined`'s) against its ways, by the rules of
+    /// [the module](self): each branches to them in order, all one way
+    /// round, and the code on each way is the same.
+    fn joined(&self, joined: &Joined, blocks: &BTreeSet<BlockId>) -> Result<(), Mismatch> {
+        let [then, otherwise] = joined.ways;
+        // Whether the blocks go the test's way round (false) or the other
+        // (true), as each allows.
+        let mut rounds = BTreeSet::from([false, true]);
+        // Each block's two targets.
+        let mut targets = Vec::new();
+        for &block in blocks {
+            let Terminator::Branch {
+                then: yes,
+                otherwise: no,
+                ..
+            } = self.terminator(block)?
+            else {
+                return Err(Mismatch {
+                    block: Some(block),
+                    message: "a joined test stands for it, and it does not branch".to_string(),
+                });
+            };
+            let ways = |target: BlockId| -> Result<BTreeSet<Successor>, Mismatch> {
+                match &self.contract(target)?[..] {
+                    [ways] => Ok(ways.clone()),
+                    _ => Err(Mismatch {
+                        block: Some(block),
+                        message: format!("its way to block {} is no one block", target.0),
+                    }),
+                }
+            };
+            let (holds, fails) = (ways(yes.block)?, ways(no.block)?);
+            let mut own = BTreeSet::new();
+            if holds.contains(&then) && fails.contains(&otherwise) {
+                own.insert(false);
+            }
+            if holds.contains(&otherwise) && fails.contains(&then) {
+                own.insert(true);
+            }
+            if own.is_empty() {
+                return Err(Mismatch {
+                    block: Some(block),
+                    message: format!(
+                        "its joined test goes to {} and {} where L1 goes to {} and {}",
+                        describe(then),
+                        describe(otherwise),
+                        describe_any(&holds),
+                        describe_any(&fails)
+                    ),
+                });
+            }
+            rounds.retain(|round| own.contains(round));
+            if rounds.is_empty() {
+                return Err(Mismatch {
+                    block: Some(block),
+                    message: format!(
+                        "goes the other way round from the other blocks of its joined test ({})",
+                        list(&joined.blocks)
+                    ),
+                });
+            }
+            targets.push((block, yes.block, no.block));
+        }
+        // The code on each of the test's ways, for each block, as each
+        // way round allows: the same for all.
+        let codes = |round: bool| -> Vec<(BlockId, [Vec<BlockId>; 2])> {
+            targets
+                .iter()
+                .map(|&(block, yes, no)| {
+                    let (first, second) = if round { (no, yes) } else { (yes, no) };
+                    (block, [self.code_on(first), self.code_on(second)])
+                })
+                .collect()
+        };
+        let differing = |codes: &[(BlockId, [Vec<BlockId>; 2])]| {
+            let model = codes.first().map(|(_, code)| code);
+            codes
+                .iter()
+                .find(|(_, code)| Some(code) != model)
+                .map(|(block, code)| (*block, code.clone(), model.cloned()))
+        };
+        if rounds
+            .iter()
+            .any(|&round| differing(&codes(round)).is_none())
+        {
+            return Ok(());
+        }
+        let round = rounds.first().copied().unwrap_or(false);
+        let Some((block, code, Some(model))) = differing(&codes(round)) else {
+            return Ok(());
+        };
+        let own: BTreeSet<BlockId> = code.iter().flatten().copied().collect();
+        let other: BTreeSet<BlockId> = model.iter().flatten().copied().collect();
+        let passed: Vec<BlockId> = own.symmetric_difference(&other).copied().collect();
+        Err(Mismatch {
+            block: Some(block),
+            message: format!(
+                "a way of its joined test passes block {} where another block's does not",
+                list(&passed)
+            ),
+        })
+    }
+
+    /// The blocks with instructions that control going to `block` passes,
+    /// in order, before it comes to one L2 has a node of: those that only
+    /// pass it on ([`Self::passes_on`]), at most [`MEET`].
+    fn code_on(&self, block: BlockId) -> Vec<BlockId> {
+        let mut code = Vec::new();
+        let mut passed = BTreeSet::new();
+        let mut at = block;
+        for _ in 0..MEET {
+            if self.present.contains(&at) || !passed.insert(at) {
+                break;
+            }
+            let Some(own) = self.function.block(at) else {
+                break;
+            };
+            if !own.insts.is_empty() {
+                code.push(at);
+            }
+            match self.passes_on(at, &own.terminator) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        code
+    }
+
     fn terminator(&self, id: BlockId) -> Result<&Terminator, Mismatch> {
         self.function
             .block(id)

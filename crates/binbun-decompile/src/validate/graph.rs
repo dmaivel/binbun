@@ -18,6 +18,16 @@
 //! `do … while (1)`, `for (…; 1; …)`) decides nothing: its top is a
 //! [`Kind::Join`] to its body.
 //!
+//! A joined test: an `if` naming several blocks ([`Graph::joined`]) is
+//! one decision standing for each of them, a test the compiler made once
+//! for each path to it (jump threading, block reordering): its node is
+//! the first block's, and control entering it is not a successor
+//! ([`Region::joined`]) until the check against L1 says which of its
+//! blocks that entry is ([`crate::validate::structure`]). Its condition
+//! is one block's decision as a whole (no `&&`, `||` split across
+//! blocks), and its arms go to code (not another joined test, nor a
+//! `Try`'s dispatch).
+//!
 //! Exceptions: a statement that may unwind ([`itanium::unwinds`]: but
 //! for calls to functions declared never to throw) in a `Try`'s body is its
 //! block's decision (the invoke ending its L1 block):
@@ -129,6 +139,9 @@ pub struct Graph {
     /// The optional successor of each `Try`'s dispatch ([`Kind::Fork`])
     /// that has one: where an exception no handler takes propagates.
     pub optional: BTreeMap<NodeId, NodeId>,
+    /// The blocks each joined test (an `if` naming several, in their
+    /// order) stands for, by its decision: its node's block is the first.
+    pub joined: BTreeMap<NodeId, Vec<BlockId>>,
 }
 
 /// Where control goes from a block (or from the body's start).
@@ -155,6 +168,14 @@ pub struct Region {
     /// Where it may also go, which L1 need not (a `Try` dispatch's edge
     /// for an exception no handler takes; not followed further).
     pub optional: BTreeSet<Successor>,
+    /// The joined tests it goes to ([`Graph::joined`]): to one of the
+    /// blocks each stands for, which L1 says.
+    pub joined: BTreeSet<NodeId>,
+    /// The joined test its block's decision is, if one: the code of one
+    /// of the blocks it stands for runs into it, or (entered at the test
+    /// itself) it is the test alone, standing for no block until an entry
+    /// says which.
+    pub decision: Option<NodeId>,
 }
 
 /// The blocks' graph of a [`Graph`]: [`Graph::flow`].
@@ -165,6 +186,18 @@ pub struct Flow {
     /// Each entry into a block reached from the start, in the order
     /// found (the start's first).
     pub regions: Vec<Region>,
+    /// Each joined test reached: the blocks it stands for, and where it
+    /// goes if its condition holds, then if not.
+    pub joined: BTreeMap<NodeId, Joined>,
+}
+
+/// A joined test's blocks and ways ([`Flow::joined`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Joined {
+    /// The blocks it stands for, in their order.
+    pub blocks: Vec<BlockId>,
+    /// Where it goes if its condition holds, then if not.
+    pub ways: [Successor; 2],
 }
 
 impl Flow {
@@ -219,6 +252,7 @@ impl Graph {
             unwinds: Vec::new(),
             absorbed: BTreeSet::new(),
             optional: BTreeMap::new(),
+            joined: BTreeMap::new(),
         };
         builder.labels(&function.body, 0)?;
         let entry = builder.block(&function.body, EXIT, 0)?;
@@ -227,6 +261,7 @@ impl Graph {
             entry,
             absorbed: builder.absorbed,
             optional: builder.optional,
+            joined: builder.joined,
         })
     }
 
@@ -235,11 +270,12 @@ impl Graph {
         self.nodes.get(id.0 as usize)
     }
 
-    /// The blocks with a node.
+    /// The blocks with a node (each block a joined test stands for too).
     pub fn blocks(&self) -> BTreeSet<BlockId> {
         self.nodes
             .iter()
             .filter_map(|node| node.kind.block())
+            .chain(self.joined.values().flatten().copied())
             .collect()
     }
 
@@ -258,6 +294,11 @@ impl Graph {
                 .ok_or_else(|| format!("no node {}", id.0))
         };
         let mut regions = Vec::new();
+        if let Target::Node(node) = target(self.entry)?
+            && self.joined.contains_key(&node)
+        {
+            return Err("the body starts at a joined test".to_string());
+        }
         let start = self.successor(target(self.entry)?)?;
         let mut work = match target(self.entry)? {
             Target::Node(node) => vec![node],
@@ -272,7 +313,37 @@ impl Graph {
             let region = self.region(entry, &target, &mut work)?;
             regions.push(region);
         }
-        Ok(Flow { start, regions })
+        let mut joined = BTreeMap::new();
+        for region in &regions {
+            let Some(node) = region.decision else {
+                continue;
+            };
+            let blocks = self.joined.get(&node).cloned().unwrap_or_default();
+            let successors = self.node(node).map_or(&[][..], |n| n.successors.as_slice());
+            let [then, otherwise] = successors else {
+                return Err(format!("joined test {} has not two ways", node.0));
+            };
+            let mut ways = [Successor::Exit; 2];
+            for (way, &next) in ways.iter_mut().zip([then, otherwise]) {
+                let to = target(next)?;
+                if let Target::Node(id) = to
+                    && (self.joined.contains_key(&id)
+                        || matches!(self.node(id).map(|n| n.kind), Some(Kind::Fork)))
+                {
+                    return Err(format!(
+                        "joined test {} goes to another joined test or a try's dispatch",
+                        node.0
+                    ));
+                }
+                *way = self.successor(to)?;
+            }
+            joined.insert(node, Joined { blocks, ways });
+        }
+        Ok(Flow {
+            start,
+            regions,
+            joined,
+        })
     }
 
     /// The block (or exit, or loop of joins) `target` is.
@@ -302,6 +373,7 @@ impl Graph {
         let block = self.block_of(entry)?;
         let mut reach = Reach::default();
         let mut walked = BTreeSet::new();
+        let mut decision = None;
         let mut at = entry;
         loop {
             let node = self.node(at).ok_or_else(|| format!("no node {}", at.0))?;
@@ -320,7 +392,14 @@ impl Graph {
                         }
                     }
                 }
-                Kind::Decision { block: own, .. } if own == block => {
+                Kind::Decision { block: own, .. }
+                    if own == block
+                        || self
+                            .joined
+                            .get(&at)
+                            .is_some_and(|blocks| blocks.contains(&block)) =>
+                {
+                    decision = self.joined.contains_key(&at).then_some(at);
                     for &next in &node.successors {
                         self.reach(target(next)?, target, false, &mut reach, work, 0)?;
                     }
@@ -341,6 +420,8 @@ impl Graph {
             entry,
             successors: reach.successors,
             optional: reach.optional,
+            joined: reach.joined,
+            decision,
         })
     }
 
@@ -370,6 +451,16 @@ impl Graph {
             if let Some(&outer) = self.optional.get(&id) {
                 self.reach(target(outer)?, target, true, reach, work, depth + 1)?;
             }
+            return Ok(());
+        }
+        if let Target::Node(id) = to
+            && self.joined.contains_key(&id)
+        {
+            if optional {
+                return Err(format!("joined test {} is a dispatch's optional way", id.0));
+            }
+            reach.joined.insert(id);
+            work.push(id);
             return Ok(());
         }
         let successor = self.successor(to)?;
@@ -443,6 +534,7 @@ fn number(index: usize) -> u32 {
 struct Reach {
     successors: BTreeSet<Successor>,
     optional: BTreeSet<Successor>,
+    joined: BTreeSet<NodeId>,
 }
 
 struct Builder<'a> {
@@ -461,6 +553,8 @@ struct Builder<'a> {
     absorbed: BTreeSet<BlockId>,
     /// The optional successor of each `Try`'s dispatch decision.
     optional: BTreeMap<NodeId, NodeId>,
+    /// The blocks each joined test stands for.
+    joined: BTreeMap<NodeId, Vec<BlockId>>,
 }
 
 /// The two blocks a loop statement's `origins` name, if two: the one
@@ -788,12 +882,7 @@ impl<'a> Builder<'a> {
                 condition,
                 then,
                 otherwise,
-            } => {
-                let block = self.decider(id)?;
-                let then = self.block(then, next, depth)?;
-                let otherwise = self.block(otherwise, next, depth)?;
-                self.condition(id, *condition, block, [then, otherwise], depth)?
-            }
+            } => self.branch(id, *condition, [then, otherwise], next, depth)?,
             Stmt::While { condition, body } | Stmt::DoWhile { body, condition }
                 if self.always(*condition) =>
             {
@@ -848,6 +937,61 @@ impl<'a> Builder<'a> {
     fn resumes(&self, stmt: &Stmt) -> bool {
         matches!(stmt, Stmt::Call { call, .. }
             if matches!(call.callee, Callee::Address(address) if self.exceptions.resume.contains(&address)))
+    }
+
+    /// `if` statement `id`, deciding by `condition` between its `arms`,
+    /// then `next`: its block's decision, or a joined test
+    /// ([`Self::joined_test`]).
+    fn branch(
+        &mut self,
+        id: StmtId,
+        condition: ExprId,
+        [then, otherwise]: [&Block; 2],
+        next: NodeId,
+        depth: usize,
+    ) -> Result<NodeId, String> {
+        if let Some(node) = self.joined_test(id, condition, [then, otherwise], next, depth)? {
+            return Ok(node);
+        }
+        let block = self.decider(id)?;
+        let then = self.block(then, next, depth)?;
+        let otherwise = self.block(otherwise, next, depth)?;
+        self.condition(id, condition, block, [then, otherwise], depth)
+    }
+
+    /// The joined test `if` statement `id` is (deciding by `condition`,
+    /// its `arms` then `next`), if it names several blocks
+    /// ([`Graph::joined`]): one decision, the first block's, standing for
+    /// each.
+    fn joined_test(
+        &mut self,
+        id: StmtId,
+        condition: ExprId,
+        [then, otherwise]: [&Block; 2],
+        next: NodeId,
+        depth: usize,
+    ) -> Result<Option<NodeId>, String> {
+        let mut blocks = blocks_among(self.function.provenance.stmt(id));
+        let mut seen = BTreeSet::new();
+        blocks.retain(|block| seen.insert(*block));
+        let [first, _, ..] = blocks[..] else {
+            return Ok(None);
+        };
+        if self.uniform(condition, first, depth)? != Some(first) {
+            return Err(format!(
+                "s{}: a joined test whose condition is not one decision",
+                id.0
+            ));
+        }
+        let then = self.block(then, next, depth)?;
+        let otherwise = self.block(otherwise, next, depth)?;
+        let node = self.add(Kind::Decision {
+            stmt: id,
+            block: first,
+        });
+        self.set(node, vec![then, otherwise]);
+        self.joined.insert(node, blocks);
+        Ok(Some(node))
     }
 
     /// A `switch` (statement `id`, its `arms` entered at `entries`)

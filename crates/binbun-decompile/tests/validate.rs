@@ -1261,6 +1261,226 @@ fn structure_catches_a_wrong_merge() {
     assert_eq!(mismatch.block, Some(BlockId(1)), "{mismatch}");
 }
 
+/// The flag register `c`.
+const C: RegisterId = RegisterId(3);
+
+/// How the second copy of the test in [`joined_l1`] differs from the
+/// first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duplicate {
+    /// The same test, the same targets.
+    Same,
+    /// The same test, its targets exchanged.
+    Swapped,
+    /// A test of another flag (`b == 0`).
+    OtherFlag,
+    /// Its true edge stores 9 at [`GLOBAL`] on the way.
+    ExtraCopy,
+    /// Never reached: block 3 goes on to block 7, past it.
+    Unreached,
+}
+
+/// A test GCC duplicated into two predecessors. Blocks: 0 → 1; 1: `a ==
+/// 0` ? 2 : 3; 2 stores 1 at [`GLOBAL`], → 4; 3 stores 2, → 5; 4 (`j`):
+/// `c` ? 6 : 7; 5 (`k`): `c` ? 6 : 7, or as `duplicate` says; 6 returns
+/// `a`, 7 returns `b`; with an extra copy, 8 stores 9 and goes to 6.
+fn joined_l1(duplicate: Duplicate) -> Function {
+    let (mut l1, parameters) = L1::new();
+    let zero = l1.constant(32, 0);
+    let first = l1.pure(Op::Binary(Binary::Eq, parameters[0], zero), 1);
+    let blocks: Vec<(BlockId, [ir::Value; 5])> =
+        (0..7).map(|n| l1.block(0x1010 + n * 0x10)).collect();
+    let [
+        (one, one_in),
+        (two, two_in),
+        (first_test, first_in),
+        (second_test, second_in),
+        (holds, holds_in),
+        (fails, fails_in),
+        (extra, extra_in),
+    ] = blocks.try_into().unwrap();
+    l1.terminate(Terminator::Branch {
+        condition: first,
+        then: target(one, &parameters),
+        otherwise: target(two, &parameters),
+    });
+    // Blocks 2, 3 and 8 store a constant, then jump on.
+    let after_two = if duplicate == Duplicate::Unreached {
+        fails
+    } else {
+        second_test
+    };
+    for (block, input, value, next) in [
+        (one, one_in, 1, first_test),
+        (two, two_in, 2, after_two),
+        (extra, extra_in, 9, holds),
+    ] {
+        l1.current = block;
+        let address = l1.constant(64, GLOBAL);
+        let constant = l1.constant(32, value);
+        let memory = l1.inst(
+            Op::Store {
+                memory: input[4],
+                address,
+                value: constant,
+                atomic: None,
+            },
+            &[Type::Memory],
+        )[0];
+        let mut arguments = input;
+        arguments[4] = memory;
+        l1.terminate(Terminator::Jump(target(next, &arguments)));
+    }
+    l1.terminate_in(
+        first_test,
+        Terminator::Branch {
+            condition: first_in[3],
+            then: target(holds, &first_in),
+            otherwise: target(fails, &first_in),
+        },
+    );
+    l1.current = second_test;
+    let condition = if duplicate == Duplicate::OtherFlag {
+        let zero = l1.constant(32, 0);
+        l1.pure(Op::Binary(Binary::Eq, second_in[1], zero), 1)
+    } else {
+        second_in[3]
+    };
+    let (then, otherwise) = match duplicate {
+        Duplicate::Same | Duplicate::OtherFlag | Duplicate::Unreached => (holds, fails),
+        Duplicate::Swapped => (fails, holds),
+        Duplicate::ExtraCopy => (extra, fails),
+    };
+    l1.terminate(Terminator::Branch {
+        condition,
+        then: target(then, &second_in),
+        otherwise: target(otherwise, &second_in),
+    });
+    l1.current = holds;
+    let [a6, b6, sp6, c6, memory6] = holds_in;
+    l1.ret(sp6, [a6, b6, c6], memory6);
+    l1.current = fails;
+    let [_, b7, sp7, c7, memory7] = fails_in;
+    l1.ret(sp7, [b7, b7, c7], memory7);
+    l1.f
+}
+
+/// How an L2 of [`joined_l1`] enters its joined test.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// From blocks 2 and 3.
+    Faithful,
+    /// From block 1's two ways, blocks 2 and 3 left after the end.
+    Direct,
+}
+
+/// `if (a == 0) { store 1 } else { store 2 } if (c) return a; else
+/// return b;`, the second `if` standing for blocks 4 and 5 (`j` and `k`),
+/// entered as `entry` says.
+fn joined_l2(entry: Entry) -> Ast {
+    let mut l2 = L2::new();
+    let int32 = l2.int32;
+    let flag = l2.f.types.intern(AstType::Bool(1));
+    let [a, b] = [0, 1].map(|_| l2.var(VarKind::Parameter, int32));
+    let c = l2.var(VarKind::Parameter, flag);
+    let x = l2.read(a);
+    let zero = l2.c(32, 0);
+    let first = l2.bin(Binary::Eq, x, zero);
+    let [one, two] = [(1, 2), (2, 3)].map(|(value, block)| {
+        let constant = l2.c(32, value);
+        let stmt = l2.store(GLOBAL, int32, constant);
+        tag(&mut l2, stmt, block)
+    });
+    let [then, otherwise] = [(a, 6), (b, 7)].map(|(var, block)| {
+        let value = l2.read(var);
+        let stmt = l2.s(Stmt::Return(Some(value)));
+        tag(&mut l2, stmt, block)
+    });
+    let condition = l2.read(c);
+    let joined = l2.s(Stmt::If {
+        condition,
+        then: vec![then],
+        otherwise: vec![otherwise],
+    });
+    l2.f.provenance.set_stmt(
+        joined,
+        &[Origin::Block(BlockId(4)), Origin::Block(BlockId(5))],
+    );
+    let body = match entry {
+        Entry::Faithful => {
+            let decision = decide(&mut l2, first, vec![one], vec![two]);
+            vec![decision, joined]
+        }
+        Entry::Direct => {
+            let label = l2.f.add_label();
+            let at = l2.s(Stmt::Label(label));
+            let to = [0, 1].map(|_| l2.s(Stmt::Goto(label)));
+            let decision = decide(&mut l2, first, vec![to[0]], vec![to[1]]);
+            vec![decision, at, joined, one, two]
+        }
+    };
+    l2.f.body = body;
+    l2.verified()
+}
+
+#[test]
+fn structure_takes_one_test_for_its_duplicates_with_the_same_targets() {
+    structure(&joined_l1(Duplicate::Same), &joined_l2(Entry::Faithful)).unwrap();
+}
+
+#[test]
+fn structure_catches_duplicates_going_different_ways() {
+    let l2 = joined_l2(Entry::Faithful);
+    // `k` goes to block 7 where the test holds: the same two targets,
+    // the other way round.
+    let mismatch = structure(&joined_l1(Duplicate::Swapped), &l2).unwrap_err();
+    assert!(mismatch.message.contains("other way"), "{mismatch}");
+    // `k`'s true edge stores 9 on its way to block 6: an edge of `j`'s
+    // does not.
+    let mismatch = structure(&joined_l1(Duplicate::ExtraCopy), &l2).unwrap_err();
+    assert!(mismatch.message.contains("block 8"), "{mismatch}");
+}
+
+#[test]
+fn structure_catches_an_entry_into_a_joined_test_from_no_duplicate() {
+    // Block 3 goes on past `k`: its code runs into a test of no block it
+    // goes to.
+    let l2 = joined_l2(Entry::Faithful);
+    let mismatch = structure(&joined_l1(Duplicate::Unreached), &l2).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(3)), "{mismatch}");
+    assert!(mismatch.message.contains("none of them"), "{mismatch}");
+    // Block 1 goes into the test both ways, its blocks' code left out
+    // (each only jumps on): which of `j` and `k` either way is is not
+    // said.
+    let l2 = joined_l2(Entry::Direct);
+    let mismatch = structure(&joined_l1(Duplicate::Same), &l2).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(1)), "{mismatch}");
+    assert!(mismatch.message.contains("more than one"), "{mismatch}");
+}
+
+/// `k` testing another flag than `j` has the same targets: the structure
+/// check cannot see which value a decision tests. The differential runs
+/// the paths through `k` and catches it.
+#[test]
+fn the_differential_catches_a_joined_test_of_another_flag() {
+    let l2 = joined_l2(Entry::Faithful);
+    let other = joined_l1(Duplicate::OtherFlag);
+    structure(&other, &l2).unwrap();
+    let mapping = Mapping {
+        parameters: vec![
+            Source::Register(whole(A, 32)),
+            Source::Register(whole(B, 32)),
+            Source::Register(whole(C, 1)),
+        ],
+        returns: vec![whole(A, 32)],
+        ..Mapping::default()
+    };
+    let faithful = run(&joined_l1(Duplicate::Same), &l2, &mapping);
+    assert!(faithful.passed(), "{:?}", faithful.differences);
+    let report = run(&other, &l2, &mapping);
+    assert!(!report.passed(), "{report:?}");
+}
+
 /// A pointer register `p` and the stack pointer, 64 bits each.
 const POINTERS: Declarations = Declarations {
     registers: &[
