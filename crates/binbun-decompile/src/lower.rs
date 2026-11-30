@@ -126,8 +126,9 @@
 //!    registers' entry values are undefined ([`Mapping::unnamed`]); its
 //!    parameters are the named ones, and its [`Interface`] is variadic.
 //! 4. **Signature.** The return value is the convention's first result
-//!    register where every exit writes it (a return: not its entry value;
-//!    a tail call: the callee returns there), and callers read it when
+//!    register where every exit writes it (a return: not its entry value,
+//!    nor what the stack protector's check leaves there; a tail call: the
+//!    callee returns there), and callers read it when
 //!    that is known; 32 bits where every return zero-extends 32 bits or
 //!    less, else the whole register. Then only what is needed is kept: the
 //!    values stores to memory, calls, intrinsics, escapes, conditions,

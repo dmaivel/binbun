@@ -146,6 +146,7 @@ always read by later versions.
 
 ### Fixed
 
+- A function the stack protector guards that returns nothing no longer seems to return what its check left in the result register: `void seedrand32(void)` instead of `void *seedrand32(void) { … return __stack_chk_guard_ptr; }` (arm64, the guard's address) and `void internal_error(char *, …)` instead of `int64_t` (x86-64, the canary's difference), with their callers no longer taking a result; where the integer register was taken for the result, the float one now is (`double __strtod_nan(…)`). On bash about 120 signatures change on each architecture; each of the 103 named ones that became `void` is `void` in bash's source.
 - AArch64: a switch table whose guard is a comparison made a number and tested again (`cset w9, hi`, then `tbnz w9, #0`, as Apple's clang compiles an option parser) resolves: the C was a tail call through the address the table computes, the cases lost.
 - GUI: with a see-through window (**Background** transparent or blurred), the feature map is the panel's colour like the other surfaces; before, its track showed the desktop and its bands darkened, a black stripe across a light theme on a dark desktop.
 - GUI: a control's menu opens beside the control, never over it: the robot's and the console's menus above the status bar, their left edge at their button's, and a person's **Role** dropdown's under it, its left edge at the dropdown's (moved only as far as the window needs).

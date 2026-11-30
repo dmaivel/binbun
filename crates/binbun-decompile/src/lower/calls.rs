@@ -2230,7 +2230,9 @@ impl Lowering<'_, '_> {
     /// Whether every exit writes `register` (`None` if one does not, or
     /// none does), and whether every one writes 32 bits or less,
     /// zero-extended. A tail call to code that never returns is no exit:
-    /// what it leaves in `register` is never returned.
+    /// what it leaves in `register` is never returned. An exit leaving the
+    /// stack protector's scratch there ([`Self::protector_scratch`])
+    /// writes no result.
     fn result_narrow(&self, register: RegisterId) -> Option<bool> {
         let mut exits = 0usize;
         let mut narrow = true;
@@ -2238,7 +2240,7 @@ impl Lowering<'_, '_> {
             match &block.terminator {
                 Terminator::Return { state, .. } => {
                     let value = *state.registers.get(usize::from(register.0))?;
-                    if self.kind(value) == Kind::Entry(register) {
+                    if self.kind(value) == Kind::Entry(register) || self.protector_scratch(value) {
                         return None;
                     }
                     narrow &= self.returned_width(value, register)?;
@@ -2267,6 +2269,60 @@ impl Lowering<'_, '_> {
             }
         }
         (exits > 0).then_some(narrow)
+    }
+
+    /// Whether `value`, left in the result register at an exit, is what
+    /// the stack protector's check before it leaves there: the guard's
+    /// address (AArch64 GCC loads it into `x0` to read the guard), the
+    /// guard read again, or a difference or exclusive or with it (x86-64
+    /// GCC: `sub rax, fs:0x28`). A function returning a value keeps it in
+    /// that register through the check, so one leaving this returns
+    /// nothing (C: a `void` function).
+    fn protector_scratch(&self, value: Value) -> bool {
+        let value = self.canonical(value);
+        match self.defining(value) {
+            Some((_, &Op::Binary(Binary::Sub | Binary::Xor, a, b))) => {
+                self.guard_related(a, 2) || self.guard_related(b, 2)
+            }
+            Some(_) | None => self.guard_related(value, 2),
+        }
+    }
+
+    /// Whether `value` is the stack protector's guard's address, or a load
+    /// from such an address, at most `depth` loads deep
+    /// ([`Data::stack_guard`](crate::data::Data::stack_guard),
+    /// [`Data::stack_guard_offset`](crate::data::Data::stack_guard_offset)
+    /// from the thread pointer's entry value).
+    fn guard_related(&self, value: Value, depth: u8) -> bool {
+        let data = self.cx.data;
+        if self
+            .constants
+            .constant(value)
+            .is_some_and(|bits| bits.width() <= 64 && data.stack_guard(bits.low_u64()))
+        {
+            return true;
+        }
+        let Some(deeper) = depth.checked_sub(1) else {
+            return false;
+        };
+        let Some((_, &Op::Load { address, .. })) = self.defining(self.canonical(value)) else {
+            return false;
+        };
+        if self.guard_related(address, deeper) {
+            return true;
+        }
+        let (Some(offset), Some(thread)) =
+            (data.stack_guard_offset(), self.cx.convention.thread_pointer)
+        else {
+            return false;
+        };
+        matches!(self.defining(self.canonical(address)), Some((_, &Op::Binary(Binary::Add, a, b)))
+        if [(a, b), (b, a)].into_iter().any(|(base, at)| {
+            self.kind(base) == Kind::Entry(thread)
+                && self.constants.constant(at).is_some_and(|bits| {
+                    bits.width() <= 64 && bits.low_u64().cast_signed() == offset
+                })
+        }))
     }
 
     /// Whether `value`'s bits from 32 up are zero or undefined on every

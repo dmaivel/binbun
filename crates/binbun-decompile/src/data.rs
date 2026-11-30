@@ -78,6 +78,20 @@ pub trait Data {
     fn import_slot(&self, _slot: u64) -> bool {
         false
     }
+
+    /// Whether `address` is the stack protector's guard variable
+    /// (`__stack_chk_guard`) or a pointer slot holding its address. None
+    /// by default.
+    fn stack_guard(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// The stack protector guard's offset from the thread pointer, where
+    /// the thread's control block holds it (x86-64 glibc: `fs:0x28`).
+    /// None by default.
+    fn stack_guard_offset(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// No data known: every constant address stays an address.

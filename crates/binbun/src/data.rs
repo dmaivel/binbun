@@ -412,6 +412,16 @@ impl Data for ImageData<'_> {
     fn import_slot(&self, slot: u64) -> bool {
         self.slots.contains(&slot)
     }
+
+    fn stack_guard(&self, address: u64) -> bool {
+        let guard = &self.protector.guard;
+        guard.addresses.binary_search(&address).is_ok()
+            || guard.slots.binary_search(&address).is_ok()
+    }
+
+    fn stack_guard_offset(&self) -> Option<i64> {
+        self.protector.thread
+    }
 }
 
 impl Printing for ImageData<'_> {

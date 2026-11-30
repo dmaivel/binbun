@@ -438,6 +438,23 @@ fn results_no_caller_reads_are_dropped() {
     assert_eq!(returns("main"), Some(Some(32)));
 }
 
+/// `greet` and `measure` (`tests/fixtures/guarded.c`) are exported, so
+/// their callers are unseen and their bodies say what they return. Both
+/// check the stack protector's canary in `rax` before the return
+/// (`sub rax, fs:0x28`); that difference is no result: `greet` returns
+/// nothing in either view. `measure` checks in `rdx` and returns its
+/// `strlen`.
+#[test]
+fn the_stack_protectors_scratch_is_no_return_value() {
+    let data = fixture("guarded-x86_64.so");
+    for view in [View::Exact, View::Reading] {
+        let greet = bare_c_in(&data, "greet", view);
+        assert!(greet.contains("voidgreet(char*a1)"), "{greet}");
+        let measure = bare_c_in(&data, "measure", view);
+        assert!(measure.contains("uint64_tmeasure(char*a1)"), "{measure}");
+    }
+}
+
 /// `both` (`tests/fixtures/interfaces-x86_64.s`) writes `dl` and then
 /// reads `edx` only in an `and` with a value that is 0 or 1: no bit of
 /// the entry value of `rdx` reaches its result, so it has two parameters,

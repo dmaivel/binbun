@@ -1568,7 +1568,12 @@ pub(crate) fn with_context<T>(
 }
 
 /// [`with_context`], the interfaces of the functions it may call from
-/// `read`, the rest from `interfaces`.
+/// `read`, the rest from `interfaces`. Under the reading view's
+/// interfaces, a function whose interface returns nothing returns nothing
+/// in its own lowering too: the interface is found from the exact L1,
+/// and the reading view's L1 may leave a value at an exit where the exact
+/// one leaves the stack protector's scratch (the check's difference, 0
+/// once the check is assumed).
 pub(crate) fn with_context_reading<T>(
     image: &Image<'_>,
     entry: u64,
@@ -1580,13 +1585,19 @@ pub(crate) fn with_context_reading<T>(
 ) -> Result<T, String> {
     let setup = setup(image, entry)?;
     let convention = convention(image, setup.declarations);
+    let unread = interfaces.callers.result_unread(entry)
+        || (interfaces.callers.assume
+            && interfaces
+                .interfaces
+                .get(&entry)
+                .is_some_and(|interface| interface.returns.is_empty()));
     let context = Context {
         fixed: &setup.fixed,
         prototypes,
         data,
         interfaces: read,
         functions: &interfaces.functions,
-        read_results: interfaces.callers.result_unread(entry).then_some(&[][..]),
+        read_results: unread.then_some(&[][..]),
         preferred_result: interfaces.callers.preferred(entry),
         dropped: interfaces.callers.dropped(entry),
         schemes: &interfaces.callers.schemes,
