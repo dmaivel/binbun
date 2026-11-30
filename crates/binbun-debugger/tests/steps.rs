@@ -12,6 +12,8 @@
 //! another thread and the deadline each end a run-to with their own stop;
 //! the temporary breakpoint is gone after every one.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -92,6 +92,7 @@ pub(crate) enum Owner {
 enum Key {
     /// A frame's variable or a part of one, by how it was reached
     /// (`req->codes[2]`).
+    #[cfg(target_os = "linux")]
     Variable(FrameKey, String),
     /// A register.
     Register(Owner, String),
@@ -105,6 +106,7 @@ pub(crate) enum Pending {
     /// A frame's variables.
     Variables(FrameKey),
     /// One level under a frame's value reached as `.1`.
+    #[cfg(target_os = "linux")]
     Children(FrameKey, String),
     /// Registers.
     Registers(Owner),
@@ -118,6 +120,7 @@ pub(crate) enum Pending {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Asked {
     Variables(usize),
+    #[cfg(target_os = "linux")]
     Children(usize, String),
     Registers(usize),
     Stack(usize, usize),
@@ -708,13 +711,13 @@ impl DebugView {
     pub(crate) fn values_replied(
         &mut self,
         generation: u64,
-        pending: Pending,
+        pending: &Pending,
         result: &Result<Reply, String>,
     ) -> Fold {
         if matches!(result, Ok(Reply::Stale)) || self.values.generation != Some(generation) {
             return Fold::Changed;
         }
-        match pending {
+        match *pending {
             Pending::Registers(owner) => {
                 if let Some(result) = self.registers_read(owner, result) {
                     let got = Got { generation, result };
@@ -727,26 +730,35 @@ impl DebugView {
                 }
             }
             Pending::Variables(key) => {
-                if let Some(mut result) = self.variables_read(key, generation, result) {
-                    // An opened value keeps its last parts until its new
-                    // ones come: the tree never collapses.
-                    if let (
-                        Ok(nodes),
-                        Some(Got {
-                            result: Ok(old), ..
-                        }),
-                    ) = (&mut result, self.values.variables.get_mut(&key))
-                    {
-                        keep_parts(nodes, old);
-                    }
-                    self.values
-                        .variables
-                        .insert(key, Got { generation, result });
+                // Values are read on Linux only (the session's replies).
+                let mut result: Result<Vec<Node>, String> = match result {
+                    #[cfg(target_os = "linux")]
+                    Ok(Reply::Variables(variables)) => Ok(variables
+                        .iter()
+                        .map(|shown| self.variable_node(key, generation, shown))
+                        .collect()),
+                    Err(why) => Err(why.clone()),
+                    Ok(_) => return Fold::Changed,
+                };
+                // An opened value keeps its last parts until its new
+                // ones come: the tree never collapses.
+                if let (
+                    Ok(nodes),
+                    Some(Got {
+                        result: Ok(old), ..
+                    }),
+                ) = (&mut result, self.values.variables.get_mut(&key))
+                {
+                    keep_parts(nodes, old);
                 }
+                self.values
+                    .variables
+                    .insert(key, Got { generation, result });
             }
-            Pending::Children(key, path) => {
+            #[cfg(target_os = "linux")]
+            Pending::Children(key, ref path) => {
                 if let Some(mut result) = self.children_read(key, generation, result)
-                    && let Some(node) = self.node_mut(key, &path)
+                    && let Some(node) = self.node_mut(key, path)
                 {
                     if let (
                         Ok(nodes),
@@ -818,30 +830,9 @@ impl DebugView {
         }
     }
 
-    /// Frame `key`'s variables as read at `generation`; none for another
-    /// reply.
-    fn variables_read(
-        &mut self,
-        key: FrameKey,
-        generation: u64,
-        result: &Result<Reply, String>,
-    ) -> Option<Result<Vec<Node>, String>> {
-        match result {
-            #[cfg(target_os = "linux")]
-            Ok(Reply::Variables(variables)) => Some(Ok(variables
-                .iter()
-                .map(|shown| self.variable_node(key, generation, shown))
-                .collect())),
-            Err(why) => Some(Err(why.clone())),
-            Ok(_) => {
-                let _ = (key, generation);
-                None
-            }
-        }
-    }
-
     /// A value's parts in frame `key` as read at `generation`; none for
     /// another reply.
+    #[cfg(target_os = "linux")]
     fn children_read(
         &mut self,
         key: FrameKey,
@@ -849,16 +840,12 @@ impl DebugView {
         result: &Result<Reply, String>,
     ) -> Option<Result<Vec<Node>, String>> {
         match result {
-            #[cfg(target_os = "linux")]
             Ok(Reply::Children(children)) => Some(Ok(children
                 .iter()
                 .map(|shown| self.value_node(key, generation, shown))
                 .collect())),
             Err(why) => Some(Err(why.clone())),
-            Ok(_) => {
-                let _ = (key, generation);
-                None
-            }
+            Ok(_) => None,
         }
     }
 
@@ -917,6 +904,7 @@ impl DebugView {
     }
 
     /// The node of frame `key` reached as `path`, wherever it is opened.
+    #[cfg(target_os = "linux")]
     fn node_mut(&mut self, key: FrameKey, path: &str) -> Option<&mut Node> {
         let Got {
             result: Ok(nodes), ..
@@ -1325,6 +1313,7 @@ const fn owner(index: usize, key: FrameKey, thread: Option<u64>) -> Owner {
 }
 
 /// The node reached as `path` among `nodes` and their parts read.
+#[cfg(target_os = "linux")]
 fn find_node<'n>(nodes: &'n mut [Node], path: &str) -> Option<&'n mut Node> {
     for node in nodes {
         if node.path == path {

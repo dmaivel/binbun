@@ -14,6 +14,8 @@
 //! terminal; its input may be a file instead; and nothing is left at the
 //! end.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};

@@ -10,7 +10,9 @@ homepage.workspace = true
 readme = "../README.md"
 publish = false
 
-[dependencies]
+# Linux only, as the debugger is (`research/debugger-gui-design.md` §2):
+# elsewhere the crate is empty and its exec helper says so.
+[target.'cfg(target_os = "linux")'.dependencies]
 # Steps over calls, and code in a pointer chain: the instruction at an
 # address, decoded.
 binbun-disasm = { workspace = true, features = ["x86"] }
@@ -27,7 +29,7 @@ rustix = { workspace = true, features = ["event", "fs", "process", "pty", "stdio
 serde.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 # The engine's stack pointer tables and save slots, as `StackOffsets`.
 binbun.workspace = true
 # The fixture's symbols.

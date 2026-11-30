@@ -35,10 +35,13 @@ toml_edit.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-# The live debugging test is its own exec helper.
-binbun-debugger.workspace = true
 binbun-decompile.workspace = true
 binbun-typeinfer.workspace = true
+
+# The live debugging test is its own exec helper; Linux only, as the
+# debugger is.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+binbun-debugger.workspace = true
 
 [[test]]
 name = "debug_values"

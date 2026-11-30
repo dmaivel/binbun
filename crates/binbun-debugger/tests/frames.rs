@@ -21,6 +21,8 @@
 //! `memset` has its frame in libc and its caller in the fixture, without
 //! the slide said at launch.
 
+#![cfg(target_os = "linux")]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;

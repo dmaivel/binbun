@@ -11,6 +11,8 @@
 //! the spec's, its `SHELL` the user's; and killing the launching process
 //! outright leaves neither gdbserver nor the program behind.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::ffi::OsStringExt;

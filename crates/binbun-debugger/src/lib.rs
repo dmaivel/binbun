@@ -82,6 +82,13 @@
 //! | tracepoints, `QAgent`, `Qbtrace*`, `qXfer:btrace*` | yes | lacking |
 //! | `ConditionalBreakpoints`, `BreakpointCommands` | yes | lacking: conditions run in the client (D2) |
 //! | `qXfer:osdata:read` | yes | lacking |
+//!
+//! # Platforms
+//!
+//! Linux only (`research/debugger-gui-design.md` §2): gdbserver, ptys,
+//! FIFOs and session leaders. Elsewhere the crate is empty.
+
+#![cfg(target_os = "linux")]
 
 use std::fmt;
 use std::io;

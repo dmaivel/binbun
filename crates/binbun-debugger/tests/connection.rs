@@ -2,6 +2,8 @@
 //! against a scripted stub written with `gdb-remote`'s server side, over a
 //! socket pair.
 
+#![cfg(target_os = "linux")]
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};

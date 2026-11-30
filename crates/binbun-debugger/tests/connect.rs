@@ -11,6 +11,8 @@
 //! runs to its exit; finishing detaches, and the program runs on to its
 //! end by itself; a target connected to has no stdin and no output.
 
+#![cfg(target_os = "linux")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};

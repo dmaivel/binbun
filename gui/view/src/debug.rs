@@ -632,7 +632,7 @@ impl DebugView {
             }
             Debug::Reply { request, result } => {
                 if let Some((generation, pending)) = self.values.take(*request) {
-                    return self.values_replied(generation, pending, result);
+                    return self.values_replied(generation, &pending, result);
                 }
                 let sent = self.sent.remove(request).unwrap_or(Sent::Other);
                 match (sent, result) {

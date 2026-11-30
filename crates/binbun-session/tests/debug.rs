@@ -19,13 +19,12 @@
 //! runs each test.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use binbun::decompile::View;
@@ -39,7 +38,8 @@ mod linux {
     };
     use binbun_session::{Options, Session, Stage};
 
-    use super::{EXEC_HELPER, fixture};
+    /// The argument the binary is run with as the exec helper.
+    pub(super) const EXEC_HELPER: &str = "exec-helper";
 
     const LONG: Duration = Duration::from_secs(20);
     /// A request whose first line is 24 bytes: its codes 24 to 27, weighed
@@ -322,17 +322,14 @@ mod linux {
         );
         end(target);
     }
-}
 
-/// The argument the binary is run with as the exec helper.
-const EXEC_HELPER: &str = "exec-helper";
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-        .canonicalize()
-        .unwrap()
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+            .canonicalize()
+            .unwrap()
+    }
 }
 
 /// Whether gdbserver is installed; says so when it is not.
@@ -350,7 +347,10 @@ fn have_gdbserver() -> bool {
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|first| first == EXEC_HELPER) {
+    if args
+        .first()
+        .is_some_and(|first| first == linux::EXEC_HELPER)
+    {
         let error = binbun_debugger::helper::run(&args[1..]);
         eprintln!("exec helper: {error}");
         return ExitCode::from(127);

@@ -14,6 +14,8 @@
 //! blocking read answers leaves no `SIGINT` stop behind; and nothing is
 //! left at the end.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

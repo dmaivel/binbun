@@ -11,6 +11,8 @@
 //! buffer is a string; two words pointing at each other are a cycle; libc
 //! names `malloc` by its symbols; the null page reads nothing.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
