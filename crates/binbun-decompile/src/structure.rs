@@ -83,6 +83,7 @@ mod flow;
 mod forward;
 mod heads;
 mod loops;
+mod plan;
 mod refine;
 mod schemas;
 mod short;
@@ -340,7 +341,7 @@ fn structure(
     let size = successors.len() + edges + function.stmts.len();
     let mut budget = Budget::new(options, size as u64);
     let analysis = analysis::Analysis::new(&successors, &exits, &mut budget)?;
-    let plan = schemas::Plan::new(&graph, &analysis, &mut budget)?;
+    let plan = plan::Plan::new(&graph, &analysis, &mut budget)?;
     let mut stats = Stats {
         gotos_before: graph.gotos,
         irreducible: analysis.irreducible.len(),
