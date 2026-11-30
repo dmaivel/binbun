@@ -1905,20 +1905,20 @@ fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
 /// `tests/fixtures/arrays.c`: an array of the stack frame read through
 /// an index its mask bounds is a field of the frame's struct, as long as
 /// the mask lets the index reach (32, not the 33 of its bytes up to the
-/// stack protector's canary, which stays a field of its own), and read
-/// by subscript; on AArch64, where the compiler unrolled the stores
-/// into it, those stores are its elements. A struct's field holding an
-/// array of strings is `uint8_t **` (AArch64's `char` is unsigned) and
-/// read by subscripts, not byte arithmetic.
+/// stack protector's canary, which in the exact C stays a field of its
+/// own), and read by subscript; on AArch64, where the compiler unrolled
+/// the stores into it, those stores are its elements. A struct's field
+/// holding an array of strings is `uint8_t **` (AArch64's `char` is
+/// unsigned) and read by subscripts, not byte arithmetic.
 #[test]
 fn stack_arrays_and_fields_of_strings_are_indexed() {
     let x64 = fixture("arrays-x86_64.elf");
+    let exact = bare_c_in(&x64, "local_array", View::Exact);
+    for expected in ["int64_tat_m118[32];", "int64_tat_m10;"] {
+        assert!(exact.contains(expected), "{expected}: {exact}");
+    }
     let c = bare_c_in(&x64, "local_array", View::Reading);
-    for expected in [
-        "int64_tat_m118[32];",
-        "int64_tat_m10;",
-        "=frame.at_m118[a2&0x1f];",
-    ] {
+    for expected in ["int64_tat_m118[32];", "returnframe.at_m118[a2&0x1f];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let a64 = fixture("arrays-aarch64.elf");
@@ -1940,14 +1940,29 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
 /// protector: it copies the guard (`fs:0x28`) into its frame at entry and
 /// calls `__stack_chk_fail` if the copy differs before it returns. The
 /// exact C keeps the check; the reading view assumes it passes, says so
-/// in its header, and has no call.
+/// in its header, and has no call, no save of the canary, no read of the
+/// guard and no declaration of the thread's control block they read.
 #[test]
 fn the_reading_view_assumes_the_stack_protector_check_passes() {
     let x64 = fixture("arrays-x86_64.elf");
     let exact = bare_c_in(&x64, "local_array", View::Exact);
-    assert!(exact.contains("__stack_chk_fail()"), "{exact}");
+    for expected in [
+        "__stack_chk_fail()",
+        "frame.at_m10=binbun_tcb()->stack_guard;",
+        "structtcbhead_t{",
+    ] {
+        assert!(exact.contains(expected), "{expected}: {exact}");
+    }
     let reading = bare_c_in(&x64, "local_array", View::Reading);
-    assert!(!reading.contains("__stack_chk_fail"), "{reading}");
+    for gone in [
+        "__stack_chk_fail",
+        "stack_guard",
+        "binbun_tcb",
+        "tcbhead_t",
+        "at_m10",
+    ] {
+        assert!(!reading.contains(gone), "{gone}: {reading}");
+    }
     assert!(
         reading.contains("1stack-protectorcheckassumed"),
         "{reading}"
@@ -1959,10 +1974,10 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
 /// `puts`) save the cookie (`g_140004040`, found through the load
 /// configuration) xored with rsp, and pass the copy xored back to
 /// `__security_check_cookie` (`sub_1400013f0`) before they return. The
-/// exact C keeps both; the reading view drops the call and the save, and
-/// counts the check. The CRT's exception handler check
-/// (`__GSHandlerCheckCommon`, at 0x140001200) passes a cookie it computes
-/// from the frame it is given: its call stays.
+/// exact C keeps both; the reading view drops the call, the save and the
+/// read of the cookie, and counts the check. The CRT's exception handler
+/// check (`__GSHandlerCheckCommon`, at 0x140001200) passes a cookie it
+/// computes from the frame it is given: its call stays.
 #[test]
 fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
     let exe = fixture("gs-x86_64.exe");
@@ -1975,11 +1990,14 @@ fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
             assert!(exact.contains(expected), "{function} {expected}: {exact}");
         }
         let reading = bare_c_in(&exe, function, View::Reading);
-        assert!(!reading.contains("sub_1400013f0("), "{function}: {reading}");
-        assert!(
-            !reading.contains("^(uint64_t)&frame"),
-            "{function}: {reading}"
-        );
+        for gone in [
+            "sub_1400013f0(",
+            "^(uint64_t)&frame",
+            "g_140004040",
+            "at_m18",
+        ] {
+            assert!(!reading.contains(gone), "{function} {gone}: {reading}");
+        }
         assert!(
             reading.contains("1stack-protectorcheckassumed"),
             "{function}: {reading}"

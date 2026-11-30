@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 
 use binbun_semantics::bits::Bits;
 use binbun_semantics::core::pass::{Analyses, Analysis, Changed, Cx, Pass, Refusal};
-use binbun_semantics::ir::{Binary, Declarations, IntrinsicId, RegisterId, Trap};
+use binbun_semantics::ir::{Binary, Declarations, Flag, IntrinsicId, RegisterId, Trap};
 
 use crate::condition::{Relation, comparison, defining};
 use crate::constant::{Constants, ReadOnly};
@@ -1393,9 +1393,12 @@ impl Named {
 ///   to a value not known ([`Unknown::Call`]),
 ///   and memory as before the call (x86's push of the return address
 ///   undone). L1 removes no instruction: the call, and the push, move to
-///   a block of their own that nothing reaches. So does the store that
-///   saved the cookie where no other load of the function reads its slot
-///   ([`unread_saves`]).
+///   a block of their own that nothing reaches.
+///
+/// Then what the checks leave goes where nothing depends on it
+/// ([`forget`]): the loads they compared (equal under the assumption),
+/// the save of the canary or cookie at entry, and its load of the guard
+/// or cookie, none of which can fault.
 ///
 /// Not part of decompilation's exact pipeline, as [`AssumeDereferenced`].
 /// Preserves nothing, as [`AssumeCanonical`]. Fuel: a unit per block.
@@ -1438,6 +1441,7 @@ impl<'a> AssumeStackProtector<'a> {
         let mut stack = None;
         let mut thread: Option<Vec<Offset>> = None;
         let mut taken: Vec<(usize, Target, u64)> = Vec::new();
+        let mut leftovers: Vec<Leftover> = Vec::new();
         for (index, block) in function.blocks.iter().enumerate() {
             let Terminator::Branch {
                 condition,
@@ -1478,19 +1482,42 @@ impl<'a> AssumeStackProtector<'a> {
                         },
                     )
             };
-            let saved = |x: Value| {
-                matches!(defining(function, x), Some(&Op::Load { address, .. })
-                    if frame.offset(address).is_some_and(|offset| offset < 0))
+            // The offset of the frame slot `x` loads, if it loads one.
+            let saved = |x: Value| match defining(function, x) {
+                Some(&Op::Load { address, .. }) => frame.offset(address).filter(|&o| o < 0),
+                Some(_) | None => None,
             };
-            if (guard(a) && saved(b)) || (guard(b) && saved(a)) {
-                taken.push((index, good.clone(), block.end));
-            }
+            let compared = if let Some(slot) = saved(b).filter(|_| guard(a)) {
+                (a, b, slot)
+            } else if let Some(slot) = saved(a).filter(|_| guard(b)) {
+                (b, a, slot)
+            } else {
+                continue;
+            };
+            let (reread, copy, slot) = compared;
+            let save = function
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter().copied())
+                .find(|&id| {
+                    matches!(function.inst(id).map(|inst| &inst.op),
+                        Some(&Op::Store { address, value, .. })
+                            if frame.offset(address) == Some(slot) && guard(value))
+                });
+            taken.push((index, good.clone(), block.end));
+            leftovers.push(Leftover {
+                equal: vec![copy, reread],
+                save,
+            });
         }
         for &(index, ref target, at) in &taken {
             if let Some(block) = function.blocks.get_mut(index) {
                 block.terminator = Terminator::Jump(target.clone());
             }
             self.folded.push(at);
+        }
+        if let Some(stack) = &stack {
+            forget(function, stack, &leftovers);
         }
         !taken.is_empty()
     }
@@ -1515,8 +1542,7 @@ impl<'a> AssumeStackProtector<'a> {
         let constants = cx.analysis::<Constants>(function);
         let stack = cx.analysis::<Stack>(function);
         let mut checks: Vec<(usize, usize, u64)> = Vec::new();
-        let mut saves: BTreeSet<InstId> = BTreeSet::new();
-        let mut copies: BTreeSet<Value> = BTreeSet::new();
+        let mut leftovers: Vec<Leftover> = Vec::new();
         for (index, block) in function.blocks.iter().enumerate() {
             for (position, &id) in block.insts.iter().enumerate() {
                 let Some(inst) = function.inst(id) else {
@@ -1531,18 +1557,16 @@ impl<'a> AssumeStackProtector<'a> {
                     && only_returns(function, block, position)
                 {
                     checks.push((index, position, inst.address));
-                    saves.insert(save);
-                    copies.insert(copy);
+                    leftovers.push(Leftover {
+                        equal: vec![copy],
+                        save: Some(save),
+                    });
                 }
             }
         }
-        let unread = unread_saves(function, &stack, &saves, &copies);
         let mut replaced: BTreeMap<Value, Value> = BTreeMap::new();
         for &(index, position, _) in checks.iter().rev() {
             drop_call(function, index, position, &mut replaced);
-        }
-        for save in unread {
-            drop_save(function, save, &mut replaced);
         }
         if replaced.is_empty() {
             return false;
@@ -1553,6 +1577,7 @@ impl<'a> AssumeStackProtector<'a> {
             }
             value
         });
+        forget(function, &stack, &leftovers);
         self.folded.extend(checks.iter().map(|&(_, _, at)| at));
         true
     }
@@ -1624,81 +1649,319 @@ fn cookie_check(
     Some((save, saved))
 }
 
-/// The stores `saves` (of the cookie, [`cookie_check`]) whose slot no load
-/// of `function` at a known offset reads but the checks' loads of the
-/// saved copy (`copies`). The slot is the compiler's, no object of the
-/// program: with the checks gone nothing reads it, and code elsewhere
-/// could only reach it past the end of an object of the frame.
-fn unread_saves(
-    function: &Function,
-    stack: &Stack,
-    saves: &BTreeSet<InstId>,
-    copies: &BTreeSet<Value>,
-) -> Vec<InstId> {
-    // Each load's offset and size, but the copies'.
-    let reads: Vec<(i64, i64)> = function
-        .blocks
-        .iter()
-        .flat_map(|block| block.insts.iter().filter_map(|&id| function.inst(id)))
-        .filter(|inst| {
-            inst.results
-                .first()
-                .is_none_or(|result| !copies.contains(result))
-        })
-        .filter_map(|inst| {
-            let Op::Load { address, bytes, .. } = inst.op else {
-                return None;
-            };
-            Some((stack.offset(address)?, i64::from(bytes)))
-        })
-        .collect();
-    saves
-        .iter()
-        .copied()
-        .filter(|&save| {
-            let Some(inst) = function.inst(save) else {
-                return false;
-            };
-            let Op::Store { address, value, .. } = inst.op else {
-                return false;
-            };
-            let (Some(start), Some(Type::Bits(width))) =
-                (stack.offset(address), function.ty(value))
-            else {
-                return false;
-            };
-            let end = start.saturating_add(i64::from(width / 8));
-            !reads
-                .iter()
-                .any(|&(offset, bytes)| offset < end && start < offset.saturating_add(bytes))
-        })
-        .collect()
+/// What an assumed check leaves of a function ([`AssumeStackProtector`]):
+/// the loads it compared, equal under the assumption (GCC and Clang: the
+/// copy of the canary and the guard read again; MSVC: the copy of the
+/// cookie), and the store that saved the canary or cookie at entry, if
+/// found.
+struct Leftover {
+    equal: Vec<Value>,
+    save: Option<InstId>,
 }
 
-/// Drops the store `save` of `function` ([`unread_saves`]): its memory is
-/// to be replaced (`replaced`) by the memory it wrote to, and it moves to
-/// a new block nothing reaches. The load of the cookie stays: what the
-/// machine code does next reads the register it was xored into (x64's
-/// `xor eax, eax`), and the flags of the exclusive or flow on.
-fn drop_save(function: &mut Function, save: InstId, replaced: &mut BTreeMap<Value, Value>) {
-    let Some(inst) = function.inst(save) else {
+/// Forgets what the assumed checks of `function` (whose stack is `stack`)
+/// leave (`leftovers`), so the reading view shows none of it:
+///
+/// 1. the loads each check compared, where nothing depends on them but
+///    for their equality ([`zero_loads`]);
+/// 2. then each save whose copies all went, where no load of the function
+///    at a known offset reads its slot ([`unread`]). The slot is the
+///    compiler's, no object of the program: code elsewhere could reach it
+///    only past the end of an object of the frame;
+/// 3. then the load of the guard or cookie that save stored, where nothing
+///    depends on it ([`zero_loads`]). That load cannot fault: the guard is in
+///    the thread's control block or a variable of the image, the cookie a
+///    variable the loader writes.
+fn forget(function: &mut Function, stack: &Stack, leftovers: &[Leftover]) {
+    let dominators = graph::Dominators::new(function);
+    let reachable =
+        |block: usize| u32::try_from(block).is_ok_and(|block| dominators.reachable(BlockId(block)));
+    let mut saves: BTreeMap<InstId, bool> = BTreeMap::new();
+    for leftover in leftovers {
+        let detached = zero_loads(function, &reachable, &leftover.equal);
+        if let Some(save) = leftover.save {
+            *saves.entry(save).or_insert(true) &= detached;
+        }
+    }
+    for (save, copies_gone) in saves {
+        if !copies_gone || !unread(function, &reachable, stack, save) {
+            continue;
+        }
+        let Some(inst) = function.inst(save) else {
+            continue;
+        };
+        let (&Op::Store { memory, value, .. }, Some(&after)) = (&inst.op, inst.results.first())
+        else {
+            continue;
+        };
+        let loaded = guard_load(function, value);
+        function.replace_values(&mut |x: Value| if x == after { memory } else { x });
+        bury(function, vec![save]);
+        if let Some(loaded) = loaded {
+            zero_loads(function, &reachable, &[loaded]);
+        }
+    }
+}
+
+/// The load whose value the save of a canary or cookie stores: the value
+/// itself (GCC, Clang), or the load it is xored with (MSVC).
+fn guard_load(function: &Function, value: Value) -> Option<Value> {
+    match defining(function, value)? {
+        Op::Load { .. } => Some(value),
+        &Op::Binary(Binary::Xor, a, b) => [a, b]
+            .into_iter()
+            .find(|&x| matches!(defining(function, x), Some(Op::Load { .. }))),
+        Op::Const(_)
+        | Op::Undefined(..)
+        | Op::Unary(..)
+        | Op::Binary(..)
+        | Op::Flag(..)
+        | Op::Extract { .. }
+        | Op::Concat { .. }
+        | Op::Extend { .. }
+        | Op::Select { .. }
+        | Op::Lanes { .. }
+        | Op::Float { .. }
+        | Op::Store { .. }
+        | Op::Intrinsic { .. }
+        | Op::Call { .. }
+        | Op::SystemCall { .. }
+        | Op::Landing { .. } => None,
+    }
+}
+
+/// Whether no load of `function` that the entry reaches (`reachable`, by
+/// block) at a known offset of the frame reads the slot the store `save`
+/// writes.
+fn unread(
+    function: &Function,
+    reachable: &dyn Fn(usize) -> bool,
+    stack: &Stack,
+    save: InstId,
+) -> bool {
+    let Some(&Op::Store { address, value, .. }) = function.inst(save).map(|inst| &inst.op) else {
+        return false;
+    };
+    let (Some(start), Some(Type::Bits(width))) = (stack.offset(address), function.ty(value)) else {
+        return false;
+    };
+    let end = start.saturating_add(i64::from(width / 8));
+    !function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| reachable(index))
+        .flat_map(|(_, block)| block.insts.iter().filter_map(|&id| function.inst(id)))
+        .any(|inst| {
+            matches!(inst.op, Op::Load { address, bytes, .. }
+            if stack.offset(address).is_some_and(|offset| {
+                offset < end && start < offset.saturating_add(i64::from(bytes))
+            }))
+        })
+}
+
+/// Moves the instructions `insts` of `function` to a new block nothing
+/// reaches (L1 removes no instruction): nothing may use their results any
+/// more but each other.
+fn bury(function: &mut Function, insts: Vec<InstId>) {
+    let Some(address) = insts
+        .first()
+        .and_then(|&id| function.inst(id))
+        .map(|inst| inst.address)
+    else {
         return;
     };
-    let (&Op::Store { memory, .. }, Some(&after)) = (&inst.op, inst.results.first()) else {
-        return;
-    };
-    replaced.insert(after, memory);
-    let address = inst.address;
     for block in &mut function.blocks {
-        block.insts.retain(|&id| id != save);
+        block.insts.retain(|id| !insts.contains(id));
     }
     function.blocks.push(Block {
         address,
         end: address,
         parameters: Vec::new(),
-        insts: vec![save],
+        insts,
         terminator: Terminator::Stop,
     });
+}
+
+/// Replaces the loads `equal` of `function` (equal under the assumption)
+/// by zeros, each in its place, and buries them ([`bury`]), if no code
+/// the entry reaches (`reachable`, by block) depends on their value
+/// ([`blind`]). Whether it did.
+fn zero_loads(function: &mut Function, reachable: &dyn Fn(usize) -> bool, equal: &[Value]) -> bool {
+    if equal.is_empty() || !blind(function, reachable, equal) {
+        return false;
+    }
+    for &load in equal {
+        let (Some(Type::Bits(width)), Some(Definition::Result { inst, .. })) = (
+            function.ty(load),
+            function.value(load).map(|info| info.definition),
+        ) else {
+            continue;
+        };
+        let Some(address) = function.inst(inst).map(|i| i.address) else {
+            continue;
+        };
+        let zero_inst = InstId(u32::try_from(function.insts.len()).unwrap_or(u32::MAX));
+        let zero = Value(u32::try_from(function.values.len()).unwrap_or(u32::MAX));
+        function.values.push(ValueInfo {
+            ty: Type::Bits(width),
+            definition: Definition::Result {
+                inst: zero_inst,
+                index: 0,
+            },
+        });
+        function.insts.push(Inst {
+            op: Op::Const(Bits::from_u64(width, 0)),
+            results: vec![zero],
+            address,
+        });
+        for block in &mut function.blocks {
+            if let Some(position) = block.insts.iter().position(|&id| id == inst) {
+                block.insts.insert(position, zero_inst);
+            }
+        }
+        function.replace_values(&mut |x: Value| if x == load { zero } else { x });
+        bury(function, vec![inst]);
+    }
+    true
+}
+
+/// Whether no code of `function` the entry reaches (`reachable`, by
+/// block) depends on the value of the loads `equal`, equal to each other:
+/// every value computed from them by pure operations is used only by
+/// operations whose result does not depend on it, those of two equal
+/// operands ([`independent`]), and as an undefined value's input; never
+/// by an operation with an effect, a load, a terminator or a jump.
+fn blind(function: &Function, reachable: &dyn Fn(usize) -> bool, equal: &[Value]) -> bool {
+    let mut depending: BTreeSet<Value> = equal.iter().copied().collect();
+    let blocks = || {
+        function
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| reachable(index))
+            .map(|(_, block)| block)
+    };
+    loop {
+        let before = depending.len();
+        for block in blocks() {
+            for inst in block.insts.iter().filter_map(|&id| function.inst(id)) {
+                let operands = inst.op.operands();
+                if !operands.iter().any(|value| depending.contains(value))
+                    || independent(function, equal, &depending, &inst.op)
+                {
+                    continue;
+                }
+                if matches!(
+                    inst.op,
+                    Op::Load { .. }
+                        | Op::Store { .. }
+                        | Op::Call { .. }
+                        | Op::SystemCall { .. }
+                        | Op::Intrinsic { .. }
+                        | Op::Landing { .. }
+                ) {
+                    return false;
+                }
+                depending.extend(inst.results.iter().copied());
+            }
+        }
+        if depending.len() == before {
+            break;
+        }
+    }
+    !blocks().any(|block| {
+        let terminator = &block.terminator;
+        terminator
+            .operands()
+            .chain(
+                terminator
+                    .targets()
+                    .flat_map(|target| target.arguments.iter().copied()),
+            )
+            .any(|value| depending.contains(&value))
+    })
+}
+
+/// Whether `op`'s result is the same whatever the loads `equal` (equal to
+/// each other) hold, the values `depending` computed from them: an
+/// exclusive or, a difference or a comparison of two equal operands
+/// ([`same`]), the borrow, overflow or nibble carry of such a
+/// difference, by a third operand that does not depend on them.
+fn independent(function: &Function, equal: &[Value], depending: &BTreeSet<Value>, op: &Op) -> bool {
+    match *op {
+        Op::Binary(
+            Binary::Xor
+            | Binary::Sub
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::ULt
+            | Binary::ULe
+            | Binary::SLt
+            | Binary::SLe,
+            a,
+            b,
+        ) => same(function, equal, a, b, 4),
+        Op::Flag(Flag::SubBorrow | Flag::SubOverflow | Flag::NibbleCarry, a, b, c) => {
+            same(function, equal, a, b, 4) && !depending.contains(&c)
+        }
+        Op::Const(_)
+        | Op::Undefined(..)
+        | Op::Unary(..)
+        | Op::Binary(..)
+        | Op::Flag(..)
+        | Op::Extract { .. }
+        | Op::Concat { .. }
+        | Op::Extend { .. }
+        | Op::Select { .. }
+        | Op::Lanes { .. }
+        | Op::Float { .. }
+        | Op::Load { .. }
+        | Op::Store { .. }
+        | Op::Intrinsic { .. }
+        | Op::Call { .. }
+        | Op::SystemCall { .. }
+        | Op::Landing { .. } => false,
+    }
+}
+
+/// Whether `a` and `b` hold the same value: one value, two of the loads
+/// `equal`, or the same bits (an extract or extension) of such, at most
+/// `depth` deep.
+fn same(function: &Function, equal: &[Value], a: Value, b: Value, depth: u8) -> bool {
+    if a == b || (equal.contains(&a) && equal.contains(&b)) {
+        return true;
+    }
+    let Some(narrower) = depth.checked_sub(1) else {
+        return false;
+    };
+    match (defining(function, a), defining(function, b)) {
+        (
+            Some(&Op::Extract {
+                value: x,
+                offset,
+                width,
+            }),
+            Some(&Op::Extract {
+                value: y,
+                offset: offset_b,
+                width: width_b,
+            }),
+        ) => (offset, width) == (offset_b, width_b) && same(function, equal, x, y, narrower),
+        (
+            Some(&Op::Extend {
+                signed,
+                value: x,
+                width,
+            }),
+            Some(&Op::Extend {
+                signed: signed_b,
+                value: y,
+                width: width_b,
+            }),
+        ) => (signed, width) == (signed_b, width_b) && same(function, equal, x, y, narrower),
+        _ => false,
+    }
 }
 
 /// Whether nothing but loads and pure operations follow the instruction at
