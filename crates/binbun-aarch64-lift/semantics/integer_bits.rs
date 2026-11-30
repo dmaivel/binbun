@@ -10,47 +10,56 @@ fn int_ones(k: Op) {
     }
 }
 
-// DecodeBitMasks(N, imms, immr, FALSE, datasize) for the bitfield moves,
-// at lift time (the element is the whole register: `N` is `sf`): `wmask`
-// is S + 1 ones rotated right by R, `tmask` is (S - R) mod datasize + 1
-// ones.
-fn int_wmask(w: Op, r: Op, s: Op) {
-    let ones = int_ones(s + 1);
-    ((ones >> r) | (ones << (w - r))) & int_ones(w)
-}
+// The bitfield moves are Arm's ROR(n, R) under DecodeBitMasks' `wmask`
+// (S + 1 ones rotated right by R) and `tmask` ((S - R) mod datasize + 1
+// ones), written here as what those masks select, decided at lift time:
+// where S >= R, bits S..R of n moved down to bit 0 (the masks' ones meet
+// at bits S - R..0); where S < R, bits S..0 of n moved up to bit
+// datasize - R (`wmask` is those S + 1 bits, inside `tmask`). So an `LSL`
+// is a shift and an `SXTW` an extension in L0, not a rotation and masks.
 
-fn int_tmask(w: Op, r: Op, s: Op) {
-    int_ones(((s - r) & (w - 1)) + 1)
-}
-
-// UBFM, and LSL, LSR, UBFIZ, UBFX, UXTB, UXTH (immediate): ROR(n, R)
-// AND wmask AND tmask.
+// UBFM, and LSL, LSR, UBFIZ, UBFX, UXTB, UXTH (immediate): the field,
+// zeros elsewhere.
 #[operation(UBFM)]
 fn ubfm(d: Op, n: Op, immr: Op, imms: Op) {
     let w = width(d);
-    d = ror(n, immr) & (int_wmask(w, immr, imms) & int_tmask(w, immr, imms));
+    if imms == w - 1 {
+        d = n >> immr;
+    } else if imms >= immr {
+        d = zext(bits(n, immr, imms - immr + 1), w);
+    } else if imms + 1 == immr {
+        d = n << (w - immr);
+    } else {
+        d = zext(bits(n, 0, imms + 1), w) << (w - immr);
+    }
 }
 
-// SBFM, and ASR, SBFIZ, SBFX, SXTB, SXTH, SXTW (immediate): the bits of
-// UBFM, and copies of bit S of n where tmask is clear.
+// SBFM, and ASR, SBFIZ, SBFX, SXTB, SXTH, SXTW (immediate): the field,
+// copies of its top bit (bit S of n) above it, zeros below it.
 #[operation(SBFM)]
 fn sbfm(d: Op, n: Op, immr: Op, imms: Op) {
     let w = width(d);
-    let tmask = int_tmask(w, immr, imms);
-    let bot = ror(n, immr) & int_wmask(w, immr, imms);
-    let top = sext(bit(n, imms), w);
-    d = (top & (tmask ^ int_ones(w))) | (bot & tmask);
+    if imms == w - 1 {
+        d = sar(n, immr);
+    } else if imms >= immr {
+        d = sext(bits(n, immr, imms - immr + 1), w);
+    } else {
+        d = sext(bits(n, 0, imms + 1), w) << (w - immr);
+    }
 }
 
-// BFM, and BFC, BFI, BFXIL: ROR(n, R) where wmask is set, d elsewhere;
-// then that where tmask is set, d elsewhere.
+// BFM, and BFC, BFI, BFXIL: the field in place of those bits of d.
 #[operation(BFM)]
 fn bfm(d: Op, n: Op, immr: Op, imms: Op) {
     let w = width(d);
-    let wmask = int_wmask(w, immr, imms);
-    let tmask = int_tmask(w, immr, imms);
-    let bot = (d & (wmask ^ int_ones(w))) | (ror(n, immr) & wmask);
-    d = (d & (tmask ^ int_ones(w))) | (bot & tmask);
+    if imms >= immr {
+        let k = imms - immr + 1;
+        d = (d & (int_ones(k) ^ int_ones(w))) | zext(bits(n, immr, k), w);
+    } else {
+        let k = imms + 1;
+        let at = w - immr;
+        d = (d & ((int_ones(k) << at) ^ int_ones(w))) | (zext(bits(n, 0, k), w) << at);
+    }
 }
 
 // EXTR, and ROR (immediate): bits lsb + datasize - 1..lsb of n:m.

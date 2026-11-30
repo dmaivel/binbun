@@ -39096,71 +39096,31 @@ fn adr(l: &mut Lifter<'_>, p: [usize; 2usize]) {
     reason = "generated straight from the semantics"
 )]
 fn ubfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
-    let v1 = l.read(p[1usize]);
-    let v2 = l.immediate(p[2usize]);
-    let v3 = l.immediate(p[3usize]);
-    let v4 = l.literal(v1, v2);
-    let v5 = l.binary(Binary::Ror, v1, v4);
-    let v6 = l.literal(
-        v5,
-        (((u32::try_from(v2)
-            .ok()
-            .and_then(|count| {
-                if u64::from(v3.wrapping_add(1u64) >= 64u64) != 0 {
-                    18446744073709551615u64
-                } else {
-                    u32::try_from(v3.wrapping_add(1u64))
-                        .ok()
-                        .and_then(|count| 1u64.checked_shl(count))
-                        .unwrap_or(0)
-                        .wrapping_sub(1u64)
-                }
-                .checked_shr(count)
-            })
-            .unwrap_or(0)
-            | u32::try_from(l.width(p[0usize]).wrapping_sub(v2))
-                .ok()
-                .and_then(|count| {
-                    if u64::from(v3.wrapping_add(1u64) >= 64u64) != 0 {
-                        18446744073709551615u64
-                    } else {
-                        u32::try_from(v3.wrapping_add(1u64))
-                            .ok()
-                            .and_then(|count| 1u64.checked_shl(count))
-                            .unwrap_or(0)
-                            .wrapping_sub(1u64)
-                    }
-                    .checked_shl(count)
-                })
-                .unwrap_or(0))
-            & if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
-                18446744073709551615u64
-            } else {
-                u32::try_from(l.width(p[0usize]))
-                    .ok()
-                    .and_then(|count| 1u64.checked_shl(count))
-                    .unwrap_or(0)
-                    .wrapping_sub(1u64)
-            })
-            & if u64::from(
-                (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64)
-                    >= 64u64,
-            ) != 0
-            {
-                18446744073709551615u64
-            } else {
-                u32::try_from(
-                    (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64))
-                        .wrapping_add(1u64),
-                )
-                .ok()
-                .and_then(|count| 1u64.checked_shl(count))
-                .unwrap_or(0)
-                .wrapping_sub(1u64)
-            }),
-    );
-    let v7 = l.binary(Binary::And, v5, v6);
-    l.write(p[0usize], v7);
+    let v1 = l.immediate(p[2usize]);
+    let v2 = l.immediate(p[3usize]);
+    if u64::from(v2 == l.width(p[0usize]).wrapping_sub(1u64)) != 0 {
+        let v3 = l.read(p[1usize]);
+        let v4 = l.literal(v3, v1);
+        let v5 = l.binary(Binary::LShr, v3, v4);
+        l.write(p[0usize], v5);
+    } else if u64::from(v2 >= v1) != 0 {
+        let v6 = l.read(p[1usize]);
+        let v7 = l.bits(v6, v1, v2.wrapping_sub(v1).wrapping_add(1u64));
+        let v8 = l.zext(v7, l.width(p[0usize]));
+        l.write(p[0usize], v8);
+    } else if u64::from(v2.wrapping_add(1u64) == v1) != 0 {
+        let v9 = l.read(p[1usize]);
+        let v10 = l.literal(v9, l.width(p[0usize]).wrapping_sub(v1));
+        let v11 = l.binary(Binary::Shl, v9, v10);
+        l.write(p[0usize], v11);
+    } else {
+        let v12 = l.read(p[1usize]);
+        let v13 = l.bits(v12, 0u64, v2.wrapping_add(1u64));
+        let v14 = l.zext(v13, l.width(p[0usize]));
+        let v15 = l.literal(v14, l.width(p[0usize]).wrapping_sub(v1));
+        let v16 = l.binary(Binary::Shl, v14, v15);
+        l.write(p[0usize], v16);
+    }
     l.complete();
 }
 /// `sbfm` in crates/binbun-aarch64-lift/semantics/integer_bits.rs.
@@ -39180,104 +39140,26 @@ fn ubfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
     reason = "generated straight from the semantics"
 )]
 fn sbfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
-    let v1 = l.read(p[1usize]);
-    let v2 = l.immediate(p[2usize]);
-    let v3 = l.immediate(p[3usize]);
-    let v4 = l.literal(v1, v2);
-    let v5 = l.binary(Binary::Ror, v1, v4);
-    let v6 = l.literal(
-        v5,
-        ((u32::try_from(v2)
-            .ok()
-            .and_then(|count| {
-                if u64::from(v3.wrapping_add(1u64) >= 64u64) != 0 {
-                    18446744073709551615u64
-                } else {
-                    u32::try_from(v3.wrapping_add(1u64))
-                        .ok()
-                        .and_then(|count| 1u64.checked_shl(count))
-                        .unwrap_or(0)
-                        .wrapping_sub(1u64)
-                }
-                .checked_shr(count)
-            })
-            .unwrap_or(0)
-            | u32::try_from(l.width(p[0usize]).wrapping_sub(v2))
-                .ok()
-                .and_then(|count| {
-                    if u64::from(v3.wrapping_add(1u64) >= 64u64) != 0 {
-                        18446744073709551615u64
-                    } else {
-                        u32::try_from(v3.wrapping_add(1u64))
-                            .ok()
-                            .and_then(|count| 1u64.checked_shl(count))
-                            .unwrap_or(0)
-                            .wrapping_sub(1u64)
-                    }
-                    .checked_shl(count)
-                })
-                .unwrap_or(0))
-            & if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
-                18446744073709551615u64
-            } else {
-                u32::try_from(l.width(p[0usize]))
-                    .ok()
-                    .and_then(|count| 1u64.checked_shl(count))
-                    .unwrap_or(0)
-                    .wrapping_sub(1u64)
-            }),
-    );
-    let v7 = l.binary(Binary::And, v5, v6);
-    let v8 = l.bit(v1, v3);
-    let v9 = l.sext(v8, l.width(p[0usize]));
-    let v10 = l.literal(
-        v9,
-        (if u64::from(
-            (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64)
-                >= 64u64,
-        ) != 0
-        {
-            18446744073709551615u64
-        } else {
-            u32::try_from(
-                (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64),
-            )
-            .ok()
-            .and_then(|count| 1u64.checked_shl(count))
-            .unwrap_or(0)
-            .wrapping_sub(1u64)
-        } ^ if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
-            18446744073709551615u64
-        } else {
-            u32::try_from(l.width(p[0usize]))
-                .ok()
-                .and_then(|count| 1u64.checked_shl(count))
-                .unwrap_or(0)
-                .wrapping_sub(1u64)
-        }),
-    );
-    let v11 = l.binary(Binary::And, v9, v10);
-    let v12 = l.literal(
-        v7,
-        if u64::from(
-            (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64)
-                >= 64u64,
-        ) != 0
-        {
-            18446744073709551615u64
-        } else {
-            u32::try_from(
-                (v3.wrapping_sub(v2) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64),
-            )
-            .ok()
-            .and_then(|count| 1u64.checked_shl(count))
-            .unwrap_or(0)
-            .wrapping_sub(1u64)
-        },
-    );
-    let v13 = l.binary(Binary::And, v7, v12);
-    let v14 = l.binary(Binary::Or, v11, v13);
-    l.write(p[0usize], v14);
+    let v1 = l.immediate(p[2usize]);
+    let v2 = l.immediate(p[3usize]);
+    if u64::from(v2 == l.width(p[0usize]).wrapping_sub(1u64)) != 0 {
+        let v3 = l.read(p[1usize]);
+        let v4 = l.literal(v3, v1);
+        let v5 = l.binary(Binary::AShr, v3, v4);
+        l.write(p[0usize], v5);
+    } else if u64::from(v2 >= v1) != 0 {
+        let v6 = l.read(p[1usize]);
+        let v7 = l.bits(v6, v1, v2.wrapping_sub(v1).wrapping_add(1u64));
+        let v8 = l.sext(v7, l.width(p[0usize]));
+        l.write(p[0usize], v8);
+    } else {
+        let v9 = l.read(p[1usize]);
+        let v10 = l.bits(v9, 0u64, v2.wrapping_add(1u64));
+        let v11 = l.sext(v10, l.width(p[0usize]));
+        let v12 = l.literal(v11, l.width(p[0usize]).wrapping_sub(v1));
+        let v13 = l.binary(Binary::Shl, v11, v12);
+        l.write(p[0usize], v13);
+    }
     l.complete();
 }
 /// `bfm` in crates/binbun-aarch64-lift/semantics/integer_bits.rs.
@@ -39297,52 +39179,21 @@ fn sbfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
     reason = "generated straight from the semantics"
 )]
 fn bfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
-    let v1 = l.read(p[0usize]);
-    let v2 = l.read(p[1usize]);
-    let v3 = l.immediate(p[2usize]);
-    let v4 = l.immediate(p[3usize]);
-    let v5 = l.literal(
-        v1,
-        (((u32::try_from(v3)
-            .ok()
-            .and_then(|count| {
-                if u64::from(v4.wrapping_add(1u64) >= 64u64) != 0 {
-                    18446744073709551615u64
-                } else {
-                    u32::try_from(v4.wrapping_add(1u64))
-                        .ok()
-                        .and_then(|count| 1u64.checked_shl(count))
-                        .unwrap_or(0)
-                        .wrapping_sub(1u64)
-                }
-                .checked_shr(count)
-            })
-            .unwrap_or(0)
-            | u32::try_from(l.width(p[0usize]).wrapping_sub(v3))
-                .ok()
-                .and_then(|count| {
-                    if u64::from(v4.wrapping_add(1u64) >= 64u64) != 0 {
-                        18446744073709551615u64
-                    } else {
-                        u32::try_from(v4.wrapping_add(1u64))
-                            .ok()
-                            .and_then(|count| 1u64.checked_shl(count))
-                            .unwrap_or(0)
-                            .wrapping_sub(1u64)
-                    }
-                    .checked_shl(count)
-                })
-                .unwrap_or(0))
-            & if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
+    let v1 = l.immediate(p[2usize]);
+    let v2 = l.immediate(p[3usize]);
+    if u64::from(v2 >= v1) != 0 {
+        let v3 = l.read(p[0usize]);
+        let v4 = l.literal(
+            v3,
+            (if u64::from(v2.wrapping_sub(v1).wrapping_add(1u64) >= 64u64) != 0 {
                 18446744073709551615u64
             } else {
-                u32::try_from(l.width(p[0usize]))
+                u32::try_from(v2.wrapping_sub(v1).wrapping_add(1u64))
                     .ok()
                     .and_then(|count| 1u64.checked_shl(count))
                     .unwrap_or(0)
                     .wrapping_sub(1u64)
-            })
-            ^ if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
+            } ^ if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
                 18446744073709551615u64
             } else {
                 u32::try_from(l.width(p[0usize]))
@@ -39351,34 +39202,24 @@ fn bfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
                     .unwrap_or(0)
                     .wrapping_sub(1u64)
             }),
-    );
-    let v6 = l.binary(Binary::And, v1, v5);
-    let v7 = l.literal(v2, v3);
-    let v8 = l.binary(Binary::Ror, v2, v7);
-    let v9 = l.literal(
-        v8,
-        ((u32::try_from(v3)
-            .ok()
-            .and_then(|count| {
-                if u64::from(v4.wrapping_add(1u64) >= 64u64) != 0 {
-                    18446744073709551615u64
-                } else {
-                    u32::try_from(v4.wrapping_add(1u64))
-                        .ok()
-                        .and_then(|count| 1u64.checked_shl(count))
-                        .unwrap_or(0)
-                        .wrapping_sub(1u64)
-                }
-                .checked_shr(count)
-            })
-            .unwrap_or(0)
-            | u32::try_from(l.width(p[0usize]).wrapping_sub(v3))
+        );
+        let v5 = l.binary(Binary::And, v3, v4);
+        let v6 = l.read(p[1usize]);
+        let v7 = l.bits(v6, v1, v2.wrapping_sub(v1).wrapping_add(1u64));
+        let v8 = l.zext(v7, l.width(p[0usize]));
+        let v9 = l.binary(Binary::Or, v5, v8);
+        l.write(p[0usize], v9);
+    } else {
+        let v10 = l.read(p[0usize]);
+        let v11 = l.literal(
+            v10,
+            (u32::try_from(l.width(p[0usize]).wrapping_sub(v1))
                 .ok()
                 .and_then(|count| {
-                    if u64::from(v4.wrapping_add(1u64) >= 64u64) != 0 {
+                    if u64::from(v2.wrapping_add(1u64) >= 64u64) != 0 {
                         18446744073709551615u64
                     } else {
-                        u32::try_from(v4.wrapping_add(1u64))
+                        u32::try_from(v2.wrapping_add(1u64))
                             .ok()
                             .and_then(|count| 1u64.checked_shl(count))
                             .unwrap_or(0)
@@ -39386,67 +39227,26 @@ fn bfm(l: &mut Lifter<'_>, p: [usize; 4usize]) {
                     }
                     .checked_shl(count)
                 })
-                .unwrap_or(0))
-            & if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
-                18446744073709551615u64
-            } else {
-                u32::try_from(l.width(p[0usize]))
-                    .ok()
-                    .and_then(|count| 1u64.checked_shl(count))
-                    .unwrap_or(0)
-                    .wrapping_sub(1u64)
-            }),
-    );
-    let v10 = l.binary(Binary::And, v8, v9);
-    let v11 = l.binary(Binary::Or, v6, v10);
-    let v12 = l.literal(
-        v1,
-        (if u64::from(
-            (v4.wrapping_sub(v3) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64)
-                >= 64u64,
-        ) != 0
-        {
-            18446744073709551615u64
-        } else {
-            u32::try_from(
-                (v4.wrapping_sub(v3) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64),
-            )
-            .ok()
-            .and_then(|count| 1u64.checked_shl(count))
-            .unwrap_or(0)
-            .wrapping_sub(1u64)
-        } ^ if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
-            18446744073709551615u64
-        } else {
-            u32::try_from(l.width(p[0usize]))
-                .ok()
-                .and_then(|count| 1u64.checked_shl(count))
                 .unwrap_or(0)
-                .wrapping_sub(1u64)
-        }),
-    );
-    let v13 = l.binary(Binary::And, v1, v12);
-    let v14 = l.literal(
-        v11,
-        if u64::from(
-            (v4.wrapping_sub(v3) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64)
-                >= 64u64,
-        ) != 0
-        {
-            18446744073709551615u64
-        } else {
-            u32::try_from(
-                (v4.wrapping_sub(v3) & l.width(p[0usize]).wrapping_sub(1u64)).wrapping_add(1u64),
-            )
-            .ok()
-            .and_then(|count| 1u64.checked_shl(count))
-            .unwrap_or(0)
-            .wrapping_sub(1u64)
-        },
-    );
-    let v15 = l.binary(Binary::And, v11, v14);
-    let v16 = l.binary(Binary::Or, v13, v15);
-    l.write(p[0usize], v16);
+                ^ if u64::from(l.width(p[0usize]) >= 64u64) != 0 {
+                    18446744073709551615u64
+                } else {
+                    u32::try_from(l.width(p[0usize]))
+                        .ok()
+                        .and_then(|count| 1u64.checked_shl(count))
+                        .unwrap_or(0)
+                        .wrapping_sub(1u64)
+                }),
+        );
+        let v12 = l.binary(Binary::And, v10, v11);
+        let v13 = l.read(p[1usize]);
+        let v14 = l.bits(v13, 0u64, v2.wrapping_add(1u64));
+        let v15 = l.zext(v14, l.width(p[0usize]));
+        let v16 = l.literal(v15, l.width(p[0usize]).wrapping_sub(v1));
+        let v17 = l.binary(Binary::Shl, v15, v16);
+        let v18 = l.binary(Binary::Or, v12, v17);
+        l.write(p[0usize], v18);
+    }
     l.complete();
 }
 /// `extr` in crates/binbun-aarch64-lift/semantics/integer_bits.rs.

@@ -696,6 +696,77 @@ fn movk_replaces_the_halfword_its_shift_names() {
     }
 }
 
+/// Arm's `ROR` of the low `bits` bits of `value`.
+fn ror(value: u64, amount: u32, bits: u32) -> u64 {
+    shift_reg(value, 3, amount, bits)
+}
+
+/// SBFM, BFM and UBFM (`opc` 0, 1, 2) as Arm's pseudocode writes them:
+/// `ROR(n, R)` under `DecodeBitMasks`' `wmask` and `tmask`, the result
+/// of `d` and `n`; `rotate` is `R` (`immr`), `top` is `S` (`imms`).
+fn bitfield(opc: u32, d: u64, n: u64, rotate: u32, top: u32, bits: u32) -> u64 {
+    let ones = |count: u32| mask(count.min(64));
+    let wmask = ror(ones(top + 1), rotate, bits);
+    let tmask = ones((top.wrapping_sub(rotate) & (bits - 1)) + 1);
+    let rotated = ror(n, rotate, bits);
+    let result = match opc {
+        0 => {
+            let sign = if n >> top & 1 == 1 { mask(bits) } else { 0 };
+            (sign & !tmask) | (rotated & wmask & tmask)
+        }
+        1 => {
+            let bot = (d & !wmask) | (rotated & wmask);
+            (d & !tmask) | (bot & tmask)
+        }
+        _ => rotated & wmask & tmask,
+    };
+    result & mask(bits)
+}
+
+/// Every bitfield move (SBFM, BFM, UBFM; their aliases ASR, LSL, LSR,
+/// SBFIZ, SBFX, SXTB/H/W, BFI, BFXIL, UBFIZ, UBFX, UXTB/H among them)
+/// at every `immr` and `imms` computes what Arm's pseudocode does: the
+/// lift writes each as a shift, an extension or a field, not as the
+/// rotation and its masks.
+#[test]
+fn bitfield_moves_are_the_rotation_under_its_masks() {
+    let values = [
+        0x0123_4567_89ab_cdef_u64,
+        0xfedc_ba98_7654_3210,
+        0x8000_0001_8000_0001,
+    ];
+    for sf in [0u32, 1] {
+        let bits = if sf == 1 { 64 } else { 32 };
+        for opc in 0..3u32 {
+            for immr in 0..bits {
+                for imms in 0..bits {
+                    // <op> x3, x5, #immr, #imms (N is sf)
+                    let word = (sf << 31)
+                        | (opc << 29)
+                        | 0x1300_0000
+                        | (sf << 22)
+                        | (immr << 16)
+                        | (imms << 10)
+                        | (5 << 5)
+                        | 3;
+                    for (&n, &d) in values.iter().zip(values.iter().cycle().skip(1)) {
+                        let mut state = State::new();
+                        state.set(x(5), n);
+                        state.set(x(3), d);
+                        execute(word, &mut state);
+                        let expected = bitfield(opc, d, n, immr, imms, bits);
+                        assert_eq!(
+                            state.get(x(3)),
+                            expected,
+                            "{word:#010x} on n {n:#x}, d {d:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn selects_and_conditional_compares_test_their_condition() {
     for cond in 0..16 {
