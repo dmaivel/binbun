@@ -106,7 +106,13 @@ jobs:
     # The tests read the system's bash, libc and libstdc++ and use z3,
     # gcc, clang and llvm-dwarfdump when present: a pinned Arch image and
     # package snapshot (scripts/ci/arch-setup.sh) keep them fixed.
-    container: archlinux:base-devel@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
+    # binbun-debugger's tests run programs under gdbserver with ASLR off,
+    # which takes personality(ADDR_NO_RANDOMIZE): Docker's default seccomp
+    # profile refuses it, and the container starts before the checkout, so
+    # no profile of the repository's can be given in its place.
+    container:
+      image: archlinux:base-devel@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
+      options: --security-opt seccomp=unconfined
     steps:
       - name: git, for checkout
         run: pacman -Sy --noconfirm --needed git

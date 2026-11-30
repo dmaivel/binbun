@@ -156,6 +156,7 @@ always read by later versions.
 - GUI: a thread's posts wrap in the Threads panel instead of running off its right edge, and a thread opened without a quote (as agents open them) shows no empty bar over its posts. Their text selects as the chat's does, and a right-click on any post offers Copy (the selection, else the whole post). The reply box is the chat's message box, with a Send button.
 - GUI: a right-click in the unified view opens the listing's menu for what is under the pointer (the cursor moved there, or the rows selected kept); it opened nothing.
 - GUI: in the unified view, a function's signature stays pinned at the top while its alignment padding scrolls by and through the part of the function past it. The padding ended the function there, so the signature went and the part's own `name+offset` header took its place.
+- Collaboration: a file fetched from a peer, whole or refused, no longer at times leaves its blob's directory behind in binbun's cache.
 
 ## v0.1.0 (2026-11-23)
 

@@ -642,6 +642,12 @@ async fn fetch_over(
         }
     };
     let result = fetch_into(&store, link, offer, to, progress).await;
+    // An entry of the store writes what it holds (a partial blob's
+    // bitfield) when it goes idle, on the store's own runtime, unordered
+    // with its shutdown (and drops a completed blob's partial files):
+    // waited for, so that nothing is written or removed in the directory
+    // while it is emptied.
+    let _ = store.wait_idle().await;
     let _ = store.shutdown().await;
     drop(store);
     match result {
