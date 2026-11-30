@@ -366,6 +366,12 @@ impl Target {
             return Ok(Vec::new());
         };
         let places = self.breakpoints.places_at(pc);
+        self.lift(&places)?;
+        Ok(places)
+    }
+
+    /// Takes `places` out of the program (all, or none on an error).
+    pub(crate) fn lift(&mut self, places: &[Breakpoint]) -> Result<(), Error> {
         for (at, place) in places.iter().enumerate() {
             let lifted = self.ask(&Request::RemoveBreakpoint(place.wire()));
             if let Err(error) = lifted {
@@ -373,7 +379,7 @@ impl Target {
                 return Err(error);
             }
         }
-        Ok(places)
+        Ok(())
     }
 
     /// Puts breakpoints taken out of the program back.

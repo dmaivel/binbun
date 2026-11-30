@@ -27,7 +27,7 @@ use gdb_remote::stop::{Signalled, StopReply};
 use gdb_remote::thread::{Id, ThreadId};
 use gdb_remote::xfer::Auxv;
 
-use crate::breakpoints::{Breakpoint, Breakpoints};
+use crate::breakpoints::{Breakpoint, BreakpointKind, Breakpoints};
 use crate::connection::{self, Connection, Handshake, MAX_PACKET};
 use crate::frames::UnwindFiles;
 use crate::launch::{self, Launch, Launched, Output, Stdin};
@@ -114,6 +114,11 @@ pub struct Target {
     generation: u64,
     stepping: bool,
     step_over: Option<StepOver>,
+    /// The threads stopped at one of our instruction breakpoints and not
+    /// moved since, with the pc they stopped at: a resume of every thread
+    /// steps each off it alone first (else it traps again at once, a
+    /// stop at the same place), as GDB does.
+    parked: HashMap<ThreadId, u64>,
     interrupted: Arc<AtomicBool>,
     /// An interrupt was answered by another stop (a step out of a blocking
     /// system call traps before the `SIGINT` it got is reported): that
@@ -165,9 +170,10 @@ impl Interrupter {
     }
 }
 
-/// A resume that steps a thread off our breakpoints at its pc first
-/// (gdbserver steps over its own breakpoints, not its client's): they are
-/// out of the program until the step's stop.
+/// A resume that steps threads off our breakpoints at their pcs first
+/// (gdbserver steps over its own breakpoints, not its client's), one at a
+/// time, the others held: the breakpoints are out of the program until
+/// the last step's stop.
 #[derive(Debug)]
 struct StepOver {
     /// The breakpoints taken out of the program, to put back.
@@ -175,6 +181,10 @@ struct StepOver {
     /// Whether the program continues after the step (`cont`), or the step
     /// is the resume (`step`).
     then_continue: bool,
+    /// The steps still to make after this one's, each of a thread alone.
+    queue: Vec<ThreadAction>,
+    /// What resumes the program once every step is made (`cont`'s).
+    finally: Vec<ThreadAction>,
 }
 
 impl Target {
@@ -282,6 +292,7 @@ impl Target {
             generation: 0,
             stepping: false,
             step_over: None,
+            parked: HashMap::new(),
             interrupted: Arc::new(AtomicBool::new(false)),
             stray_interrupt: false,
             last_resume: Vec::new(),
@@ -444,7 +455,11 @@ impl Target {
     }
 
     /// Resumes the program, the signal it stopped on delivered unless
-    /// discarded ([`Self::discard_signal`]).
+    /// discarded ([`Self::discard_signal`]). Each thread stopped at one of
+    /// our breakpoints and not moved since (the thread that stopped, and
+    /// any parked at an earlier stop) is first stepped off it alone, the
+    /// breakpoint out of the program for that instruction: else it would
+    /// trap there again at once.
     ///
     /// # Errors
     ///
@@ -453,30 +468,92 @@ impl Target {
     /// lacks `vCont;C` and refuses or lacks `Hc`; else the connection's.
     pub fn cont(&mut self) -> Result<()> {
         let thread = self.stopped()?.thread;
+        let others = self.parked_others(thread)?;
         let lifted = self.lift_breakpoints_at_pc()?;
-        if !lifted.is_empty() {
-            // Off our breakpoint first, then on: `wait` continues.
+        let mut steps = Vec::new();
+        let mut finally = Vec::new();
+        if lifted.is_empty() {
+            if let Some(signal) = self.pending {
+                finally.push(ThreadAction {
+                    action: Action::ContinueSignal(signal.0),
+                    thread,
+                });
+            }
+        } else {
+            // The thread that stopped off its breakpoint first, its signal
+            // delivered with the step.
             let action = match self.pending {
                 Some(signal) => Action::StepSignal(signal.0),
                 None => Action::Step,
             };
-            let actions = vec![ThreadAction { action, thread }];
-            return self.resume_over(actions, false, lifted, true);
+            steps.push(ThreadAction { action, thread });
         }
-        let mut actions = Vec::new();
-        if let Some(signal) = self.pending {
-            actions.push(ThreadAction {
-                action: Action::ContinueSignal(signal.0),
-                thread,
-            });
-        }
-        if thread.is_some() || actions.is_empty() {
-            actions.push(ThreadAction {
+        if thread.is_some() || finally.is_empty() {
+            finally.push(ThreadAction {
                 action: Action::Continue,
                 thread: None,
             });
         }
-        self.resume(actions, false)
+        if others.is_empty() && steps.is_empty() {
+            return self.resume(finally, false);
+        }
+        let mut lifted = lifted;
+        for (other, places) in others {
+            let places: Vec<Breakpoint> = places
+                .into_iter()
+                .filter(|place| !lifted.contains(place))
+                .collect();
+            if let Err(error) = self.lift(&places) {
+                self.put_back_breakpoints(&lifted)?;
+                return Err(error);
+            }
+            lifted.extend(places);
+            steps.push(ThreadAction {
+                action: Action::Step,
+                thread: Some(other),
+            });
+        }
+        // Off our breakpoints first, then on: `wait` makes the other steps
+        // and continues.
+        let first = steps.remove(0);
+        self.resume_over(vec![first], false, lifted, true)?;
+        if let Some(over) = &mut self.step_over {
+            over.queue = steps;
+            over.finally = finally;
+        }
+        Ok(())
+    }
+
+    /// The threads other than `stopped` parked at our breakpoints (at the
+    /// pc they stopped at, a breakpoint of ours still there), with those
+    /// breakpoints.
+    fn parked_others(
+        &mut self,
+        stopped: Option<ThreadId>,
+    ) -> Result<Vec<(ThreadId, Vec<Breakpoint>)>> {
+        let mut parked: Vec<(ThreadId, u64)> = self
+            .parked
+            .iter()
+            .filter(|&(&thread, _)| Some(thread) != stopped)
+            .map(|(&thread, &pc)| (thread, pc))
+            .collect();
+        parked.sort_unstable_by_key(|&(thread, _)| thread.thread.number());
+        let mut found = Vec::new();
+        for (thread, at) in parked {
+            let pc = match self.with_thread(thread, Self::read_pc) {
+                Ok(pc) => pc,
+                // Gone since (it exited): nothing to step.
+                Err(Error::Refused(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let places = self.breakpoints.places_at(at);
+            if pc == Some(at) && !places.is_empty() {
+                found.push((thread, places));
+            } else {
+                self.parked.remove(&thread);
+            }
+        }
+        Ok(found)
     }
 
     /// Steps `thread` one instruction (`vCont;s`), the others staying
@@ -505,7 +582,15 @@ impl Target {
             thread: Some(thread),
         }];
         if stopped != Some(thread) {
-            return self.resume(actions, true);
+            // Parked at our breakpoint at an earlier stop: off it.
+            let places = self
+                .parked_others(stopped)?
+                .into_iter()
+                .find(|&(other, _)| other == thread)
+                .map(|(_, places)| places)
+                .unwrap_or_default();
+            self.lift(&places)?;
+            return self.resume_over(actions, true, places, false);
         }
         let lifted = self.lift_breakpoints_at_pc()?;
         self.resume_over(actions, true, lifted, false)
@@ -530,6 +615,8 @@ impl Target {
             self.step_over = Some(StepOver {
                 lifted,
                 then_continue,
+                queue: Vec::new(),
+                finally: Vec::new(),
             });
         }
         Ok(())
@@ -546,6 +633,7 @@ impl Target {
         };
         self.interrupted.store(false, Ordering::SeqCst);
         self.connection.resume(&request)?;
+        self.moved(&actions);
         self.last_resume = actions;
         self.new_generation();
         self.pending = None;
@@ -650,29 +738,70 @@ impl Target {
                 }
                 continue;
             }
-            let Some(over) = self.step_over.take() else {
+            let Some(mut over) = self.step_over.take() else {
                 return self.on_stop(&body).map(Some);
             };
             if StopReply::parse(&body).is_ok_and(|reply| reply.is_end()) {
                 // Nothing left to put back into.
                 return self.on_stop(&body).map(Some);
             }
+            if over.then_continue && stop::is_step(&body) && !over.queue.is_empty() {
+                // The next thread off its breakpoint, alone.
+                let next = vec![over.queue.remove(0)];
+                let request = Request::Resume(next.clone());
+                self.step_over = Some(over);
+                if let Err(error) = self.connection.resume(&request) {
+                    if let Some(over) = self.step_over.take() {
+                        self.put_back_breakpoints(&over.lifted)?;
+                    }
+                    self.on_stop(&body)?;
+                    return Err(error);
+                }
+                self.moved(&next);
+                self.last_resume = next;
+                continue;
+            }
             if let Err(error) = self.put_back_breakpoints(&over.lifted) {
                 self.on_stop(&body)?;
                 return Err(error);
             }
             if !(over.then_continue && stop::is_step(&body)) {
+                // Another stop on the way: the threads not stepped yet stay
+                // parked.
                 return self.on_stop(&body).map(Some);
             }
-            let on = vec![ThreadAction {
-                action: Action::Continue,
-                thread: None,
-            }];
-            if let Err(error) = self.connection.resume(&Request::Resume(on.clone())) {
+            let on = if over.finally.is_empty() {
+                vec![ThreadAction {
+                    action: Action::Continue,
+                    thread: None,
+                }]
+            } else {
+                over.finally
+            };
+            let request = if on.iter().all(|action| self.actions.supports(action.action)) {
+                Ok(Request::Resume(on.clone()))
+            } else {
+                self.with_signal(&on)
+            };
+            if let Err(error) = request.and_then(|request| self.connection.resume(&request)) {
                 self.on_stop(&body)?;
                 return Err(error);
             }
+            self.moved(&on);
             self.last_resume = on;
+        }
+    }
+
+    /// The threads `actions` resume are not parked any more: every one
+    /// for an action of all threads.
+    fn moved(&mut self, actions: &[ThreadAction]) {
+        for action in actions {
+            match action.thread {
+                Some(thread) => {
+                    self.parked.remove(&thread);
+                }
+                None => self.parked.clear(),
+            }
         }
     }
 
@@ -921,6 +1050,14 @@ impl Target {
             stop::kind_of(signalled, pc, &self.breakpoints, context)
         };
         self.stray_interrupt = interrupted && kind != StopKind::Interrupt;
+        if let (StopKind::Breakpoint { id }, Some(thread), Some(pc)) = (&kind, signalled.thread, pc)
+            && self
+                .breakpoints
+                .get(*id)
+                .is_some_and(|breakpoint| !matches!(breakpoint.kind, BreakpointKind::Watch { .. }))
+        {
+            self.parked.insert(thread, pc);
+        }
         if let StopKind::Signal { signal, fault } = &mut kind {
             if stop::faults(*signal) {
                 *fault = self.read_fault()?;
@@ -944,6 +1081,7 @@ impl Target {
             generation: self.generation,
         };
         self.breakpoints.clear();
+        self.parked.clear();
         self.pending = None;
         self.stray_interrupt = false;
         self.state = State::Ended(stop.clone());

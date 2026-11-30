@@ -1388,6 +1388,45 @@ mod linux {
         told.state(|state| *state == State::Terminated);
     }
 
+    pub(super) fn a_thread_parked_on_a_breakpoint_runs_on() {
+        let binary = fixture("threads-O0-x86_64.elf");
+        let session = open(&binary);
+        let (debugger, told) = debugger(&session);
+        let (_, main_stop) = function(&session, "main_stop");
+        let Reply::Breakpoint(breakpoint) =
+            ask(&debugger, &told, Request::AddBreakpoint(main_stop))
+        else {
+            panic!("no breakpoint");
+        };
+        debugger.request(Request::Launch {
+            config: RunConfig::new("parked", &binary),
+            terminal: None,
+        });
+        let stopped = told.stop();
+        assert_eq!(stopped.reason, Reason::Breakpoint { id: breakpoint });
+        let Reply::Threads(threads) = read(&debugger, &told, &stopped, Read::Threads) else {
+            panic!("no threads");
+        };
+        let worker = threads
+            .iter()
+            .find(|thread| Some(thread.id) != stopped.thread)
+            .map(|thread| thread.id);
+        // The worker steps: it is the stop's thread now, main still at its
+        // breakpoint, never past it.
+        ask(&debugger, &told, Request::StepInto { thread: worker });
+        let moved = told.stop();
+        assert_eq!((moved.reason.clone(), moved.thread), (Reason::Step, worker));
+        // Every thread on: main steps off its breakpoint first, so it runs on
+        // (main_stop returns, the worker ends) instead of trapping there
+        // again at once.
+        debugger.request(Request::Continue);
+        assert_eq!(
+            told.state(|state| matches!(state, State::Stopped(_) | State::Exited { .. })),
+            State::Exited { code: 0 }
+        );
+        assert_eq!(breakpoints_now(&debugger)[0].hits, 1);
+    }
+
     pub(super) fn a_passed_signal_does_not_end_a_step() {
         let binary = fixture("debuggee-O0-x86_64.elf");
         let session = open(&binary);
@@ -1537,6 +1576,7 @@ fn have_gdbserver() -> bool {
     found
 }
 
+#[expect(clippy::too_many_lines, reason = "one row per test")]
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
@@ -1608,6 +1648,11 @@ fn main() -> ExitCode {
         (
             "a_passed_signal_does_not_end_a_step",
             linux::a_passed_signal_does_not_end_a_step,
+            true,
+        ),
+        (
+            "a_thread_parked_on_a_breakpoint_runs_on",
+            linux::a_thread_parked_on_a_breakpoint_runs_on,
             true,
         ),
     ];
