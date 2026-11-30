@@ -1392,8 +1392,8 @@ A connection to a server (a running GUI, a script's `db.serve()`), found by its 
 `agent: str | None`
 : The agent's identity key (hexadecimal) if this connection is an agent's (`agent=`): the key its writes are signed by, which a mention of it names.
 
-`presence(address: int | None) -> None`
-: Says where the agent's code works (its cursor in the GUI, as a collaborator's); nothing for a connection of no agent, or a server without it.
+`presence(address: int | None, *, stop: tuple[str | None, int, int | None, str, str | None] | None = ..., debugging: bool = ...) -> None`
+: Says where the agent's code works (its cursor in the GUI, as a collaborator's) and, with `debugging`, where its program stopped: `stop`, `(module, address, thread, reason, signal)` (`module` `None` for the database's binary; `address` static in it), or `None` while it runs or once it ended. Nothing for a connection of no agent, or a server without it.
 
 `requests: int`
 : How many requests were sent (a call refused for a capability the server lacks sends none).
@@ -1454,7 +1454,7 @@ A connection to a server (a running GUI, a script's `db.serve()`), found by its 
 : The selection its clients read (`ui.selection`): `(start, end)`; `serve(ui=True)` only.
 
 `agents: list[dict[str, Any]]`
-: The agents connected, as its window would show them: each one's `name`, `key` (hexadecimal), `version` and `address` (where its code works, if it said); `serve(ui=True)` only.
+: The agents connected, as its window would show them: each one's `name`, `key` (hexadecimal), `version` and `address` (where its code works, if it said) and `stop` (where its program stopped, as it last said: `module` outside the binary, `address`, `thread`, `reason`, `signal`); `serve(ui=True)` only.
 
 `close() -> None`
 : Stops serving: the socket and discovery file removed; connections end.
@@ -5422,7 +5422,7 @@ binbun's debugger: a program run under gdbserver, in this process.
 
 **Connecting.** A program that is not your own build runs in a virtual machine, never here: `connect` reaches a stub someone started there (QEMU's, or gdbserver in the VM through a forwarded port) by `host:port` on this machine or a Unix socket, and detaches from it at the end. Another host's address is refused unless `allow_remote=True`: the Remote Serial Protocol has no authentication.
 
-**Addresses.** Breakpoints take static addresses, as the database has them (an `int`, a `Function`, a `CLine`: its first instruction, any object at one address), bound through the main image's slide; that needs `db=`, the database of the same binary (else `live=True` and a live address). Memory and registers are live. A record carries `address` (static, `None` outside the main image or without `db=`) and `live_address`; `t.to_static` and `t.to_live` convert.
+**Addresses.** Breakpoints take static addresses, as the database has them (an `int`, a `Function`, a `CLine`: each instruction control enters the line at, any object at one address), bound through the main image's slide; that needs `db=`, the database of the same binary (else `live=True` and a live address). Memory and registers are live. A record carries `address` (static, `None` outside the main image or without `db=`) and `live_address`; `t.to_static` and `t.to_live` convert.
 
 **Lifetimes.** Records (`Stop`, `Frame`, `Thread`, `Module`, `Output`) are frozen values, never stale. Register and memory reads and `t.frames()` are of the stop they are made at: a read after the program resumed reads anew. `Breakpoint` handles last until removed or the program ends.
 
@@ -5478,17 +5478,11 @@ binbun's debugger: a program run under gdbserver, in this process.
 `_POINTING = ('rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'rip')`
 :
 
-`_SI_CODES = {0: 'SI_USER', 128: 'SI_KERNEL', -1: 'SI_QUEUE', -2: 'SI_TIMER', -3: 'SI_MESGQ', -4: 'SI_ASYNCIO', -5: 'SI_SIGIO', -6: 'SI_TKILL'}`
-:
-
-`_WIDTHS = {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte', 16: 'xmmword', 32: 'ymmword', 64: 'zmmword'}`
-:
-
 ### Breakpoint {#binbun.debugger.Breakpoint}
 
-A breakpoint of ours: its `id`, `address` (static, `None` if set by a live address outside the main image), `live_address`, `kind` (`software`: an `int3` written in the code; `hardware`: a debug register, four at most; `watch`: a debug register on data, `Target.who_writes`' while it runs) and `when` (its condition). Valid until removed or the program ends.
+A breakpoint of ours: its `id`, `address` (static, `None` if set by a live address outside the main image), `live_address`, `kind` (`software`: an `int3` written in the code; `hardware`: a debug register, four at most; `watch`: a debug register on data, `Target.who_writes`' while it runs) and `when` (its condition). One on a C line binds at each of the line's entry instructions (`live_addresses`), its `address` and `live_address` the first's. Valid until removed or the program ends.
 
-`Breakpoint(target: Target, id: int, address: int | None, live_address: int, kind: Literal['software', 'hardware', 'watch'], when: Callable[[Stop], object] | None)`
+`Breakpoint(target: Target, id: int, address: int | None, live_address: int, kind: Literal['software', 'hardware', 'watch'], when: Callable[[Stop], object] | None, bound: Sequence[tuple[int, int]] = ())`
 :
 
 `id: int`
@@ -5498,6 +5492,9 @@ A breakpoint of ours: its `id`, `address` (static, `None` if set by a live addre
 :
 
 `live_address: int`
+:
+
+`live_addresses: tuple[int, ...]`
 :
 
 `kind: Literal['software', 'hardware', 'watch']`
@@ -5538,7 +5535,7 @@ The target's breakpoints (`t.breakpoints`), in the order added.
 :
 
 `add(where: object, *, kind: Literal['software', 'hardware'] = 'software', when: Callable[[Stop], object] | None = None, live: bool = False) -> Breakpoint`
-: A breakpoint at `where`: a static address (an `int`, a `Function`: its entry; a `CLine`: its first instruction; any binbun object at one address), bound through the slide (which needs `db=`); with `live=True`, a live address. `kind` is `software` or `hardware`; `when`, a condition the hit must meet (see the module's documentation).
+: A breakpoint at `where`: a static address (an `int`, a `Function`: its entry; a `CLine`: each instruction control enters the line at, from outside it, or the function's entry; any binbun object at one address), bound through the slide (which needs `db=`); with `live=True`, a live address. `kind` is `software` or `hardware`; `when`, a condition the hit must meet (see the module's documentation).
 
 `remove(breakpoint: Breakpoint) -> None`
 : Removes `breakpoint`.
@@ -5547,7 +5544,7 @@ The target's breakpoints (`t.breakpoints`), in the order added.
 : Removes every breakpoint.
 
 `get(id: int) -> Breakpoint | None`
-: The breakpoint numbered `id`, if it is one of ours.
+: The breakpoint numbered `id`, if it is one of ours (a C line's by the number of any of its entries too, as a hit says).
 
 `__iter__() -> Iterator[Breakpoint]`
 :
@@ -5700,7 +5697,7 @@ A frame of a thread's stack, the innermost first (`index` 0, at the thread's reg
 : The record as plain data (the function as its entry, the registers a dict).
 
 `variables() -> list[Value]`
-: Every variable of the frame's function (its parameters, then its locals and frame objects), each a `Value` read where the analysis says it is: at the frame's pc on arrival (the first frame), at the call (those above). One no place is known to hold there is a value that is not `live`, whose reads raise `binbun.NotLiveError` saying why. Needs `db=` and a frame in one of the database's functions; raises `binbun.StaleHandleError` once the program resumed.
+: Every variable of the frame's function (its parameters, then its locals and frame objects), each a `Value` read where the analysis says it is: at the frame's pc on arrival (the first frame), at the call (those above). One no place is known to hold there is a value that is not `live`, whose reads raise `binbun.NotLiveError` saying why. Needs `db=` and a frame in one of the database's functions; raises `binbun.StaleHandleError` once the program resumed. Read by the engine (`binbun_session::debug::variables`).
 
 `__getitem__(name: str) -> Value`
 : The variable `name` of the frame's function, as `variables` reads it; `KeyError` if the function has none so named.
@@ -6042,22 +6039,22 @@ A thread of the program: its number (`id`, Linux's thread id), its process's, it
 
 A typed value of the program at a stop (drgn's, on binbun's types): a frame's variable (`frame["len"]`) or a part of one. `type` its type (a `binbun.ir.Type`), `name` how it was reached (`req->codes[2]`), `place` where it was read (a register's name, else `address`, live), `live` whether a place holds it.
 
-`int(v)`, `float(v)` and `v.bytes` read it; `v.len` or `v["len"]` a member of a struct (through a pointer too), `v[i]` an element of an array or through a pointer, `v.deref()` what a pointer points to (each read from live memory: one that does not read raises `binbun.MemoryAccessError` naming its address). `str(v)` is C-like (`{buf = 0x7ffd... -> "GET / HTTP/1.0", len = 14}`, cut at a size), `v.to_dict()` plain data. A value that is not live raises `binbun.NotLiveError` on a read; any read once the program resumed raises `binbun.StaleHandleError`.
+`int(v)`, `float(v)` and `v.bytes` read it; `v.len` or `v["len"]` a member of a struct (through a pointer too), `v[i]` an element of an array or through a pointer, `v.deref()` what a pointer points to (each read from live memory: one that does not read raises `binbun.MemoryAccessError` naming its address). `str(v)` is C-like (`{buf = 0x7ffd... -> "GET / HTTP/1.0", len = 14}`, cut at a size), `v.to_dict()` plain data. A value that is not live raises `binbun.NotLiveError` on a read; any read once the program resumed raises `binbun.StaleHandleError`. The engine's (`binbun_session::debug::Value`).
 
-`Value(target: Target, generation: int | None, name: str, type: Type, *, address: int | None = None, data: builtins.bytes | None = None, place: str | None = None, why: str | None = None)`
-:
-
-`type: Type`
+`Value(native: _native._Value, types: Sequence[Type])`
 :
 
 `name: str`
-:
+: How it was reached (`req->codes[2]`).
+
+`type: Type`
+: Its type, of the frame's function's L2 in the exact view.
 
 `place: str | None`
-:
+: Where it was read: a register's name, a place on the stack, else its live address; `None` where it is not live.
 
 `address: int | None`
-:
+: Its live address, if it is in memory.
 
 `live: bool`
 : Whether a place is known to hold it.
