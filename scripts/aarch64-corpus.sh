@@ -8,8 +8,8 @@
 #   dir     where the files go (default ~/.cache/binbun-arm64/corpus)
 # Needs: curl, bsdtar, sha256sum.
 #
-# Debian removes superseded package versions from deb.debian.org; if a URL
-# is gone, the same file is on snapshot.debian.org under the same name.
+# The packages come from snapshot.debian.org at the time each was first
+# archived: deb.debian.org drops a version once it is superseded.
 set -euo pipefail
 
 full=false
@@ -18,19 +18,19 @@ if [[ "${1:-}" == --full ]]; then
     shift
 fi
 dest="${1:-$HOME/.cache/binbun-arm64/corpus}"
-debian=https://deb.debian.org/debian/pool/main
+snapshot=https://snapshot.debian.org/archive/debian
 
 # file in the corpus, its SHA-256, the package it comes from
 main=(
-    "elf/libc6/libc.so.6 70fa4c4cf57eabeb96097cce47582d02379c4cd1de3db3e98ade4dd7089a1b13 $debian/g/glibc/libc6_2.41-12+deb13u4_arm64.deb"
-    "elf/libstdc++6/libstdc++.so.6.0.33 fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19 $debian/g/gcc-14/libstdc++6_14.2.0-19_arm64.deb"
-    "elf/libssl3t64/libcrypto.so.3 ad2d83bfb64c15110615fbee4161ee2cbe890abe0c924c459f63f89d4085940d $debian/o/openssl/libssl3t64_3.5.7-1~deb13u2_arm64.deb"
-    "elf/bash/bash ccbd5106945d1095474e5ee47317266f5918aa37fc671829192a007918b1413a $debian/b/bash/bash_5.2.37-2+b10_arm64.deb"
+    "elf/libc6/libc.so.6 70fa4c4cf57eabeb96097cce47582d02379c4cd1de3db3e98ade4dd7089a1b13 $snapshot/20260711T202405Z/pool/main/g/glibc/libc6_2.41-12%2Bdeb13u4_arm64.deb"
+    "elf/libstdc++6/libstdc++.so.6.0.33 fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19 $snapshot/20250317T031857Z/pool/main/g/gcc-14/libstdc%2B%2B6_14.2.0-19_arm64.deb"
+    "elf/libssl3t64/libcrypto.so.3 ad2d83bfb64c15110615fbee4161ee2cbe890abe0c924c459f63f89d4085940d $snapshot/20260826T203905Z/pool/main/o/openssl/libssl3t64_3.5.7-1~deb13u2_arm64.deb"
+    "elf/bash/bash ccbd5106945d1095474e5ee47317266f5918aa37fc671829192a007918b1413a $snapshot/20260712T202631Z/pool/main/b/bash/bash_5.2.37-2%2Bb10_arm64.deb"
 )
 larger=(
-    "elf/libllvm19/libLLVM.so.19.1 deedb2db087ef76313adb278f2f720ee8ddd163ec0ba2e06ab4f69227534664f $debian/l/llvm-toolchain-19/libllvm19_19.1.7-3+b1_arm64.deb"
-    "elf/hugo/hugo 77d985f49bdb29b016559aa8e37ef702bb0dc695d8efb087c79f313b522133df $debian/h/hugo/hugo_0.131.0-1_arm64.deb"
-    "elf/libopenblas0-pthread/libopenblasp-r0.3.29.so 46b0e90ce26832166420b26e18290022a1c77f241a079ec0c33a2e685e839fff $debian/o/openblas/libopenblas0-pthread_0.3.29+ds-3_arm64.deb"
+    "elf/libllvm19/libLLVM.so.19.1 deedb2db087ef76313adb278f2f720ee8ddd163ec0ba2e06ab4f69227534664f $snapshot/20250616T023128Z/pool/main/l/llvm-toolchain-19/libllvm19_19.1.7-3%2Bb1_arm64.deb"
+    "elf/hugo/hugo 77d985f49bdb29b016559aa8e37ef702bb0dc695d8efb087c79f313b522133df $snapshot/20240903T083120Z/pool/main/h/hugo/hugo_0.131.0-1_arm64.deb"
+    "elf/libopenblas0-pthread/libopenblasp-r0.3.29.so 46b0e90ce26832166420b26e18290022a1c77f241a079ec0c33a2e685e839fff $snapshot/20250311T030104Z/pool/main/o/openblas/libopenblas0-pthread_0.3.29%2Bds-3_arm64.deb"
     "pe/node/node.exe 4c9baa047c4ae555050179f25a63153f1c962af32e2aad97735fb550750c5e7a https://nodejs.org/dist/v26.13.0/node-v26.13.0-win-arm64.zip"
 )
 files=("${main[@]}")

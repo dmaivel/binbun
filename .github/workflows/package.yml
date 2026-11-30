@@ -114,11 +114,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: musl's C compiler (ring's C)
+      - name: musl's C compiler (ring's and jemalloc's C)
         run: |
           sudo apt-get update -q
           sudo apt-get install -q -y --no-install-recommends musl-tools
-          echo "CC_${{ matrix.arch }}_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          arch=${{ matrix.arch }}
+          echo "CC_${arch}_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          # jemalloc's configure finds the compiler's atomics by linking
+          # test programs: statically, as the CLI is linked. Linked against
+          # musl's libc.so, they fail on arm64 (libgcc's outline atomics
+          # call __getauxval, which musl does not export), and without
+          # atomics jemalloc does not build.
+          echo "${arch^^}_UNKNOWN_LINUX_MUSL_LDFLAGS=-static" >> "$GITHUB_ENV"
       - name: Signature packs (signatures.yml)
         if: inputs.signatures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
