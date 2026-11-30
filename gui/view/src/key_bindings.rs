@@ -152,8 +152,14 @@ pub fn description(info: &Info) -> String {
 }
 
 /// Whether `row` matches the settings pane's search `query`
-/// ([`found_in`]): in its title, its description, its id or its keys.
+/// ([`found_in`]): in its title, its description, its id or its keys,
+/// each binding as the page shows it (`⇧⌘P` on macOS) and spelled as
+/// typed (`shift-cmd-p`), so modifier names find it on every platform.
 pub fn matches(row: &Row, query: &str) -> bool {
+    matches_on(row, query, cfg!(target_os = "macos"))
+}
+
+fn matches_on(row: &Row, query: &str, mac: bool) -> bool {
     if query.trim().is_empty() {
         return true;
     }
@@ -161,7 +167,7 @@ pub fn matches(row: &Row, query: &str) -> bool {
     let keys: Vec<String> = row
         .keys
         .iter()
-        .flat_map(|keys| stroke_labels(keys))
+        .flat_map(|keys| stroke_labels(keys).into_iter().chain([normal(keys, mac)]))
         .collect();
     found_in(
         [row.info.title, description.as_str(), row.info.id]
@@ -408,6 +414,11 @@ mod tests {
         assert!(matches(hex, "edit number"));
         assert!(!matches(hex, "palette"));
         assert!(matches(row(&rows, "view.palette"), "shift-p"));
+        // On macOS the label is `⇧⌘P`: the spelled keys find it there too.
+        let mac = rows_on(&BTreeMap::new(), true);
+        let palette = row(&mac, "view.palette");
+        assert!(matches_on(palette, "shift-p", true));
+        assert!(matches_on(palette, "cmd", true));
         assert!(rows.iter().any(|r| r.info.id == "chat.insert_location"));
         assert!(!rows.iter().any(|r| r.info.id == "analysis.image"));
     }
