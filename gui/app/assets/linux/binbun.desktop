@@ -13,7 +13,7 @@
 [Desktop Entry]
 Type=Application
 Name=binbun
-Comment=Disassembler and decompiler
+Comment=Collaborative reverse engineering framework with an interactive decompiler
 Exec=binbun %f
 Icon=binbun
 StartupWMClass=binbun

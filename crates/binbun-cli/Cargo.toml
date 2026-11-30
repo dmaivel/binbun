@@ -1,6 +1,6 @@
 [package]
 name = "binbun-cli"
-description = "The binbun command-line disassembler and decompiler."
+description = "The command line of binbun, a collaborative reverse engineering framework with an interactive decompiler."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

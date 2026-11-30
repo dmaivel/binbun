@@ -1,6 +1,6 @@
 # binbun
 
-Python bindings to [binbun](https://binbun.org), an open-source interactive disassembler and decompiler for x86, x86-64 and AArch64 executables in ELF, PE and Mach-O files. The whole engine is in the package: open a binary, list its functions and cross-references, decompile them to C with each line's provenance, check the C against the machine code, and edit names, types and comments in transactions you can undo. Its disassemblers also work on raw bytes.
+Python bindings to [binbun](https://binbun.org), an open-source, collaborative reverse engineering framework with an interactive decompiler, for x86, x86-64 and AArch64 executables in ELF, PE and Mach-O files. The whole engine is in the package: open a binary, list its functions and cross-references, decompile them to C with each line's provenance, check the C against the machine code, and edit names, types and comments in transactions you can undo. Its disassemblers also work on raw bytes.
 
 ```sh
 pip install binbun

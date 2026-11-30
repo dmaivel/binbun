@@ -9,7 +9,7 @@ build-backend = "maturin"
 
 [project]
 name = "binbun"
-description = "Python bindings to the binbun disassembler and decompiler."
+description = "Python bindings to binbun, a collaborative reverse engineering framework with an interactive decompiler."
 readme = "python/README.md"
 requires-python = ">=3.11"
 # The extension holds the decoders generated from Intel XED (Apache-2.0)

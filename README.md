@@ -7,7 +7,7 @@
 [![PyPI](https://img.shields.io/pypi/v/binbun?style=flat-square&labelColor=1c1c1c&logo=python&logoColor=white)](https://pypi.org/project/binbun/)
 [![crates.io](https://img.shields.io/crates/v/binbun?style=flat-square&labelColor=1c1c1c&logo=rust&logoColor=white)](https://crates.io/crates/binbun)
 
-An open-source disassembler and decompiler for x86 and AArch64, built as reusable libraries for Rust, Python, C and C++.
+A collaborative reverse engineering framework with an interactive decompiler for x86 and AArch64, built as reusable libraries for Rust, Python, C and C++.
 
 - Disassemble x86 and AArch64 from ELF, PE and Mach-O; [decompile](https://binbun.org/docs/decompiler/) x86-64 and AArch64 to C.
 - Trace each line of C to its instructions; `why` shows the evidence for a type or name.
@@ -48,11 +48,11 @@ For C and C++, `libbinbun` (the decoders, so far) and its headers are in every [
 
 binbun lets you bring your own harness: it includes no model and needs no AI account. An agent can:
 
-- **work headless** with the Python package, the same API as your scripts;
 - **work in your window** (`binbun.connect(agent="Codex")`) as a participant with its own avatar and cursor, each of its edits its own undo step;
-- **use binbun as tools** through `binbun mcp`, if its harness only calls tools;
+- **propose rather than edit:** a suggestion with its rationale and evidence, for someone to accept or dismiss, or a thread at the address it is about;
 - **check its claims:** `verify` tests a function's C against its machine code, and `why` says why each variable has its type and name;
-- **propose rather than edit:** a suggestion with its rationale and evidence, for someone to accept or dismiss, or a thread at the address it is about.
+- **work headless** with the Python package, the same API as your scripts;
+- **use binbun as tools** through `binbun mcp`, if its harness only calls tools.
 
 Setup for each harness is in [Agents](https://binbun.org/docs/agents/), or in the app under **File › Connect an Agent…**.
 

@@ -1,6 +1,6 @@
 # binbun-cli
 
-The `binbun` command: the command line of [binbun](https://binbun.org), an open-source interactive disassembler and decompiler. It lists a binary's functions, strings and cross-references, prints functions' C, and checks the C against the machine code.
+The `binbun` command: the command line of [binbun](https://binbun.org), an open-source, collaborative reverse engineering framework with an interactive decompiler. It lists a binary's functions, strings and cross-references, prints functions' C, and checks the C against the machine code.
 
 ```sh
 cargo install binbun-cli

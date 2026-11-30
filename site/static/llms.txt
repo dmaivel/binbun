@@ -1,6 +1,6 @@
 # binbun
 
-> binbun is an open-source interactive disassembler and decompiler for x86 and AArch64 executables (ELF, PE, Mach-O): a desktop app, a `binbun` command, a Python library with the whole engine, and its disassemblers as libraries for Rust, C and C++. Its decompiler prints C in which every line leads back to the instructions it came from, and checks that C against the machine code.
+> binbun is an open-source, collaborative reverse engineering framework with an interactive decompiler, for x86 and AArch64 executables (ELF, PE, Mach-O): a desktop app, a `binbun` command, a Python library with the whole engine, and its disassemblers as libraries for Rust, C and C++. Its decompiler prints C in which every line leads back to the instructions it came from, and checks that C against the machine code.
 
 Agents should use the Python API: `pip install binbun`, then `binbun.open(path)` to open a binary, list its functions, read each function's C with its provenance (`CDocument.lines`, each line's instruction addresses), verify it (`Function.verify()`) and make edits in transactions (`with db.transaction(label, author="agent"):`), each one step in the history that a person can review and undo (`db.undo()`). `binbun.connect()` works the same way in a window already open. MCP hosts get the same API through `binbun mcp` (`codex mcp add binbun -- binbun mcp`): a `python` tool running code in a persistent interpreter on the open window's binary, and an `api` tool describing the API.
 

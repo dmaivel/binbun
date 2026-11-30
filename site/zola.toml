@@ -1,7 +1,7 @@
 # binbun.org: build and deploy in README.md beside this file.
 base_url = "https://binbun.org"
 title = "binbun"
-description = "An open-source interactive disassembler and decompiler."
+description = "An open-source, collaborative reverse engineering framework with an interactive decompiler."
 # The blog feed's author.
 author = "binbun"
 default_language = "en"

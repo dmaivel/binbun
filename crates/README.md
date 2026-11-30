@@ -1,6 +1,6 @@
 # binbun's crates
 
-These crates are the parts of [binbun](https://binbun.org), an open-source interactive disassembler and decompiler. Most are published for the crates that depend on them; their APIs serve binbun and can change between releases while binbun is 0.x.
+These crates are the parts of [binbun](https://binbun.org), an open-source, collaborative reverse engineering framework with an interactive decompiler. Most are published for the crates that depend on them; their APIs serve binbun and can change between releases while binbun is 0.x.
 
 To use binbun from Rust, start from one of these:
 
