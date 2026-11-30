@@ -1,8 +1,8 @@
 //! The schemas pass: where each block goes ([`Plan`]), then the body laid
-//! out again from it ([`emit`]). See the module documentation of
-//! [`super`].
+//! out again from it ([`emit`]), with why each `goto` it writes is one
+//! ([`GotoReason`]). See the module documentation of [`super`].
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -12,7 +12,7 @@ use binbun_semantics::bits::Bits;
 use super::analysis::{Analysis, NONE, at, list, number, put};
 use super::cfg::{Arm, Case, Cfg, Edge, Term, To};
 use super::refine::falls;
-use super::{Budget, Refusal};
+use super::{Budget, GotoReason, Refusal};
 
 /// Where each block goes.
 #[derive(Clone, Debug)]
@@ -421,6 +421,7 @@ struct Item {
 struct Emitter<'a> {
     function: &'a mut Function,
     cfg: &'a Cfg,
+    analysis: &'a Analysis,
     plan: &'a Plan,
     limit: usize,
     frames: Vec<Frame>,
@@ -429,20 +430,45 @@ struct Emitter<'a> {
     /// Loops a `break` names.
     broken: BTreeSet<StmtId>,
     always: Option<ExprId>,
+    /// Blocks placed after a loop but not first (no `break` goes there).
+    later_exits: Vec<bool>,
+    /// How many `Try` handlers the code being laid out is in.
+    handlers: usize,
+    /// Why each `goto` written is one.
+    reasons: BTreeMap<StmtId, GotoReason>,
 }
 
 /// Lays `function`'s body out again by `plan`; returns how many blocks
-/// were placed at the end for depth.
-pub(super) fn emit(function: &mut Function, cfg: &Cfg, plan: &Plan, limit: usize) -> usize {
+/// were placed at the end for depth and why each `goto` it wrote is one.
+pub(super) fn emit(
+    function: &mut Function,
+    (cfg, analysis): (&Cfg, &Analysis),
+    plan: &Plan,
+    limit: usize,
+) -> (usize, BTreeMap<StmtId, GotoReason>) {
+    let mut later_exits = vec![false; cfg.nodes.len()];
+    for node in plan
+        .after_loop
+        .iter()
+        .flat_map(|after| after.iter().skip(1))
+    {
+        if let Some(slot) = later_exits.get_mut(*node as usize) {
+            *slot = true;
+        }
+    }
     let mut emitter = Emitter {
         function,
         cfg,
+        analysis,
         plan,
         limit,
         frames: Vec::new(),
         deferred: Vec::new(),
         broken: BTreeSet::new(),
         always: None,
+        later_exits,
+        handlers: 0,
+        reasons: BTreeMap::new(),
     };
     let start = Item {
         node: 0,
@@ -469,7 +495,7 @@ pub(super) fn emit(function: &mut Function, cfg: &Cfg, plan: &Plan, limit: usize
         body.extend(emitter.sequence(item, 0));
     }
     emitter.function.body = body;
-    emitter.deferred.len()
+    (emitter.deferred.len(), emitter.reasons)
 }
 
 /// Pushes `nodes` (to lay out in order, each falling into the next, the
@@ -514,8 +540,44 @@ impl Emitter<'_> {
     /// A `goto` to `node` (in `jump`), laid out at the end of the body.
     fn defer(&mut self, node: u32, jump: Option<StmtId>, out: &mut Block) {
         let label = self.label(node);
-        out.push(self.jump(jump, Stmt::Goto(label)));
+        let id = self.jump(jump, Stmt::Goto(label));
+        self.reasons.insert(id, GotoReason::Depth);
+        out.push(id);
         self.deferred.push(node);
+    }
+
+    /// Why edge `from` (source, index) to `target`, with no `break` or
+    /// `continue` for it, is a `goto`.
+    fn reason(&self, from: (u32, u32), target: u32) -> GotoReason {
+        let analysis = self.analysis;
+        let source = analysis.position(from.0);
+        if source == NONE {
+            return GotoReason::Other;
+        }
+        if source >= analysis.position(target) {
+            return if analysis.dominates(target, from.0) {
+                GotoReason::Other
+            } else {
+                GotoReason::Retreating
+            };
+        }
+        let placed = self
+            .plan
+            .inline
+            .get(target as usize)
+            .copied()
+            .filter(|&edge| edge != (NONE, NONE));
+        if handler_edge(self.cfg, from) || placed.is_some_and(|edge| handler_edge(self.cfg, edge)) {
+            GotoReason::Try
+        } else if self.later_exits.get(target as usize) == Some(&true) {
+            GotoReason::LoopExit
+        } else if self.handlers > 0 {
+            GotoReason::Try
+        } else if placed.is_some() {
+            GotoReason::Other
+        } else {
+            GotoReason::Join
+        }
     }
 
     /// The condition 1.
@@ -640,10 +702,12 @@ impl Emitter<'_> {
         // A handler never falls off its end (onto the normal edge's code,
         // laid out after the `Try`): its way out is a jump.
         let mut index = 0;
+        self.handlers += 1;
         let bodies: Vec<Block> = arms
             .iter()
             .map(|arm| self.arm(node, &mut index, arm, Target::Nowhere, depth))
             .collect();
+        self.handlers -= 1;
         if let Some(Stmt::Try {
             body: guarded,
             mut handlers,
@@ -857,10 +921,14 @@ impl Emitter<'_> {
             }
             return;
         }
-        let stmt = self
-            .exit_to(target)
-            .unwrap_or(Stmt::Goto(self.label(target)));
-        out.push(self.jump(edge.jump, stmt));
+        if let Some(stmt) = self.exit_to(target) {
+            out.push(self.jump(edge.jump, stmt));
+            return;
+        }
+        let reason = self.reason(from, target);
+        let id = self.jump(edge.jump, Stmt::Goto(self.label(target)));
+        self.reasons.insert(id, reason);
+        out.push(id);
     }
 
     /// The `break` or `continue` of an enclosing statement that goes to

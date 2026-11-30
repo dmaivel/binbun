@@ -25,7 +25,7 @@ use binbun_ast::verify::verify;
 use binbun_decompile::itanium::NONE;
 use binbun_decompile::pass::{self as l2, L2Env};
 use binbun_decompile::structure::{
-    Conditions, Exits, Options, PostDominator, ShortCircuit, Stats, Structure, regions,
+    Conditions, Exits, GotoReason, Options, PostDominator, ShortCircuit, Stats, Structure, regions,
 };
 use binbun_decompile::validate::graph::{Graph, Successor};
 use binbun_semantics::Declarations;
@@ -1020,6 +1020,10 @@ fn two_exits_of_a_loop_to_two_joins_leave_one_goto() {
         "{}",
         print(&after, &DECLARATIONS)
     );
+    assert_eq!(
+        reasons(&before, &Options::default()),
+        [(GotoReason::LoopExit, 1)].into()
+    );
 }
 
 #[test]
@@ -1067,6 +1071,10 @@ fn an_irreducible_loop_keeps_a_goto() {
     let (_, stats, ended, _) = check(&before, &Options::default(), &[[0, 0], [1, 0]]);
     assert_eq!(ended, 2);
     assert_eq!((stats.irreducible, stats.gotos_after), (1, 1));
+    assert_eq!(
+        reasons(&before, &Options::default()),
+        [(GotoReason::Retreating, 1)].into()
+    );
 }
 
 #[test]
@@ -1171,6 +1179,45 @@ fn deep_nesting_is_deferred_not_refused() {
     let (after, stats, _, _) = check(&before, &shallow, &[[0, 0]]);
     assert!(stats.deferred > 0, "{stats:?}");
     assert!(depth(&after, &after.body) <= 9);
+    // Every goto has a reason: one to each deferred block, the others to
+    // the join every block reaches.
+    let reasons = reasons(&before, &shallow);
+    assert_eq!(reasons.get(&GotoReason::Depth), Some(&stats.deferred));
+    assert_eq!(
+        reasons.values().sum::<usize>(),
+        stats.gotos_after,
+        "{reasons:?}"
+    );
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+}
+
+/// Structures `f` under `options`: the `goto`s left, by the reason the
+/// pass gave each.
+fn reasons(f: &Ast, options: &Options) -> BTreeMap<GotoReason, usize> {
+    let mut after = f.clone();
+    let mut pass = Structure::new(*options);
+    let mut manager = Manager::new(Fuel::new(u64::MAX));
+    let env = L2Env {
+        declarations: &DECLARATIONS,
+        exceptions: &NONE,
+        feeds: None,
+    };
+    manager.run(&mut pass, &mut after, &env).unwrap();
+    let given = pass.into_reasons();
+    let mut counts = BTreeMap::new();
+    let mut work = after.body.clone();
+    while let Some(id) = work.pop() {
+        let Some(stmt) = after.stmt(id) else {
+            continue;
+        };
+        if let Stmt::Goto(_) = stmt {
+            *counts.entry(given[&id]).or_default() += 1;
+        }
+        for inner in stmt.blocks() {
+            work.extend_from_slice(inner);
+        }
+    }
+    counts
 }
 
 /// How deeply `block`'s statements nest.

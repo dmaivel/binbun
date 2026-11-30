@@ -38,8 +38,8 @@ use binbun_decompile::simplify::rules::Rewrite;
 use binbun_decompile::simplify::signs::Signs;
 use binbun_decompile::simplify::sink::Sink;
 use binbun_decompile::structure::{
-    ArrayLoops, CommonArms, Conditions, Exits, Forward, LoopHeads, Loops, Rotated, ShortCircuit,
-    Structure, Switches,
+    ArrayLoops, CommonArms, Conditions, Exits, Forward, GotoReason, LoopHeads, Loops, Rotated,
+    ShortCircuit, Structure, Switches,
 };
 use binbun_decompile::validate::{self, Link};
 use binbun_loader::{CallSite, Catch, Clause, HandlerTable, Image, ScopeAction, TypeInfo};
@@ -306,6 +306,7 @@ impl<F> Recorded<F> {
 ///
 /// Returns the manager (its counts), why catch dispatch left each
 /// landing pad's `Try`s on the goto floor ([`CatchDispatch::floors`]),
+/// why structuring wrote each `goto` ([`Structure::into_reasons`]),
 /// how many pointer loops became array loops ([`ArrayLoops::rewritten`])
 /// and what became of the `do`-`while`s ([`Loops::rotated`]).
 ///
@@ -345,9 +346,8 @@ pub(crate) fn l2_passes_recorded<'e>(
     let mut dispatch = CatchDispatch::default();
     manager.run(&mut dispatch, l2, env).map_err(fails)?;
     manager.run(&mut ExceptionCodes, l2, env).map_err(fails)?;
-    manager
-        .run(&mut Structure::default(), l2, env)
-        .map_err(fails)?;
+    let mut structure = Structure::default();
+    manager.run(&mut structure, l2, env).map_err(fails)?;
     manager.run(&mut TryRegions, l2, env).map_err(fails)?;
     let (mut rewrite, mut short) = (Rewrite::default(), ShortCircuit::default());
     let mut simplify = |manager: &mut L2Manager<'e>, l2: &mut Ast| {
@@ -401,6 +401,7 @@ pub(crate) fn l2_passes_recorded<'e>(
     Ok(Passed {
         manager,
         floors: dispatch.floors,
+        goto_reasons: structure.into_reasons(),
         array_loops: arrays.rewritten(),
         rotated: loops.rotated().clone(),
         outcomes: loops.outcomes().clone(),
@@ -416,6 +417,9 @@ pub struct Passed<'e> {
     /// Why catch dispatch left each landing pad's `Try`s on the goto
     /// floor, by the pad's address.
     pub floors: BTreeMap<u64, Floor>,
+    /// Why structuring wrote each `goto`, by its statement (the
+    /// statement may be another or gone since: [`Structure::into_reasons`]).
+    pub goto_reasons: BTreeMap<StmtId, GotoReason>,
     /// How many pointer loops became array loops.
     pub array_loops: usize,
     /// What became of the `do`-`while`s.
@@ -484,6 +488,8 @@ pub struct C {
 pub struct Stats {
     /// Gotos and escapes in its L2 ([`count`]).
     pub counts: Counts,
+    /// Its C gotos ([`Counts::gotos`]) by why each is one ([`gotos`]).
+    pub gotos: BTreeMap<GotoReason, usize>,
     /// What became of its calls' declared format strings.
     pub formats: lowering::Formats,
     /// Where its control flow differs from L1's (the structure check), if
@@ -662,6 +668,70 @@ fn count_block(
     }
 }
 
+/// The C gotos of `function` ([`Counts::gotos`]) by why each is one: its
+/// `goto`s by `reasons` (structuring's; one it gave none to is
+/// [`GotoReason::Unstructured`]), then the `break`s and `continue`s of a
+/// statement other than the innermost one.
+pub fn gotos(
+    function: &Ast,
+    reasons: &BTreeMap<StmtId, GotoReason>,
+) -> BTreeMap<GotoReason, usize> {
+    let mut gotos = BTreeMap::new();
+    // Blocks to count, each with its innermost loop or switch and loop.
+    let mut work = vec![(&function.body, None, None)];
+    while let Some((block, breakable, loop_)) = work.pop() {
+        for &id in block {
+            let Some(stmt) = function.stmt(id) else {
+                continue;
+            };
+            let reason = match *stmt {
+                Stmt::Goto(_) => Some(
+                    reasons
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(GotoReason::Unstructured),
+                ),
+                Stmt::Break(target) => {
+                    (Some(target) != breakable).then_some(GotoReason::OuterBreak)
+                }
+                Stmt::Continue(target) => {
+                    (Some(target) != loop_).then_some(GotoReason::OuterContinue)
+                }
+                Stmt::Assign { .. }
+                | Stmt::Call { .. }
+                | Stmt::Intrinsic { .. }
+                | Stmt::Expr(_)
+                | Stmt::If { .. }
+                | Stmt::While { .. }
+                | Stmt::DoWhile { .. }
+                | Stmt::For { .. }
+                | Stmt::Switch { .. }
+                | Stmt::Label(_)
+                | Stmt::Return(_)
+                | Stmt::Trap(_)
+                | Stmt::Unreachable
+                | Stmt::Escape { .. }
+                | Stmt::Try { .. }
+                | Stmt::VaStart { .. } => None,
+            };
+            if let Some(reason) = reason {
+                *gotos.entry(reason).or_default() += 1;
+            }
+            let (inner_breakable, inner_loop) = if stmt.is_loop() {
+                (Some(id), Some(id))
+            } else if matches!(stmt, Stmt::Switch { .. }) {
+                (Some(id), loop_)
+            } else {
+                (breakable, loop_)
+            };
+            for inner in stmt.blocks() {
+                work.push((inner, inner_breakable, inner_loop));
+            }
+        }
+    }
+    gotos
+}
+
 /// What the pipeline is given of an image beside its code and the
 /// interfaces of its functions.
 pub struct ImageFacts<'f> {
@@ -755,6 +825,7 @@ pub fn decompile(
     let Passed {
         manager,
         floors: reasons,
+        goto_reasons,
         array_loops,
         rotated,
         ..
@@ -765,6 +836,7 @@ pub fn decompile(
         .map(|mismatch| mismatch.to_string());
     let stats = Stats {
         counts: count(&l2),
+        gotos: gotos(&l2, &goto_reasons),
         formats: lowered.formats,
         structure,
         floors: floors(&l2, &reasons),

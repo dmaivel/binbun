@@ -970,7 +970,8 @@ fn eval_types(args: &[String]) -> Result<String, String> {
 /// code kept them (`registers`: `arg1`, `rax`, `var_58`), its blocks'
 /// statements parted by empty lines (`paragraphs`, the default) or not
 /// (`compact`). With `--stats`, a comment before each function counts
-/// its gotos, escapes and casts, compiles it, and gives each pass's runs,
+/// its gotos (by why each is one), escapes and casts, compiles it, and
+/// gives each pass's runs,
 /// changes and refusals, how often each analysis was computed and how
 /// much of its machine code its lines came from
 /// ([`binbun_cli::provenance`]; totalled in a last comment). A
@@ -1476,10 +1477,8 @@ fn stats_line(
     verdicts: &[Verdict],
     coverage: Option<&Coverage>,
 ) -> String {
-    let mut line = format!(
-        "gotos {}, escapes {}",
-        stats.counts.gotos, stats.counts.escapes
-    );
+    let mut line = gotos_field(stats);
+    let _ = write!(line, ", escapes {}", stats.counts.escapes);
     if let Some((casts, unplanned)) = casts {
         let _ = write!(line, ", casts {casts}");
         if unplanned > 0 {
@@ -1575,6 +1574,23 @@ fn stats_line(
         let _ = write!(line, " {short} {count}");
     }
     line
+}
+
+/// A function's gotos, the first field of its stats line: how many, then
+/// how many of each reason ([`decompile::gotos`]) if any.
+fn gotos_field(stats: &Stats) -> String {
+    let mut field = format!("gotos {}", stats.counts.gotos);
+    for (position, (reason, count)) in stats.gotos.iter().enumerate() {
+        let _ = write!(
+            field,
+            "{}{reason} {count}",
+            if position == 0 { " (" } else { ", " }
+        );
+    }
+    if !stats.gotos.is_empty() {
+        field.push(')');
+    }
+    field
 }
 
 /// The unknown values a function prints, as fields of its stats line:

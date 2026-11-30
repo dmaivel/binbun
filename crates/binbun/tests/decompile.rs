@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Options, Output, View, callers, callers_for, count, stream, threads};
+use binbun::decompile::{
+    Options, Output, View, callers, callers_for, count, gotos, stream, threads,
+};
 use binbun::progress::Progress;
 use binbun::queries::verify::{self, Verdict};
 use binbun::references::References;
@@ -32,6 +34,7 @@ use binbun_ast::types::{Type, Types};
 use binbun_decompile::lower::Named;
 use binbun_decompile::mapping::{Piece, Source};
 use binbun_decompile::prototype::Prototypes;
+use binbun_decompile::structure::GotoReason;
 use binbun_decompile::validate::{Link, RETURN_ADDRESS, random_states};
 use binbun_loader::Image;
 use binbun_semantics::bits::Bits;
@@ -94,6 +97,21 @@ fn counts_say_which_jumps_need_a_goto_in_c() {
     f.body = vec![to, at, outer, escape];
     let counts = count(&f);
     assert_eq!((counts.gotos, counts.escapes), (4, 1));
+    // By reason: the `goto` by the one given it (unstructured without
+    // one), the others as outer exits.
+    let reasons = BTreeMap::from([(to, GotoReason::Join)]);
+    let expected = [
+        (GotoReason::Join, 1),
+        (GotoReason::OuterBreak, 2),
+        (GotoReason::OuterContinue, 1),
+    ];
+    assert_eq!(gotos(&f, &reasons), BTreeMap::from(expected));
+    let expected = [
+        (GotoReason::OuterBreak, 2),
+        (GotoReason::OuterContinue, 1),
+        (GotoReason::Unstructured, 1),
+    ];
+    assert_eq!(gotos(&f, &BTreeMap::new()), BTreeMap::from(expected));
 }
 
 #[test]

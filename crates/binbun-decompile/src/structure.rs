@@ -58,6 +58,11 @@
 //! `while (1)` or the `while`/`do`-`while` refinement made, every exit a
 //! `break`, `continue` or the input's `goto`.
 //!
+//! Every `goto` the schemas write has a [`GotoReason`], kept by the pass
+//! ([`Structure::into_reasons`]) by its statement: later passes remove `goto`s
+//! and move them but make none, so the table read against the final
+//! function says why each one left is there.
+//!
 //! The input's blocks are its labels (each block's code after its label),
 //! but the output keeps only the labels a `goto` goes to: L1's blocks are
 //! known by their statements' and decisions' provenance
@@ -85,7 +90,7 @@ mod switches;
 
 use core::fmt;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use binbun_ast::ir::{Function, Stmt, StmtId};
@@ -210,9 +215,59 @@ pub struct Stats {
     pub deferred: usize,
 }
 
+/// Why a `goto` is in the C. The schemas give each `goto` they write one
+/// of the first six; a `break` or `continue` C must say with a `goto` is
+/// an outer one; a `goto` of a function structuring left alone is
+/// unstructured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GotoReason {
+    /// To a join (a block entered from more than one place) that no
+    /// fall-through reaches from here.
+    Join,
+    /// To a block leaving a loop placed after it, other than its first
+    /// (the one its `break` goes to).
+    LoopExit,
+    /// A `break` of a statement other than the innermost loop or switch.
+    OuterBreak,
+    /// A `continue` of a loop other than the innermost one.
+    OuterContinue,
+    /// A retreating edge to a block that does not dominate its source (an
+    /// irreducible graph).
+    Retreating,
+    /// To a block placed at the end of the body for depth
+    /// ([`Options::depth`]).
+    Depth,
+    /// A `Try`'s handler edge, an edge to a landing pad placed in another
+    /// `Try`'s handler, or out of a handler (which never falls off).
+    Try,
+    /// Any other: an edge from a block not reached from the entry, or one
+    /// back to a loop's header outside the loop's statement.
+    Other,
+    /// The input's own, the function not structured (the pass refused it,
+    /// or did not run).
+    Unstructured,
+}
+
+impl fmt::Display for GotoReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Join => "join",
+            Self::LoopExit => "loop exit",
+            Self::OuterBreak => "outer break",
+            Self::OuterContinue => "outer continue",
+            Self::Retreating => "retreating",
+            Self::Depth => "depth",
+            Self::Try => "try",
+            Self::Other => "other",
+            Self::Unstructured => "unstructured",
+        })
+    }
+}
+
 /// The pass `structure`: structures a goto-only body (see the module
 /// documentation) under its [`Options`], keeping the [`Stats`] of its last
-/// run. It refuses, leaving the function in goto form (as correct), where
+/// run and why it wrote each `goto` ([`Self::into_reasons`]). It refuses,
+/// leaving the function in goto form (as correct), where
 /// the body is not goto-only ([`Refusal::Malformed`], as the manager's
 /// `Malformed`) or structuring needs more work than [`Options::work`]
 /// allows ([`Refusal::Budget`], as `OutOfFuel`). Fuel: a unit per
@@ -222,6 +277,7 @@ pub struct Structure {
     /// What it may do.
     pub options: Options,
     stats: Option<Stats>,
+    reasons: BTreeMap<StmtId, GotoReason>,
 }
 
 impl Structure {
@@ -230,12 +286,20 @@ impl Structure {
         Self {
             options,
             stats: None,
+            reasons: BTreeMap::new(),
         }
     }
 
     /// What its last run did, if it structured the function.
     pub fn stats(&self) -> Option<Stats> {
         self.stats
+    }
+
+    /// Why its last run wrote each `goto`, by the statement (empty if it
+    /// did not structure the function). The statements may be other
+    /// statements or none in the function the later passes leave.
+    pub fn into_reasons(self) -> BTreeMap<StmtId, GotoReason> {
+        self.reasons
     }
 }
 
@@ -250,19 +314,26 @@ impl<'e> Pass<Function, L2Env<'e>> for Structure {
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, pass::Refusal> {
         self.stats = None;
+        self.reasons.clear();
         cx.fuel.spend(size(function))?;
-        let stats = structure(function, &self.options).map_err(|refusal| match refusal {
-            Refusal::Budget => pass::Refusal::OutOfFuel,
-            Refusal::Malformed { .. } => pass::Refusal::Malformed(refusal.to_string()),
-        })?;
+        let (stats, reasons) =
+            structure(function, &self.options).map_err(|refusal| match refusal {
+                Refusal::Budget => pass::Refusal::OutOfFuel,
+                Refusal::Malformed { .. } => pass::Refusal::Malformed(refusal.to_string()),
+            })?;
         self.stats = Some(stats);
+        self.reasons = reasons;
         Ok(Changed::Yes)
     }
 }
 
 /// [`Structure`]: work is bounded by `options.work` per block, edge and
-/// statement; on a refusal the function is unchanged.
-fn structure(function: &mut Function, options: &Options) -> Result<Stats, Refusal> {
+/// statement; on a refusal the function is unchanged. With the stats, why
+/// each `goto` was written.
+fn structure(
+    function: &mut Function,
+    options: &Options,
+) -> Result<(Stats, BTreeMap<StmtId, GotoReason>), Refusal> {
     let graph = cfg::Cfg::of(function)?;
     let (successors, exits) = graph.graph();
     let edges: usize = successors.iter().map(Vec::len).sum();
@@ -275,7 +346,9 @@ fn structure(function: &mut Function, options: &Options) -> Result<Stats, Refusa
         irreducible: analysis.irreducible.len(),
         ..Stats::default()
     };
-    stats.deferred = schemas::emit(function, &graph, &plan, options.depth.max(1));
+    let (deferred, reasons) =
+        schemas::emit(function, (&graph, &analysis), &plan, options.depth.max(1));
+    stats.deferred = deferred;
     // Labels no `goto` names first: refinement reads a loop's first and
     // last statements, which they would hide; then those whose `goto`s
     // refinement made `continue`s.
@@ -285,7 +358,7 @@ fn structure(function: &mut Function, options: &Options) -> Result<Stats, Refusa
         drop_labels(function);
     }
     count(function, &mut stats);
-    Ok(stats)
+    Ok((stats, reasons))
 }
 
 /// Drops the labels no `goto` goes to.
