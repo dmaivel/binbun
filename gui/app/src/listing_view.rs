@@ -1134,14 +1134,14 @@ impl Workspace {
             return (div().into_any_element(), Vec::new());
         };
         let row_h = self.row(self.settings.listing_line_height);
-        let rows = self.rows(id, self.settings.listing_line_height);
         let g = Geometry {
             width: self.gutter_width(),
             lane: self.row(LANE),
             gap: self.row(GAP),
             lanes: usize::try_from(self.settings.arrow_lanes).unwrap_or(usize::MAX),
             row: row_h,
-            height: f(rows) * row_h,
+            height: self.shown_height(id),
+            top: 0.0,
             first: state.listing.scroll.anchor.line,
             offset: state.listing.scroll.anchor.offset,
             label_char: self.char_width.unwrap_or(8.0) * LABEL_SCALE,

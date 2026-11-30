@@ -6,8 +6,10 @@
 //! dot at its source and an arrowhead at its target; a conditional jump is
 //! dashed, an unconditional one solid, a backward one (a loop)
 //! thicker. The arrows with an end on the cursor's line, and the one under
-//! the pointer, are at full strength, the rest dimmed. The gutter has a
-//! fixed number of lanes (`listing.arrow_lanes`); an arrow past them, or
+//! the pointer, are at full strength, the rest dimmed. An arrow whose
+//! target is off screen, past an edge its run crosses, has its arrowhead
+//! at that edge, pointing the way to it. The gutter has a fixed number of
+//! lanes (`listing.arrow_lanes`); an arrow past them, or
 //! one crossing another function (to its function's distant part, whose
 //! lanes are not this one's), is a stub at each end naming the other end,
 //! never a stack of lines in one lane, so a frame draws at most a lane's
@@ -33,6 +35,8 @@ pub const LABEL_SCALE: f32 = 0.85;
 /// A conditional jump's dashes.
 const DASH: f32 = 3.0;
 const DASH_GAP: f32 = 2.0;
+/// An arrowhead's length, and at least half its width.
+const HEAD: f32 = 4.0;
 /// The alpha of the arrows not at full strength: a thin line fades more
 /// on a light editor, so a light theme dims less.
 pub fn dim(dark: bool) -> u8 {
@@ -153,8 +157,11 @@ pub struct Geometry {
     pub lanes: usize,
     /// A row's height.
     pub row: f32,
-    /// The rows' height on screen.
+    /// The view's height (its last row cut by it).
     pub height: f32,
+    /// Where the view's rows begin to show, below what is pinned over the
+    /// top of it (the unified listing's headers).
+    pub top: f32,
     /// The first line on screen.
     pub first: u64,
     /// How far it is scrolled up.
@@ -198,7 +205,7 @@ impl Geometry {
     }
 
     fn visible(&self, y: f32) -> bool {
-        y > 0.0 && y < self.height
+        y > self.top && y < self.height
     }
 
     /// How far the content is scrolled past a multiple of the dashes'
@@ -316,9 +323,17 @@ pub fn lay_out(
                 to: arrow.to,
             };
             let (y_from, y_to) = (g.y(arrow.from), g.y(arrow.to));
-            let (top, bottom) = (y_from.min(y_to).max(0.0), y_from.max(y_to).min(g.height));
+            let (top, bottom) = (y_from.min(y_to).max(g.top), y_from.max(y_to).min(g.height));
             if bottom > top {
                 runs.push(hit(top, bottom, x + half));
+            }
+            // The head at an edge is wider than the lane.
+            if let Some(up) = edge(g, (y_from, y_to)) {
+                let y = if up { g.top } else { g.height - HEAD };
+                runs.push(Hit {
+                    left: x - HEAD,
+                    ..hit(y, y + HEAD, x + HEAD)
+                });
             }
             for y in [y_from, y_to].into_iter().filter(|&y| g.visible(y)) {
                 ends.push((k, hit(y - g.row / 2.0, y + g.row / 2.0, g.width)));
@@ -406,28 +421,59 @@ pub fn paint(quads: Vec<Quad>) -> AnyElement {
     .into_any_element()
 }
 
+/// Whether the target of an arrow with ends at `y_from` and `y_to` is off
+/// screen past an edge its run crosses: `Some(true)` above the top,
+/// `Some(false)` below the bottom.
+fn edge(g: &Geometry, (y_from, y_to): (f32, f32)) -> Option<bool> {
+    if y_to <= g.top && y_from > g.top {
+        Some(true)
+    } else if y_to >= g.height && y_from < g.height {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// One arrow in the lane at `x`: the run between its ends at `y_from` and
 /// `y_to` (cut to the view), a line from each end on screen to the tip,
-/// a dot at the source and an arrowhead at the target.
+/// a dot at the source and an arrowhead at the target, or at the edge
+/// past which the target is (the source past one is simply cut).
 fn draw_arrow(out: &mut Vec<Quad>, g: &Geometry, pen: Pen, x: f32, (y_from, y_to): (f32, f32)) {
     let (top, bottom) = (y_from.min(y_to), y_from.max(y_to));
     let half = pen.width / 2.0;
+    let up = edge(g, (y_from, y_to));
+    // Where the run may go: past the view (its ends' caps off it), or to
+    // the edge's head.
+    let (lo, hi) = match up {
+        Some(true) => (g.top + HEAD, g.height + pen.width),
+        Some(false) => (-pen.width, g.height - HEAD),
+        None => (-pen.width, g.height + pen.width),
+    };
     if pen.dashed {
-        dashes(top, bottom, g.phase(), g.height, |y, len| {
-            out.push(Quad {
-                x: x - half,
-                y,
-                w: pen.width,
-                h: len,
-                color: pen.color,
-                round: false,
-            });
-        });
+        dashes(
+            top.max(lo),
+            bottom.min(hi),
+            g.phase(),
+            g.height,
+            |y, len| {
+                out.push(Quad {
+                    x: x - half,
+                    y,
+                    w: pen.width,
+                    h: len,
+                    color: pen.color,
+                    round: false,
+                });
+            },
+        );
     } else {
-        let (start, end) = (top.max(-pen.width), bottom.min(g.height + pen.width));
+        let (start, end) = ((top - half).max(lo), (bottom + half).min(hi));
         if end > start {
-            segment(out, pen, x, start - half, end - start + pen.width, false);
+            segment(out, pen, x, start, end - start, false);
         }
+    }
+    if let Some(up) = up {
+        edge_arrowhead(out, pen, x, if up { g.top } else { g.height }, up);
     }
     let tip = g.tip();
     if g.visible(y_from) {
@@ -436,7 +482,7 @@ fn draw_arrow(out: &mut Vec<Quad>, g: &Geometry, pen: Pen, x: f32, (y_from, y_to
         push_dot(out, pen, tip, y_from);
     }
     if g.visible(y_to) {
-        segment(out, pen, x - half, y_to, tip - 4.0 - x + half, true);
+        segment(out, pen, x - half, y_to, tip - HEAD - x + half, true);
         arrowhead(out, pen, tip, y_to);
     }
 }
@@ -456,7 +502,7 @@ fn draw_stub(out: &mut Vec<Quad>, g: &Geometry, pen: Pen, y: f32, end: End) {
             push_dot(out, pen, tip, y);
         }
         End::Target => {
-            segment(out, pen, start, y, STUB - 4.0, true);
+            segment(out, pen, start, y, STUB - HEAD, true);
             arrowhead(out, pen, tip, y);
         }
     }
@@ -470,7 +516,7 @@ fn draw_lead(out: &mut Vec<Quad>, g: &Geometry, pen: Pen, (y, up): (f32, bool), 
     let tip = g.tip();
     let reach = match end {
         End::Source => STUB - dot(pen),
-        End::Target => STUB - 4.0,
+        End::Target => STUB - HEAD,
     };
     let rise = (g.row * 0.35).max(reach);
     let slope = rise / reach;
@@ -524,10 +570,27 @@ fn arrowhead(out: &mut Vec<Quad>, pen: Pen, tip: f32, y: f32) {
     for i in 0..4u8 {
         let reach = f32::from(3 - i);
         out.push(Quad {
-            x: tip - 4.0 + f32::from(i),
+            x: tip - HEAD + f32::from(i),
             y: y - reach - half,
             w: 1.0,
             h: 2.0 * reach + pen.width,
+            color: pen.color,
+            round: false,
+        });
+    }
+}
+
+/// [`arrowhead`] turned to point up at `tip` (below it) if `up`, else down
+/// (above it), in the lane at `x`.
+fn edge_arrowhead(out: &mut Vec<Quad>, pen: Pen, x: f32, tip: f32, up: bool) {
+    let half = pen.width / 2.0;
+    for i in 0..4u8 {
+        let reach = f32::from(i);
+        out.push(Quad {
+            x: x - reach - half,
+            y: if up { tip + reach } else { tip - 1.0 - reach },
+            w: 2.0 * reach + pen.width,
+            h: 1.0,
             color: pen.color,
             round: false,
         });
@@ -597,8 +660,8 @@ mod tests {
     use binbun_gui_view::listing::Arrow;
 
     use super::{
-        DASH, DASH_GAP, End, Geometry, Kind, StubStyle, colour, dashes, hit_at, lay_out, other_end,
-        stub_label, width,
+        DASH, DASH_GAP, Drawn, End, Geometry, HEAD, Kind, Quad, StubStyle, colour, dashes, hit_at,
+        lay_out, other_end, stub_label, width,
     };
     /// Eight distinct colours: the lanes' palette in these tests (each
     /// theme's own is tested with the themes).
@@ -623,6 +686,7 @@ mod tests {
             lanes,
             row: 10.0,
             height: 400.0,
+            top: 0.0,
             first: 100,
             offset: 0.0,
             label_char: 4.0,
@@ -747,8 +811,9 @@ mod tests {
             .map(|k| arrow(50 - u64::from(k % 50), 200 + u64::from(k), k))
             .collect();
         let drawn = lay_out(&g, &arrows, &PALETTE, 0x73, |_| false, label);
-        // Ten lanes of 400 px at a dash every 5 px.
-        assert!(drawn.quads.len() <= 10 * 80);
+        // Ten lanes of 400 px at a dash every 5 px, each with its
+        // arrowhead at the bottom edge.
+        assert!(drawn.quads.len() <= 10 * (80 + 4));
         assert_eq!(drawn.labels, []);
         assert!(drawn.quads.iter().all(|q| q.color & 0xff == 0x73));
     }
@@ -770,5 +835,149 @@ mod tests {
         for pair in scrolled.windows(2) {
             assert!(pair[0].0 + pair[0].1 <= pair[1].0);
         }
+    }
+
+    /// `arrow` alone at full strength.
+    fn draw(g: &Geometry, arrow: Arrow) -> Drawn {
+        lay_out(g, &[arrow], &PALETTE, 0x73, |_| true, label)
+    }
+
+    /// The rows of an arrowhead in lane `k` pointing up at the top edge
+    /// (`up`) or down at the bottom one, drawn with a line `width` wide.
+    fn edge_head(g: &Geometry, k: usize, up: bool, width: f32) -> Vec<Quad> {
+        (0..4u8)
+            .map(|i| {
+                let reach = f32::from(i);
+                Quad {
+                    x: g.x(k) - reach - width / 2.0,
+                    y: if up {
+                        g.top + reach
+                    } else {
+                        g.height - 1.0 - reach
+                    },
+                    w: 2.0 * reach + width,
+                    h: 1.0,
+                    color: colour(&PALETTE, 0),
+                    round: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether a quad in `drawn` is as wide as an arrowhead's base, a row
+    /// at the top edge (`top`) or the bottom one.
+    fn head_at_edge(g: &Geometry, drawn: &Drawn, top: bool) -> bool {
+        drawn.quads.iter().any(|q| {
+            let at_edge = if top {
+                q.y < g.top + HEAD
+            } else {
+                q.y + q.h > g.height - HEAD
+            };
+            at_edge && q.h <= 1.0 && q.w > 2.0
+        })
+    }
+
+    #[test]
+    fn an_arrow_to_a_target_off_screen_points_to_it_at_the_edge() {
+        let g = geometry(4);
+        // A loop's back edge (solid, thick) from line 130 to line 90,
+        // above the view: its head at the top edge, pointing up, the run
+        // ending at it.
+        let back = Arrow {
+            conditional: false,
+            ..arrow(130, 90, 0)
+        };
+        let drawn = draw(&g, back);
+        for row in edge_head(&g, 0, true, 2.0) {
+            assert!(drawn.quads.contains(&row), "{row:?}");
+        }
+        let run = |q: &&Quad| q.h > 1.0 && q.w >= 2.0;
+        assert_eq!(
+            drawn.quads.iter().filter(run).map(|q| q.y).reduce(f32::min),
+            Some(HEAD)
+        );
+        assert!(!head_at_edge(&g, &drawn, false));
+        // A forward branch (dashed, thin) from line 110 to line 150,
+        // below: its head at the bottom edge, pointing down.
+        let drawn = draw(&g, arrow(110, 150, 0));
+        for row in edge_head(&g, 0, false, 1.0) {
+            assert!(drawn.quads.contains(&row), "{row:?}");
+        }
+        assert!(
+            drawn
+                .quads
+                .iter()
+                .all(|q| q.y + q.h <= g.height - HEAD || q.h <= 1.0)
+        );
+        assert!(!head_at_edge(&g, &drawn, true));
+        // Both ends off screen: the head at the target's edge alone.
+        let drawn = draw(&g, arrow(50, 160, 0));
+        for row in edge_head(&g, 0, false, 1.0) {
+            assert!(drawn.quads.contains(&row), "{row:?}");
+        }
+        assert!(!head_at_edge(&g, &drawn, true));
+        // Under headers pinned over the view's top, a loop's head is at
+        // their edge, also for a target hidden under them.
+        let pinned = Geometry { top: 30.0, ..g };
+        for jump in [back, arrow(130, 101, 0)] {
+            let drawn = draw(&pinned, jump);
+            for row in edge_head(&pinned, 0, true, 2.0) {
+                assert!(drawn.quads.contains(&row), "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_arrow_from_a_source_off_screen_is_cut_at_the_edge() {
+        let g = geometry(4);
+        for jump in [arrow(90, 130, 0), arrow(150, 110, 0)] {
+            let drawn = draw(&g, jump);
+            assert!(!head_at_edge(&g, &drawn, true), "{jump:?}");
+            assert!(!head_at_edge(&g, &drawn, false), "{jump:?}");
+        }
+        // Its run still reaches the edge.
+        let drawn = draw(&g, arrow(90, 130, 0));
+        assert!(drawn.quads.iter().any(|q| q.y < 1.0 && q.h > 1.0));
+    }
+
+    #[test]
+    fn an_arrow_on_screen_has_no_edge_head() {
+        let g = geometry(4);
+        let drawn = draw(&g, arrow(130, 110, 0));
+        // Everything between its ends' rows, the head pointing right at
+        // the target.
+        let (top, bottom) = (g.y(110) - g.row / 2.0, g.y(130) + g.row / 2.0);
+        assert!(
+            drawn
+                .quads
+                .iter()
+                .all(|q| q.y >= top && q.y + q.h <= bottom)
+        );
+        assert!(drawn.quads.contains(&Quad {
+            x: g.tip() - 1.0,
+            y: g.y(110) - 1.0,
+            w: 1.0,
+            h: 2.0,
+            color: colour(&PALETTE, 0),
+            round: false,
+        }));
+    }
+
+    #[test]
+    fn a_click_on_an_edge_head_is_on_its_arrow() {
+        let g = geometry(4);
+        let up = arrow(130, 90, 1);
+        let down = arrow(110, 150, 0);
+        let drawn = lay_out(&g, &[up, down], &PALETTE, 0x73, |_| false, label);
+        // The heads' widest rows' outer pixels: the thick one's past its
+        // lane's run.
+        assert_eq!(
+            hit_at(&drawn.hits, g.x(1) - 3.9, 3.5),
+            Some((up.from, up.to))
+        );
+        assert_eq!(
+            hit_at(&drawn.hits, g.x(0) + 3.4, g.height - 3.5),
+            Some((down.from, down.to))
+        );
     }
 }

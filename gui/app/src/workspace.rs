@@ -2085,12 +2085,16 @@ impl Workspace {
 
     /// How many rows of `height` (logical) pane `id` shows.
     pub fn rows(&self, id: PaneId, height: f32) -> u64 {
+        rows_in(self.shown_height(id), self.row(height))
+    }
+
+    /// The height pane `id` shows its rows in, its last one cut by it.
+    pub fn shown_height(&self, id: PaneId) -> f32 {
         let h = self
             .panes
             .get(&id)
             .map_or(0.0, |s| f32::from(s.bounds.get().size.height));
-        let h = if h > 0.0 { h } else { 900.0 };
-        rows_in(h, self.row(height))
+        if h > 0.0 { h } else { 900.0 }
     }
 
     /// The code font's advance.

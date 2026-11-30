@@ -1832,14 +1832,15 @@ impl Workspace {
     /// The branch arrows of the functions with rows in `shown` of pane
     /// `id` (the listing's arrows, their lines mapped to the rows showing
     /// them: [`Document::arrows`]), in the arrow gutter from `left`: its right
-    /// edge at a function line's text. Those with an end on the cursor's
-    /// row at full strength.
+    /// edge at a function line's text, below the headers pinned at the top
+    /// (`pinned` high). Those with an end on the cursor's row at full
+    /// strength.
     fn unified_arrows(
         &self,
         id: PaneId,
         (sources, flat): (&Sources, &Flat),
         shown: std::ops::Range<usize>,
-        left: f32,
+        (left, pinned): (f32, f32),
     ) -> Option<AnyElement> {
         let theme = self.theme;
         let u = &self.panes.get(&id)?.unified;
@@ -1853,7 +1854,6 @@ impl Workspace {
             return None;
         }
         let row_h = self.row(self.settings.listing_line_height);
-        let rows = self.rows(id, self.settings.listing_line_height);
         let cw = self.char_width.unwrap_or(8.0);
         let g = Geometry {
             width: self.gutter_width(),
@@ -1861,7 +1861,8 @@ impl Workspace {
             gap: self.row(GAP),
             lanes: usize::try_from(self.settings.arrow_lanes).unwrap_or(usize::MAX),
             row: row_h,
-            height: f(rows) * row_h,
+            height: self.shown_height(id),
+            top: pinned,
             first: u.scroll.anchor.line,
             offset: u.scroll.anchor.offset,
             label_char: cw * LABEL_SCALE,
@@ -2368,7 +2369,12 @@ impl Workspace {
         }
         let total = flat.len() as u64;
         let bar = self.scrollbar(id, total, u.cursor as u64, u.scroll.anchor, visible);
-        let arrows = self.unified_arrows(id, (&sources, &flat), first..end, cols.marks);
+        let arrows = self.unified_arrows(
+            id,
+            (&sources, &flat),
+            first..end,
+            (cols.marks, f(pinned.len() as u64) * row_h),
+        );
         let minimap = self.unified_minimap(id, &flat, visible, cx);
         // The pc and the breakpoints on the scrollbar; "pc is elsewhere"
         // in a pane on its own not showing it.
