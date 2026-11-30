@@ -464,6 +464,7 @@ impl Workspace {
             .child(
                 ui.filter_field("sum", "Filter")
                     .end(Some("1 of 340"))
+                    .on_clear("g-filter-clear", |_, _, _| {})
                     .build(),
             )
             .child(

@@ -324,11 +324,25 @@ impl Workspace {
         let theme = self.theme;
         let typing = search.read(cx).focus_handle(cx).is_focused(window);
         let found: usize = pages.iter().map(|&(_, n)| n).sum();
+        let text = search.read(cx).value().to_string();
+        let cleared = search.clone();
         let field = ui
-            .filter_field("", "")
+            .filter_field(text, "")
             .input(Input::new(search).appearance(false).small())
             .caret(typing)
             .end((!query.is_empty()).then(|| found.to_string()))
+            .on_clear(
+                ("settings-search-clear", id.0),
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    // The search always shows: emptied, it keeps the keys.
+                    cleared.update(cx, |s, cx| {
+                        s.set_value("", window, cx);
+                        s.focus(window, cx);
+                    });
+                    this.reset_settings_scroll();
+                    cx.notify();
+                }),
+            )
             .build();
         let rows = pages.iter().map(|&(name, n)| {
             let on = current == Some(name);

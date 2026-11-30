@@ -354,11 +354,9 @@ impl Workspace {
                 self.map_activate(k, Opening::Linked { focus: true }, window, cx);
             }
             "escape" => {
-                if !self.sidebar.as_mut().is_some_and(|s| s.filter.escape()) {
+                if !self.map_escape() {
                     let to = self.layout.focused();
                     self.focus_pane(to, window, cx);
-                } else if filtered {
-                    self.select_first_match();
                 }
             }
             "backspace" => {
@@ -528,6 +526,22 @@ impl Workspace {
         if let Some(s) = &mut self.sidebar {
             s.filter.open();
         }
+    }
+
+    /// Escape in the filter's field, or its ×: the filter cleared and the
+    /// field hidden, the rows again (true); false at rest.
+    fn map_escape(&mut self) -> bool {
+        let Some(s) = &mut self.sidebar else {
+            return false;
+        };
+        let filtered = !s.filter.query().is_empty();
+        if !s.filter.escape() {
+            return false;
+        }
+        if filtered {
+            self.select_first_match();
+        }
+        true
     }
 
     /// Filter Sidebar: the sidebar shown and focused, its filter's field
@@ -749,6 +763,19 @@ impl Workspace {
             .filter_field(query.to_owned(), "Filter")
             .caret(focused)
             .end(end)
+            .on_clear(
+                "map-filter-clear",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    // As Escape in it: the tree keeps the focus.
+                    this.map_escape();
+                    let rows = usize::try_from(this.sidebar_rows()).unwrap_or(10);
+                    this.reveal_selected(rows);
+                    if let Some(s) = &this.sidebar {
+                        window.focus(&s.focus, cx);
+                    }
+                    cx.notify();
+                }),
+            )
             .build()
             .on_mouse_down(
                 MouseButton::Left,

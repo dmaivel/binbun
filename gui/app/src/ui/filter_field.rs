@@ -1,10 +1,13 @@
 //! A list's filter field, typed into from its list (the sidebar's map):
 //! the search icon, the query (else the placeholder), the caret while the
 //! list has the keys, and at the right in the placeholder's colour how
-//! many match while filtering ("12 of 340"). Without the caret: the
-//! editor's fill and the control edge; with it, the focus ring. It sits
-//! in a toolbar at its list's top, a separator under it, the same inset
-//! from the toolbar's every edge (`CONTROL_INSET`).
+//! many match while filtering ("12 of 340"), then while it holds text its
+//! × ([`FilterField::on_clear`]: a small ghost icon button, "Clear
+//! Filter", Esc; a click does what Escape does, the press leaving the
+//! focus where it is). Without the caret: the editor's fill and the
+//! control edge; with it, the focus ring. It sits in a toolbar at its
+//! list's top, a separator under it, the same inset from the toolbar's
+//! every edge (`CONTROL_INSET`).
 //!
 //! A field typed into itself (the settings' search) holds its caller's
 //! input instead ([`FilterField::input`]): the focus ring while it has
@@ -12,12 +15,15 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Div, SharedString, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Div, ElementId, SharedString, Window, div, px};
 
 use super::Ui;
 use super::scale::{CONTROL_INSET, ICON, ICON_GAP, RADIUS, ROW, ROW_INSIDE, SMALL};
 use crate::icons::icon;
 use crate::theme::hsla;
+
+/// What a click on a field's × runs.
+type Clear = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// A filter field being built ([`Ui::filter_field`]).
 #[must_use = "a field is drawn by `build`"]
@@ -28,6 +34,7 @@ pub struct FilterField {
     caret: bool,
     end: Option<SharedString>,
     input: Option<AnyElement>,
+    clear: Option<(ElementId, Clear)>,
 }
 
 impl std::fmt::Debug for FilterField {
@@ -41,7 +48,8 @@ impl std::fmt::Debug for FilterField {
 }
 
 impl Ui {
-    /// A filter field holding `query`, `placeholder` while it is empty.
+    /// A filter field holding `query`, `placeholder` while it is empty (a
+    /// field typed into itself: its input's text, for its ×).
     pub fn filter_field(
         self,
         query: impl Into<SharedString>,
@@ -54,6 +62,7 @@ impl Ui {
             caret: false,
             end: None,
             input: None,
+            clear: None,
         }
     }
 }
@@ -79,6 +88,18 @@ impl FilterField {
         self
     }
 
+    /// Its × (`id`) while it holds text: `clear` runs on a click, which
+    /// does what Escape in it does; the press neither moves the focus nor
+    /// reaches the field.
+    pub fn on_clear(
+        mut self,
+        id: impl Into<ElementId>,
+        clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.clear = Some((id.into(), Box::new(clear)));
+        self
+    }
+
     /// The toolbar holding the field, for its caller's click.
     pub fn build(self) -> Div {
         let Self {
@@ -88,8 +109,17 @@ impl FilterField {
             caret,
             end,
             input,
+            clear,
         } = self;
         let theme = ui.theme;
+        let clear = clear.filter(|_| !query.is_empty()).map(|(id, clear)| {
+            ui.icon_button(id, IconName::X)
+                .small()
+                .keeps_focus()
+                .build()
+                .tooltip(ui.tooltip("Clear Filter", Some("Esc".to_owned())))
+                .on_click(move |e, window, cx| clear(e, window, cx))
+        });
         let ring = if caret {
             theme.border_focused
         } else {
@@ -142,7 +172,8 @@ impl FilterField {
                     .text_size(ui.z(SMALL))
                     .text_color(hsla(theme.text_placeholder))
                     .child(end)
-            }));
+            }))
+            .children(clear);
         div()
             .flex()
             .flex_none()

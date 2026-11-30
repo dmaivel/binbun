@@ -1680,12 +1680,12 @@ mod tests {
         // Emptied and left: hidden.
         filter.leave();
         assert!(!filter.shown());
-        // Escape in it clears and hides it; at rest Escape is the tree's.
+        // Escape in it (or its ×) clears and hides it, back at rest; at
+        // rest Escape is the tree's.
         filter.open();
         assert!(filter.type_text("ab"));
         assert!(filter.escape());
-        assert!(!filter.shown());
-        assert_eq!(filter.query(), "");
+        assert_eq!(filter, Filter::default());
         assert!(!filter.escape());
     }
 
