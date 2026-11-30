@@ -1547,13 +1547,12 @@ impl Workspace {
                 } else {
                     theme.text_placeholder
                 };
-                // Its icon: a command's own (a generic one without), a
-                // setting's gear; muted but on the selected row.
+                // Its icon: a command's own (none without, its place kept so
+                // the names align), a setting's gear; muted but on the
+                // selected row.
                 let glyph = match item {
-                    PaletteItem::Command(c) => {
-                        commands::icon(c).map_or_else(|| IconName::ChevronsRight.path(), icon_path)
-                    }
-                    PaletteItem::Setting(_) => IconName::Settings.path(),
+                    PaletteItem::Command(c) => commands::icon(c).map(icon_path),
+                    PaletteItem::Setting(_) => Some(IconName::Settings.path()),
                 };
                 let glyph_color = if picker.selected == index {
                     theme.text
@@ -1565,7 +1564,12 @@ impl Workspace {
                     .items_center()
                     .gap(ui.z(space::S8))
                     .min_w_0()
-                    .child(icon_at(glyph, ui.z(ICON), hsla(glyph_color)))
+                    .child(match glyph {
+                        Some(glyph) => {
+                            icon_at(glyph, ui.z(ICON), hsla(glyph_color)).into_any_element()
+                        }
+                        None => div().flex_none().size(ui.z(ICON)).into_any_element(),
+                    })
                     .child(self.matched(&label, positions, base));
                 let right = div()
                     .flex()
