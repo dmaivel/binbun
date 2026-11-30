@@ -1,4 +1,4 @@
-//! The Frames panel (a right-dock tab): each thread a section header over
+//! The Frames panel (in the right dock): each thread a section header over
 //! its frames (the stop's thread first and open, the others folded, their
 //! state at the header's end; a click opens one, its frames read then; a
 //! program of one thread keeps its one header), innermost first, each a
@@ -13,9 +13,9 @@
 //! moves the views to its call (`--debug-frame-line`); another thread's
 //! makes that thread the one the panels read and the steps step. The last stop's
 //! frames stay greyed while the program runs and after it ended; with no
-//! session, how to start one. The binary's first session puts Frames
-//! among the dock's tabs with the debugger's other panels; a stop never
-//! takes the front from a panel the person is using.
+//! session, how to start one. The binary's first session homes Frames in
+//! the dock's top half with the debugger's other panels; a stop never
+//! takes a half from a panel the person is using.
 
 use binbun_gui_view::FunctionId;
 use binbun_gui_view::View;

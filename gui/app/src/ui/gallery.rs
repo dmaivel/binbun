@@ -304,6 +304,10 @@ impl Workspace {
                     row()
                         .child(menu)
                         .child(ui.dropdown_field("g-field", "IBM Plex Sans", false))
+                        .child(
+                            ui.search_button("g-search", "program-x86_64.elf")
+                                .w(ui.z(200.0)),
+                        )
                         .child(ui.link("g-link", "and 3 more"))
                         .child(ui.chip("g-chip", IconName::SquareFunction, "loop_sum"))
                         .child(ui.place("g-place", "checked_add \u{b7} 11EB"))

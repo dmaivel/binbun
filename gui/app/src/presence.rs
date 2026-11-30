@@ -22,9 +22,9 @@
 //!   goes there), ticks at about one spot kept apart.
 //! - **The status bar** says the session: how many are in it, the link (how
 //!   it goes and its round trip; addresses only in its tooltip), a peer's
-//!   last change for a while, and the conflicts and refused changes when
-//!   there are any (a click opens their list).
-//! - **The session panels** (right dock tabs) are the chat (under each
+//!   last change for a while; the conflicts and refused changes are
+//!   counted on their panels' buttons at its right end.
+//! - **The session panels** (in the right dock) are the chat (under each
 //!   day's header, messages grouped by author as Threads' posts, this
 //!   person as `You`; the session's comings and goings as timed lines with
 //!   their icon, one person leaving and joining again within minutes
@@ -58,7 +58,7 @@ use binbun_gui_view::selection::{TextPos, item_lines};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::sharing::{
     Admission, EditsOff, PeopleEntry, Presence, history_label, listed_text, listing_text,
-    more_title, pending_text, people_list, person_meta, sends_summary,
+    more_title, people_list, person_meta, sends_summary,
 };
 use binbun_gui_view::talk::{Dot, Participant, YOU};
 use binbun_gui_view::{Node, View};
@@ -102,7 +102,7 @@ use crate::ui::switch::switch;
 use crate::ui::tag::Tone;
 use crate::ui::tooltip::Tip;
 use crate::workspace::{ICON, ICON_BUTTON, TITLE_PAD, Workspace};
-use binbun_gui_view::collab::{count_text, session_text, shown_name, stop_text};
+use binbun_gui_view::collab::{session_text, shown_name, stop_text};
 use gpui_kit::component::Disableable as _;
 
 /// How long the status bar says a peer's change or a follow.
@@ -632,8 +632,8 @@ impl Workspace {
     /// three overlapping, each ringed in the bar's colour, the one
     /// followed in the accent, an impostor in red; a click shows their
     /// card) and `+N` for the rest; then Share, or once in a session
-    /// Shared (its popover) and the chat. A tooltip shows only while what
-    /// its control opens is closed.
+    /// Shared (its popover). A tooltip shows only while what its control
+    /// opens is closed.
     pub fn collab_titlebar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme;
         let ui = self.ui();
@@ -725,7 +725,7 @@ impl Workspace {
                     this.run(Command::ShareProject, window, cx);
                 }))
             });
-        // Avatars · Shared · chat.
+        // Avatars · Shared.
         let pile = (!avatars.is_empty()).then(|| {
             div()
                 .flex()
@@ -735,9 +735,6 @@ impl Workspace {
         });
         let mut out: Vec<AnyElement> = pile.into_iter().collect();
         out.push(button.into_any_element());
-        if live {
-            out.push(self.chat_button(cx));
-        }
         out
     }
 
@@ -759,54 +756,9 @@ impl Workspace {
             }))
     }
 
-    /// The title bar's chat button, in a session only, the chat's
-    /// notification place: its dot in the accent while chat messages are
-    /// unread, red while a mention of this person in the chat is not seen.
-    /// A click goes to the newest mention, else shows or hides the chat (as
-    /// Ctrl+K S).
-    fn chat_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let open = self.panel_shown(Panel::Session(Tab::Chat));
-        let mark = self
-            .collab
-            .unread
-            .dot()
-            .map(|dot| self.notification_dot(dot));
-        div()
-            .id("chat-button")
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(self.z(ICON_BUTTON))
-            .rounded(self.z(4.0))
-            .when(open, |d| d.bg(hsla(theme.element_selected)))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
-            .tooltip(self.key_tooltip("Chat", Command::SessionPanel))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                match this.collab.unread.newest() {
-                    Some(id) => this.jump_to_chat(id, cx),
-                    None => this.toggle_panel(Panel::Session(Tab::Chat)),
-                }
-                cx.notify();
-            }))
-            .child(icon(
-                IconName::MessageSquare,
-                self.z(ICON),
-                hsla(if open { theme.text } else { theme.text_muted }),
-            ))
-            .children(mark)
-            .into_any_element()
-    }
-
     /// Shows the chat scrolled to message `id` (a mention of this person),
     /// the message washed in the accent for a moment.
-    fn jump_to_chat(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.open_panel(Panel::Session(Tab::Chat));
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CHAT_WASH).await;
@@ -2389,8 +2341,8 @@ impl Workspace {
             .hover(|s| s.bg(hsla(self.theme.element_hover)))
     }
 
-    /// The status bar's session item, status only (no badge: the title
-    /// bar's chat button and the threads button carry those): sharing or
+    /// The status bar's session item, status only (no badge: the Chat and
+    /// Threads buttons carry those): sharing or
     /// joined, how many, the link (`Sharing · 3 people · loopback
     /// 0.7 ms`; its addresses in the tooltip only); a click shows the chat.
     fn status_session(&self, hosting: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2458,100 +2410,23 @@ impl Workspace {
         )
     }
 
-    /// The status bar's session part: the people and the link, `threads`
-    /// (the threads button) beside them; the conflicts, the edits not yet
-    /// shared, those not in this project and the changes refused, each an
-    /// icon and its number in its meaning's colour while there are any (a
-    /// click opens their list; the tooltip says what); View only while
-    /// this window may not edit the session; a peer's last change.
-    pub fn render_collab_status(
-        &self,
-        threads: Option<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let theme = self.theme;
-        let ui = self.ui();
-        let conflicts = self.session.as_ref().map_or(0, |s| s.conflicts().len());
-        // What the Refused panel lists.
-        let refused = self.refused().len();
+    /// The status bar's session part: the people and the link; View only
+    /// while this window may not edit the session; a peer's last change.
+    /// The counts of the session's lists are on their panels' buttons
+    /// (`panel_buttons`).
+    pub fn render_collab_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let net = self.collab.net.as_ref();
-        let (pending, apart) = (
-            self.collab.local.pending.len(),
-            self.collab.local.apart.len(),
-        );
         let view_only = self.status_view_only();
-        if net.is_none()
-            && conflicts == 0
-            && threads.is_none()
-            && pending == 0
-            && apart == 0
-            && view_only.is_none()
-        {
+        if net.is_none() && view_only.is_none() {
             return None;
         }
         let session = net.map(|net| self.status_session(net.hosting(), cx));
-        // Each counter in its meaning: conflicts and edits kept apart ask
-        // for attention, refused edits failed, edits not yet shared wait.
-        let counter =
-            |id: &'static str, glyph: IconName, n: usize, color: u32, tip: String, tab: Tab| {
-                (n > 0).then(|| {
-                    self.status_item(id)
-                        .tooltip(ui.tooltip(tip, None))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_panel(Panel::Session(tab));
-                            cx.notify();
-                        }))
-                        .child(icon(glyph, self.z(ICON), hsla(color)))
-                        .child(div().text_color(hsla(color)).child(n.to_string()))
-                })
-            };
-        let conflicts = counter(
-            "status-conflicts",
-            IconName::GitMergeConflict,
-            conflicts,
-            theme.conflict,
-            count_text(conflicts, "conflict", "conflicts"),
-            Tab::Conflicts,
-        );
-        let refused = counter(
-            "status-refused",
-            IconName::Ban,
-            refused,
-            theme.error,
-            count_text(refused, "change refused", "changes refused"),
-            Tab::Refused,
-        );
-        let not_in = counter(
-            "status-apart",
-            IconName::Link2Off,
-            apart,
-            theme.warning,
-            count_text(
-                apart,
-                "edit not in this project",
-                "edits not in this project",
-            ),
-            Tab::Local,
-        );
-        let pending = counter(
-            "status-pending",
-            IconName::Upload,
-            pending,
-            theme.text_muted,
-            pending_text(pending).unwrap_or_default(),
-            Tab::Local,
-        );
         Some(
             div()
                 .flex()
                 .items_center()
                 .min_w_0()
                 .children(session)
-                .children(threads)
-                .children(conflicts)
-                .children(pending)
-                .children(not_in)
-                .children(refused)
                 .children(view_only)
                 .children(self.status_notice())
                 .into_any_element(),

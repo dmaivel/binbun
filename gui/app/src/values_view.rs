@@ -1,4 +1,4 @@
-//! The Variables, Registers and Stack panels (right-dock tabs) at a stop,
+//! The Variables, Registers and Stack panels (in the right dock) at a stop,
 //! each value drawn by the one value component (`ui::value`): its changed
 //! state the `--modified` wash, greyed while the program runs and until a
 //! new stop's reads come.

@@ -1,10 +1,12 @@
-//! The title bar, one row of the interface font (32 px at 13 px): the menu
-//! bar (built from the command registry: every item's keys, states and
-//! checks are the registry's), a quiet command center in place of the
-//! window title (the file and the cursor's function, plain text, a faint
-//! field on hover; a click opens go anywhere), the shared session's
-//! participants (their avatars: a click follows them), and the window
-//! controls when the platform
+//! The title bar, one row of the interface font (32 px at 13 px): the
+//! application menu folded into ≡ (a click or F10 unfolds the menu names
+//! in its place, File open; the menus are built from the command
+//! registry: every item's keys, states and checks are the registry's;
+//! closing the open menu folds them back), the command center in place of
+//! the window title (the binary's name in a field, a search icon at its
+//! left; a click opens go anywhere), the shared session's participants
+//! (their avatars: a click follows them), and the window controls when
+//! the platform
 //! wants client-side decorations (GPUI Kit's title bar draws them, moves
 //! the window on a drag and maximises it on a double click). On macOS the
 //! menus are the native application menu instead. Either way the
@@ -96,13 +98,7 @@ impl Workspace {
         });
         let sub = cx.subscribe_in(&popup, window, |this, _, _: &DismissEvent, window, cx| {
             this.menu = None;
-            // An overlay the menu opened keeps the focus it took.
-            if this.about || this.files_and_folders.is_open() {
-                window.focus(&this.overlay_focus, cx);
-            } else if this.picker.is_none() && this.prompt.is_none() && this.field.is_none() {
-                let id = this.layout.focused();
-                this.focus_pane(id, window, cx);
-            }
+            this.menu_closed(window, cx);
         });
         popup.update(cx, |p, cx| {
             let handle = p.focus_handle(cx);
@@ -116,23 +112,28 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Gives the focus back once the open menu closed (the names fold back
+    /// into ≡ as `menu` is none).
+    fn menu_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An overlay the menu opened keeps the focus it took.
+        if self.about || self.files_and_folders.is_open() {
+            window.focus(&self.overlay_focus, cx);
+        } else if self.picker.is_none() && self.prompt.is_none() && self.field.is_none() {
+            let id = self.layout.focused();
+            self.focus_pane(id, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The menu left or right of the open one (arrows in a menu).
     pub fn neighbour_menu(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.menu.as_ref().map(|m| m.menu) else {
             return;
         };
-        let all = Menu::ALL;
-        let i = all.iter().position(|m| *m == open).unwrap_or(0);
-        let next = if right {
-            (i + 1) % all.len()
-        } else {
-            (i + all.len() - 1) % all.len()
-        };
-        if let Some(&menu) = all.get(next) {
-            self.open_menu(menu, window, cx);
-        }
+        self.open_menu(open.beside(right), window, cx);
     }
 
+    /// F10 unfolds the menus, File open (and leaves an open one as it is);
     /// Alt+letter opens a menu (its title's first letter); a lone Alt tap
     /// opens the first. Whether the key was taken.
     pub fn menu_keys(
@@ -146,6 +147,12 @@ impl Workspace {
             return false;
         }
         let m = e.keystroke.modifiers;
+        if e.keystroke.key == "f10" && !m.modified() {
+            if self.menu.is_none() {
+                self.open_menu(Menu::File, window, cx);
+            }
+            return true;
+        }
         if !m.alt || m.control || m.shift || m.platform {
             return false;
         }
@@ -173,7 +180,7 @@ impl Workspace {
     ) {
         let m = e.modifiers;
         // Ctrl draws the chat's ordinary words that are names as links.
-        if self.right_dock.is_open(Panel::Session(Tab::Chat)) {
+        if self.right_dock.shows(Panel::Session(Tab::Chat)) {
             cx.notify();
         }
         let only_alt = m.alt && !m.control && !m.shift && !m.platform;
@@ -193,14 +200,16 @@ impl Workspace {
     pub fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let mut menus = div().flex().flex_none().items_center().h_full();
+        // On macOS the menus are the native application menu.
         if !cfg!(target_os = "macos") {
-            for menu in Menu::ALL {
-                let open = self
-                    .menu
-                    .as_ref()
-                    .filter(|m| m.menu == menu)
-                    .map(|m| m.popup.clone());
-                menus = menus.child(self.menu_title(menu, open, cx));
+            match self.menu.as_ref().map(|m| (m.menu, m.popup.clone())) {
+                None => menus = menus.child(self.menu_button(cx)),
+                Some((open, popup)) => {
+                    for menu in Menu::ALL {
+                        let popup = (menu == open).then(|| popup.clone());
+                        menus = menus.child(self.menu_title(menu, popup, cx));
+                    }
+                }
             }
         }
         let avatars = self.collab_titlebar(cx);
@@ -250,6 +259,23 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// ≡, the menus folded: a press unfolds them, File open.
+    fn menu_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ui = self.ui();
+        let f10 = commands::stroke_labels("f10").join(" ");
+        ui.icon_button("menu", IconName::Menu)
+            .build()
+            .tooltip(ui.tooltip("Menu", Some(f10)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.open_menu(Menu::File, window, cx);
+                }),
+            )
+    }
+
     fn menu_title(
         &self,
         menu: Menu,
@@ -277,7 +303,7 @@ impl Workspace {
                     cx.stop_propagation();
                     if this.menu.as_ref().is_some_and(|m| m.menu == menu) {
                         this.menu = None;
-                        cx.notify();
+                        this.menu_closed(window, cx);
                     } else {
                         this.open_menu(menu, window, cx);
                     }
@@ -299,56 +325,26 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The command center: `file — function` (of a universal file, its
-    /// slice after the file), plain at rest, a faint field on hover; a
-    /// click opens go anywhere. `narrowed` while the debugger's controls
-    /// follow it.
+    /// The command center: the binary's name (of a universal file, its
+    /// slice after the file) in a field; a click opens go anywhere.
+    /// `narrowed` while the debugger's controls follow it.
     fn command_center(&self, narrowed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
         let Some(session) = &self.session else {
             return div().into_any_element();
         };
-        let mut text = titled_file(session);
-        if let Some(address) = self.current_address() {
-            let place = self
-                .listing
-                .as_ref()
-                .and_then(|l| {
-                    let named = l.function_of(address).map_or(address, |(_, e)| e);
-                    l.shown_name(named, session.overlay()).map(str::to_owned)
-                })
-                .unwrap_or_else(|| format!("{address:X}"));
-            let place = self
-                .demangled
-                .get(&place)
-                .and_then(Clone::clone)
-                .unwrap_or(place);
-            text = format!("{text} — {place}");
-        }
-        div()
-            .id("command-center")
-            .max_w(self.z(if narrowed {
+        self.ui()
+            .search_button("command-center", titled_file(session))
+            .w(self.z(if narrowed {
                 CENTER_NARROWED
             } else {
                 CENTER_WIDE
             }))
-            .min_w_0()
-            .h(self.z(MENU_TITLE))
-            .px(self.z(10.0))
-            .flex()
-            .items_center()
-            .rounded(self.z(4.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_color(hsla(theme.text_muted))
-            .hover(|s| s.bg(hsla(theme.element_hover)))
+            .tooltip(self.key_tooltip("Go Anywhere…", Command::GoAnywhere))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|this, _, window, cx| this.run(Command::GoAnywhere, window, cx)))
-            .child(text)
             .into_any_element()
     }
 
@@ -520,17 +516,13 @@ impl Workspace {
     }
 }
 
-/// Roughly how wide the menu bar is (logical): each title's letters and
-/// padding.
+/// How wide the menus are folded (logical): ≡ (on macOS, the window's
+/// buttons).
 fn menu_bar_width() -> f32 {
     if cfg!(target_os = "macos") {
         return 80.0;
     }
-    Menu::ALL
-        .iter()
-        .map(|menu| f(menu.title().len()) * 7.5 + 12.0)
-        .sum::<f32>()
-        + 4.0
+    ICON_BUTTON + 4.0
 }
 
 /// Roughly how wide the chip is with its words (logical): the tag's

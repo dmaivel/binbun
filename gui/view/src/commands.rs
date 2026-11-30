@@ -499,6 +499,20 @@ impl Menu {
             Self::Help => "Help",
         }
     }
+
+    /// The menu beside it in the menu bar, right of it or left (Left and
+    /// Right in an open menu), round from one end to the other.
+    #[must_use]
+    pub fn beside(self, right: bool) -> Self {
+        let all = Self::ALL;
+        let i = all.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if right {
+            (i + 1) % all.len()
+        } else {
+            (i + all.len() - 1) % all.len()
+        };
+        all.get(next).copied().unwrap_or(self)
+    }
 }
 
 /// The most entries a menu (or a submenu) holds at one level, so that it
@@ -3433,6 +3447,16 @@ mod tests {
                 assert_eq!(info, Some(Some(sub.menu())), "{sub:?} {command:?}");
             }
         }
+    }
+
+    /// Left and Right go to the menu beside, round from Help to File and
+    /// back.
+    #[test]
+    fn left_and_right_go_round_the_menus() {
+        assert_eq!(Menu::File.beside(true), Menu::Edit);
+        assert_eq!(Menu::Edit.beside(false), Menu::File);
+        assert_eq!(Menu::File.beside(false), Menu::Help);
+        assert_eq!(Menu::Help.beside(true), Menu::File);
     }
 
     #[test]

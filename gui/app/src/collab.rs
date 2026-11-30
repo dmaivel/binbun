@@ -283,7 +283,7 @@ pub(crate) struct Resolved {
     pub(crate) ms: u64,
 }
 
-/// A chat message gone to from the title bar's chat icon (the newest
+/// A chat message gone to from the status bar's Chat button (the newest
 /// mention of this person): scrolled to once drawn, washed in the accent
 /// for a moment.
 pub(crate) struct ChatJump {
@@ -3087,7 +3087,7 @@ impl Workspace {
 
     /// The refused changes, by this peer's checks and the session's, each
     /// once.
-    fn refused(&self) -> Vec<Refused> {
+    pub(crate) fn refused(&self) -> Vec<Refused> {
         let mut refused = self
             .collab
             .net

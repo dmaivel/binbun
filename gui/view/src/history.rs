@@ -74,6 +74,12 @@ impl History {
     pub fn can_forward(&self) -> bool {
         !self.forward.is_empty()
     }
+
+    /// The addresses back goes to, oldest first: the places visited
+    /// before the current one (go anywhere's recent places).
+    pub fn visited(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.back.iter().map(|location| location.address)
+    }
 }
 
 /// The trail the linked panes share, and each pane on its own's.

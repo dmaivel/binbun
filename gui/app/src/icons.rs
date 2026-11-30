@@ -82,6 +82,7 @@ icon_assets!(
         LogOut,
         MapPin,
         Maximize2,
+        Menu,
         Minimize2,
         MessageSquare,
         MessageSquareDashed,
@@ -235,11 +236,13 @@ fn framed_mark(path: &str) -> Option<Vec<u8>> {
 
 /// Icon `name`, `size` square, drawn in `color`.
 pub fn icon(name: IconName, size: Pixels, color: Hsla) -> Svg {
-    svg()
-        .path(name.path())
-        .flex_none()
-        .size(size)
-        .text_color(color)
+    icon_at(name.path(), size, color)
+}
+
+/// The icon at asset `path` (a registry command's, [`crate::popup::icon_path`]),
+/// `size` square, drawn in `color`.
+pub fn icon_at(path: SharedString, size: Pixels, color: Hsla) -> Svg {
+    svg().path(path).flex_none().size(size).text_color(color)
 }
 
 #[cfg(test)]

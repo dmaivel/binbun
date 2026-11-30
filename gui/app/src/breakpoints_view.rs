@@ -1,4 +1,4 @@
-//! The Breakpoints panel (a right-dock tab): each breakpoint in the order
+//! The Breakpoints panel (in the right dock): each breakpoint in the order
 //! it was set, a two-line row: its enable checkbox; its glyph, its place
 //! (the function in the UI font, the offset in the code font) and how
 //! many times the program stopped at it; under them its kind and the code

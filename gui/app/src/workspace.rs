@@ -292,28 +292,34 @@ pub struct Prompt {
     pub(crate) _sub: Subscription,
 }
 
-/// An open picker: go anywhere, or the command palette.
+/// An open picker: go anywhere (the command palette after `>`), or a
+/// choice.
 pub struct Picker {
     /// Which.
     pub kind: PickerKind,
     /// The query.
     pub input: Entity<InputState>,
-    /// The rows matching it (indices of the candidates).
+    /// The rows matching it (indices of what [`Self::shows`] lists).
     pub rows: Vec<(usize, Vec<usize>)>,
     /// The address the query spells, if it is one in the image.
     pub address: Option<u64>,
     /// The selected row.
     pub selected: usize,
+    /// What go anywhere lists for the query.
+    pub shows: binbun_gui_view::goto::Shows,
+    /// Go anywhere's rows with nothing typed: the places visited, else
+    /// the functions (built when it opens).
+    pub places: Vec<binbun_gui_view::goto::Candidate>,
+    /// Whether `places` are places visited.
+    pub visited: bool,
     pub(crate) _sub: Subscription,
 }
 
 /// What a picker picks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
-    /// A name or an address.
+    /// A name or an address; after `>`, a command or a setting.
     GoTo,
-    /// A command or a setting.
-    Palette,
     /// A binary opened before.
     Recent,
     /// A theme, previewed as it is selected.
@@ -340,15 +346,15 @@ impl PickerKind {
     }
 
     /// What its field says while empty: the agent picker's (the first
-    /// start's question) where the answer is changed.
+    /// start's question) where the answer is changed; go anywhere's what
+    /// to type.
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Agent => {
                 "The agent the robot starts · changed later: right-click it, or Settings › Agents"
             }
-            Self::GoTo
-            | Self::Palette
-            | Self::Recent
+            Self::GoTo => "Go to a function, address, string or symbol…",
+            Self::Recent
             | Self::Theme
             | Self::Slice
             | Self::Project
@@ -570,8 +576,6 @@ pub struct Workspace {
     pub choosing: Option<Choosing>,
     /// Go anywhere's candidates (built when it opens).
     pub candidates: Vec<binbun_gui_view::goto::Candidate>,
-    /// Go anywhere's last query (preselected when it opens again).
-    pub last_goto: String,
     /// The enumeration pickers' rows (built when one opens): each name,
     /// with how the number reads by it (Show as Enum) or nothing (Edit
     /// Enum).
@@ -846,7 +850,6 @@ impl Workspace {
             slicing: None,
             choosing: None,
             candidates: Vec::new(),
-            last_goto: String::new(),
             enum_choices: Vec::new(),
             agent_choices: Vec::new(),
             enum_number: None,
@@ -1312,7 +1315,7 @@ impl Workspace {
         // The Origin's question went with the analysis; the Pathfinder's
         // is read and asked again.
         self.close_panel(Panel::Origin);
-        if self.right_dock.is_open(Panel::Pathfinder) {
+        if self.right_dock.shows(Panel::Pathfinder) {
             self.pathfinder_opened();
         }
         self.peek = None;
@@ -2818,7 +2821,7 @@ impl Workspace {
             Command::ToggleIslands => self.toggle_setting("window.islands", window, cx),
             Command::Settings => self.open_tab(id, TabKind::Settings, window, cx),
             Command::KeyMap => self.open_settings_page(KEY_BINDINGS, window, cx),
-            Command::Palette => self.open_picker(PickerKind::Palette, window, cx),
+            Command::Palette => self.open_picker_with(PickerKind::GoTo, ">", window, cx),
             Command::GoAnywhere => self.open_picker(PickerKind::GoTo, window, cx),
             Command::Back => self.back(cx),
             Command::Forward => self.forward(cx),

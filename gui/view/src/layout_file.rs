@@ -11,9 +11,12 @@
 //! and shells alone moved into it, and the console of one older still
 //! (`console = true`, a dock of its own).
 //! The right dock's panels that restore from the project alone (the
-//! threads, the history, the Pathfinder) are `[right]`: each half's panels
-//! and the one in front, the top half's share while they are stacked,
-//! whether it is shown; without such a panel there is no `[right]`.
+//! threads, the history, the Pathfinder) and the debugger's are
+//! `[right]`: each half's panels (those whose home it is) and the one it
+//! shows, if any, the top half's share while they are stacked, whether it
+//! is shown; without such a panel there is no `[right]`. A file written
+//! while the dock had tabs reads the same: a half's front tab is the
+//! panel it shows, its other tabs are homed in it.
 //! A tab of code also keeps its place (its cursor's address) and whether
 //! it was a graph. A file of another format (written before panes were
 //! views, [`FORMAT`]) is not read: the window opens as it does the first
@@ -112,14 +115,14 @@ impl SavedPanel {
     }
 }
 
-/// One half of the right dock as saved: its panels in order, the one in
-/// front.
+/// One half of the right dock as saved: the panels whose home it is, the
+/// one it shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedHalf {
     /// Its panels.
     pub panels: Vec<SavedPanel>,
-    /// The one in front, by its index in `panels`.
-    pub active: usize,
+    /// The one it shows, by its index in `panels` (none: it is closed).
+    pub active: Option<usize>,
 }
 
 /// The right dock as saved: its halves (top, then the one stacked under
@@ -454,8 +457,9 @@ fn read_dock(table: &Table) -> Option<DockParts<SavedTab>> {
 }
 
 /// The right dock as written: each half's panels (`top`, `bottom`) and
-/// the one in front, the top half's share, whether it is shown and the
-/// debugger's panels were laid out.
+/// the one it shows (`top_active`, none while it shows none), the top
+/// half's share, whether it is shown and the debugger's panels were laid
+/// out.
 fn right_table(right: &SavedRight) -> Table {
     let mut table = Table::new();
     table.insert("shown", toml_edit::value(right.shown));
@@ -466,16 +470,15 @@ fn right_table(right: &SavedRight) -> Table {
     for (half, key) in right.halves.iter().zip(["top", "bottom"]) {
         let panels: Array = half.panels.iter().map(|p| p.name()).collect();
         table.insert(key, Item::Value(Value::Array(panels)));
-        table.insert(
-            &format!("{key}_active"),
-            toml_edit::value(index(half.active)),
-        );
+        if let Some(active) = half.active {
+            table.insert(&format!("{key}_active"), toml_edit::value(index(active)));
+        }
     }
     table
 }
 
-/// The right dock read back (a panel it does not know skipped, the one in
-/// front kept among its half's); `None` without a panel, unless the
+/// The right dock read back (a panel it does not know skipped, the one
+/// shown kept among its half's); `None` without a panel, unless the
 /// debugger's were laid out.
 fn read_right(table: &Table) -> Option<SavedRight> {
     let names = |key: &str| {
@@ -495,8 +498,8 @@ fn read_right(table: &Table) -> Option<SavedRight> {
             .get(&format!("{key}_active"))
             .and_then(Item::as_integer)
             .and_then(|a| usize::try_from(a).ok())
-            .unwrap_or(0)
-            .min(panels.len().saturating_sub(1));
+            .filter(|_| !panels.is_empty())
+            .map(|a| a.min(panels.len() - 1));
         SavedHalf { panels, active }
     };
     let halves = [half("top"), half("bottom")];
@@ -1607,10 +1610,10 @@ tabs = [{ kind = "strings" }]
         }
     }
 
-    /// The right dock's panels round-trip by half with the one in front,
-    /// its share, whether it is shown and the debugger's panels were laid
-    /// out; a panel the file does not know is skipped, and a dock left
-    /// without one is none unless the debugger's were laid out.
+    /// The right dock's panels round-trip by half with the one shown (or
+    /// none), its share, whether it is shown and the debugger's panels
+    /// were laid out; a panel the file does not know is skipped, and a
+    /// dock left without one is none unless the debugger's were laid out.
     #[test]
     fn the_right_dock_round_trips_and_skips_what_it_does_not_know() {
         let mut before = saved();
@@ -1618,11 +1621,11 @@ tabs = [{ kind = "strings" }]
             halves: [
                 SavedHalf {
                     panels: vec![SavedPanel::Threads, SavedPanel::Pathfinder],
-                    active: 1,
+                    active: Some(1),
                 },
                 SavedHalf {
                     panels: vec![SavedPanel::Review, SavedPanel::Stack],
-                    active: 0,
+                    active: None,
                 },
             ],
             split: 0.375,
@@ -1641,7 +1644,7 @@ tabs = [{ kind = "strings" }]
         let top = &after.right.unwrap().halves[0];
         assert_eq!(
             (top.panels.as_slice(), top.active),
-            ([SavedPanel::Threads].as_slice(), 0)
+            ([SavedPanel::Threads].as_slice(), Some(0))
         );
 
         let none = text

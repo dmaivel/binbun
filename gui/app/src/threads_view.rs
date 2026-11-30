@@ -42,7 +42,7 @@
 //!   no longer says what was quoted; Accept (the edits chosen, one undo
 //!   step) and Dismiss with a reason. Viewers see it, the buttons off, why
 //!   in their tooltips. One made in no thread opens on its own.
-//! - **Unread**: the status bar's threads button's dot, the accent for
+//! - **Unread**: the status bar's Threads button's dot, the accent for
 //!   new threads and replies in threads one is part of, red for a mention;
 //!   a click opens the newest mention's thread, else the newest unread
 //!   one. A thread's are seen once it shows in the panel.
@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use binbun_gui_view::collab::{avatar_rgb, local_clock, local_full, shown_name};
-use binbun_gui_view::commands::{self, Command};
+use binbun_gui_view::commands::Command;
 use binbun_gui_view::findings::{self, status_shown};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{LineKind, Role as TokenRole};
@@ -102,7 +102,7 @@ use crate::ui::scale::{
 };
 use crate::ui::status::{Dot as StatusDot, Status};
 use crate::ui::tag::Tone;
-use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace, f};
+use crate::workspace::{ICON, TOOLBAR_PAD, TabKind, Workspace, f};
 
 /// The right dock's width while the threads or the review are in it.
 pub const DOCK_WIDTH: f32 = 380.0;
@@ -253,7 +253,7 @@ pub struct ThreadsUi {
     pub all: Vec<Thread>,
     /// Every suggestion, as of the last event.
     pub suggestions: Vec<Suggestion>,
-    /// What is not seen of the threads (the threads button's dot).
+    /// What is not seen of the threads (the Threads button's dot).
     pub unread: ThreadsUnread,
     /// The thread open in the panel.
     pub open: Option<OpId>,
@@ -3328,54 +3328,6 @@ impl Workspace {
         let y = (f(row) - f(anchor.line)) * row_h - anchor.offset;
         let y = y.clamp(0.0, (f32::from(b.size.height) - row_h).max(0.0));
         Some((point(b.origin.x + px(left), b.origin.y + px(y)), row_h))
-    }
-
-    /// The status bar's threads button (left, beside the session), the
-    /// threads' notification place: the dot as the chat icon's (the accent
-    /// for new threads and replies unread, red for a mention unread). A
-    /// click opens the newest mention's thread, else the newest unread
-    /// one, else shows or hides the panel (as Ctrl+K D).
-    pub fn threads_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.session.as_ref()?;
-        let theme = self.theme;
-        let on = self.panel_shown(Panel::Threads);
-        let title = commands::lookup(Command::Threads).map_or("", |i| i.title);
-        Some(
-            div()
-                .id("threads-toggle")
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(self.z(ICON_BUTTON))
-                .rounded(self.z(4.0))
-                .when(on, |d| d.bg(hsla(theme.element_selected)))
-                .hover(|s| s.bg(hsla(theme.element_hover)))
-                .tooltip(self.key_tooltip(title, Command::Threads))
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    match this.threads.unread.newest() {
-                        Some(thread) => this.open_thread(thread, window, cx),
-                        None => this.run(Command::Threads, window, cx),
-                    }
-                }))
-                .child(icon(
-                    IconName::MessageSquareText,
-                    self.z(ICON),
-                    hsla(if on { theme.text } else { theme.text_muted }),
-                ))
-                .children(
-                    self.threads
-                        .unread
-                        .dot()
-                        .map(|dot| self.notification_dot(dot)),
-                )
-                .into_any_element(),
-        )
     }
 
     /// The colour of `key`'s avatar on this theme.

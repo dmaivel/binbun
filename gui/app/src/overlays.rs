@@ -1,8 +1,9 @@
 //! What floats over the panes: the one-line prompts (`N` on a function's,
 //! a global's or a frame slot's name),
-//! go anywhere (`G`: names and addresses, the last query preselected),
-//! the command palette (commands with their keys, settings with inline
-//! toggles), and the peek card (a name's C
+//! go anywhere, the one palette (`G`, the command center: with
+//! nothing typed the places visited, names and addresses as typed; after
+//! `>`, as `Ctrl+Shift+P` opens it, commands with their keys and settings
+//! with inline toggles), and the peek card (a name's C
 //! or typed bytes, its kind and address, its xrefs numbered 1–9).
 
 use std::time::Duration;
@@ -13,9 +14,10 @@ use binbun_gui_view::cdoc::identifier;
 use binbun_gui_view::commands::{self, COMMANDS, key_label};
 use binbun_gui_view::corrections::Op;
 use binbun_gui_view::fuzzy::{Query, filter, parse_address};
-use binbun_gui_view::goto::{self, Candidate, Candidates};
+use binbun_gui_view::goto::{self, Candidate, Candidates, Shows};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::Role;
+use binbun_gui_view::map::Kind;
 use binbun_gui_view::peek::{Kind as PeekKind, XREFS, peek, provenance};
 use binbun_gui_view::placement::{self, Name, Rect};
 use binbun_gui_view::projects::{project_title, share_of};
@@ -25,7 +27,7 @@ use binbun_gui_view::settings::{Kind as SettingKind, SETTINGS, Setting, Theme as
 use binbun_gui_view::slices;
 use binbun_gui_view::structedit::StructTarget;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Position};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
@@ -35,10 +37,12 @@ use gpui_kit::{
 use crate::collab::token_column;
 use crate::corrections::{address_typed, array_count_typed};
 use crate::highlight::Highlight;
-use crate::icons::icon;
+use crate::icons::{icon, icon_at};
+use crate::popup::icon_path;
 use crate::scrolling::Area;
+use crate::sidebar::kind_icon;
 use crate::theme::{hsla, solid};
-use crate::ui::scale::space;
+use crate::ui::scale::{SMALL, space};
 use crate::workspace::{
     ICON, PaletteItem, PeekCard, Picker, PickerKind, Prompt, PromptKind, TabKind, Workspace, f,
     same_file,
@@ -46,6 +50,9 @@ use crate::workspace::{
 
 /// The most go-anywhere rows.
 const GOTO_ROWS: usize = 12;
+/// The most rows go anywhere lists with nothing typed (places visited, or
+/// functions).
+const PLACES: usize = 100;
 /// A picker row's height (logical).
 const PICKER_ROW: f32 = 30.0;
 /// The picker rows shown at once; more scroll.
@@ -443,25 +450,29 @@ impl Workspace {
 
     // ---- pickers ----
 
-    /// Opens go anywhere or the palette.
+    /// Opens a picker, nothing typed.
     pub fn open_picker(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
-        if kind == PickerKind::GoTo {
+        self.open_picker_with(kind, "", window, cx);
+    }
+
+    /// Opens a picker with `typed` in its field, the caret after it (the
+    /// palette: go anywhere with `>`).
+    pub fn open_picker_with(
+        &mut self,
+        kind: PickerKind,
+        typed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (visited, places) = if kind == PickerKind::GoTo {
             self.candidates = self.goto_candidates();
-        }
-        let initial = match kind {
-            PickerKind::GoTo => self.last_goto.clone(),
-            PickerKind::Palette
-            | PickerKind::Recent
-            | PickerKind::Theme
-            | PickerKind::Slice
-            | PickerKind::Project
-            | PickerKind::Enum
-            | PickerKind::EditEnum
-            | PickerKind::Agent => String::new(),
+            self.goto_places()
+        } else {
+            (false, Vec::new())
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(initial)
+                .default_value(typed.to_owned())
                 .placeholder(kind.placeholder())
         });
         let sub = cx.subscribe_in(
@@ -479,9 +490,13 @@ impl Workspace {
             },
         );
         input.update(cx, |s, cx| {
-            s.select_all(window, cx);
-            if kind.typed() {
-                s.focus(window, cx);
+            if typed.is_empty() {
+                if kind.typed() {
+                    s.focus(window, cx);
+                }
+            } else {
+                let end = u32::try_from(typed.encode_utf16().count()).unwrap_or(0);
+                s.set_cursor_position(Position::new(0, end), window, cx);
             }
         });
         if !kind.typed() {
@@ -493,20 +508,12 @@ impl Workspace {
             rows: Vec::new(),
             address: None,
             selected: 0,
+            shows: Shows::default(),
+            places,
+            visited,
             _sub: sub,
         });
-        let text = match kind {
-            PickerKind::GoTo => self.last_goto.clone(),
-            PickerKind::Palette
-            | PickerKind::Recent
-            | PickerKind::Theme
-            | PickerKind::Slice
-            | PickerKind::Project
-            | PickerKind::Enum
-            | PickerKind::EditEnum
-            | PickerKind::Agent => String::new(),
-        };
-        self.filter_picker(&text);
+        self.filter_picker(typed);
         if kind == PickerKind::Agent {
             // The robot's agent now is selected first.
             let current = &self.settings.agent;
@@ -569,37 +576,83 @@ impl Workspace {
             return Vec::new();
         };
         let overlay = session.overlay();
+        let linked = goto::linked_kinds(db);
+        let named = |address: u64| {
+            if db.function_at(address).is_some() {
+                Kind::Function
+            } else {
+                linked.get(&address).copied().unwrap_or(Kind::Data)
+            }
+        };
         let mut out = Candidates::default();
         for (&address, name) in &overlay.bookmarks {
-            out.add(name, address, "mark");
+            out.add(name, address, Kind::Bookmark);
         }
         for (&address, name) in &overlay.names {
-            let badge = if db.function_at(address).is_some() {
-                "fn"
-            } else {
-                "data"
-            };
-            out.renamed(name, address, badge);
+            out.renamed(name, address, named(address));
         }
         for &(entry, _) in &self.functions {
             if let Some(name) = listing.shown_name(entry, overlay) {
-                out.add(name, entry, "fn");
+                out.add(name, entry, Kind::Function);
             }
         }
         for (&address, name) in db.names() {
-            let badge = if db.function_at(address).is_some() {
-                "fn"
-            } else {
-                "sym"
-            };
-            out.symbol(name, address, badge);
+            out.symbol(name, address, named(address));
         }
         for s in self.strings.iter() {
             if let Some(name) = listing.name(s.address) {
-                out.symbol(name, s.address, "str");
+                out.symbol(name, s.address, Kind::String);
             }
         }
         out.into_vec()
+    }
+
+    /// Go anywhere's rows with nothing typed, and whether they are places
+    /// visited: those on the focused pane's trail, newest first (an
+    /// address in a function its function); with none, the functions in
+    /// address order.
+    fn goto_places(&self) -> (bool, Vec<Candidate>) {
+        let (Some(listing), Some(session)) = (&self.listing, &self.session) else {
+            return (false, Vec::new());
+        };
+        let Some(db) = session.database() else {
+            return (false, Vec::new());
+        };
+        let overlay = session.overlay();
+        let linked = goto::linked_kinds(db);
+        let candidate = |address: u64| {
+            let shown = listing.shown_name(address, overlay).map(str::to_owned);
+            let (kind, name) = if db.function_at(address).is_some() {
+                (Some(Kind::Function), shown)
+            } else if self.strings.iter().any(|s| s.address == address) {
+                (Some(Kind::String), shown)
+            } else if let Some(name) = shown {
+                let kind = linked.get(&address).copied().unwrap_or(Kind::Data);
+                (Some(kind), Some(name))
+            } else {
+                (None, None)
+            };
+            Candidate {
+                name: name.unwrap_or_else(|| listing.describe(address)),
+                address,
+                kind,
+                alias: None,
+            }
+        };
+        let place = |address: u64| listing.function_of(address).map_or(address, |(_, e)| e);
+        let visited = self
+            .focused_trail_ref()
+            .map(|trail| goto::recent(trail.visited(), place, PLACES))
+            .unwrap_or_default();
+        if visited.is_empty() {
+            let functions = self.functions.iter().take(PLACES);
+            (
+                false,
+                functions.map(|&(entry, _)| candidate(entry)).collect(),
+            )
+        } else {
+            (true, visited.into_iter().map(candidate).collect())
+        }
     }
 
     /// The palette's items, in order: commands ([`commands::in_palette`]:
@@ -633,27 +686,34 @@ impl Workspace {
         let query = Query::new(text);
         match picker.kind {
             PickerKind::GoTo => {
-                picker.address = parse_address(text).filter(|&a| {
-                    self.listing
-                        .as_ref()
-                        .zip(self.session.as_ref())
-                        .and_then(|(l, s)| l.find(&format!("{a:X}"), s.overlay()))
-                        .is_some()
-                });
-                let rows = if query.is_empty() {
-                    Vec::new()
-                } else {
-                    goto::filter(&query, &self.candidates, GOTO_ROWS)
+                let (shows, typed) = goto::shows(text, picker.visited);
+                picker.shows = shows;
+                picker.address = None;
+                picker.rows = match shows {
+                    Shows::Recent | Shows::Functions => {
+                        (0..picker.places.len()).map(|i| (i, Vec::new())).collect()
+                    }
+                    Shows::Commands => {
+                        let labels: Vec<String> = Self::palette_items()
+                            .into_iter()
+                            .map(Self::palette_label)
+                            .collect();
+                        let query = Query::new(typed);
+                        let rows = filter(&query, labels.iter().map(String::as_str), usize::MAX);
+                        rows.into_iter().map(|(i, m)| (i, m.positions)).collect()
+                    }
+                    Shows::Names => {
+                        picker.address = parse_address(text).filter(|&a| {
+                            self.listing
+                                .as_ref()
+                                .zip(self.session.as_ref())
+                                .and_then(|(l, s)| l.find(&format!("{a:X}"), s.overlay()))
+                                .is_some()
+                        });
+                        let rows = goto::filter(&query, &self.candidates, GOTO_ROWS);
+                        rows.into_iter().map(|(i, m)| (i, m.positions)).collect()
+                    }
                 };
-                picker.rows = rows.into_iter().map(|(i, m)| (i, m.positions)).collect();
-            }
-            PickerKind::Palette => {
-                let labels: Vec<String> = Self::palette_items()
-                    .into_iter()
-                    .map(Self::palette_label)
-                    .collect();
-                let rows = filter(&query, labels.iter().map(String::as_str), usize::MAX);
-                picker.rows = rows.into_iter().map(|(i, m)| (i, m.positions)).collect();
             }
             PickerKind::Recent => {
                 let paths: Vec<String> = self.recent.iter().map(recent_label).collect();
@@ -711,37 +771,36 @@ impl Workspace {
         let selected = picker.selected;
         match picker.kind {
             PickerKind::GoTo => {
-                let text = picker.input.read(cx).value().to_string();
-                let target = match (picker.address, selected) {
-                    (Some(address), 0) => Some(address),
-                    (address, k) => {
-                        let k = k - usize::from(address.is_some());
-                        picker
-                            .rows
-                            .get(k)
-                            .and_then(|(i, _)| self.candidates.get(*i))
-                            .map(|c| c.address)
+                let row = picker.rows.get(selected).map(|(i, _)| *i);
+                let target = match picker.shows {
+                    Shows::Commands => {
+                        let item = row.and_then(|i| Self::palette_items().get(i).copied());
+                        if let Some(item) = item {
+                            self.palette_run(item, window, cx);
+                        }
+                        None
                     }
+                    Shows::Recent | Shows::Functions => {
+                        row.and_then(|i| picker.places.get(i)).map(|c| c.address)
+                    }
+                    Shows::Names => match (picker.address, selected) {
+                        (Some(address), 0) => Some(address),
+                        (address, k) => {
+                            let k = k - usize::from(address.is_some());
+                            picker
+                                .rows
+                                .get(k)
+                                .and_then(|(i, _)| self.candidates.get(*i))
+                                .map(|c| c.address)
+                        }
+                    },
                 };
                 if let Some(target) = target {
-                    self.last_goto = text;
                     self.picker = None;
                     let id = self.layout.focused();
                     self.focus_pane(id, window, cx);
                     self.jump(target, cx);
                 }
-            }
-            PickerKind::Palette => {
-                let items = Self::palette_items();
-                let Some(item) = picker
-                    .rows
-                    .get(selected)
-                    .and_then(|(i, _)| items.get(*i))
-                    .copied()
-                else {
-                    return;
-                };
-                self.palette_run(item, window, cx);
             }
             PickerKind::Recent => {
                 let recent = picker
@@ -1004,7 +1063,6 @@ impl Workspace {
 
     /// The modal overlay (a prompt or a picker), if one is open.
     pub fn render_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = self.theme;
         if let Some(prompt) = &self.prompt {
             let error = prompt.error;
             let content = div()
@@ -1042,12 +1100,21 @@ impl Workspace {
         if let Some((width, content)) = dialog.or_else(|| self.render_debug_dialog(window, cx)) {
             return Some(self.modal_frame(width, content, cx));
         }
+        self.render_picker(cx)
+    }
+
+    /// The open picker: its field (go anywhere's saying what else it
+    /// takes), its rows (under a header for the places visited), and go
+    /// anywhere's keys under them.
+    fn render_picker(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme;
         let picker = self.picker.as_ref()?;
         let input = picker.input.clone();
         let kind = picker.kind;
+        let shows = picker.shows;
         let rows = match kind {
+            PickerKind::GoTo if shows == Shows::Commands => self.palette_rows(cx),
             PickerKind::GoTo => self.goto_rows(cx),
-            PickerKind::Palette => self.palette_rows(cx),
             PickerKind::Recent => self.recent_rows(cx),
             PickerKind::Theme => self.theme_rows(cx),
             PickerKind::Slice => self.slice_rows(cx),
@@ -1059,6 +1126,35 @@ impl Workspace {
         let list = self
             .scroll_area(Area::Picker, "picker-rows", list, cx)
             .max_h(self.z(PICKER_ROW * f(PICKER_ROWS) + 8.0));
+        let ui = self.ui();
+        let goto = kind == PickerKind::GoTo;
+        // Go anywhere with nothing typed lists the places visited under a
+        // header, and says its keys under its rows.
+        let header = (goto && shows == Shows::Recent).then(|| {
+            ui.section_header("Recent")
+                .build()
+                .px(self.z(12.0))
+                .pt(self.z(space::S8))
+        });
+        let footer = goto.then(|| {
+            div()
+                .px(self.z(12.0))
+                .py(self.z(space::S6))
+                .border_t_1()
+                .border_color(hsla(theme.border_variant))
+                .text_size(self.z(SMALL))
+                .text_color(hsla(theme.text_muted))
+                .child("↑↓ select · Enter go · Esc close")
+        });
+        // What else go anywhere takes, at the field's right.
+        let hint = (goto && shows != Shows::Commands).then(|| {
+            div()
+                .flex_none()
+                .pr(self.z(space::S8))
+                .text_size(self.z(SMALL))
+                .text_color(hsla(theme.text_muted))
+                .child("> for commands")
+        });
         // A picker not narrowed by typing has no field: its rows only,
         // the keys taken with the focus on them.
         let field = kind.typed().then(|| {
@@ -1069,7 +1165,13 @@ impl Workspace {
                 .items_center()
                 .border_b_1()
                 .border_color(hsla(theme.border_variant))
-                .child(Input::new(&input).appearance(false))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&input).appearance(false)),
+                )
+                .children(hint)
         });
         let content = div()
             .id("picker")
@@ -1077,13 +1179,14 @@ impl Workspace {
             .flex()
             .flex_col()
             .children(field)
+            .children(header)
             .child(list)
+            .children(footer)
             .into_any_element();
         let width = match kind {
             PickerKind::Slice => 320.0,
             PickerKind::Project => 480.0,
             PickerKind::GoTo
-            | PickerKind::Palette
             | PickerKind::Recent
             | PickerKind::Theme
             | PickerKind::Enum
@@ -1304,6 +1407,17 @@ impl Workspace {
         };
         let mut out = Vec::new();
         let muted = |text: String| div().text_color(hsla(theme.text_muted)).child(text);
+        // A row's kind as the map's icon (a bare address's a pin), muted
+        // but on the selected row.
+        let glyph = |kind: Option<Kind>, index: usize| {
+            let color = if picker.selected == index {
+                theme.text
+            } else {
+                theme.text_muted
+            };
+            let name = kind.map_or(IconName::MapPin, |kind| kind_icon(kind, false));
+            icon(name, self.z(ICON), hsla(color))
+        };
         let mut index = 0;
         if let Some(address) = picker.address {
             let place = self
@@ -1316,8 +1430,9 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(self.z(8.0))
-                            .child(muted("addr".to_owned()))
+                            .child(glyph(None, index))
                             .child(place),
                     )
                     .child(muted(format!("{address:X}")))
@@ -1326,13 +1441,18 @@ impl Workspace {
             index += 1;
         }
         // Which of a row's names matched: its current one, or the former
-        // one shown muted after it.
-        let query = Query::new(&picker.input.read(cx).value());
+        // one shown muted after it. With nothing typed, the places.
+        let (list, query) = if picker.shows == Shows::Names {
+            let query = Query::new(&picker.input.read(cx).value());
+            (&self.candidates, Some(query))
+        } else {
+            (&picker.places, None)
+        };
         for (i, _) in &picker.rows {
-            let Some(c) = self.candidates.get(*i) else {
+            let Some(c) = list.get(*i) else {
                 continue;
             };
-            let hit = c.hit(&query);
+            let hit = query.as_ref().and_then(|query| c.hit(query));
             let (on_name, on_alias) = match &hit {
                 Some(hit) if hit.in_alias => (&[][..], hit.matched.positions.as_slice()),
                 Some(hit) => (hit.matched.positions.as_slice(), &[][..]),
@@ -1360,9 +1480,9 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(self.z(28.0))
-                                    .text_color(hsla(theme.text_muted))
-                                    .child(c.badge),
+                                    .flex()
+                                    .items_center()
+                                    .child(glyph(c.kind, index)),
                             )
                             .child(
                                 div()
@@ -1427,6 +1547,26 @@ impl Workspace {
                 } else {
                     theme.text_placeholder
                 };
+                // Its icon: a command's own (a generic one without), a
+                // setting's gear; muted but on the selected row.
+                let glyph = match item {
+                    PaletteItem::Command(c) => {
+                        commands::icon(c).map_or_else(|| IconName::ChevronsRight.path(), icon_path)
+                    }
+                    PaletteItem::Setting(_) => IconName::Settings.path(),
+                };
+                let glyph_color = if picker.selected == index {
+                    theme.text
+                } else {
+                    theme.text_muted
+                };
+                let left = div()
+                    .flex()
+                    .items_center()
+                    .gap(ui.z(space::S8))
+                    .min_w_0()
+                    .child(icon_at(glyph, ui.z(ICON), hsla(glyph_color)))
+                    .child(self.matched(&label, positions, base));
                 let right = div()
                     .flex()
                     .flex_none()
@@ -1440,7 +1580,7 @@ impl Workspace {
                     .children(keys.map(|keys| ui.key_label(keys)));
                 Some(
                     self.picker_row(index, cx)
-                        .child(self.matched(&label, positions, base))
+                        .child(left)
                         .child(right)
                         .into_any_element(),
                 )

@@ -1,4 +1,4 @@
-//! The Modules panel (a right-dock tab): the program's modules at its
+//! The Modules panel (in the right dock): the program's modules at its
 //! stop, the main image first, each a two-line row: its chevron, its file
 //! name and, for the project's binary, whether it is the project's build
 //! (a tag), its base at the end; under them its size, slide and build-id.

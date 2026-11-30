@@ -72,6 +72,7 @@ mod listing_view;
 mod lists;
 mod modules_view;
 mod overlays;
+mod panel_buttons;
 mod panes;
 mod pathfinder_view;
 mod popup;

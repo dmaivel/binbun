@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::layout::{Axis, Node, PaneId, Tab, TabDrop};
-use binbun_gui_view::map;
 use binbun_gui_view::map::{Group, Kind};
 use binbun_gui_view::session::{Session, analysis_label};
 use binbun_gui_view::{Stage, View};
@@ -33,6 +32,7 @@ use gpui_kit::{
 use crate::actions;
 use crate::context_menu::{OwnItem, STATUS_BAR};
 use crate::icons::icon;
+
 use crate::sidebar::{MAX_WIDTH as SIDEBAR_MAX, MIN_WIDTH as SIDEBAR_MIN, kind_icon, tabular};
 use crate::tab_drag::{DraggedTab, TabPreview};
 use crate::theme::hsla;
@@ -1270,12 +1270,11 @@ impl Workspace {
     }
 
     /// The status bar: on the left the docks' toggles (the map, the
-    /// console), the session and
-    /// the threads' button beside it, and what failed (else, quietly, what
-    /// was done to the project);
+    /// console, the agents), the session, and what failed (else, quietly,
+    /// what was done to the project);
     /// on the right a quiet spinner while the analysis runs, the cursor's
-    /// function and address, the format and architecture (which C view a
-    /// pane shows, its view selector says).
+    /// function and address (a click goes anywhere), then the right dock's
+    /// panel buttons (`panel_buttons`).
     #[expect(clippy::too_many_lines, reason = "the bar's items, in order")]
     fn status(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
@@ -1378,7 +1377,7 @@ impl Workspace {
                     }),
                 ),
             )
-            .children(self.render_collab_status(self.threads_status(cx), cx))
+            .children(self.render_collab_status(cx))
             .children(error)
             .children(notice);
         // A correction analyses the binary again beside the one shown.
@@ -1436,12 +1435,6 @@ impl Workspace {
                 )
                 .child(text)
         });
-        let format = self
-            .session
-            .as_ref()
-            .and_then(|s| s.database())
-            .map(|db| map::format_label(db.image()))
-            .map(|label| div().flex_none().px(self.z(6.0)).child(label));
         div()
             .flex()
             .flex_none()
@@ -1467,7 +1460,7 @@ impl Workspace {
                     .gap(self.z(2.0))
                     .children(spinner)
                     .children(cursor)
-                    .children(format),
+                    .children(self.panel_buttons(cx)),
             )
             .into_any_element()
     }

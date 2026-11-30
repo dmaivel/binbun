@@ -125,7 +125,7 @@ impl Workspace {
             self.review = ReviewUi::default();
             return;
         };
-        if !self.right_dock.is_open(Panel::Review) {
+        if !self.right_dock.shows(Panel::Review) {
             return;
         }
         self.review.history = session.history();

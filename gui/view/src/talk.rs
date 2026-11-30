@@ -28,9 +28,9 @@
 //!   one taken written in; the post (or a chat message) mentions those it
 //!   names, by the rule every client shares ([`binbun_session::mention`]).
 //! - **Unread** ([`ChatUnread`], [`ThreadsUnread`]): what this person has
-//!   not seen, each surface its own dot: the chat's (the title bar's chat
-//!   icon) messages that came while it was hidden and its mentions, cleared
-//!   by showing the chat; the threads' (the status bar's threads button)
+//!   not seen, each surface its own dot: the chat's (the status bar's Chat
+//!   button) messages that came while it was hidden and its mentions,
+//!   cleared by showing the chat; the threads' (the Threads button)
 //!   new threads, replies in threads one is part of and mentions, cleared
 //!   by showing the thread; the newest mention gone to first.
 //! - **Suggestions** ([`edit_rows`], [`Chosen`], [`evidence_rows`],
@@ -960,8 +960,8 @@ pub fn mentions_in(text: &str, people: &[Participant]) -> Vec<Mention> {
     out
 }
 
-/// A surface's notification dot (the title bar's chat icon, the status
-/// bar's threads button).
+/// A surface's notification dot (the status bar's Chat and Threads
+/// buttons).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dot {
     /// Something came not yet seen (the accent).
@@ -1047,7 +1047,7 @@ impl ChatUnread {
 /// What this person has not seen of the threads: new threads, and new
 /// replies (posts by others) in threads they are part of (opened or
 /// posted in), and mentions of them, each in the order it came; seen once
-/// the thread shows in the panel. The threads button's dot says it
+/// the thread shows in the panel. The Threads button's dot says it
 /// ([`Self::dot`]) and a click goes to the newest ([`Self::newest`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadsUnread {
@@ -1138,7 +1138,7 @@ impl ThreadsUnread {
         }
     }
 
-    /// The threads button's dot: red for a mention not seen, else the
+    /// The Threads button's dot: red for a mention not seen, else the
     /// accent for a new thread or reply not seen; none when all is seen.
     pub fn dot(&self) -> Option<Dot> {
         if !self.mentions.is_empty() {
@@ -1150,7 +1150,7 @@ impl ThreadsUnread {
         }
     }
 
-    /// Where a click on the threads button goes: the thread of the newest
+    /// Where a click on the Threads button goes: the thread of the newest
     /// mention not seen, else the newest thread with news.
     pub fn newest(&self) -> Option<OpId> {
         self.mentions

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use binbun::Database;
 use binbun_demangle::demangle;
-use binbun_loader::{Format, Image, Machine, SymbolKind, SymbolSource};
+use binbun_loader::{SymbolKind, SymbolSource};
 use binbun_session::Synthesised;
 use binbun_session::journal::PublicKey;
 
@@ -831,24 +831,6 @@ fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
 /// folders and items: what its field says.
 pub fn matched(rows: &[Row]) -> usize {
     rows.iter().filter(|r| !r.positions.is_empty()).count()
-}
-
-/// The image's format and architecture as the status bar says them
-/// (`x86-64 ELF`).
-pub fn format_label(image: &Image<'_>) -> String {
-    let machine = match image.machine {
-        Machine::X86 => "x86",
-        Machine::X86_64 => "x86-64",
-        Machine::Aarch64 => "AArch64",
-        Machine::Arm => "ARM",
-        Machine::Other => "?",
-    };
-    let format = match image.format {
-        Format::Elf => "ELF",
-        Format::Pe => "PE",
-        Format::MachO => "Mach-O",
-    };
-    format!("{machine} {format}")
 }
 
 /// The C++ classes of `db`'s image (from RTTI), by name: the map's types.
