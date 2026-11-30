@@ -552,7 +552,7 @@ pub fn native_menus(cx: &mut gpui_kit::App) {
     const APP_MENU: [Command; 2] = [Command::About, Command::Settings];
 
     fn item(c: Command) -> MenuItem {
-        let facts = commands::Facts::default();
+        let facts = Facts::default();
         MenuItem::Action {
             name: commands::lookup(c).map_or("", |i| i.title).into(),
             action: action(c),
