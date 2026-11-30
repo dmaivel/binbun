@@ -125,7 +125,7 @@ impl Term {
         }
     }
 
-    fn edges_mut(&mut self) -> Vec<&mut Edge> {
+    pub(super) fn edges_mut(&mut self) -> Vec<&mut Edge> {
         fn arm(arm: &mut Arm) -> Option<&mut Edge> {
             match arm {
                 Arm::Edge(edge) => Some(edge),

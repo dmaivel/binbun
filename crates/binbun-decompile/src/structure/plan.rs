@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use super::analysis::{Analysis, NONE, at, list, number, put};
 use super::cfg::{Arm, Case, Cfg, Term, To};
-use super::{Budget, Refusal};
+use super::{Budget, Choices, Refusal};
 
 /// Where each block goes.
 #[derive(Clone, Debug)]
@@ -45,14 +45,19 @@ pub(super) struct Plan {
     /// the emitter's check that it writes each edge once).
     #[cfg(debug_assertions)]
     pub(super) slots: Vec<u32>,
+    /// How many placements the choices by count ([`Choices`]) made
+    /// otherwise than the rules before them.
+    pub(super) chosen: usize,
 }
 
 impl Plan {
-    /// Places every block of `cfg`.
+    /// Places every block of `cfg`, the choices by count `choices` says
+    /// made so.
     pub(super) fn new(
         cfg: &Cfg,
         analysis: &Analysis,
         budget: &mut Budget,
+        choices: Choices,
     ) -> Result<Self, Refusal> {
         let count = cfg.nodes.len();
         // Each block's forward in-edges.
@@ -84,6 +89,7 @@ impl Plan {
             forward: Vec::new(),
             home: vec![(NONE, NONE); count],
             joined: vec![(NONE, NONE); count],
+            chosen: 0,
             #[cfg(debug_assertions)]
             slots: cfg
                 .nodes
@@ -143,7 +149,7 @@ impl Plan {
                 None => {}
             }
         }
-        plan.exits(analysis, &forward, &exits);
+        plan.exits(analysis, &forward, &exits, choices.loop_follow);
         plan.fall_through(cfg, analysis, &forward);
         plan.forward = forward;
         plan.homes(cfg, analysis);
@@ -376,7 +382,16 @@ impl Plan {
     /// its code never comes back and its dominator is inside the loop (a
     /// local exit path): then after that dominator. A single exit stays at
     /// its edge, unless it is the main exit and no join follows the loop.
-    fn exits(&mut self, analysis: &Analysis, forward: &[Vec<(u32, u32)>], exits: &[Vec<u32>]) {
+    /// By count (`by_count`, [`Choices::loop_follow`]), of the exits whose
+    /// code goes on the main one is first that most edges from the loop's
+    /// own blocks (where a `break` of it stands) go to.
+    fn exits(
+        &mut self,
+        analysis: &Analysis,
+        forward: &[Vec<(u32, u32)>],
+        exits: &[Vec<u32>],
+        by_count: bool,
+    ) {
         let outside = core::mem::take(&mut self.outside);
         let size = core::mem::take(&mut self.size);
         for (l, found) in analysis.loops.iter().enumerate() {
@@ -392,17 +407,32 @@ impl Plan {
                         })
                         .is_err()
             };
-            let main = leaving.iter().copied().max_by_key(|&node| {
-                let tested = list_of(forward, node)
+            // The edges to a block from the loop's own blocks: `break`s.
+            let breaks = |node: u32| {
+                list_of(forward, node)
                     .iter()
-                    .any(|edge| edge.0 == found.header || found.latches.contains(&edge.0));
-                (
-                    escaping(node),
-                    tested,
-                    at(&size, node),
-                    analysis.position(node),
-                )
-            });
+                    .filter(|edge| at(&analysis.loop_of, edge.0) == number(l))
+                    .count()
+            };
+            let main_by = |counted: bool| {
+                leaving.iter().copied().max_by_key(|&node| {
+                    let tested = list_of(forward, node)
+                        .iter()
+                        .any(|edge| edge.0 == found.header || found.latches.contains(&edge.0));
+                    let goes_on = escaping(node);
+                    (
+                        goes_on,
+                        if counted && goes_on { breaks(node) } else { 0 },
+                        tested,
+                        at(&size, node),
+                        analysis.position(node),
+                    )
+                })
+            };
+            let main = main_by(by_count);
+            if by_count && main != main_by(false) {
+                self.chosen += 1;
+            }
             let mut after = Vec::new();
             // Latest first: a join may lead to a later local one.
             let mut local = BTreeSet::new();

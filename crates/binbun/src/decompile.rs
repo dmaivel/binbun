@@ -401,6 +401,9 @@ pub(crate) fn l2_passes_recorded<'e>(
     Ok(Passed {
         manager,
         floors: dispatch.floors,
+        join_copies: structure
+            .stats()
+            .map_or((0, 0), |stats| (stats.copies, stats.copied)),
         goto_reasons: structure.into_reasons(),
         array_loops: arrays.rewritten(),
         rotated: loops.rotated().clone(),
@@ -420,6 +423,9 @@ pub struct Passed<'e> {
     /// Why structuring wrote each `goto`, by its statement (the
     /// statement may be another or gone since: [`Structure::into_reasons`]).
     pub goto_reasons: BTreeMap<StmtId, GotoReason>,
+    /// How many `goto`s structuring replaced by a copy of the small join
+    /// they went to, and the statements copied.
+    pub join_copies: (usize, usize),
     /// How many pointer loops became array loops.
     pub array_loops: usize,
     /// What became of the `do`-`while`s.
@@ -500,6 +506,9 @@ pub struct Stats {
     pub floors: BTreeMap<Floor, usize>,
     /// How many of its pointer loops became array loops ([`l2_passes`]).
     pub array_loops: usize,
+    /// How many `goto`s structuring replaced by a copy of the small join
+    /// they went to, and the statements copied ([`l2_passes`]).
+    pub join_copies: (usize, usize),
     /// What became of its `do`-`while`s ([`l2_passes`]).
     pub rotated: BTreeMap<Rotated, usize>,
     /// Each pass's counts, by name: L1's, then L2's.
@@ -826,6 +835,7 @@ pub fn decompile(
         manager,
         floors: reasons,
         goto_reasons,
+        join_copies,
         array_loops,
         rotated,
         ..
@@ -840,6 +850,7 @@ pub fn decompile(
         formats: lowered.formats,
         structure,
         floors: floors(&l2, &reasons),
+        join_copies,
         array_loops,
         rotated,
         passes: prepared.passes.into_iter().chain(manager.stats()).collect(),

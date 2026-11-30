@@ -1534,12 +1534,7 @@ fn stats_line(
     for (floor, count) in &stats.floors {
         let _ = write!(line, ", floor ({floor}) {count}");
     }
-    for (rotated, count) in &stats.rotated {
-        let _ = write!(line, ", rotated ({rotated}) {count}");
-    }
-    if stats.array_loops > 0 {
-        let _ = write!(line, ", array loops {}", stats.array_loops);
-    }
+    rewrite_fields(&mut line, stats);
     match &stats.structure {
         Some(mismatch) => {
             let _ = write!(line, ", structure differs from L1 ({mismatch})");
@@ -1574,6 +1569,20 @@ fn stats_line(
         let _ = write!(line, " {short} {count}");
     }
     line
+}
+
+/// What the passes rewrote in a function, as fields of its stats line:
+/// its `do`-`while`s, array loops and copied joins.
+fn rewrite_fields(line: &mut String, stats: &Stats) {
+    for (rotated, count) in &stats.rotated {
+        let _ = write!(line, ", rotated ({rotated}) {count}");
+    }
+    if stats.array_loops > 0 {
+        let _ = write!(line, ", array loops {}", stats.array_loops);
+    }
+    if let (copies @ 1.., statements) = stats.join_copies {
+        let _ = write!(line, ", join copies {copies} ({statements} statements)");
+    }
 }
 
 /// A function's gotos, the first field of its stats line: how many, then

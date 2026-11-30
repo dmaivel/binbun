@@ -18,8 +18,10 @@
 //!    becomes `while (1)`; edges back to it are `continue`, edges to the
 //!    code after the loop `break`. Of the blocks leaving a loop, its main
 //!    exit is one whose code goes on to the rest of the function, then
-//!    one on its header's or a latch's edge, then the one with the most
-//!    code: it follows the loop. Other joins leaving it follow it too,
+//!    (by count, [`Choices::loop_follow`], where that leaves fewer
+//!    `goto`s) the one most of the loop's `break`s go to, then one on
+//!    its header's or a latch's edge, then the one with the most code:
+//!    it follows the loop. Other joins leaving it follow it too,
 //!    unless their code only leaves the function or goes to the main exit
 //!    (a local exit path, placed after its dominator inside the loop). An
 //!    `if` whose one arm is code and other never goes on gets the code
@@ -68,6 +70,13 @@
 //! and move them but make none, so the table read against the final
 //! function says why each one left is there.
 //!
+//! Before the schemas lay a function out for good, they may lay it out
+//! again with its graph changed ([`Options::rewrites`]), each change
+//! kept only where C will have fewer `goto`s (those to an exit
+//! [`Exits`] copies aside), none more into a block, statements at most
+//! one level deeper and the graph no more irreducible: the `goto`s to a
+//! small join become copies of it ([`Rewrites::joins`]).
+//!
 //! The input's blocks are its labels (each block's code after its label),
 //! but the output keeps only the labels a `goto` goes to: L1's blocks are
 //! known by their statements' and decisions' provenance
@@ -88,6 +97,7 @@ mod exits;
 mod flow;
 mod forward;
 mod heads;
+mod joins;
 mod loops;
 mod plan;
 mod refine;
@@ -99,8 +109,9 @@ use core::fmt;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
-use binbun_ast::ir::{Function, Stmt, StmtId};
+use binbun_ast::ir::{Function, LabelId, Stmt, StmtId};
 use binbun_semantics::core::pass::{self, Changed, Cx, Pass};
 
 use crate::pass::{L2Env, size};
@@ -138,6 +149,42 @@ pub struct Options {
     /// the `goto`s each choice leaves, joins after it sunk into its arms,
     /// instead of being the first join after it.
     pub follow: bool,
+    /// The changes to the graph tried, each kept where it leaves fewer
+    /// `goto`s.
+    pub rewrites: Rewrites,
+    /// The placements chosen by count.
+    pub choices: Choices,
+}
+
+/// The placements the planner chooses by count ([`Options::choices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    /// Whether a loop's follow (where its `break` goes) is, of its exits
+    /// whose code goes on, the one most `break`s go to, rather than the
+    /// one on its header's or a latch's edge, or the largest.
+    pub loop_follow: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self { loop_follow: true }
+    }
+}
+
+/// The changes to the graph structuring tries ([`Options::rewrites`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewrites {
+    /// Whether the `goto`s to a small join (at most two statements that
+    /// will remain, its jump included, with no load, call or store)
+    /// become copies of it, within a twentieth of the function's
+    /// statements (at least 3, at most 24).
+    pub joins: bool,
+}
+
+impl Default for Rewrites {
+    fn default() -> Self {
+        Self { joins: true }
+    }
 }
 
 impl Default for Options {
@@ -147,6 +194,8 @@ impl Default for Options {
             depth: 48,
             refine: true,
             follow: true,
+            rewrites: Rewrites::default(),
+            choices: Choices::default(),
         }
     }
 }
@@ -226,6 +275,12 @@ pub struct Stats {
     pub irreducible: usize,
     /// Blocks placed at the end of the body for depth ([`Options::depth`]).
     pub deferred: usize,
+    /// `goto`s replaced by a copy of the small join they went to
+    /// ([`Rewrites::joins`]).
+    pub copies: usize,
+    /// The statements those copies have (those that will remain, and
+    /// their jumps).
+    pub copied: usize,
 }
 
 /// Why a `goto` is in the C. The schemas give each `goto` they write one
@@ -357,14 +412,133 @@ fn structure(
     let size = successors.len() + edges + function.stmts.len();
     let mut budget = Budget::new(options, size as u64);
     let analysis = analysis::Analysis::new(&successors, &exits, &mut budget)?;
-    let plan = plan::Plan::new(&graph, &analysis, &mut budget)?;
+    let (plan, choices) = choose(function, (&graph, &analysis), options, &mut budget)?;
+    let chosen = Options {
+        choices,
+        ..*options
+    };
+    let options = &chosen;
+    let small = if options.rewrites.joins {
+        let mut headers = vec![false; graph.nodes.len()];
+        for found in &analysis.loops {
+            if let Some(slot) = headers.get_mut(found.header as usize) {
+                *slot = true;
+            }
+        }
+        joins::small(function, &graph, &headers)
+    } else {
+        Vec::new()
+    };
     let mut stats = Stats {
         gotos_before: graph.gotos,
         irreducible: analysis.irreducible.len(),
         ..Stats::default()
     };
-    let (deferred, reasons) = schemas::emit(function, (&graph, &analysis), &plan, options);
-    stats.deferred = deferred;
+    let laid = if small.iter().any(Option::is_some) {
+        rewritten(
+            function,
+            graph,
+            (&analysis, &plan),
+            &small,
+            options,
+            &mut budget,
+        )
+    } else {
+        lay(function, (&graph, &analysis), &plan, (options, &[]))
+    };
+    stats.deferred = laid.emitted.deferred;
+    stats.copies = laid.copies;
+    stats.copied = laid.copied;
+    stats.gotos_after = laid.stats.gotos_after;
+    stats.exits = laid.stats.exits;
+    stats.loops = laid.stats.loops;
+    stats.ifs = laid.stats.ifs;
+    stats.switches = laid.stats.switches;
+    Ok((stats, laid.emitted.reasons))
+}
+
+/// The plan of `graph` (and its `analysis`, of `function`) under the
+/// choices by count `options` allows ([`Choices`]) if it leaves C fewer
+/// `goto`s laid out ([`Laid::gotos`], those to an exit aside) with no
+/// more into a block and statements at most one level deeper than the
+/// rules' plan, else the rules' plan: two more layouts where the choices
+/// place a block otherwise, charged to `budget` (if it cannot pay, the
+/// rules' plan).
+fn choose(
+    function: &Function,
+    (graph, analysis): (&cfg::Cfg, &analysis::Analysis),
+    options: &Options,
+    budget: &mut Budget,
+) -> Result<(plan::Plan, Choices), Refusal> {
+    let rules = Choices { loop_follow: false };
+    let plan = plan::Plan::new(graph, analysis, budget, rules)?;
+    let wanted = options.choices;
+    if wanted == rules {
+        return Ok((plan, rules));
+    }
+    let chosen = plan::Plan::new(graph, analysis, budget, wanted)?;
+    let work = function.stmts.len() as u64;
+    if chosen.chosen == 0 || budget.charge(work.saturating_mul(2)).is_err() {
+        return Ok((plan, rules));
+    }
+    let lay_out = |plan: &plan::Plan, choices: Choices| {
+        let mut out = function.clone();
+        lay(
+            &mut out,
+            (graph, analysis),
+            plan,
+            (
+                &Options {
+                    choices,
+                    ..*options
+                },
+                &[],
+            ),
+        )
+    };
+    let (base, laid) = (lay_out(&plan, rules), lay_out(&chosen, wanted));
+    if laid.gotos() < base.gotos()
+        && laid.shape.entering <= base.shape.entering
+        && laid.shape.depth <= base.shape.depth + 1
+    {
+        Ok((chosen, wanted))
+    } else {
+        Ok((plan, rules))
+    }
+}
+
+/// A function laid out ([`lay`]).
+struct Laid {
+    /// What the emitter did.
+    emitted: schemas::Emitted,
+    /// The statements counted ([`count`]).
+    stats: Stats,
+    /// How it looks.
+    shape: Shape,
+    /// `goto`s replaced by copies, and the statements copied.
+    copies: usize,
+    copied: usize,
+}
+
+impl Laid {
+    /// The `goto`s C will have: `goto`s, and `break`s and `continue`s
+    /// naming a statement other than the innermost one, but those to a
+    /// small exit, which [`Exits`] replaces by copies.
+    fn gotos(&self) -> usize {
+        (self.stats.gotos_after + self.stats.exits).saturating_sub(self.shape.to_exits)
+    }
+}
+
+/// Lays `function` out by `plan` (of `graph` and its `analysis`), notes
+/// the `goto`s to blocks `small` allows copying, refines it (under
+/// `options`) and counts its statements.
+fn lay(
+    function: &mut Function,
+    (graph, analysis): (&cfg::Cfg, &analysis::Analysis),
+    plan: &plan::Plan,
+    (options, small): (&Options, &[Option<joins::Join>]),
+) -> Laid {
+    let emitted = schemas::emit(function, (graph, analysis), plan, (options, small));
     // Labels no `goto` names first: refinement reads a loop's first and
     // last statements, which they would hide; then those whose `goto`s
     // refinement made `continue`s.
@@ -373,8 +547,239 @@ fn structure(
         refine::refine(function);
         drop_labels(function);
     }
+    let mut stats = Stats::default();
     count(function, &mut stats);
-    Ok((stats, reasons))
+    Laid {
+        emitted,
+        stats,
+        shape: shape(function),
+        copies: 0,
+        copied: 0,
+    }
+}
+
+/// How a laid-out function looks ([`shape`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shape {
+    /// Its `goto`s into a block (an `if`'s arm, a loop's body or a
+    /// `switch`) they are outside of, crossing between the arms of one
+    /// `switch` aside.
+    entering: usize,
+    /// How deep its statements nest.
+    depth: usize,
+    /// Its `goto`s to a small exit ([`exit`]), which [`Exits`] copies.
+    to_exits: usize,
+}
+
+/// How `function` looks.
+fn shape(function: &Function) -> Shape {
+    // Where a statement is: the blocks holding it, outermost first, each
+    // as (statement, which of its blocks).
+    type Place = Vec<(StmtId, usize)>;
+    let mut labels: BTreeMap<LabelId, (Place, bool)> = BTreeMap::new();
+    let mut gotos: Vec<(LabelId, Place)> = Vec::new();
+    let mut depth = 0;
+    let mut work: Vec<(&[StmtId], Place)> = vec![(&function.body, Vec::new())];
+    while let Some((block, path)) = work.pop() {
+        depth = depth.max(path.len());
+        for (at, &id) in block.iter().enumerate() {
+            match function.stmt(id) {
+                Some(&Stmt::Label(label)) => {
+                    let code = block.get(at + 1..).unwrap_or_default();
+                    labels.insert(label, (path.clone(), exit(function, code)));
+                }
+                Some(&Stmt::Goto(label)) => gotos.push((label, path.clone())),
+                Some(stmt) => {
+                    for (index, inner) in stmt.blocks().enumerate() {
+                        let mut inside = path.clone();
+                        inside.push((id, index));
+                        work.push((inner, inside));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let switch = |id: StmtId| matches!(function.stmt(id), Some(Stmt::Switch { .. }));
+    let mut shape = Shape {
+        depth,
+        ..Shape::default()
+    };
+    for (label, from) in &gotos {
+        let Some((to, exits)) = labels.get(label) else {
+            continue;
+        };
+        shape.to_exits += usize::from(*exits);
+        let common = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+        let rest = to.get(common..).unwrap_or_default();
+        // Into another arm of a switch the goto is in.
+        let across = rest
+            .first()
+            .zip(from.get(common))
+            .is_some_and(|(&(into, _), &(out, _))| into == out && switch(into));
+        shape.entering += usize::from(rest.len() > usize::from(across));
+    }
+    shape
+}
+
+/// Whether `code` (after a label) is an exit [`Exits`] will copy once
+/// simplified: straight-line statements ending in one that never goes
+/// on, at most [`EXIT`] of them other than assignments to variables in
+/// no memory (which simplification mostly removes), and at most twice
+/// that in all.
+fn exit(function: &Function, code: &[StmtId]) -> bool {
+    let (mut kept, mut all) = (0, 0);
+    for &id in code {
+        let Some(stmt) = function.stmt(id) else {
+            return false;
+        };
+        let register = match *stmt {
+            Stmt::Label(_) => continue,
+            Stmt::Assign {
+                place: binbun_ast::ir::Place::Var(var),
+                ..
+            } => function.var(var).is_some_and(|variable| {
+                matches!(
+                    variable.kind,
+                    binbun_ast::ir::VarKind::Parameter | binbun_ast::ir::VarKind::Local
+                )
+            }),
+            Stmt::Assign { .. }
+            | Stmt::Call { .. }
+            | Stmt::Intrinsic { .. }
+            | Stmt::Expr(_)
+            | Stmt::Return(_)
+            | Stmt::Trap(_)
+            | Stmt::Unreachable => false,
+            Stmt::If { .. }
+            | Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Goto(_)
+            | Stmt::Escape { .. }
+            | Stmt::Try { .. }
+            | Stmt::VaStart { .. } => return false,
+        };
+        kept += usize::from(!register);
+        all += 1;
+        if kept > EXIT || all > 2 * EXIT {
+            return false;
+        }
+        if !refine::falls(function, &[id], &BTreeSet::new()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The statements a small exit has at most ([`exit`]): [`Exits`]'s
+/// default.
+const EXIT: usize = 3;
+
+/// How many times [`rewritten`] lays a function out again at most.
+const TRIALS: usize = 32;
+
+/// Lays `function` (its `graph` placed by `plan`) out with the copies of
+/// the small joins `small` allows ([`Rewrites::joins`], within
+/// [`joins::cap`] of its statements) that leave fewer `goto`s. Laid out
+/// once; then each trial copies one set of joins onto the `goto`s to
+/// them, places the graph again and lays it out on a scratch copy, kept
+/// if C will have fewer `goto`s ([`Laid::gotos`]), no more into a block
+/// nor statements more than one level deeper than without copies, and
+/// the graph no more irreducible edges. The trials: the joins whose jump
+/// would be free at every `goto` to them, then each join with `goto`s to
+/// it in the layout kept, in order; at most [`TRIALS`], each charged to
+/// `budget` (one it cannot pay is not made).
+fn rewritten(
+    function: &mut Function,
+    mut graph: cfg::Cfg,
+    (analysis, plan): (&analysis::Analysis, &plan::Plan),
+    small: &[Option<joins::Join>],
+    options: &Options,
+    budget: &mut Budget,
+) -> Laid {
+    let irreducible = analysis.irreducible.len();
+    let cap = joins::cap(function.stmts.len());
+    let work = function.stmts.len() as u64;
+    // The function as structuring takes it, with the changes kept.
+    let mut base = function.clone();
+    let mut best = lay(function, (&graph, analysis), plan, (options, small));
+    // Changes make no `goto` go into a block, nor statements nest more
+    // than one level deeper, than without them.
+    let first = best.shape;
+    let mut tried = BTreeSet::new();
+    let free: Vec<(u32, u32)> = best
+        .emitted
+        .small_gotos
+        .iter()
+        .filter(|&&(_, _, free)| free)
+        .map(|&(edge, _, _)| edge)
+        .collect();
+    let mut trial = (!free.is_empty()).then_some(free);
+    for _ in 0..TRIALS {
+        let edges = if let Some(edges) = trial.take() {
+            edges
+        } else {
+            let Some(target) = best
+                .emitted
+                .small_gotos
+                .iter()
+                .map(|&(_, target, _)| target)
+                .find(|target| !tried.contains(target))
+            else {
+                break;
+            };
+            tried.insert(target);
+            best.emitted
+                .small_gotos
+                .iter()
+                .filter(|&&(_, to, _)| to == target)
+                .map(|&(edge, _, _)| edge)
+                .collect()
+        };
+        if budget.charge(work).is_err() {
+            break;
+        }
+        let mut with = base.clone();
+        let mut placed = graph.clone();
+        let (taken, statements) = joins::copy(
+            &mut with,
+            &mut placed,
+            &edges,
+            small,
+            cap.saturating_sub(best.copied),
+        );
+        if taken == 0 {
+            continue;
+        }
+        let (successors, exits) = placed.graph();
+        let Ok(again) = analysis::Analysis::new(&successors, &exits, budget) else {
+            break;
+        };
+        if again.irreducible.len() > irreducible {
+            continue;
+        }
+        let Ok(plan) = plan::Plan::new(&placed, &again, budget, options.choices) else {
+            break;
+        };
+        let mut out = with.clone();
+        let mut laid = lay(&mut out, (&placed, &again), &plan, (options, small));
+        if laid.gotos() < best.gotos()
+            && laid.shape.entering <= first.entering
+            && laid.shape.depth <= first.depth + 1
+        {
+            laid.copies = best.copies + taken;
+            laid.copied = best.copied + statements;
+            best = laid;
+            base = with;
+            graph = placed;
+            *function = out;
+        }
+    }
+    best
 }
 
 /// Drops the labels no `goto` goes to.

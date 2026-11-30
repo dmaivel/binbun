@@ -11,6 +11,7 @@ use binbun_semantics::bits::Bits;
 
 use super::analysis::{Analysis, NONE, at, list};
 use super::cfg::{Arm, Case, Cfg, Edge, Term, To};
+use super::joins::Join;
 use super::plan::{Plan, handler_edge};
 use super::refine::falls;
 use super::{GotoReason, Options};
@@ -109,20 +110,38 @@ struct Emitter<'a> {
     reasons: BTreeMap<StmtId, GotoReason>,
     /// Joins laid in a switch's arm ([`Plan::follow`]).
     sunk: Vec<bool>,
+    /// The blocks that may be copied onto a `goto` to them
+    /// ([`super::joins::small`]; empty: none).
+    small: &'a [Option<Join>],
+    /// The `goto`s to a block `small` allows copying, in order.
+    small_gotos: Vec<((u32, u32), u32, bool)>,
     /// Whether each edge slot ([`Plan::slot`]) was written: its copies,
     /// then where it goes, once (checked in debug builds).
     #[cfg(debug_assertions)]
     written: Vec<bool>,
 }
 
-/// Lays `function`'s body out again by `plan`; returns how many blocks
-/// were placed at the end for depth and why each `goto` it wrote is one.
+/// What [`emit`] did.
+pub(super) struct Emitted {
+    /// How many blocks it placed at the end for depth.
+    pub(super) deferred: usize,
+    /// Why each `goto` it wrote is one.
+    pub(super) reasons: BTreeMap<StmtId, GotoReason>,
+    /// Its `goto`s (`Join` or `Arm`) to a block `small` allows copying,
+    /// in order: the edge, the block, and whether the copy's jump would
+    /// be free there (to the code after the `goto`, or its `break` or
+    /// `continue`).
+    pub(super) small_gotos: Vec<((u32, u32), u32, bool)>,
+}
+
+/// Lays `function`'s body out again by `plan`, noting the `goto`s to
+/// blocks `small` allows copying.
 pub(super) fn emit(
     function: &mut Function,
     (cfg, analysis): (&Cfg, &Analysis),
     plan: &Plan,
-    options: &Options,
-) -> (usize, BTreeMap<StmtId, GotoReason>) {
+    (options, small): (&Options, &[Option<Join>]),
+) -> Emitted {
     let mut later_exits = vec![false; cfg.nodes.len()];
     for node in plan
         .after_loop
@@ -148,6 +167,8 @@ pub(super) fn emit(
         handlers: 0,
         reasons: BTreeMap::new(),
         sunk: vec![false; cfg.nodes.len()],
+        small,
+        small_gotos: Vec::new(),
         #[cfg(debug_assertions)]
         written: vec![false; plan.slots.last().map_or(0, |&slots| slots as usize)],
     };
@@ -181,7 +202,11 @@ pub(super) fn emit(
         emitter.written.iter().all(|&written| written),
         "an edge was not written"
     );
-    (emitter.deferred.len(), emitter.reasons)
+    Emitted {
+        deferred: emitter.deferred.len(),
+        reasons: emitter.reasons,
+        small_gotos: emitter.small_gotos,
+    }
 }
 
 /// Pushes `nodes` (to lay out in order, each falling into the next, the
@@ -703,6 +728,27 @@ impl Emitter<'_> {
         let id = self.jump(edge.jump, Stmt::Goto(self.label(target)));
         self.reasons.insert(id, reason);
         out.push(id);
+        if matches!(reason, GotoReason::Join | GotoReason::Arm)
+            && let Some(&Some(join)) = self.small.get(target as usize)
+        {
+            let free = self.free(join.end, falloff);
+            self.small_gotos.push((from, target, free));
+        }
+    }
+
+    /// Whether a jump to `node` is free where control falls off to
+    /// `falloff`: it falls there, or it is the innermost statement's
+    /// `break` or the innermost loop's `continue`.
+    fn free(&self, node: u32, falloff: Target) -> bool {
+        let here = |target: Target| target == Target::Node(node) || target == Target::Top(node);
+        here(falloff)
+            || self.frames.last().is_some_and(|frame| here(frame.exit))
+            || self
+                .frames
+                .iter()
+                .rev()
+                .find(|frame| frame.header != NONE)
+                .is_some_and(|frame| frame.header == node)
     }
 
     /// The `break` or `continue` of an enclosing statement that goes to

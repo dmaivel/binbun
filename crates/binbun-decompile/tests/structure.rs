@@ -25,7 +25,8 @@ use binbun_ast::verify::verify;
 use binbun_decompile::itanium::NONE;
 use binbun_decompile::pass::{self as l2, L2Env};
 use binbun_decompile::structure::{
-    Conditions, Exits, GotoReason, Options, PostDominator, ShortCircuit, Stats, Structure, regions,
+    Conditions, Exits, GotoReason, Options, PostDominator, Rewrites, ShortCircuit, Stats,
+    Structure, regions,
 };
 use binbun_decompile::validate::graph::{Graph, Successor};
 use binbun_semantics::Declarations;
@@ -1087,6 +1088,50 @@ fn a_small_join_is_sunk_into_its_switch_so_the_rest_break() {
     let text = print(&after, &DECLARATIONS);
     assert_eq!(stats.gotos_after, 2, "{text}");
     assert_eq!(reasons(&before, &today), [(GotoReason::Join, 2)].into());
+}
+
+#[test]
+fn a_goto_to_a_small_join_becomes_a_copy_of_it() {
+    // 0: if (k < 9) goto 1 else goto 5;  1: if (x0 == 0) goto 2 else
+    // goto 3;  2: if (x1 == 0) goto 4 else goto 3;  3: x2 += 1; goto 4;
+    // 4: k += 1; goto 0;  5: return. 3 follows 1's `if`, falling into 4:
+    // 2's edge to 4 is a `goto`, but 4 is one statement whose jump is the
+    // loop's `continue` there, so it becomes `k += 1; continue;`.
+    let mut g = Goto::new(6);
+    g.label(0);
+    let condition = g.test(Binary::ULt, K, 9);
+    g.branch(condition, (Vec::new(), 1), (Vec::new(), 5));
+    g.label(1);
+    let condition = g.test(Binary::Eq, X[0], 0);
+    g.branch(condition, (Vec::new(), 2), (Vec::new(), 3));
+    g.label(2);
+    let condition = g.test(Binary::Eq, X[1], 0);
+    g.branch(condition, (Vec::new(), 4), (Vec::new(), 3));
+    g.label(3);
+    g.step(X[2], 1);
+    g.jump(4);
+    g.label(4);
+    g.step(K, 1);
+    g.jump(0);
+    g.label(5);
+    g.ret(X[2]);
+    let before = g.finish();
+    let inputs = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let (after, stats, _, _) = check(&before, &Options::default(), &inputs);
+    let text = print(&after, &DECLARATIONS);
+    assert_eq!(
+        (stats.gotos_after, stats.copies, stats.copied),
+        (0, 1, 1),
+        "{text}"
+    );
+    // Without: the `goto` stays.
+    let today = Options {
+        rewrites: Rewrites { joins: false },
+        ..Options::default()
+    };
+    let (after, stats, _, _) = check(&before, &today, &inputs);
+    let text = print(&after, &DECLARATIONS);
+    assert_eq!((stats.gotos_after, stats.copies), (1, 0), "{text}");
 }
 
 #[test]
