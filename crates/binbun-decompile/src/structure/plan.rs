@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::analysis::{Analysis, NONE, at, list, number, put};
-use super::cfg::{Arm, Cfg, Term, To};
+use super::cfg::{Arm, Case, Cfg, Term, To};
 use super::{Budget, Refusal};
 
 /// Where each block goes.
@@ -31,6 +31,15 @@ pub(super) struct Plan {
     /// Where control goes from the blocks each block dominates to blocks
     /// it does not ([`outside`]).
     pub(super) outside: Vec<u32>,
+    /// Each block's forward in-edges.
+    forward: Vec<Vec<(u32, u32)>>,
+    /// The switch whose statement holds each block outside any switch
+    /// inside it, with the block its arm starts with (`(NONE, NONE)`:
+    /// none).
+    home: Vec<(u32, u32)>,
+    /// The switch and the join after it whose code each block is, outside
+    /// any switch inside that code (`(NONE, NONE)`: none).
+    joined: Vec<(u32, u32)>,
     /// Each block's first edge slot: edge `(source, index)` is slot
     /// `slots[source] + index`, the last entry the number of slots (for
     /// the emitter's check that it writes each edge once).
@@ -72,6 +81,9 @@ impl Plan {
                 .collect(),
             size: vec![1; count],
             outside: outside(cfg, analysis),
+            forward: Vec::new(),
+            home: vec![(NONE, NONE); count],
+            joined: vec![(NONE, NONE); count],
             #[cfg(debug_assertions)]
             slots: cfg
                 .nodes
@@ -133,7 +145,222 @@ impl Plan {
         }
         plan.exits(analysis, &forward, &exits);
         plan.fall_through(cfg, analysis, &forward);
+        plan.forward = forward;
+        plan.homes(cfg, analysis);
         Ok(plan)
+    }
+
+    /// Where each block stands among the switches ([`Self::home`],
+    /// [`Self::joined`]), down the dominator tree.
+    fn homes(&mut self, cfg: &Cfg, analysis: &Analysis) {
+        let mut anchors = vec![NONE; cfg.nodes.len()];
+        for (anchor, after) in self.after.iter().enumerate() {
+            for &node in after {
+                put(&mut anchors, node, number(anchor));
+            }
+        }
+        for &node in analysis.order().iter().skip(1) {
+            let parent = analysis.idom(node);
+            let switch = cfg
+                .node(parent)
+                .is_some_and(|block| matches!(block.term, Term::Switch { .. }));
+            let up = |table: &[(u32, u32)]| table.get(parent as usize).copied();
+            let (home, joined) =
+                if switch && self.inline.get(node as usize).map(|e| e.0) == Some(parent) {
+                    ((parent, node), (NONE, NONE))
+                } else if switch && at(&anchors, node) == parent {
+                    (up(&self.home).unwrap_or((NONE, NONE)), (parent, node))
+                } else {
+                    (
+                        up(&self.home).unwrap_or((NONE, NONE)),
+                        up(&self.joined).unwrap_or((NONE, NONE)),
+                    )
+                };
+            if let Some(slot) = self.home.get_mut(node as usize) {
+                *slot = home;
+            }
+            if let Some(slot) = self.joined.get_mut(node as usize) {
+                *slot = joined;
+            }
+        }
+    }
+
+    /// The joins placed after switch `node` (its `cases`) to lay in its
+    /// arms instead, in order, each with the position of the case it
+    /// follows; the code after the switch is block `falloff` (if a block)
+    /// and the statements around it go on at blocks `exits`. Candidates
+    /// for its follow, the block its `break` goes to: the joins placed
+    /// after it (in its loop, every entry in that loop), in order, then
+    /// `falloff`. Sinking the first *k* joins makes the next candidate
+    /// the follow: each join goes after the arm (or the join sunk in it)
+    /// most of its entries come from, the others `goto` it, and its edges
+    /// to `exits` become `goto`s. The `goto`s of each *k* are counted
+    /// over the edges to the candidates and to `exits` from the switch's
+    /// arms and the joins' code (outside inner loops and switches); the
+    /// fewest wins, ties to the smaller *k* (0: today's layout).
+    pub(super) fn follow(
+        &self,
+        cfg: &Cfg,
+        analysis: &Analysis,
+        node: u32,
+        cases: &[Case],
+        falloff: Option<u32>,
+        exits: &[u32],
+    ) -> Vec<(u32, usize)> {
+        let l = at(&analysis.loop_of, node);
+        let after = list(&self.after, node);
+        let joins: Vec<u32> = after
+            .iter()
+            .copied()
+            .take_while(|&join| {
+                at(&analysis.loop_of, join) == l
+                    && !tail(cfg, analysis, l, join)
+                    && list_of(&self.forward, join)
+                        .iter()
+                        .all(|&(from, _)| l == NONE || analysis.in_loop(from, l))
+            })
+            .take(JOINS)
+            .collect();
+        if joins.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates = joins.clone();
+        // The code after the switch follows the last join only if all are
+        // weighed.
+        if joins.len() == after.len() {
+            candidates.extend(falloff.filter(|block| !joins.contains(block)));
+        }
+        // Each edge index's case position (the unmatched edge's: none).
+        let positions: Vec<Option<usize>> = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| matches!(case.arm, Arm::Edge(_)))
+            .map(|(position, _)| Some(position))
+            .chain([None])
+            .collect();
+        // The edges that count: (from, to a candidate (its index) or an
+        // exit).
+        let mut edges = Vec::new();
+        for (target, candidate) in candidates
+            .iter()
+            .enumerate()
+            .map(|(i, &block)| (block, Some(i)))
+            .chain(
+                exits
+                    .iter()
+                    .filter(|exit| !candidates.contains(exit))
+                    .map(|&exit| (exit, None)),
+            )
+        {
+            if tail(cfg, analysis, l, target) {
+                continue;
+            }
+            for &edge in list_of(&self.forward, target) {
+                let source = self.source(analysis, (node, &positions, &joins), edge);
+                if source != From::Other {
+                    edges.push((source, candidate));
+                }
+            }
+        }
+        let sunk = self.sinks(cases, &joins, &edges);
+        let mut best = (cost(0, &edges, &sunk), 0);
+        for k in 1..=sunk.len() {
+            let goto = cost(k, &edges, &sunk);
+            if goto < best.0 {
+                best = (goto, k);
+            }
+        }
+        sunk.iter()
+            .take(best.1)
+            .map(|&(join, at, _)| (join, at))
+            .collect()
+    }
+
+    /// Where edge `(source, index)` comes from, for switch `node` whose
+    /// edges have case `positions` and whose weighed joins are `joins`.
+    fn source(
+        &self,
+        analysis: &Analysis,
+        (node, positions, joins): (u32, &[Option<usize>], &[u32]),
+        (source, index): (u32, u32),
+    ) -> From {
+        let arm = |index: u32| From::Arm(positions.get(index as usize).copied().flatten());
+        if source == node {
+            return arm(index);
+        }
+        if at(&analysis.loop_of, source) != at(&analysis.loop_of, node) {
+            return From::Other;
+        }
+        let (home, root) = self
+            .home
+            .get(source as usize)
+            .copied()
+            .unwrap_or((NONE, NONE));
+        if home == node {
+            return match self.inline.get(root as usize) {
+                Some(&(switch, index)) if switch == node => arm(index),
+                Some(_) | None => From::Other,
+            };
+        }
+        let (switch, join) = self
+            .joined
+            .get(source as usize)
+            .copied()
+            .unwrap_or((NONE, NONE));
+        match joins.iter().position(|&other| other == join) {
+            Some(j) if switch == node => From::Join(j),
+            Some(_) | None => From::Other,
+        }
+    }
+
+    /// Where each of `joins` would be sunk, in order, as long as one can
+    /// be: after the case (of `cases`) whose arm, or the join last sunk
+    /// in it, most of its entries among `edges` come from (not an arm that
+    /// falls into the next); with what it follows there.
+    fn sinks(
+        &self,
+        cases: &[Case],
+        joins: &[u32],
+        edges: &[(From, Option<usize>)],
+    ) -> Vec<(u32, usize, From)> {
+        let open: Vec<usize> = cases
+            .iter()
+            .enumerate()
+            .filter(|&(position, case)| {
+                matches!(case.arm, Arm::Edge(_))
+                    && !cases.get(position + 1).is_some_and(|next| match &next.arm {
+                        Arm::Edge(edge) => match edge.target {
+                            To::Node(target) => at_bool(&self.falls_into, target),
+                            To::End | To::Next => false,
+                        },
+                        Arm::Stop(_) => false,
+                    })
+            })
+            .map(|(position, _)| position)
+            .collect();
+        // What a join sunk after case `position` follows in its arm.
+        let last = |sunk: &[(u32, usize, From)], position: usize| {
+            sunk.iter()
+                .rposition(|&(_, at, _)| at == position)
+                .map_or(From::Arm(Some(position)), From::Join)
+        };
+        let mut sunk = Vec::new();
+        for (j, &join) in joins.iter().enumerate() {
+            let best = open.iter().copied().max_by_key(|&position| {
+                let before = last(&sunk, position);
+                let entries = edges
+                    .iter()
+                    .filter(|&&(source, to)| to == Some(j) && source == before)
+                    .count();
+                (entries, core::cmp::Reverse(position))
+            });
+            let Some(position) = best else {
+                break;
+            };
+            let before = last(&sunk, position);
+            sunk.push((join, position, before));
+        }
+        sunk
     }
 
     /// The slot of edge `(source, index)`.
@@ -271,6 +498,119 @@ impl Plan {
 
 fn list_of<T>(lists: &[Vec<T>], index: u32) -> &[T] {
     lists.get(index as usize).map_or(&[], Vec::as_slice)
+}
+
+fn at_bool(slice: &[bool], index: u32) -> bool {
+    slice.get(index as usize).copied().unwrap_or(false)
+}
+
+/// Whether `block` ends the body of loop `l` (`NONE`: none): a latch, or
+/// a test alone that leaves the loop or goes round. A `goto` to it is a
+/// `continue` once refined: [`Plan::follow`] does not sink it, nor
+/// count the edges to it.
+fn tail(cfg: &Cfg, analysis: &Analysis, l: u32, block: u32) -> bool {
+    let Some(found) = analysis.loop_at(l) else {
+        return false;
+    };
+    let round = |target: &To| match through(cfg, found.header, *target) {
+        To::Node(target) => target == found.header || found.latches.contains(&target),
+        To::End | To::Next => false,
+    };
+    let leaves = |target: &To| match through(cfg, found.header, *target) {
+        To::Node(target) => !analysis.in_loop(target, l),
+        To::End | To::Next => true,
+    };
+    found.latches.contains(&block)
+        || cfg.node(block).is_some_and(|tested| match &tested.term {
+            Term::Branch {
+                then: Arm::Edge(then),
+                otherwise: Arm::Edge(otherwise),
+                ..
+            } => {
+                tested.code.is_empty()
+                    && ((round(&then.target) && leaves(&otherwise.target))
+                        || (leaves(&then.target) && round(&otherwise.target)))
+            }
+            Term::Stop
+            | Term::Jump(_)
+            | Term::Branch { .. }
+            | Term::Switch { .. }
+            | Term::Try { .. } => false,
+        })
+}
+
+/// Where an edge to `target` goes, through (a few) blocks of nothing but
+/// a jump, up to `header`.
+fn through(cfg: &Cfg, header: u32, target: To) -> To {
+    let mut at = target;
+    for _ in 0..4 {
+        let To::Node(block) = at else {
+            break;
+        };
+        if block == header {
+            break;
+        }
+        match cfg.node(block) {
+            Some(next) if next.code.is_empty() => match &next.term {
+                Term::Jump(edge) if edge.copies.is_empty() => at = edge.target,
+                Term::Stop
+                | Term::Jump(_)
+                | Term::Branch { .. }
+                | Term::Switch { .. }
+                | Term::Try { .. } => {
+                    break;
+                }
+            },
+            Some(_) | None => break,
+        }
+    }
+    at
+}
+
+/// The `goto`s over `edges` ([`Plan::follow`]) with the first `k` joins
+/// sunk as `sunk` says: one edge into a sunk join from what it follows
+/// falls into it; an edge to the next candidate from inside the switch
+/// is a `break`, and one from a join after it to the next is a
+/// fall-through; an edge from a sunk join to an exit is a `goto`.
+fn cost(k: usize, edges: &[(From, Option<usize>)], sunk: &[(u32, usize, From)]) -> usize {
+    let mut credited = vec![false; sunk.len()];
+    let mut total = 0;
+    for &(source, to) in edges {
+        let inside = match source {
+            From::Arm(_) => true,
+            From::Join(j) => j < k,
+            From::Other => false,
+        };
+        total += match to {
+            Some(i) if i < k => {
+                let falls = sunk.get(i).is_some_and(|&(_, _, before)| before == source)
+                    && credited.get(i) == Some(&false);
+                if falls && let Some(slot) = credited.get_mut(i) {
+                    *slot = true;
+                }
+                usize::from(!falls)
+            }
+            Some(i) if inside => usize::from(i != k),
+            None if inside => usize::from(matches!(source, From::Join(_))),
+            Some(i) => usize::from(!matches!(source, From::Join(j) if i == j + 1)),
+            None => 0,
+        };
+    }
+    total
+}
+
+/// The joins after a switch [`Plan::follow`] weighs at most.
+const JOINS: usize = 8;
+
+/// Where an edge [`Plan::follow`] counts comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum From {
+    /// An arm's code (the case's position; none: the unmatched edge's).
+    Arm(Option<usize>),
+    /// A join's code (its index among the joins weighed).
+    Join(usize),
+    /// Code in a loop or switch inside, or outside the switch.
+    Other,
 }
 
 /// Whether edge `(source, index)` is a `Try`'s handler edge.

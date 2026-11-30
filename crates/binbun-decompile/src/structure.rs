@@ -26,7 +26,12 @@
 //!    after it, not nested. A switch arm's block that the previous arm's
 //!    code also reaches is placed in its arm, the previous arm falling
 //!    through (not the switch's post-dominator or a last default's: that
-//!    follows the switch). An edge to anything else is a `goto` (the
+//!    follows the switch). A switch's follow, where its `break` goes, is
+//!    chosen by count ([`Options::follow`]): the first join placed after
+//!    it, or with the first few sunk into its arms (each after the arm
+//!    most of its entries come from, the others `goto` it) the next one
+//!    or the code after it, whichever leaves the fewest `goto`s over the
+//!    edges to them. An edge to anything else is a `goto` (the
 //!    input's own, kept with its provenance): a join no fall-through
 //!    reaches, an exit of a loop with several, an edge of an irreducible
 //!    graph (a retreating edge to a block that does not dominate its
@@ -127,6 +132,10 @@ pub struct Options {
     /// Whether to run refinement (conditions turned to un-nest code,
     /// `while (c)` and `do`-`while` loops).
     pub refine: bool,
+    /// Whether a switch's follow (where its `break` goes) is chosen by
+    /// the `goto`s each choice leaves, joins after it sunk into its arms,
+    /// instead of being the first join after it.
+    pub follow: bool,
 }
 
 impl Default for Options {
@@ -135,6 +144,7 @@ impl Default for Options {
             work: 256,
             depth: 48,
             refine: true,
+            follow: true,
         }
     }
 }
@@ -217,14 +227,17 @@ pub struct Stats {
 }
 
 /// Why a `goto` is in the C. The schemas give each `goto` they write one
-/// of the first six; a `break` or `continue` C must say with a `goto` is
-/// an outer one; a `goto` of a function structuring left alone is
-/// unstructured.
+/// of those but the outer ones and unstructured; a `break` or `continue`
+/// C must say with a `goto` is an outer one; a `goto` of a function
+/// structuring left alone is unstructured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GotoReason {
     /// To a join (a block entered from more than one place) that no
     /// fall-through reaches from here.
     Join,
+    /// To a join laid in a switch's arm ([`Options::follow`]), from
+    /// another arm or from code its arm's fall-through does not reach.
+    Arm,
     /// To a block leaving a loop placed after it, other than its first
     /// (the one its `break` goes to).
     LoopExit,
@@ -253,6 +266,7 @@ impl fmt::Display for GotoReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Join => "join",
+            Self::Arm => "arm",
             Self::LoopExit => "loop exit",
             Self::OuterBreak => "outer break",
             Self::OuterContinue => "outer continue",
@@ -347,8 +361,7 @@ fn structure(
         irreducible: analysis.irreducible.len(),
         ..Stats::default()
     };
-    let (deferred, reasons) =
-        schemas::emit(function, (&graph, &analysis), &plan, options.depth.max(1));
+    let (deferred, reasons) = schemas::emit(function, (&graph, &analysis), &plan, options);
     stats.deferred = deferred;
     // Labels no `goto` names first: refinement reads a loop's first and
     // last statements, which they would hide; then those whose `goto`s

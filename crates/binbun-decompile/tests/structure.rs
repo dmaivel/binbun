@@ -1049,6 +1049,47 @@ fn switch_arms_fall_through() {
 }
 
 #[test]
+fn a_small_join_is_sunk_into_its_switch_so_the_rest_break() {
+    // 0: switch (x0 & 3) { case 0: goto 1; case 1: goto 2; case 2: goto 3;
+    // default: goto 4 }  1: x1 += 1; goto 5;  2: x2 += 1; goto 5;
+    // 3: x1 += 2; goto 6;  4: x2 += 2; goto 6;  5: x1 += 3; goto 6;
+    // 6: return. The switch's first join is 5 (two entries); most arms
+    // go to 6: 5 is laid in the first arm, the second `goto`s it, and
+    // the edges to 6 are `break`s.
+    let mut g = Goto::new(7);
+    g.label(0);
+    g.switch(P0, &[(0, 1), (1, 2), (2, 3)], Some(4));
+    for (block, var, step, to) in [(1, 1, 1, 5), (2, 2, 1, 5), (3, 1, 2, 6), (4, 2, 2, 6)] {
+        g.label(block);
+        g.step(X[var], step);
+        g.jump(to);
+    }
+    g.label(5);
+    g.step(X[1], 3);
+    g.jump(6);
+    g.label(6);
+    g.ret(X[1]);
+    let before = g.finish();
+    let inputs = [[0, 0], [1, 0], [2, 0], [3, 0]];
+    let (after, stats, _, _) = check(&before, &Options::default(), &inputs);
+    let text = print(&after, &DECLARATIONS);
+    assert_eq!(stats.gotos_after, 1, "{text}");
+    assert_eq!(
+        reasons(&before, &Options::default()),
+        [(GotoReason::Arm, 1)].into()
+    );
+    // Without: the first join follows the switch, the arms to 6 `goto` it.
+    let today = Options {
+        follow: false,
+        ..Options::default()
+    };
+    let (after, stats, _, _) = check(&before, &today, &inputs);
+    let text = print(&after, &DECLARATIONS);
+    assert_eq!(stats.gotos_after, 2, "{text}");
+    assert_eq!(reasons(&before, &today), [(GotoReason::Join, 2)].into());
+}
+
+#[test]
 fn an_irreducible_loop_keeps_a_goto() {
     // 0: if (x0 == 0) goto 1 else goto 2; 1: if (k < 9) goto 2 else goto 3;
     // 2: k += 1; goto 1;  3: return. The cycle 1–2 has two entries.

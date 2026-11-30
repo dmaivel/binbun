@@ -9,11 +9,11 @@ use alloc::vec::Vec;
 use binbun_ast::ir::{self, Block, Expr, ExprId, Function, LabelId, Stmt, StmtId};
 use binbun_semantics::bits::Bits;
 
-use super::GotoReason;
 use super::analysis::{Analysis, NONE, at, list};
 use super::cfg::{Arm, Case, Cfg, Edge, Term, To};
 use super::plan::{Plan, handler_edge};
 use super::refine::falls;
+use super::{GotoReason, Options};
 
 /// Where control goes off the end of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +93,8 @@ struct Emitter<'a> {
     analysis: &'a Analysis,
     plan: &'a Plan,
     limit: usize,
+    /// Whether a switch's follow is chosen by count ([`Options::follow`]).
+    switch_follow: bool,
     frames: Vec<Frame>,
     /// Blocks placed at the end of the body for depth.
     deferred: Vec<u32>,
@@ -105,6 +107,8 @@ struct Emitter<'a> {
     handlers: usize,
     /// Why each `goto` written is one.
     reasons: BTreeMap<StmtId, GotoReason>,
+    /// Joins laid in a switch's arm ([`Plan::follow`]).
+    sunk: Vec<bool>,
     /// Whether each edge slot ([`Plan::slot`]) was written: its copies,
     /// then where it goes, once (checked in debug builds).
     #[cfg(debug_assertions)]
@@ -117,7 +121,7 @@ pub(super) fn emit(
     function: &mut Function,
     (cfg, analysis): (&Cfg, &Analysis),
     plan: &Plan,
-    limit: usize,
+    options: &Options,
 ) -> (usize, BTreeMap<StmtId, GotoReason>) {
     let mut later_exits = vec![false; cfg.nodes.len()];
     for node in plan
@@ -134,7 +138,8 @@ pub(super) fn emit(
         cfg,
         analysis,
         plan,
-        limit,
+        limit: options.depth.max(1),
+        switch_follow: options.follow,
         frames: Vec::new(),
         deferred: Vec::new(),
         broken: BTreeSet::new(),
@@ -142,6 +147,7 @@ pub(super) fn emit(
         later_exits,
         handlers: 0,
         reasons: BTreeMap::new(),
+        sunk: vec![false; cfg.nodes.len()],
         #[cfg(debug_assertions)]
         written: vec![false; plan.slots.last().map_or(0, |&slots| slots as usize)],
     };
@@ -241,6 +247,9 @@ impl Emitter<'_> {
                 GotoReason::Retreating
             };
         }
+        if self.sunk.get(target as usize) == Some(&true) {
+            return GotoReason::Arm;
+        }
         let placed = self
             .plan
             .inline
@@ -268,6 +277,37 @@ impl Emitter<'_> {
         let id = self.function.add_expr(Expr::Const(Bits::from_u64(1, 1)));
         self.always = Some(id);
         id
+    }
+
+    /// The joins placed after block `node`, ending in `term` and laid out
+    /// falling off to `falloff`, that a switch lays in its arms
+    /// ([`Plan::follow`]), each with the position of the case it follows;
+    /// marked sunk.
+    fn follow(&mut self, node: u32, term: &Term, falloff: Target) -> Vec<(u32, usize)> {
+        let Term::Switch { cases, .. } = term else {
+            return Vec::new();
+        };
+        if !self.switch_follow {
+            return Vec::new();
+        }
+        let block = |target: Target| match target {
+            Target::Node(block) => Some(block),
+            Target::Top(_) | Target::Nowhere => None,
+        };
+        let exits: Vec<u32> = self
+            .frames
+            .iter()
+            .filter_map(|frame| block(frame.exit))
+            .collect();
+        let sunk = self
+            .plan
+            .follow(self.cfg, self.analysis, node, cases, block(falloff), &exits);
+        for &(join, _) in &sunk {
+            if let Some(slot) = self.sunk.get_mut(join as usize) {
+                *slot = true;
+            }
+        }
+        sunk
     }
 
     /// The block `item` starts, at nesting `depth`.
@@ -328,7 +368,10 @@ impl Emitter<'_> {
             out.push(stmt);
         }
         out.extend_from_slice(&block.code);
-        let after = list(&plan.after, item.node);
+        let sunk = self.follow(item.node, &block.term, item.falloff);
+        let after = list(&plan.after, item.node)
+            .get(sunk.len()..)
+            .unwrap_or_default();
         let falloff = after
             .first()
             .map_or(item.falloff, |&next| Target::Node(next));
@@ -359,9 +402,14 @@ impl Emitter<'_> {
                 ref cases,
                 ref none,
             } => {
-                let arms = self.cases(item.node, stmt, cases, none.as_ref(), falloff, depth + 1);
-                self.set(stmt, Stmt::Switch { scrutinee, arms });
-                out.push(stmt);
+                self.switch(
+                    (item.node, stmt, scrutinee),
+                    (cases, none.as_ref()),
+                    &sunk,
+                    falloff,
+                    out,
+                    depth,
+                );
             }
             &Term::Try {
                 stmt,
@@ -373,6 +421,23 @@ impl Emitter<'_> {
                 self.edge((item.node, index), normal, falloff, out, work, depth);
             }
         }
+    }
+
+    /// Lays out `node`'s switch (statement `stmt` on `scrutinee`, its
+    /// `cases` and unmatched edge), the joins `sunk` in its arms, its
+    /// `break` going to `falloff`, at nesting `depth`.
+    fn switch(
+        &mut self,
+        (node, stmt, scrutinee): (u32, StmtId, ExprId),
+        cases: (&[Case], Option<&Edge>),
+        sunk: &[(u32, usize)],
+        falloff: Target,
+        out: &mut Block,
+        depth: usize,
+    ) {
+        let arms = self.cases(node, stmt, cases, sunk, falloff, depth + 1);
+        self.set(stmt, Stmt::Switch { scrutinee, arms });
+        out.push(stmt);
     }
 
     /// Lays out the handlers of `node`'s `Try` statement `stmt` at nesting
@@ -482,8 +547,8 @@ impl Emitter<'_> {
         &mut self,
         node: u32,
         stmt: StmtId,
-        cases: &[Case],
-        unmatched: Option<&Edge>,
+        (cases, unmatched): (&[Case], Option<&Edge>),
+        sunk: &[(u32, usize)],
         falloff: Target,
         depth: usize,
     ) -> Vec<ir::Arm> {
@@ -504,7 +569,31 @@ impl Emitter<'_> {
                 Arm::Edge(_) | Arm::Stop(_) => None,
             });
             let own = next.map_or(falloff, Target::Node);
-            let body = self.arm(node, &mut index, &case.arm, own, depth);
+            // The joins sunk after this arm, in order.
+            let joins: Vec<u32> = sunk
+                .iter()
+                .filter(|&&(_, at)| at == position)
+                .map(|&(join, _)| join)
+                .collect();
+            let body = match (joins.first(), &case.arm) {
+                (Some(&first), Arm::Edge(edge)) => {
+                    let mut body = Vec::new();
+                    let mut work = Vec::new();
+                    chain(&mut work, &joins, own);
+                    self.edge(
+                        (node, index),
+                        edge,
+                        Target::Node(first),
+                        &mut body,
+                        &mut work,
+                        depth,
+                    );
+                    index += 1;
+                    self.drain(&mut body, &mut work, depth);
+                    body
+                }
+                (Some(_) | None, _) => self.arm(node, &mut index, &case.arm, own, depth),
+            };
             let fallthrough = next.is_some() && falls(self.function, &body, &self.broken);
             arms.push(ir::Arm {
                 values: case.values.clone(),
