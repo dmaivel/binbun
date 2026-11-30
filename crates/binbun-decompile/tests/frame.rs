@@ -428,7 +428,8 @@ fn a_declared_extent_promotes_the_bytes_an_undeclared_callee_does_not() {
 fn arithmetic_from_an_address_below_keeps_the_bytes_in_the_frame() {
     // fill(&pair) as above, but `*(sp − 0x30 + 8·c)` is read too: that
     // address may reach the pair, so it is no object of its own; the
-    // frame struct holds the slots and the arithmetic stays on its bytes.
+    // frame struct holds the slots, and the elements' array only the
+    // bytes below them (its index is unbounded).
     let l2 = lowered(&passing(FILL, true));
     assert_eq!(l2.promoted, []);
     let [frame] = l2.frames.as_slice() else {
@@ -444,7 +445,12 @@ fn arithmetic_from_an_address_below_keeps_the_bytes_in_the_frame() {
         .filter_map(|field| field.name.as_deref())
         .filter(|name| name.starts_with("at_"))
         .collect();
-    assert_eq!(names, ["at_m20", "at_m18"]);
+    assert_eq!(names, ["at_m30", "at_m20", "at_m18"]);
+    let Type::Array { element, length } = frame_field(&l2, "at_m30") else {
+        panic!("not an array");
+    };
+    assert_eq!(length, Some(2));
+    assert_eq!(l2.types.get(element), Some(&Type::Bits(64)));
 }
 
 /// The type of field `name` of the one frame struct of `l2`.

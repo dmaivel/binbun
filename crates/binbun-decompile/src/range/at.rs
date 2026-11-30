@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use binbun_ast::ir::{Expr, ExprId, Function, StmtId};
+use binbun_semantics::ir::Binary;
 
 use super::facts::{Fact, Known, Rel, Term, WIDEST, term, value};
 use super::{Index, Interval, before};
@@ -97,8 +98,10 @@ impl<'f> Values<'f> {
     /// constant's own; a variable's (not in memory) from the facts
     /// holding there and its last write before it if that writes a
     /// constant; through a zero or sign extension, its operand's; through
-    /// a cast (the same bits read as another type), its operand's. `None`
-    /// for anything else or wider than 64 bits.
+    /// a cast (the same bits read as another type), its operand's; of a
+    /// value and a constant `m` (`i & 31`), `0..=m` read unsigned (and
+    /// signed where `m`'s top bit is clear). `None` for anything else or
+    /// wider than 64 bits.
     pub fn at(&self, stmt: StmtId, expr: ExprId) -> Option<Bounds> {
         let width = self.function.width(expr)?;
         if width == 0 || width > WIDEST {
@@ -110,6 +113,29 @@ impl<'f> Values<'f> {
         }
         if let Some(&Expr::Cast { value, .. }) = self.function.expr(expr) {
             return self.at(stmt, value);
+        }
+        if let Some(&Expr::Binary(Binary::And, x, y)) = self.function.expr(expr)
+            && let Some(mask) = [y, x]
+                .into_iter()
+                .find_map(|side| match self.function.expr(side) {
+                    Some(Expr::Const(bits)) => Some(bits.low_u64()),
+                    Some(_) | None => None,
+                })
+        {
+            let unsigned = Interval {
+                lo: 0,
+                hi: i128::from(mask),
+            };
+            let top = mask >> (width - 1) & 1 == 1;
+            return Some(Bounds {
+                width,
+                signed: if top {
+                    Interval::full(true, width)
+                } else {
+                    unsigned
+                },
+                unsigned,
+            });
         }
         let wanted = term(self.function, expr)?;
         let found = match wanted {

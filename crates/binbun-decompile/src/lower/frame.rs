@@ -10,6 +10,7 @@
 //! ([`Lowering::promotions`]).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use binbun_ast::types::{Type, TypeId};
@@ -26,6 +27,9 @@ const SAVE_STEPS: usize = 4096;
 
 /// The most block visits [`Lowering::reuses`] makes for one slot.
 const REUSE_STEPS: usize = 1 << 16;
+
+/// The most terms [`Lowering::scaled`] reads of one address.
+const SCALED_TERMS: usize = 16;
 
 /// Where a slot lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1730,6 +1734,169 @@ impl Lowering<'_, '_> {
             }
         }
         accesses
+    }
+
+    /// Where the frame's arrays of scalars start: each load or store at a
+    /// stack address plus an index scaled by its own width (2, 4 or 8
+    /// bytes) and a constant (`[rsp + rdi * 8 + 0x10]`), by the offset its
+    /// index 0 reaches and that width, with how many elements its index
+    /// can reach where every access there bounds its index
+    /// ([`Self::index_bound`]).
+    pub(super) fn indexed(&self) -> BTreeMap<(i64, u64), Option<u64>> {
+        let mut found: BTreeMap<(i64, u64), Option<u64>> = BTreeMap::new();
+        for (_, block) in self.blocks() {
+            for &inst in &block.insts {
+                let Some(i) = self.l1.inst(inst) else {
+                    continue;
+                };
+                let (address, bytes) = match i.op {
+                    Op::Load {
+                        address,
+                        bytes,
+                        atomic: None,
+                        ..
+                    } => (address, u64::from(bytes)),
+                    Op::Store {
+                        address,
+                        value,
+                        atomic: None,
+                        ..
+                    } => (address, u64::from(self.width(value).div_ceil(8))),
+                    Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::Const(_)
+                    | Op::Undefined(..)
+                    | Op::Unary(..)
+                    | Op::Binary(..)
+                    | Op::Flag(..)
+                    | Op::Extract { .. }
+                    | Op::Concat { .. }
+                    | Op::Extend { .. }
+                    | Op::Select { .. }
+                    | Op::Lanes { .. }
+                    | Op::Float { .. }
+                    | Op::Intrinsic { .. }
+                    | Op::Call { .. }
+                    | Op::SystemCall { .. }
+                    | Op::Landing { .. } => continue,
+                };
+                if let Some((start, scale, index)) = self.scaled(address)
+                    && scale == bytes
+                    && matches!(bytes, 2 | 4 | 8)
+                {
+                    let count = self
+                        .index_bound(index, 0)
+                        .map(|bound| bound.saturating_add(1));
+                    found
+                        .entry((start, bytes))
+                        .and_modify(|known| *known = known.zip(count).map(|(a, b)| a.max(b)))
+                        .or_insert(count);
+                }
+            }
+        }
+        found
+    }
+
+    /// The largest value index `value` can have, where its own definition
+    /// says: a mask (`i & 31`), or a zero extension of a narrower value
+    /// (of that value's largest, else every value of its width).
+    fn index_bound(&self, value: Value, depth: u32) -> Option<u64> {
+        if depth > 8 {
+            return None;
+        }
+        let Kind::Pure(inst) = self.kind(value) else {
+            return None;
+        };
+        let constant = |v: Value| match self.kind(v) {
+            Kind::Const(bits) => Some(bits.low_u64()),
+            Kind::None
+            | Kind::Undefined(..)
+            | Kind::Address(_)
+            | Kind::Entry(_)
+            | Kind::Phi
+            | Kind::Pure(_)
+            | Kind::Load(_)
+            | Kind::Result(_)
+            | Kind::CallView { .. } => None,
+        };
+        let op = &self.l1.inst(inst)?.op;
+        if let &Op::Binary(Binary::And, a, b) = op {
+            return constant(b).or_else(|| constant(a));
+        }
+        if let &Op::Extend {
+            signed: false,
+            value: inner,
+            ..
+        } = op
+        {
+            let width = u32::from(self.width(inner));
+            return self
+                .index_bound(inner, depth + 1)
+                .or_else(|| 1u64.checked_shl(width).map(|n| n - 1));
+        }
+        None
+    }
+
+    /// The stack offset `address` reaches with its index 0, the index's
+    /// scale and the index, where it is a sum of one stack address,
+    /// constants and one index scaled by a constant (a product, or a left
+    /// shift).
+    fn scaled(&self, address: Value) -> Option<(i64, u64, Value)> {
+        let mut base: Option<i64> = None;
+        let mut constant: i64 = 0;
+        let mut scale: Option<(u64, Value)> = None;
+        let mut work = vec![address];
+        for _ in 0..SCALED_TERMS {
+            let Some(value) = work.pop() else {
+                let (scale, index) = scale?;
+                return Some((base?.wrapping_add(constant), scale, index));
+            };
+            if let Some(offset) = self.address(value) {
+                if base.replace(offset).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let constant_of = |v: Value| match self.kind(v) {
+                Kind::Const(bits) => Some(bits.low_u64()),
+                Kind::None
+                | Kind::Undefined(..)
+                | Kind::Address(_)
+                | Kind::Entry(_)
+                | Kind::Phi
+                | Kind::Pure(_)
+                | Kind::Load(_)
+                | Kind::Result(_)
+                | Kind::CallView { .. } => None,
+            };
+            if let Some(c) = constant_of(value) {
+                constant = constant.wrapping_add(c.cast_signed());
+                continue;
+            }
+            let Kind::Pure(inst) = self.kind(value) else {
+                return None;
+            };
+            let op = &self.l1.inst(inst)?.op;
+            if let &Op::Binary(Binary::Add, a, b) = op {
+                work.extend([a, b]);
+                continue;
+            }
+            let factor = if let &Op::Binary(Binary::Shl, i, c) = op {
+                (1u64.checked_shl(u32::try_from(constant_of(c)?).ok()?)?, i)
+            } else if let &Op::Binary(Binary::Mul, a, b) = op {
+                match (constant_of(b), constant_of(a)) {
+                    (Some(c), _) => (c, a),
+                    (None, Some(c)) => (c, b),
+                    (None, None) => return None,
+                }
+            } else {
+                return None;
+            };
+            if scale.replace(factor).is_some() {
+                return None;
+            }
+        }
+        None
     }
 
     /// Whether a stack address is used as a value (other than as the

@@ -1883,6 +1883,40 @@ fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
     assert!(c.contains("returndescribe(make(a1,a1,1));"), "{c}");
 }
 
+/// `tests/fixtures/arrays.c`: an array of the stack frame read through
+/// an index its mask bounds is a field of the frame's struct, as long as
+/// the mask lets the index reach (32, not the 33 of its bytes up to the
+/// stack protector's canary, which stays a field of its own), and read
+/// by subscript; on AArch64, where the compiler unrolled the stores
+/// into it, those stores are its elements. A struct's field holding an
+/// array of strings is `uint8_t **` (AArch64's `char` is unsigned) and
+/// read by subscripts, not byte arithmetic.
+#[test]
+fn stack_arrays_and_fields_of_strings_are_indexed() {
+    let x64 = fixture("arrays-x86_64.elf");
+    let c = bare_c_in(&x64, "local_array", View::Reading);
+    for expected in [
+        "int64_tat_m118[32];",
+        "int64_tat_m10;",
+        "=frame.at_m118[a2&0x1f];",
+    ] {
+        assert!(c.contains(expected), "{expected}: {c}");
+    }
+    let a64 = fixture("arrays-aarch64.elf");
+    let c = bare_c_in(&a64, "local_array", View::Reading);
+    for expected in [
+        "int64_tat_m110[32];",
+        "frame.at_m110[0]=0;",
+        "returnframe.at_m110[a2&0x1f];",
+    ] {
+        assert!(c.contains(expected), "{expected}: {c}");
+    }
+    let c = bare_c_in(&a64, "first_char", View::Reading);
+    for expected in ["uint8_t**field_8;", "returna1->field_8[a2][1];"] {
+        assert!(c.contains(expected), "{expected}: {c}");
+    }
+}
+
 /// A variadic definition that walks its `va_list` in place (the
 /// compiler's expansion of `va_arg`: a test of `gp_offset`, an address
 /// in the register save area or among the stack arguments, the fields

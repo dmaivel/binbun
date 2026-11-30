@@ -583,6 +583,9 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     /// variable's field of an aggregate or array type aligned past a byte
     /// is its bytes (taking a packed member's address warns; the slots'
     /// fields are scalars).
+    /// An array the function indexes ([`Self::frame_arrays`]) is a field
+    /// of its own, `at_<offset>` of its elements, in place of the bytes
+    /// and the slots it covers.
     fn frame_struct(&mut self, region: Region) -> TypeId {
         let lw = self.lw;
         let end = region.end();
@@ -602,13 +605,26 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         };
         // Debug information's variables inside the region whose bytes no
         // slot straddles are fields of their own, in place of the slots
-        // inside them.
-        let mut stated = self.debug_fields(region);
+        // inside them; so are the arrays the function indexes.
+        let debug_fields = self.debug_fields(region);
+        let arrays = self.frame_arrays(region, &debug_fields);
+        let mut stated: Vec<(i64, u64, Placed)> = debug_fields
+            .into_iter()
+            .map(|(offset, bytes, local)| (offset, bytes, Placed::Debug(local)))
+            .chain(arrays.into_iter().map(|(offset, size, count)| {
+                (
+                    offset,
+                    size.saturating_mul(count),
+                    Placed::Array(size, count),
+                )
+            }))
+            .collect();
+        stated.sort_unstable_by_key(|&(offset, ..)| offset);
         let mut debug = Vec::new();
         let mut slots = lw.frame.slots.iter().enumerate().peekable();
         loop {
             let next_slot = slots.peek().map(|(_, slot)| slot.offset);
-            if let Some(&(offset, bytes, local)) = stated.first()
+            if let Some(&(offset, bytes, placed)) = stated.first()
                 && next_slot.is_none_or(|next| offset <= next)
             {
                 stated.remove(0);
@@ -619,8 +635,20 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                 if offset > at {
                     fields.push(gap(&mut self.ast.types, at, offset));
                 }
-                let (name, ty) = self.debug_field(local, bytes);
-                debug.push((fields.len(), local));
+                let (name, ty) = match placed {
+                    Placed::Debug(local) => {
+                        debug.push((fields.len(), local));
+                        self.debug_field(local, bytes)
+                    }
+                    Placed::Array(size, count) => {
+                        let element = self.bits(u16::try_from(size * 8).unwrap_or(u16::MAX));
+                        let ty = self.ast.types.intern(Type::Array {
+                            element,
+                            length: Some(count),
+                        });
+                        (format!("at_{}", entry_offset(offset)), ty)
+                    }
+                };
                 fields.push(Field {
                     offset: offset.abs_diff(region.offset),
                     ty,
@@ -649,38 +677,47 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         if at < end {
             fields.push(gap(&mut self.ast.types, at, end));
         }
-        let types = &self.ast.types;
-        let packed = fields
-            .iter()
-            .any(|field| !field.offset.is_multiple_of(alignment(types, field.ty)));
-        if packed {
-            for (index, local) in debug {
-                let Some(field) = fields.get(index) else {
-                    continue;
-                };
-                let types = &self.ast.types;
-                if scalar(types.get(field.ty)) || alignment(types, field.ty) == 1 {
-                    continue;
-                }
-                let Some(bytes) = types.width(field.ty).map(|width| width / 8) else {
-                    continue;
-                };
-                let element = self.bits(8);
-                let ty = self.ast.types.intern(Type::Array {
-                    element,
-                    length: Some(bytes),
-                });
-                if let Some(field) = fields.get_mut(index) {
-                    field.ty = ty;
-                }
-                self.named.insert(local, false);
-            }
-        }
+        self.unpack(&mut fields, debug);
         self.ast.types.intern(Type::Struct(Aggregate {
             name: None,
             size: region.bytes,
             fields,
         }))
+    }
+
+    /// Where a field of `fields` is not at a multiple of its alignment (the
+    /// struct is packed), each debug variable's field (`debug`: by index in
+    /// `fields`, with the variable's) of an aggregate or array type
+    /// aligned past a byte becomes its bytes, and the variable unnamed.
+    fn unpack(&mut self, fields: &mut [Field], debug: Vec<(usize, usize)>) {
+        let types = &self.ast.types;
+        let packed = fields
+            .iter()
+            .any(|field| !field.offset.is_multiple_of(alignment(types, field.ty)));
+        if !packed {
+            return;
+        }
+        for (index, local) in debug {
+            let Some(field) = fields.get(index) else {
+                continue;
+            };
+            let types = &self.ast.types;
+            if scalar(types.get(field.ty)) || alignment(types, field.ty) == 1 {
+                continue;
+            }
+            let Some(bytes) = types.width(field.ty).map(|width| width / 8) else {
+                continue;
+            };
+            let element = self.bits(8);
+            let ty = self.ast.types.intern(Type::Array {
+                element,
+                length: Some(bytes),
+            });
+            if let Some(field) = fields.get_mut(index) {
+                field.ty = ty;
+            }
+            self.named.insert(local, false);
+        }
     }
 
     /// Names the parameters from debug information where the function's
@@ -750,6 +787,50 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             variable.evidence = Evidence::Declared;
         }
         self.named.insert(index, ty.is_some());
+    }
+
+    /// The arrays of scalars the function indexes inside `region`
+    /// ([`Lowering::indexed`]), as (offset, element bytes, count): from
+    /// where an index of 0 reaches, the elements that follow in bytes no
+    /// slot in memory holds, up to the first that is not or would leave
+    /// the region; where the index's own definition bounds it, as many as
+    /// it reaches at most, in such bytes or in slots of exactly an
+    /// element's bytes (a compiler's unrolled stores of each); at least
+    /// two; none overlapping another or a debug variable's field
+    /// (`stated`).
+    fn frame_arrays(&self, region: Region, stated: &[(i64, u64, usize)]) -> Vec<(i64, u64, u64)> {
+        let slots = &self.lw.frame.slots;
+        let mut arrays: Vec<(i64, u64, u64)> = Vec::new();
+        let mut covered = region.offset;
+        for ((start, size), most) in self.lw.indexed() {
+            if start < covered || !region.contains(start) {
+                continue;
+            }
+            let fits = |at: i64| {
+                let end = at.saturating_add_unsigned(size);
+                end <= region.end()
+                    && stated.iter().all(|&(offset, bytes, _)| {
+                        offset.saturating_add_unsigned(bytes) <= at || offset >= end
+                    })
+                    && slots.iter().all(|slot| {
+                        slot.home != Home::Frame
+                            || slot.end <= at
+                            || slot.offset >= end
+                            || (most.is_some() && slot.offset == at && slot.end == end)
+                    })
+            };
+            let mut count = 0u64;
+            while most.is_none_or(|most| count < most)
+                && fits(start.saturating_add_unsigned(count.saturating_mul(size)))
+            {
+                count += 1;
+            }
+            if count >= 2 {
+                arrays.push((start, size, count));
+                covered = start.saturating_add_unsigned(count * size);
+            }
+        }
+        arrays
     }
 
     /// The debug information's variables inside `region` (offset, bytes,
@@ -2988,6 +3069,16 @@ enum Typing {
     Value,
     /// Any: it is memory.
     Memory,
+}
+
+/// A field of a frame struct placed over its slots
+/// ([`Emit::frame_struct`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// Debug information's variable, by its index.
+    Debug(usize),
+    /// An array the function indexes: its element's bytes and its count.
+    Array(u64, u64),
 }
 
 /// Whether `ty` is a type a value has: a scalar or a pointer (not an

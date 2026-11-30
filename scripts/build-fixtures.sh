@@ -98,6 +98,14 @@
 #   objects-gcc-x86_64.elf  GCC, -O2, PIE: a pointer field returned
 #                      only where it is null
 #
+# and from arrays.c:
+#
+#   arrays-x86_64.elf  GCC, -O2, PIE: an array on the stack read through
+#                      a masked index
+#   arrays-aarch64.elf Clang (zig cc) for AArch64 Linux, -O2: the same
+#                      (its stores unrolled), and a struct's field of
+#                      strings read through an index
+#
 # and from floats.c:
 #
 #   floats-x86_64.elf  GCC, -O2, PIE: scalar floating point in SSE
@@ -471,6 +479,8 @@ gcc -O2 -g0 -o variadic-gcc-x86_64.elf variadic.c
 gcc -O0 -g0 -o variadic-gcc-O0-x86_64.elf variadic.c
 gcc -O2 -g0 -o objects-gcc-x86_64.elf objects.c
 gcc -O0 -g0 -o objects-gcc-O0-x86_64.elf objects.c
+gcc -O2 -g0 -o arrays-x86_64.elf arrays.c
+zig_aarch64 arrays-aarch64.elf -O2 -g0 arrays.c
 clang -O2 -g0 -o variadic-clang-x86_64.elf variadic.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o variadic-x86_64.exe variadic.c
 zig_aarch64 variadic-clang-aarch64.elf -O2 -g0 variadic.c

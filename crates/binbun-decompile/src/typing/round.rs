@@ -3107,6 +3107,38 @@ impl Rounder<'_, '_> {
         accessed
     }
 
+    /// The scalar every element read or written in the arrays of pointers
+    /// `values` point to ([`pointer_array`]) points to, as the rounding
+    /// has those elements, where one does and none points to another.
+    fn element_pointee(&mut self, values: &[Option<Var>]) -> Option<Type> {
+        let generated = self.generated;
+        let families = &generated.families;
+        let pointer = self.types.pointer_width();
+        let mut found: Option<Type> = None;
+        for (index, _, _) in values
+            .iter()
+            .flatten()
+            .filter_map(|&value| families.of(value))
+        {
+            let Some(family) = families.get(index) else {
+                continue;
+            };
+            for value in family.accesses.iter().filter_map(|access| access.value) {
+                let Some((ty, _)) = self.of(value, pointer) else {
+                    continue;
+                };
+                let Some(FieldType::Pointer(Some(scalar))) = portable(self.types, ty) else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|kept| *kept != scalar) {
+                    return None;
+                }
+                found = Some(scalar);
+            }
+        }
+        found
+    }
+
     /// The structs the elements of the arrays of pointers `values` point
     /// to point to the start of ([`Self::struct_fields`]): of each family
     /// of `values` that is an array of pointers ([`pointer_array`]: one
@@ -3198,13 +3230,39 @@ impl Rounder<'_, '_> {
     }
 
     /// A field of `bits` bits holding `values` (in family `within`):
-    /// rounding's element of them, with the strongest evidence among them.
+    /// rounding's element of them, with the strongest evidence among them;
+    /// a pointer to pointers to a scalar its values point to, read and
+    /// written through only as such, is that (`char **`), as a global's
+    /// is ([`Self::seen`]), the scalar the elements read point to where
+    /// the rounding knows none ([`Self::element_pointee`]); not a pointer
+    /// to pointers to nothing known (`void **`), which every use of a
+    /// field that is `void *` would have to cast.
     fn scalar_field(&mut self, values: &[Option<Var>], bits: u16, within: usize) -> Field {
         let fields: Vec<(i64, u16, Option<Var>)> =
             values.iter().map(|&value| (0, bits, value)).collect();
-        let ty = self
-            .element(&fields, 0, within, 0)
-            .and_then(|(_, ty)| portable(self.types, ty));
+        let rounded = self.element(&fields, 0, within, 0).map(|(_, ty)| ty);
+        let mut ty = rounded.and_then(|ty| portable(self.types, ty));
+        if ty == Some(FieldType::Pointer(None))
+            && bits == self.types.pointer_width()
+            && let Some(held) = rounded.and_then(|rounded| self.held_scalar(rounded))
+            && self.holds_pointers(values)
+        {
+            let held = match held {
+                FieldType::ScalarPointers(None) => self
+                    .element_pointee(values)
+                    .map(|scalar| FieldType::ScalarPointers(Some(scalar))),
+                FieldType::Scalar(_)
+                | FieldType::Pointer(_)
+                | FieldType::Opaque
+                | FieldType::Struct(_)
+                | FieldType::Pointers(_)
+                | FieldType::ScalarPointers(Some(_))
+                | FieldType::Code { .. } => Some(held),
+            };
+            if held.is_some() {
+                ty = held;
+            }
+        }
         let strength = strongest(values.iter().flatten().filter_map(|&value| {
             self.field_type(value, bits, within, 0)
                 .map(|(_, strength)| strength)
