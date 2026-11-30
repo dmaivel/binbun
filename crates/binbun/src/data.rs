@@ -309,7 +309,8 @@ fn import_name(import: &Import) -> String {
 /// at the addresses so named and the import slots of those names; the
 /// guard in the thread's control block where GCC's default
 /// (`-mstack-protector-guard=tls`) reads it on ELF: `fs:0x28` on
-/// x86-64, `gs:0x14` on x86.
+/// x86-64, `gs:0x14` on x86; MSVC's cookie where the PE load
+/// configuration says ([`Image::security_cookie`]), names or not.
 fn protector(image: &Image<'_>, names: &BTreeMap<u64, String>) -> Protector {
     let lookup = |wanted: &[&str]| {
         let mut slots: Vec<u64> = image
@@ -338,6 +339,7 @@ fn protector(image: &Image<'_>, names: &BTreeMap<u64, String>) -> Protector {
         fail: lookup(&["__stack_chk_fail", "__stack_chk_fail_local"]),
         guard: lookup(&["__stack_chk_guard"]),
         thread: thread.filter(|_| image.format == Format::Elf),
+        cookie: image.security_cookie,
     }
 }
 

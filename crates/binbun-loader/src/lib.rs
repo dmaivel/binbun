@@ -828,6 +828,11 @@ pub struct Image<'data> {
     /// down to a page as loaders do; Mach-O segments flagged
     /// `SG_READ_ONLY`), sorted by start.
     pub relro: Vec<Range<u64>>,
+    /// The address of MSVC's `/GS` security cookie, the value a protected
+    /// function saves xored with its stack pointer and checks before it
+    /// returns (PE: the load configuration's `SecurityCookie`), if the
+    /// image names one.
+    pub security_cookie: Option<u64>,
     /// Damaged parts that were skipped.
     pub warnings: Vec<Warning>,
 }
@@ -900,6 +905,7 @@ impl<'data> Image<'data> {
             funclets: Vec::new(),
             fixups: Vec::new(),
             relro: Vec::new(),
+            security_cookie: None,
             warnings: Vec::new(),
         };
         if image.segments.is_empty() {

@@ -53,7 +53,10 @@ use binbun_semantics::ir::{Binary, Declarations, IntrinsicId, RegisterId, Trap};
 use crate::condition::{Relation, comparison, defining};
 use crate::constant::{Constants, ReadOnly};
 use crate::graph;
-use crate::ir::{BlockId, Definition, Function, Inst, InstId, Op, Target, Terminator, Type, Value};
+use crate::ir::{
+    Block, BlockId, Definition, Function, Inst, InstId, Op, Target, Terminator, Type, Unknown,
+    Value, ValueInfo,
+};
 use crate::pass::{L1Env, blocks};
 
 /// What is known about a value as a stack address.
@@ -1309,11 +1312,11 @@ fn xor_masked(
     })
 }
 
-/// What an image's stack protector (GCC's and Clang's
-/// `-fstack-protector`) is made of, as its names say: the guard a
-/// protected function copies into its frame at entry and compares the
-/// copy with before it returns, and the function it calls when the two
-/// differ.
+/// What an image's stack protector is made of: for GCC's and Clang's
+/// `-fstack-protector`, as its names say, the guard a protected function
+/// copies into its frame at entry and compares the copy with before it
+/// returns, and the function it calls when the two differ; for MSVC's
+/// `/GS`, the cookie.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Protector {
     /// The function a failed check calls (`__stack_chk_fail`).
@@ -1325,6 +1328,11 @@ pub struct Protector {
     /// ([`L1Env::thread_pointer`]) where the thread's control block holds
     /// it (x86-64 glibc and musl: `fs:0x28`).
     pub thread: Option<i64>,
+    /// The address of MSVC's security cookie (`__security_cookie`), which
+    /// a protected function saves xored with its stack pointer at entry
+    /// and passes back, xored again, to the check function
+    /// (`__security_check_cookie`) before it returns.
+    pub cookie: Option<u64>,
 }
 
 /// Where a function or variable an image names is: its addresses, and
@@ -1361,15 +1369,33 @@ impl Named {
 /// The pass `assume-stack-protector`, the reading view's assumption that
 /// a function's stack-protector check passes: the canary it copied from
 /// the guard at entry still equals the guard when it checks it before
-/// returning (no write past a buffer reached it). Every branch on whether
-/// the guard read again ([`Protector`]: a load at its offset from the
-/// thread pointer's entry value, at its address, or at the address a
-/// slot of it holds) equals a load from the function's own frame (below
-/// the entry stack pointer), whose unequal way reaches a call of the
-/// failure function (`__stack_chk_fail`) that does not return
-/// ([`Terminator::Stop`]), through blocks without effects but stores
-/// that jump, becomes a jump the equal way. MSVC's check is a call
-/// (`__security_check_cookie`), no branch, and is left alone.
+/// returning (no write past a buffer reached it).
+///
+/// - GCC and Clang: every branch on whether
+///   the guard read again ([`Protector`]: a load at its offset from the
+///   thread pointer's entry value, at its address, or at the address a
+///   slot of it holds) equals a load from the function's own frame (below
+///   the entry stack pointer), whose unequal way reaches a call of the
+///   failure function (`__stack_chk_fail`) that does not return
+///   ([`Terminator::Stop`]), through blocks without effects but stores
+///   that jump, becomes a jump the equal way.
+/// - MSVC (`/GS`): the check is a call (`__security_check_cookie`) that
+///   returns when the cookie matches. Every call whose first argument
+///   register ([`L1Env::arguments`]: x64 `rcx`, ARM64 `x0`) holds a load
+///   from a slot of the frame xored with a stack address, where a store
+///   of the function writes the slot the cookie (a load at
+///   [`Protector::cookie`]) xored with a stack address at the same
+///   offset, and after which the function only returns (no effect but
+///   loads, through jumps, to a [`Terminator::Return`]), is dropped: the
+///   call returns having changed only the registers it may change
+///   ([`Op::Call`]'s `changes`, from what the check does: x64 `rcx`,
+///   which it rotates, and the flags; ARM64 `x16` and the flags), each
+///   to a value not known ([`Unknown::Call`]),
+///   and memory as before the call (x86's push of the return address
+///   undone). L1 removes no instruction: the call, and the push, move to
+///   a block of their own that nothing reaches. So does the store that
+///   saved the cookie where no other load of the function reads its slot
+///   ([`unread_saves`]).
 ///
 /// Not part of decompilation's exact pipeline, as [`AssumeDereferenced`].
 /// Preserves nothing, as [`AssumeCanonical`]. Fuel: a unit per block.
@@ -1388,27 +1414,23 @@ impl<'a> AssumeStackProtector<'a> {
         }
     }
 
-    /// The checks its runs have folded, one each, in order: the address
-    /// of the machine instruction that branches on each.
+    /// The checks its runs have assumed, one each, in order: the address
+    /// of the machine instruction that branches on each (GCC, Clang) or
+    /// calls the check function (MSVC).
     pub fn folded(&self) -> &[u64] {
         &self.folded
     }
-}
 
-impl<'e> Pass<Function, L1Env<'e>> for AssumeStackProtector<'_> {
-    fn name(&self) -> &'static str {
-        "assume-stack-protector"
-    }
-
-    fn run(
+    /// The GCC and Clang checks of `function` folded; whether there were
+    /// any.
+    fn fold_branches(
         &mut self,
         function: &mut Function,
-        cx: &mut Cx<'_, Function, L1Env<'e>>,
-    ) -> Result<Changed, Refusal> {
-        cx.fuel.spend(blocks(function))?;
+        cx: &mut Cx<'_, Function, L1Env<'_>>,
+    ) -> bool {
         let protector = self.protector;
         if protector.fail.addresses.is_empty() && protector.fail.slots.is_empty() {
-            return Ok(Changed::No);
+            return false;
         }
         let constants = cx.analysis::<Constants>(function);
         // The stack and the offsets from the thread pointer, computed at
@@ -1470,8 +1492,344 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeStackProtector<'_> {
             }
             self.folded.push(at);
         }
-        Ok(Changed::from(!taken.is_empty()))
+        !taken.is_empty()
     }
+
+    /// The MSVC checks of `function` dropped; whether there were any.
+    fn drop_checks(
+        &mut self,
+        function: &mut Function,
+        cx: &mut Cx<'_, Function, L1Env<'_>>,
+    ) -> bool {
+        let (Some(cookie), Some(&argument)) = (self.protector.cookie, cx.env.arguments.first())
+        else {
+            return false;
+        };
+        if !function
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.op, Op::Call { .. }))
+        {
+            return false;
+        }
+        let constants = cx.analysis::<Constants>(function);
+        let stack = cx.analysis::<Stack>(function);
+        let mut checks: Vec<(usize, usize, u64)> = Vec::new();
+        let mut saves: BTreeSet<InstId> = BTreeSet::new();
+        let mut copies: BTreeSet<Value> = BTreeSet::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            for (position, &id) in block.insts.iter().enumerate() {
+                let Some(inst) = function.inst(id) else {
+                    continue;
+                };
+                let Op::Call { registers, .. } = &inst.op else {
+                    continue;
+                };
+                if let Some(&value) = registers.get(argument.0 as usize)
+                    && let Some((save, copy)) =
+                        cookie_check(function, &constants, &stack, cookie, value)
+                    && only_returns(function, block, position)
+                {
+                    checks.push((index, position, inst.address));
+                    saves.insert(save);
+                    copies.insert(copy);
+                }
+            }
+        }
+        let unread = unread_saves(function, &stack, &saves, &copies);
+        let mut replaced: BTreeMap<Value, Value> = BTreeMap::new();
+        for &(index, position, _) in checks.iter().rev() {
+            drop_call(function, index, position, &mut replaced);
+        }
+        for save in unread {
+            drop_save(function, save, &mut replaced);
+        }
+        if replaced.is_empty() {
+            return false;
+        }
+        function.replace_values(&mut |mut value: Value| {
+            while let Some(&next) = replaced.get(&value) {
+                value = next;
+            }
+            value
+        });
+        self.folded.extend(checks.iter().map(|&(_, _, at)| at));
+        true
+    }
+}
+
+impl<'e> Pass<Function, L1Env<'e>> for AssumeStackProtector<'_> {
+    fn name(&self) -> &'static str {
+        "assume-stack-protector"
+    }
+
+    fn run(
+        &mut self,
+        function: &mut Function,
+        cx: &mut Cx<'_, Function, L1Env<'e>>,
+    ) -> Result<Changed, Refusal> {
+        cx.fuel.spend(blocks(function))?;
+        let folded = self.fold_branches(function, cx);
+        let dropped = self.drop_checks(function, cx);
+        Ok(Changed::from(folded || dropped))
+    }
+}
+
+/// The value `value` is xored with, and the offset of the stack address it
+/// is xored with, if it is such an exclusive or.
+fn xored_with_stack(function: &Function, stack: &Stack, value: Value) -> Option<(Value, i64)> {
+    let &Op::Binary(Binary::Xor, a, b) = defining(function, value)? else {
+        return None;
+    };
+    [(a, b), (b, a)]
+        .into_iter()
+        .find_map(|(other, address)| Some((other, stack.offset(address)?)))
+}
+
+/// The store that saves the cookie (at `cookie`), and the load of the
+/// saved copy, if `value` is MSVC's check argument
+/// ([`AssumeStackProtector`]): that load, from a frame slot, xored with a
+/// stack address, the slot written by that store with the cookie xored
+/// with a stack address at the same offset.
+fn cookie_check(
+    function: &Function,
+    constants: &Constants,
+    stack: &Stack,
+    cookie: u64,
+    value: Value,
+) -> Option<(InstId, Value)> {
+    let (saved, at) = xored_with_stack(function, stack, value)?;
+    let &Op::Load { address, .. } = defining(function, saved)? else {
+        return None;
+    };
+    let slot = stack.offset(address)?;
+    let is_cookie = |x: Value| {
+        matches!(defining(function, x), Some(&Op::Load { address, .. })
+        if constants.constant(address).is_some_and(|bits| {
+            bits.width() <= 64 && bits.low_u64() == cookie
+        }))
+    };
+    let save = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter().copied())
+        .find(|&id| {
+            function.inst(id).is_some_and(|inst| {
+                matches!(inst.op, Op::Store { address, value, .. }
+                    if stack.offset(address) == Some(slot)
+                        && xored_with_stack(function, stack, value)
+                            .is_some_and(|(loaded, offset)| offset == at && is_cookie(loaded)))
+            })
+        })?;
+    Some((save, saved))
+}
+
+/// The stores `saves` (of the cookie, [`cookie_check`]) whose slot no load
+/// of `function` at a known offset reads but the checks' loads of the
+/// saved copy (`copies`). The slot is the compiler's, no object of the
+/// program: with the checks gone nothing reads it, and code elsewhere
+/// could only reach it past the end of an object of the frame.
+fn unread_saves(
+    function: &Function,
+    stack: &Stack,
+    saves: &BTreeSet<InstId>,
+    copies: &BTreeSet<Value>,
+) -> Vec<InstId> {
+    // Each load's offset and size, but the copies'.
+    let reads: Vec<(i64, i64)> = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter().filter_map(|&id| function.inst(id)))
+        .filter(|inst| {
+            inst.results
+                .first()
+                .is_none_or(|result| !copies.contains(result))
+        })
+        .filter_map(|inst| {
+            let Op::Load { address, bytes, .. } = inst.op else {
+                return None;
+            };
+            Some((stack.offset(address)?, i64::from(bytes)))
+        })
+        .collect();
+    saves
+        .iter()
+        .copied()
+        .filter(|&save| {
+            let Some(inst) = function.inst(save) else {
+                return false;
+            };
+            let Op::Store { address, value, .. } = inst.op else {
+                return false;
+            };
+            let (Some(start), Some(Type::Bits(width))) =
+                (stack.offset(address), function.ty(value))
+            else {
+                return false;
+            };
+            let end = start.saturating_add(i64::from(width / 8));
+            !reads
+                .iter()
+                .any(|&(offset, bytes)| offset < end && start < offset.saturating_add(bytes))
+        })
+        .collect()
+}
+
+/// Drops the store `save` of `function` ([`unread_saves`]): its memory is
+/// to be replaced (`replaced`) by the memory it wrote to, and it moves to
+/// a new block nothing reaches. The load of the cookie stays: what the
+/// machine code does next reads the register it was xored into (x64's
+/// `xor eax, eax`), and the flags of the exclusive or flow on.
+fn drop_save(function: &mut Function, save: InstId, replaced: &mut BTreeMap<Value, Value>) {
+    let Some(inst) = function.inst(save) else {
+        return;
+    };
+    let (&Op::Store { memory, .. }, Some(&after)) = (&inst.op, inst.results.first()) else {
+        return;
+    };
+    replaced.insert(after, memory);
+    let address = inst.address;
+    for block in &mut function.blocks {
+        block.insts.retain(|&id| id != save);
+    }
+    function.blocks.push(Block {
+        address,
+        end: address,
+        parameters: Vec::new(),
+        insts: vec![save],
+        terminator: Terminator::Stop,
+    });
+}
+
+/// Whether nothing but loads and pure operations follow the instruction at
+/// `position` of `block`, through at most [`GUARDS`] blocks that jump, up
+/// to a [`Terminator::Return`].
+fn only_returns<'f>(function: &'f Function, mut block: &'f Block, position: usize) -> bool {
+    let quiet = |id: &InstId| {
+        function.inst(*id).is_some_and(|inst| {
+            !matches!(
+                inst.op,
+                Op::Store { .. }
+                    | Op::Call { .. }
+                    | Op::SystemCall { .. }
+                    | Op::Intrinsic { .. }
+                    | Op::Landing { .. }
+            )
+        })
+    };
+    let mut rest = block.insts.get(position + 1..).unwrap_or_default();
+    for _ in 0..GUARDS {
+        if !rest.iter().all(quiet) {
+            return false;
+        }
+        if matches!(block.terminator, Terminator::Return { .. }) {
+            return true;
+        }
+        let Terminator::Jump(target) = &block.terminator else {
+            return false;
+        };
+        let Some(next) = function.block(target.block) else {
+            return false;
+        };
+        block = next;
+        rest = &block.insts;
+    }
+    false
+}
+
+/// Drops the call at `position` of block `index` of `function`
+/// ([`AssumeStackProtector`]): each of its results is to be replaced
+/// (`replaced`) by the memory before it (before x86's push of the return
+/// address, which goes with it) or by a new value not known in its place;
+/// the call, and the push, move to a new block nothing reaches.
+fn drop_call(
+    function: &mut Function,
+    index: usize,
+    position: usize,
+    replaced: &mut BTreeMap<Value, Value>,
+) {
+    let Some(&id) = function
+        .blocks
+        .get(index)
+        .and_then(|block| block.insts.get(position))
+    else {
+        return;
+    };
+    let Some(inst) = function.inst(id) else {
+        return;
+    };
+    let Op::Call {
+        return_address,
+        memory,
+        ref changes,
+        ..
+    } = inst.op
+    else {
+        return;
+    };
+    let address = inst.address;
+    let (Some(&after), registers) = (
+        inst.results.first(),
+        inst.results.get(1..).unwrap_or_default(),
+    ) else {
+        return;
+    };
+    let changed: Vec<(Value, RegisterId)> = registers
+        .iter()
+        .copied()
+        .zip(changes.iter().copied())
+        .collect();
+    // The push of the return address, in the same block.
+    let push = function.blocks.get(index).and_then(|block| {
+        block.insts.iter().copied().find(|&store| {
+            function.inst(store).is_some_and(|inst| {
+                inst.results.first() == Some(&memory)
+                    && matches!(inst.op, Op::Store { value, .. } if value == return_address)
+            })
+        })
+    });
+    let before = match push
+        .and_then(|store| function.inst(store))
+        .map(|inst| &inst.op)
+    {
+        Some(&Op::Store { memory, .. }) => memory,
+        Some(_) | None => memory,
+    };
+    replaced.insert(after, before);
+    let mut unknowns: Vec<InstId> = Vec::new();
+    for (result, register) in changed {
+        let Some(ty) = function.ty(result) else {
+            continue;
+        };
+        let inst = InstId(u32::try_from(function.insts.len()).unwrap_or(u32::MAX));
+        let value = Value(u32::try_from(function.values.len()).unwrap_or(u32::MAX));
+        function.values.push(ValueInfo {
+            ty,
+            definition: Definition::Result { inst, index: 0 },
+        });
+        function.insts.push(Inst {
+            op: Op::Undefined(Unknown::Call { address, register }, Vec::new()),
+            results: vec![value],
+            address,
+        });
+        unknowns.push(inst);
+        replaced.insert(result, value);
+    }
+    let moved: Vec<InstId> = push.into_iter().chain([id]).collect();
+    if let Some(block) = function.blocks.get_mut(index) {
+        block.insts.retain(|inst| !moved.contains(inst));
+        let at = position
+            .saturating_sub(moved.len() - 1)
+            .min(block.insts.len());
+        block.insts.splice(at..at, unknowns);
+    }
+    function.blocks.push(Block {
+        address,
+        end: address,
+        parameters: Vec::new(),
+        insts: moved,
+        terminator: Terminator::Stop,
+    });
 }
 
 /// The operands `left` and `right` of an equality compare, or `a` and

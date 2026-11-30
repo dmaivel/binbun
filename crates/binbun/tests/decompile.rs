@@ -1954,6 +1954,41 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
     );
 }
 
+/// `tests/fixtures/gs.c` (MSVC x64 `/GS`, no PDB): `local_array` (at
+/// 0x140001070) and `greet` (at 0x140001000, whose frame escapes to
+/// `puts`) save the cookie (`g_140004040`, found through the load
+/// configuration) xored with rsp, and pass the copy xored back to
+/// `__security_check_cookie` (`sub_1400013f0`) before they return. The
+/// exact C keeps both; the reading view drops the call and the save, and
+/// counts the check. The CRT's exception handler check
+/// (`__GSHandlerCheckCommon`, at 0x140001200) passes a cookie it computes
+/// from the frame it is given: its call stays.
+#[test]
+fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
+    let exe = fixture("gs-x86_64.exe");
+    for function in ["0x140001070", "0x140001000"] {
+        let exact = bare_c_in(&exe, function, View::Exact);
+        for expected in [
+            "frame.at_m18=g_140004040^(uint64_t)&frame;",
+            "sub_1400013f0(frame.at_m18^(uint64_t)&frame);",
+        ] {
+            assert!(exact.contains(expected), "{function} {expected}: {exact}");
+        }
+        let reading = bare_c_in(&exe, function, View::Reading);
+        assert!(!reading.contains("sub_1400013f0("), "{function}: {reading}");
+        assert!(
+            !reading.contains("^(uint64_t)&frame"),
+            "{function}: {reading}"
+        );
+        assert!(
+            reading.contains("1stack-protectorcheckassumed"),
+            "{function}: {reading}"
+        );
+    }
+    let handler = bare_c_in(&exe, "0x140001200", View::Reading);
+    assert!(handler.contains("sub_1400013f0("), "{handler}");
+}
+
 /// `tests/fixtures/counters-x86_64.s`: a loop's offset in bytes, stepped
 /// by the size of the elements it reads and writes (up from 0, and down
 /// from `n << 3`), is a count of the elements: the elements are

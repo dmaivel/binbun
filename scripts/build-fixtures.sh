@@ -350,6 +350,10 @@
 #                    reproducible, from teb.c: the same walks from x18's
 #                    TEB, and a call of ntdll.dll's
 #                    NtQueryInformationProcess
+#   gs-x86_64.exe    MSVC x64, /O2 /MD (the default /GS), reproducible, no
+#                    PDB, from gs.c: functions with arrays on the stack,
+#                    which save the security cookie XORed with rsp and
+#                    pass it back to __security_check_cookie
 #   seh-x86_64.exe   MSVC x64, /O2 /MD /Zi, reproducible, from seh.c:
 #                    __try/__except (a filter expression, and
 #                    EXCEPTION_EXECUTE_HANDLER), __try/__finally, nested
@@ -669,6 +673,12 @@ if command -v cl >/dev/null 2>&1; then
     (cd "$scratch" && WINEDEBUG=-all "$arm64/cl" /nologo /O2 /MD /Brepro /Feteb-aarch64.exe \
         teb.c /link /INCREMENTAL:NO /Brepro ntdll.lib)
     cp "$scratch/teb-aarch64.exe" .
+    rm -r "$scratch"
+    scratch=$(mktemp -d)
+    cp gs.c "$scratch"
+    (cd "$scratch" && WINEDEBUG=-all cl /nologo /O2 /MD /Brepro /Fegs-x86_64.exe gs.c \
+        /link /INCREMENTAL:NO /Brepro)
+    cp "$scratch/gs-x86_64.exe" .
     rm -r "$scratch"
     scratch=$(mktemp -d)
     cp seh.c eh.cpp "$scratch"

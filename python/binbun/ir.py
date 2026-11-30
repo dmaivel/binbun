@@ -896,7 +896,8 @@ class Assumption(NamedTuple):
     or is part of: ``kind`` ``"dereferenced"`` (an address is canonical),
     ``"aligned"`` (the stack is), ``"authenticated"`` (a return address
     is), ``"float_controls"``, ``"float_results"``, ``"empty_x87"`` or
-    ``"stack_protector"`` (a canary check passes, by its branch)."""
+    ``"stack_protector"`` (a canary check passes, by its branch or MSVC's
+    call of the check)."""
 
     kind: str
     address: int

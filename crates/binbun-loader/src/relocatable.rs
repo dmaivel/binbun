@@ -1067,6 +1067,7 @@ impl Linked {
                 })
                 .collect(),
             relro: Vec::new(),
+            security_cookie: None,
             warnings: self.warnings.clone(),
         };
         if self.format == Format::Pe {

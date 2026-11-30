@@ -236,7 +236,8 @@ fn delay_imports<Pe: ImageNtHeaders>(pe: &PeFile<'_, Pe>, base: u64, image: &mut
 
 /// The slots the loader writes that the data directories name: the TLS
 /// index (`AddressOfIndex`), and from the load configuration the security
-/// cookie and the Control Flow Guard function pointers.
+/// cookie (also [`Image::security_cookie`]) and the Control Flow Guard
+/// function pointers.
 fn loader_slots<Pe: ImageNtHeaders>(pe: &PeFile<'_, Pe>, base: u64, image: &mut Image<'_>) {
     let word = size_of::<Pe::ImageThunkData>();
     let (tls, tls_size, load_config) = if word == 8 {
@@ -295,6 +296,12 @@ fn loader_slots<Pe: ImageNtHeaders>(pe: &PeFile<'_, Pe>, base: u64, image: &mut 
         // The structure starts with its size: later fields may be missing.
         if let Some(size) = image.read_word(start, 4, true) {
             named_slots(image, start, size, &load_config, word);
+            let [cookie, ..] = load_config;
+            if (cookie + word) as u64 <= size {
+                image.security_cookie = image
+                    .read_word(start + cookie as u64, word, true)
+                    .filter(|&slot| slot != 0);
+            }
         }
     }
 }
