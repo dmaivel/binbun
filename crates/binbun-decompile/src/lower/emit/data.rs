@@ -69,7 +69,10 @@
 //!   tail), a one-character one only where it does not read as a 32-bit
 //!   unit (at a multiple of 4 with its NUL and the next two bytes zero, a
 //!   UTF-32 string's or an integer's). A select's arms are passed on as
-//!   such constants are. In position-independent code an immediate is never an
+//!   such constants are; one tested for equality is named so too, but
+//!   never as text (`p == "abc"` would read as a comparison of strings),
+//!   where an ordered one keeps its number. In position-independent code
+//!   an immediate is never an
 //!   address of the image (addresses are computed from the program
 //!   counter, or loaded), so only a computed constant, or one passed for
 //!   a declared pointer, is taken as one: an immediate that happens to
@@ -342,6 +345,14 @@ impl Emit<'_, '_, '_> {
     pub(super) fn passed(&mut self, expr: ExprId, value: Value) -> ExprId {
         let evidence = !self.lw.immediate(value);
         self.value(expr, evidence, true)
+    }
+
+    /// `expr`, of L1 value `value`, tested for equality: as
+    /// [`passed`](Self::passed), but no text (`p == "abc"` would read as
+    /// a comparison of strings, where the program compares addresses).
+    pub(super) fn compared(&mut self, expr: ExprId, value: Value) -> ExprId {
+        let evidence = !self.lw.immediate(value);
+        self.value(expr, evidence, false)
     }
 
     /// A constant `expr` passed, stored or returned, where there is

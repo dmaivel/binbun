@@ -13,7 +13,7 @@
 mod common;
 
 use binbun_ast::ir::{Call, Callee, Expr, Place, Stmt, VarId, VarKind};
-use binbun_ast::types::{Aggregate, Field, Type, TypeId};
+use binbun_ast::types::{Aggregate, Field, Signature, Type, TypeId};
 use binbun_print::style::{IntSpelling, Style};
 use binbun_semantics::ir::{Binary, Format, Trap};
 use common::samples::{branches, calls, escapes, loops, memory, symbols, wide_literals};
@@ -273,14 +273,25 @@ fn a_call_on_the_right_of_a_one_bit_or_stays_evaluated() {
 fn pointer_sums_differences_and_null_tests_need_no_casts() {
     // `p + i * 4` of an `int32_t *` is `p + i`; `a - c` of two byte
     // pointers is their distance; `q != 0` is C's null pointer test; and
-    // `q < a` of pointers of different types still compares their bits.
+    // `q < a` of pointers of different types still compares their bits,
+    // where `q == a` compares them as addresses through a `void *`; an
+    // integer as wide tested for equality with a pointer takes the
+    // pointer as its type, and code pointers of different types compare
+    // as the left one's.
     let mut b = Builder::new(0x9200, "pointers");
     let (int32, int64, byte, word) = (b.int(32), b.int(64), b.uint(8), b.uint(64));
     let ints = b.ty(Type::Pointer(Some(int32)));
     let bytes = b.ty(Type::Pointer(Some(byte)));
+    let unary = b.ty(Type::Code(Signature {
+        parameters: vec![int32],
+        returns: Some(int32),
+        variadic: false,
+    }));
+    let nullary = b.ty(Type::Code(Signature::default()));
     b.f.returns = Some(int64);
     let (base, index) = (b.param(ints), b.param(word));
     let (end, start) = (b.param(bytes), b.param(bytes));
+    let (callback, handler) = (b.param(unary), b.param(nullary));
     let (element, length) = (b.local(ints), b.local(int64));
     let (base, index, four) = (b.read(base), b.read(index), b.c(64, 4));
     let scaled = b.bin(Binary::Mul, index, four);
@@ -300,15 +311,38 @@ fn pointer_sums_differences_and_null_tests_need_no_casts() {
     let bump = b.bin(Binary::Add, count, one);
     let bumped = b.assign(length, bump);
     let order = b.when(below, vec![bumped]);
+    let (pointer, other) = (b.read(element), b.read(end));
+    let same = b.bin(Binary::Eq, pointer, other);
+    let none = b.c(64, 0);
+    let cleared_again = b.assign(length, none);
+    let equal = b.when(same, vec![cleared_again]);
+    let (count, pointer) = (b.read(length), b.read(element));
+    let matches = b.bin(Binary::Ne, count, pointer);
+    let none = b.c(64, 0);
+    let reset = b.assign(length, none);
+    let unequal = b.when(matches, vec![reset]);
+    let (callback, handler) = (b.read(callback), b.read(handler));
+    let same_code = b.bin(Binary::Eq, callback, handler);
+    let none = b.c(64, 0);
+    let cleared_by_code = b.assign(length, none);
+    let called = b.when(same_code, vec![cleared_by_code]);
     let count = b.read(length);
     let ret = b.ret(count);
-    let f = b.done(vec![first, cleared, nonnull, order, ret]);
+    let f = b.done(vec![
+        first, cleared, nonnull, order, equal, unequal, called, ret,
+    ]);
     let (text, printed) = print_with(&f, &Style::kr(), &symbols);
-    assert!(text.contains("v4 = a1 + a2;"), "{text}");
-    assert!(text.contains("v5 = a3 - a4;"), "{text}");
-    assert!(text.contains("if (v4 != 0)"), "{text}");
-    assert!(text.contains("if ((uint64_t)v4 < (uint64_t)a3)"), "{text}");
-    assert_eq!(printed.casts, 2, "{text}");
+    assert!(text.contains("v6 = a1 + a2;"), "{text}");
+    assert!(text.contains("v7 = a3 - a4;"), "{text}");
+    assert!(text.contains("if (v6 != 0)"), "{text}");
+    assert!(text.contains("if ((uint64_t)v6 < (uint64_t)a3)"), "{text}");
+    assert!(text.contains("if (v6 == (void *)a3)"), "{text}");
+    assert!(text.contains("if (v7 != (int64_t)v6)"), "{text}");
+    assert!(
+        text.contains("if (a5 == (int32_t (*)(int32_t))a6)"),
+        "{text}"
+    );
+    assert_eq!(printed.casts, 5, "{text}");
     let scratch = Scratch::new("pointers");
     scratch.write("out.c", &text);
     for compiler in compilers() {

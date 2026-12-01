@@ -464,11 +464,11 @@ fn global(l2: &Ast, address: u64) -> VarId {
 }
 
 /// `count(<0x5040>, <0x5030>); count(<0x3100>, <0x5020>); *b = <0x5022>;
-/// p = <0x3020> + b * 4; *p = *p + 1; return b & 1 ? <0x5010> :
+/// p = <0x3020> + b * 4; *p = *p + 1; return b == <0x5040> ? <0x5010> :
 /// <0x5013>`, every constant computed: "cd" for an `int32_t *`, a UTF-32
 /// unit for a `void *`, writable data no object names, "ab" for a `void
 /// *`, the NUL ending "ab", the named object `B` plus an index nothing
-/// bounds, then "hi" or the NUL after its NUL.
+/// bounds, "cd" compared, then "hi" or the NUL after its NUL.
 fn passing() -> Function {
     let (mut l1, [_, b, sp, mut memory]) = L1::new();
     let eight = l1.constant(64, 8);
@@ -501,14 +501,8 @@ fn passing() -> Function {
     let one = l1.constant(32, 1);
     let new = l1.pure(Op::Binary(Binary::Add, old, one), 32);
     let memory = l1.store(memory, element, new);
-    let condition = l1.pure(
-        Op::Extract {
-            value: b,
-            offset: 0,
-            width: 1,
-        },
-        1,
-    );
+    let compared = l1.computed(0x5040, 0);
+    let condition = l1.pure(Op::Binary(Binary::Eq, b, compared), 1);
     let text = l1.computed(0x5010, 0);
     let zeros = l1.computed(0x5010, 3);
     let chosen = l1.pure(
@@ -783,6 +777,20 @@ fn no_string_where_wider_units_are_declared_or_read() {
 fn data_no_object_names_passed_is_its_variables_address() {
     let l2 = lowered(&passing());
     assert!(data_at(&l2, arguments(&l2)[1][0], 0x3100));
+}
+
+#[test]
+fn an_address_tested_for_equality_is_named_but_never_text() {
+    let l2 = lowered(&passing());
+    // `b == <0x5040>`: the variable there, by address, though "cd" is
+    // text there (`b == "cd"` would read as a comparison of strings).
+    let Some(&Expr::Select { condition, .. }) = l2.expr(returned(&l2)) else {
+        panic!("returns {:?}", l2.expr(returned(&l2)));
+    };
+    let Some(&Expr::Binary(Binary::Eq, a, b)) = l2.expr(condition) else {
+        panic!("selects on {:?}", l2.expr(condition));
+    };
+    assert!(data_at(&l2, a, 0x5040) || data_at(&l2, b, 0x5040));
 }
 
 #[test]

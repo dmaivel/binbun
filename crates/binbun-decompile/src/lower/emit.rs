@@ -1603,7 +1603,14 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                 if width == 1
                     && let Some(compare) = lw.compare(x)
                 {
-                    let (left, right) = (self.m(compare.left), self.m(compare.right));
+                    let (mut left, mut right) = (self.m(compare.left), self.m(compare.right));
+                    // An address tested for equality is named
+                    // ([`compared`](Self::compared)); an ordered one keeps
+                    // its number, which C orders without a cast.
+                    if matches!(compare.relation, Relation::Eq | Relation::Ne) {
+                        left = self.compared(left, compare.left);
+                        right = self.compared(right, compare.right);
+                    }
                     let (op, a, b) = match compare.relation {
                         Relation::Eq => (Binary::Eq, left, right),
                         Relation::Ne => (Binary::Ne, left, right),
@@ -1752,6 +1759,11 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             Op::Const(bits) => Expr::Const(bits),
             Op::Unary(op, a) => Expr::Unary(op, self.m(a)),
             Op::Binary(Binary::And, a, b) => return self.and(a, b, width),
+            Op::Binary(op @ (Binary::Eq | Binary::Ne), a, b) => {
+                // As a compare's ([`compared`](Self::compared)).
+                let (left, right) = (self.m(a), self.m(b));
+                Expr::Binary(op, self.compared(left, a), self.compared(right, b))
+            }
             Op::Binary(op, a, b) => Expr::Binary(op, self.m(a), self.m(b)),
             Op::Flag(op, a, b, c) => Expr::Flag(op, self.m(a), self.m(b), self.m(c)),
             Op::Extract {

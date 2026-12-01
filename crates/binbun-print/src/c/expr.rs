@@ -1258,8 +1258,50 @@ impl Printer<'_> {
         let zero = |v: &Value| v.constant.is_some_and(|bits| bits.low_u128() == 0);
         let null = matches!(op, Binary::Eq | Binary::Ne)
             && ((a.ty.is_pointer() && zero(&b)) || (b.ty.is_pointer() && zero(&a)));
+        // Tested for equality, pointers to different types: one of them
+        // a `void *` (C compares one with any object pointer, by address),
+        // converted unless either is; code pointers: the right converted
+        // to the left's type where they differ; a pointer and an integer
+        // as wide: the pointer converted to the integer's type, the same
+        // bits. Ordered, they compare as integers: C orders only pointers
+        // into one object.
+        let equality = matches!(op, Binary::Eq | Binary::Ne);
+        let equal_pointers = equality && a.ty.is_pointer() && b.ty.is_pointer();
+        let code = |v: &Value| matches!(v.ty, CTy::Code(_));
+        let equal_code = equality && code(&a) && code(&b);
+        let address = |v: &Value| v.ty.is_pointer() || code(v);
+        let as_wide = |v: &Value, other: &Value| {
+            matches!(v.ty, CTy::Int { bits, .. } if bits == other.width) && address(other)
+        };
+        let integer_and_address = equality && (as_wide(&a, &b) || as_wide(&b, &a));
         let (a, b) = if same_pointers || null {
             (a, b)
+        } else if equal_pointers {
+            let void = self.types.intern(Type::Pointer(None));
+            if [a.ty, b.ty].contains(&CTy::Pointer(void)) {
+                (a, b)
+            } else {
+                let b = self.cast(b, CTy::Pointer(void));
+                (a, b)
+            }
+        } else if equal_code {
+            if self.key(a.ty)? == self.key(b.ty)? {
+                (a, b)
+            } else {
+                let ty = a.ty;
+                let b = self.cast(b, ty);
+                (a, b)
+            }
+        } else if integer_and_address {
+            if address(&a) {
+                let ty = b.ty;
+                let a = self.cast(a, ty);
+                (a, b)
+            } else {
+                let ty = a.ty;
+                let b = self.cast(b, ty);
+                (a, b)
+            }
         } else {
             let (a, b) = (self.int_view(a)?, self.int_view(b)?);
             let need = order.unwrap_or_else(|| equality_need(&a, &b));
