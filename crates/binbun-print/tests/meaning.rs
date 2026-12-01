@@ -1803,7 +1803,33 @@ fn cases() -> Vec<Case> {
     switch(&mut cases);
     vectors(&mut cases);
     float_lanes(&mut cases);
+    wide_constants(&mut cases);
     cases.cases
+}
+
+/// A negative 128-bit constant whose high half is not all ones (`-(3 ·
+/// 2^64 + 5)`), shifted right arithmetically (which reads it signed, so
+/// it prints negated) by a parameter's low 6 bits: the low and high 64
+/// bits. A `-` that negated the high half alone would make the low half
+/// 5, not -5.
+fn wide_constants(cases: &mut Cases) {
+    let minus = ((3u128 << 64) | 5).wrapping_neg();
+    for (what, offset) in [("low", 0), ("high", 64)] {
+        cases.add(
+            &format!("i128_negative_{what}"),
+            &[Type::UInt(64)],
+            Type::Int(64),
+            |b, p| {
+                let x = b.read(p[0]);
+                let mask = b.c(64, 63);
+                let n = b.bin(Binary::And, x, mask);
+                let n = b.ext(false, n, 128);
+                let constant = b.e(Expr::Const(Bits::from_u128(128, minus)));
+                let shifted = b.bin(Binary::AShr, constant, n);
+                b.bits_of(shifted, offset, 64)
+            },
+        );
+    }
 }
 
 /// Constants of vectors of floats (their literals, `(f32x4){1.0f, …}`, and

@@ -411,27 +411,36 @@ impl Printer<'_> {
     fn wide_literal(&mut self, negative: bool, magnitude: u128, ty: IntTy) -> (Vec<Doc>, Op) {
         let node = self.node;
         let suffix = self.long_suffix(false);
-        let mut doc = Vec::new();
-        if negative {
-            doc.push(Doc::op("-", node));
-        }
-        doc.extend(self.cast_tokens(CTy::Int {
+        let cast = self.cast_tokens(CTy::Int {
             signed: ty.0,
             bits: 128,
-        }));
+        });
         #[expect(clippy::cast_possible_truncation, reason = "halves")]
         let (high, low) = ((magnitude >> 64) as u64, magnitude as u64);
         if high == 0 {
+            let mut doc = Vec::new();
+            if negative {
+                doc.push(Doc::op("-", node));
+            }
+            doc.extend(cast);
             doc.push(Doc::number(format!("{low:#x}{suffix}"), node));
             return (doc, Op::Unary);
         }
-        let mut inner = doc;
+        let mut inner = cast;
         inner.push(Doc::number(format!("{high:#x}{suffix}"), node));
         inner.extend([Doc::Space, Doc::op("<<", node), Doc::Space]);
         inner.push(Doc::number("64", node));
         inner.extend([Doc::Space, Doc::op("|", node), Doc::Space]);
         inner.push(Doc::number(format!("{low:#x}{suffix}"), node));
-        (parenthesized(inner, node), Op::Postfix)
+        let whole = parenthesized(inner, node);
+        if !negative {
+            return (whole, Op::Postfix);
+        }
+        // The magnitude whole, then negated: `-((__int128)h << 64 | l)`
+        // (a `-` before the cast would negate the high half alone).
+        let mut doc = vec![Doc::op("-", node)];
+        doc.extend(whole);
+        (doc, Op::Unary)
     }
 
     /// The constant `bits` read as `class` says, in the narrowest of
