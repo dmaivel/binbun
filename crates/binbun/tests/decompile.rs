@@ -599,6 +599,29 @@ fn bits_an_and_masks_off_make_no_parameter() {
     assert_eq!(parameters("kept"), 3);
 }
 
+/// x86-64's ABI has the stack pointer 16-byte aligned at a call, before
+/// the return address is pushed. `fill` (`tests/fixtures/lanes.c`) stores
+/// to its frame with `movaps`, which faults on an address that is not:
+/// the exact view checks each address, the reading view, assuming the
+/// ABI's alignment, none, and agrees with its L1.
+#[test]
+fn the_reading_view_takes_x86_64_frame_addresses_as_aligned() {
+    let data = fixture("lanes-x86_64.so");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let exact = bare_c_in(&data, "fill", View::Exact);
+    assert!(exact.contains("BINBUN_TRAP_PROTECTION"), "{exact}");
+    let reading = bare_c_in(&data, "fill", View::Reading);
+    assert!(!reading.contains("BINBUN_TRAP_PROTECTION"), "{reading}");
+    let options = verify::Options {
+        view: View::Reading,
+        ..verify::Options::default()
+    };
+    let id = database.find_function("fill").unwrap();
+    let verdict = verify::verify(&database, id, &options).verdict;
+    assert!(matches!(verdict, Verdict::Agreed(_)), "{verdict:?}");
+}
+
 /// glibc's `open` declares its flags a plain `int`; the system call
 /// `open`'s are the set `open_flags`, which the C library's wrapper
 /// takes too. So `check_tty`'s (`tests/fixtures/forwarded.c`) are

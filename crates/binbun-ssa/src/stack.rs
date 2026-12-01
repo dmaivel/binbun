@@ -35,7 +35,7 @@
 //! slot holds a mapped address; [`AssumeDereferenced`] is the reading
 //! view's assumption that every address the function dereferences is,
 //! [`AssumeAligned`] its assumption that the stack pointer is aligned at
-//! entry as AAPCS64 says, [`AssumeAuthenticated`] its assumption that
+//! entry as the ABI says, [`AssumeAuthenticated`] its assumption that
 //! a return address signed with pointer authentication authenticates and
 //! [`AssumeStackProtector`] its assumption that a stack-protector check
 //! passes;
@@ -902,16 +902,22 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeDereferenced {
 }
 
 /// The pass `assume-aligned-stack`, the reading view's assumption that
-/// the stack pointer at entry is 16-byte aligned, as AAPCS64 requires at
-/// every public interface ("Universal stack constraints": `SP mod 16 =
-/// 0`). Every branch on L0's check that the stack pointer an AArch64
-/// access uses is aligned (`SCTLR_EL1.SA0`: `sp[0..k] != 0`, `k` at most
-/// 4, or `==`) whose other way only traps as a misaligned stack pointer
-/// does (a block of no instructions ending in [`Trap::Stack`]) becomes a
-/// jump the aligned way where the checked value is a stack address at an
-/// offset from the entry stack pointer that is a multiple of `2^k`.
-/// x86's stack checks are canonical-address checks
-/// ([`AssumeDereferenced`]), which this leaves alone.
+/// the stack pointer at entry is 16-byte aligned as the ABI says: as
+/// AAPCS64 requires at every public interface ("Universal stack
+/// constraints": `SP mod 16 = 0`), and as x86-64's ABIs (System V's,
+/// Windows') require at a call, so 16 bytes before the entry stack
+/// pointer plus the return address the call pushed. Every branch on L0's
+/// alignment check of an address (AArch64's of the stack pointer an
+/// access uses, `SCTLR_EL1.SA0`: `sp[0..k] != 0`; x86's of an operand an
+/// instruction requires aligned, `x & (2^k - 1) != 0`; `k` at most 4, or
+/// `==`) whose other way only traps as a misaligned address does (a
+/// block of no instructions ending in [`Trap::Stack`], or x86's
+/// [`Trap::Protection`]) becomes a jump the aligned way where the checked
+/// value is a stack address at an offset from that aligned address that
+/// is a multiple of `2^k`. x86's canonical-address checks of the stack
+/// are [`AssumeDereferenced`]'s; an alignment check of an address the
+/// stack analysis does not place (a frame aligned by `and rsp, -32`,
+/// memory elsewhere) stays.
 ///
 /// Not part of decompilation's exact pipeline, as [`AssumeDereferenced`].
 /// Preserves nothing, as [`AssumeCanonical`]. Fuel: a unit per block.
@@ -941,6 +947,17 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeAligned {
         cx.fuel.spend(blocks(function))?;
         let stack = cx.analysis::<Stack>(function);
         let constants = cx.analysis::<Constants>(function);
+        // The aligned address's offset from the entry stack pointer: past
+        // a return address the call pushed.
+        let pushed = cx.env.return_slot.map_or(0, |slot| {
+            let bytes = cx
+                .env
+                .declarations
+                .registers
+                .get(usize::from(cx.env.stack_pointer.0))
+                .map_or(0, |register| i64::from(register.width / 8));
+            slot + bytes
+        });
         let mut taken: Vec<(usize, Target, u64)> = Vec::new();
         for (index, block) in function.blocks.iter().enumerate() {
             let Terminator::Branch {
@@ -963,9 +980,10 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeAligned {
             };
             let aligned = stack
                 .offset(address)
-                .is_some_and(|offset| offset.rem_euclid(1 << bits) == 0);
+                .is_some_and(|offset| (offset + pushed).rem_euclid(1 << bits) == 0);
             if aligned
-                && only_traps(function, bad.block, Trap::Stack)
+                && (only_traps(function, bad.block, Trap::Stack)
+                    || only_traps(function, bad.block, Trap::Protection))
                 && let Some(at) = machine_address(function, *condition)
             {
                 taken.push((index, good.clone(), at));
@@ -983,7 +1001,8 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeAligned {
 
 /// The value `condition` checks the alignment of, the bits it checks and
 /// whether it holds when they are not all 0, if it is L0's alignment
-/// check: `x[0..k] != 0` (true) or `== 0` (false), `k` at most 4.
+/// check: `x[0..k] != 0` (true) or `== 0` (false), or `x & (2^k - 1)`
+/// compared with 0 so, `k` at most 4.
 fn alignment_check(
     function: &Function,
     constants: &Constants,
@@ -999,12 +1018,21 @@ fn alignment_check(
             .is_some_and(|bits| bits.is_zero())
             .then_some(low)
     })?;
-    let &Op::Extract {
+    let op = defining(function, low)?;
+    let (value, width) = if let &Op::Extract {
         value,
         offset: 0,
         width,
-    } = defining(function, low)?
-    else {
+    } = op
+    {
+        (value, width)
+    } else if let &Op::Binary(Binary::And, a, b) = op {
+        [(a, b), (b, a)].into_iter().find_map(|(value, mask)| {
+            let size = constants.constant(mask)?.low_u64().checked_add(1)?;
+            let width = u16::try_from(size.checked_ilog2()?).ok()?;
+            (size.is_power_of_two() && width > 0).then_some((value, width))
+        })?
+    } else {
         return None;
     };
     (width <= 4).then_some((value, width, misaligned))
