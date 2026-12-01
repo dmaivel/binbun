@@ -1124,6 +1124,16 @@ impl<'r, 'a> Rounder<'r, 'a> {
                 out.insert(inst, ty);
                 continue;
             }
+            // A whole slot whose type is declared (by the user, or as
+            // lanes of a declared array) is accessed as that type, a
+            // constant stored to it too (which has no variable).
+            if let Some(&slot) = view.slot_of.get(&inst)
+                && let Some(&(_, ty)) = view.user_slots.iter().find(|&&(index, _)| index == slot)
+                && view.types.value_width(ty) == Some(view.width(value))
+            {
+                out.insert(inst, ty);
+                continue;
+            }
             if let Some(&(family, access)) = through.get(&inst)
                 && let Some(ty) = self.access_lanes(family, &access)
             {

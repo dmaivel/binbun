@@ -273,6 +273,13 @@ impl Types {
         self.entries.get(id.0 as usize)
     }
 
+    /// The id of structural type `ty`, if it is in the table already
+    /// ([`intern`](Self::intern) without adding it; never a struct's or a
+    /// union's, which are each their own).
+    pub fn find(&self, ty: &Type) -> Option<TypeId> {
+        self.interned.get(ty).copied()
+    }
+
     /// The layout of struct or union `id`, to change (`None` for any other
     /// type).
     pub fn aggregate_mut(&mut self, id: TypeId) -> Option<&mut Aggregate> {

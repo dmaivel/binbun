@@ -524,6 +524,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
     pub(super) fn signature(&mut self) {
         self.debug = self.cx.prototypes.debug(self.l1.entry, &mut self.types);
         self.user = self.cx.prototypes.user(self.l1.entry, &mut self.types);
+        self.intern_declared_lanes();
         self.find_atomics();
         self.resolve_calls();
         self.resolve_system_calls();

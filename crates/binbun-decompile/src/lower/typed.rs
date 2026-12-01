@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use binbun_ast::types::{Evidence, TypeId, Types};
+use binbun_ast::types::{Evidence, Type, TypeId, Types};
 use binbun_semantics::ir::LaneOp;
 use binbun_ssa::condition::{Relation, comparison};
 use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Terminator, Value, ValueInfo};
@@ -320,12 +320,88 @@ impl Lowering<'_, '_> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, slot)| {
-                    let ty = self.user.at(slot.offset)?;
-                    let wide = self.types.width(ty) == slot.bytes().checked_mul(8);
-                    wide.then_some((index, ty))
+                    let user = self.user.at(slot.offset).filter(|&ty| {
+                        self.types.width(ty) == slot.bytes().checked_mul(8)
+                    });
+                    user.or_else(|| self.declared_lanes(slot.offset, slot.bytes()))
+                        .map(|ty| (index, ty))
                 })
                 .collect(),
         }
+    }
+
+    /// The scalar element type of debug-declared frame variable `ty`'s
+    /// array, if it is one: an integer, a character or a floating-point
+    /// type, which a vector's lanes may be.
+    fn array_element(&self, ty: TypeId) -> Option<TypeId> {
+        let &Type::Array { element, .. } = self.types.get(ty)? else {
+            return None;
+        };
+        matches!(
+            self.types.get(element)?,
+            Type::Bits(_) | Type::Int(_) | Type::UInt(_) | Type::Char { .. } | Type::Float(_)
+        )
+        .then_some(element)
+    }
+
+    /// Interns the vectors of each debug-declared frame array's elements
+    /// a slot may hold ([`Self::declared_lanes`]): 2 or more of them, 32
+    /// to 512 bits in all.
+    pub(super) fn intern_declared_lanes(&mut self) {
+        let Some(debug) = &self.debug else {
+            return;
+        };
+        let elements: Vec<TypeId> = debug
+            .locals
+            .iter()
+            .filter_map(|local| self.array_element(local.ty?))
+            .collect();
+        for element in elements {
+            let Some(bits) = self.types.width(element) else {
+                continue;
+            };
+            for lanes in [2u16, 4, 8, 16, 32, 64] {
+                if matches!(u64::from(lanes) * bits, 32 | 64 | 128 | 256 | 512) {
+                    self.types.intern(Type::Vector { lanes, element });
+                }
+            }
+        }
+    }
+
+    /// The type of a frame slot of `bytes` bytes at `offset` that lies in
+    /// one debug-declared array of scalars and spans two or more of its
+    /// elements, whole: a vector of them (a compiler fills such an array
+    /// with wide moves: `float v[] = {1, 1, 0, 1, …}` as 16 bytes at
+    /// once). None where the slot spans one element or none: the compiler
+    /// may give the frame's bytes to another variable in another scope,
+    /// which the slot then is.
+    fn declared_lanes(&self, offset: i64, bytes: u64) -> Option<TypeId> {
+        let debug = self.debug.as_ref()?;
+        let end = offset.checked_add(i64::try_from(bytes).ok()?)?;
+        let local_end =
+            |offset: i64, bytes: u64| offset.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+        let mut holders = debug
+            .locals
+            .iter()
+            .filter(|local| local.offset < end && offset < local_end(local.offset, local.bytes));
+        let local = holders.next()?;
+        if holders.next().is_some() || end > local_end(local.offset, local.bytes) {
+            return None;
+        }
+        let element = self.array_element(local.ty?)?;
+        let element_bytes = self.types.width(element)? / 8;
+        let start = u64::try_from(offset.checked_sub(local.offset)?).ok()?;
+        if element_bytes == 0
+            || !start.is_multiple_of(element_bytes)
+            || !bytes.is_multiple_of(element_bytes)
+        {
+            return None;
+        }
+        let lanes = u16::try_from(bytes / element_bytes).ok()?;
+        if lanes < 2 {
+            return None;
+        }
+        self.types.find(&Type::Vector { lanes, element })
     }
 
     /// What each kept canonical value is.

@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Decompiled, Options};
+use binbun::decompile::{Decompiled, Options, View};
+use binbun::queries::verify::{self, Verdict};
 use binbun_ast::ir::{Function as Ast, NameOrigin, VarKind};
 use binbun_ast::types::{Evidence, Type};
 use binbun_debuginfo::info::DebugModel;
@@ -301,6 +302,45 @@ fn frame_variables_and_their_structs_take_their_debug_names_and_types() {
         .collect();
     assert_eq!(names, [(0, "cb"), (8, "lpReserved"), (16, "lpDesktop")]);
     assert_eq!(show.stats.debug.locals_named, 1);
+}
+
+/// `fill` (`tests/fixtures/lanes.c`, with its DWARF): `float
+/// vertices[12]` and `unsigned indices[6]` on the stack, which GCC fills
+/// 16 and 8 bytes per move: each move stores a vector of the array's
+/// elements (`(f32x4){1.0f, 1.0f, 0.0f, 1.0f}`), not a 128-bit integer,
+/// and the C agrees with the machine code.
+#[test]
+fn wide_stores_into_a_declared_array_store_its_elements() {
+    let data = fixture("lanes-x86_64.so");
+    let model = binbun_debuginfo::info::read(&data, &data).unwrap();
+    let image = Image::parse(&data).unwrap();
+    let database = Database::with_debug(&image, Seeds::ALL, Some(model)).unwrap();
+    let id = database.find_function("fill").unwrap();
+    for view in [View::Exact, View::Reading] {
+        let options = Options {
+            style: Some("kr".to_owned()),
+            view,
+            ..Options::default()
+        };
+        let c = database.decompile(id, &options).result.unwrap().c.unwrap();
+        let c: String = c.text.split_whitespace().collect();
+        for lanes in [
+            "(f32x4){1.0f,1.0f,0.0f,1.0f}",
+            "(f32x4){-1.0f,0.0f,-1.0f,-1.0f}",
+            "(f32x4){0.0f,-1.0f,1.0f,0.0f}",
+            "(u32x4){0,1,3,1}",
+            "(u32x2){2,3}",
+        ] {
+            assert!(c.contains(lanes), "{view:?} {lanes}: {c}");
+        }
+        assert!(!c.contains("binbun_u128_u"), "{view:?}: {c}");
+        let options = verify::Options {
+            view,
+            ..verify::Options::default()
+        };
+        let verdict = verify::verify(&database, id, &options).verdict;
+        assert!(matches!(verdict, Verdict::Agreed(_)), "{view:?}: {verdict:?}");
+    }
 }
 
 /// Debug information stating `classify(int x)` of `program-x86_64.elf`
