@@ -236,6 +236,7 @@ fn output(run: &Run<'_>, stop: &Stop<'_>) -> Output {
         Stop::Call {
             value,
             target,
+            at,
             registers,
             memory,
         } => {
@@ -244,7 +245,7 @@ fn output(run: &Run<'_>, stop: &Stop<'_>) -> Output {
                 .and_then(Value::known)
                 .map(|bits| bits.low_u64());
             let mut bytes = Snapshot(memory);
-            let arguments = match (run.mapping.calls.get(value), stack) {
+            let arguments = match (run.mapping.calls.get(&(*value, *at)), stack) {
                 (Some(site), Some(stack)) => site
                     .arguments
                     .iter()

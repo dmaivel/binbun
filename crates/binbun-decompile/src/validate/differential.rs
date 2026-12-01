@@ -372,10 +372,12 @@ pub(super) enum Stop<'m> {
         registers: Vec<Value>,
         memory: Recorder<'m>,
     },
-    /// An `Op::Call`: its target value, address, and the state at it.
+    /// An `Op::Call`: its target value, address, the address of the
+    /// instruction making it, and the state at it.
     Call {
         value: ir::Value,
         target: u64,
+        at: u64,
         registers: Vec<Value>,
         memory: Recorder<'m>,
     },
@@ -568,6 +570,7 @@ impl<'a> Run<'a> {
                 Stop::Call {
                     value: *value,
                     target,
+                    at: address,
                     registers,
                     memory,
                 }
@@ -635,6 +638,7 @@ impl<'a> Run<'a> {
                 Stop::Call {
                     value,
                     target,
+                    at: _,
                     registers,
                     memory: own,
                 },
@@ -780,25 +784,31 @@ impl<'a> Run<'a> {
     }
 
     /// The call site of L2 call `at` (a statement or an expression): by
-    /// the L1 target value in its provenance (`value`, where L1's call is
-    /// known).
+    /// the L1 target value (`value`, where L1's call is known) and the
+    /// call's instruction in its provenance.
     fn site(&self, at: ast::CallSite, value: Option<ir::Value>) -> Result<&CallSite, String> {
         let origins = at.origins(&self.l2.provenance);
-        let key = origins.iter().find_map(|origin| match origin {
-            Origin::Value(candidate)
-                if value.is_none_or(|value| value == *candidate)
-                    && self.mapping.calls.contains_key(candidate) =>
-            {
-                Some(*candidate)
+        let addresses: Vec<u64> = origins
+            .iter()
+            .filter_map(|origin| {
+                if let Origin::Instruction(address) = *origin {
+                    Some(address)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let key = origins.iter().find_map(|origin| {
+            let Origin::Value(candidate) = *origin else {
+                return None;
+            };
+            if value.is_some_and(|value| value != candidate) {
+                return None;
             }
-            Origin::Value(_)
-            | Origin::Instruction(_)
-            | Origin::Register(_)
-            | Origin::Held(_)
-            | Origin::Slot { .. }
-            | Origin::Block(_)
-            | Origin::Absorbed(_)
-            | Origin::Proved => None,
+            addresses
+                .iter()
+                .map(|&address| (candidate, address))
+                .find(|key| self.mapping.calls.contains_key(key))
         });
         key.and_then(|key| self.mapping.calls.get(&key))
             .ok_or_else(|| match value {

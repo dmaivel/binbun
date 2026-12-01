@@ -86,10 +86,13 @@ pub struct Mapping {
     /// first: widths summing to the return type's; empty if it returns no
     /// value.
     pub returns: Vec<Piece>,
-    /// Each call, by the L1 value of its target: `Op::Call`'s `target`, or
-    /// a tail call's `Terminator::Leave` `address`. The L2 `Stmt::Call`
-    /// has `Origin::Value` of that value in its provenance.
-    pub calls: BTreeMap<Value, CallSite>,
+    /// Each call, by the L1 value of its target (`Op::Call`'s `target`, or
+    /// a tail call's `Terminator::Leave` `address`) and the address of the
+    /// machine instruction making it (the call's, or the block's last),
+    /// which tells calls through one value apart. The L2 `Stmt::Call` has
+    /// `Origin::Value` of that value and `Origin::Instruction` of that
+    /// address in its provenance.
+    pub calls: BTreeMap<(Value, u64), CallSite>,
     /// The registers whose entry value L2 takes as undefined, since they
     /// are dropped from the function's interface ([`Context::dropped`](crate::lower::Context::dropped):
     /// no callee reads what it passes on of them, or every caller leaves

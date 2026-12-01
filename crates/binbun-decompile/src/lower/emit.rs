@@ -2482,8 +2482,14 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             };
             arguments.push(self.argument(argument, value, parameters.get(index).copied()));
         }
+        // The machine instruction making the call, which tells calls
+        // through one value apart.
+        let address = match site {
+            Site::Call(inst) => lw.l1.inst(inst).map_or(0, |i| i.address),
+            Site::Tail(block) => lw.l1.block(block).map_or(0, |b| b.end),
+        };
         self.mapping.calls.insert(
-            target,
+            (target, address),
             CallSite {
                 arguments: callee.arguments.clone(),
                 results: callee.results.clone(),

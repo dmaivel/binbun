@@ -534,8 +534,8 @@ fn an_address_computed_from_the_program_counter_returns_whole() {
 /// array and `member`'s member address go as themselves, not cast to
 /// integers, through a pointer of that type; `twice` calls one pointer
 /// with two arguments (the pointer is still in `rsi`) and then one, each
-/// call with its own signature. (Its runs are not compared: the mapping
-/// knows a call by the value called, so its two calls share one.)
+/// call with its own signature and, for the comparison of runs, its own
+/// arguments (the mapping knows a call by its instruction too).
 #[test]
 fn an_address_passed_through_an_unknown_pointer_stays_one() {
     let data = fixture("indirect-x86_64.so");
@@ -562,9 +562,6 @@ fn an_address_passed_through_an_unknown_pointer_stays_one() {
                 casts.iter().all(|cast| !c.contains(cast)),
                 "{function} {view:?}: {c}"
             );
-            if function == "twice" {
-                continue;
-            }
             let options = verify::Options {
                 view,
                 ..verify::Options::default()

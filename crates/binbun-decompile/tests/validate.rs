@@ -611,7 +611,7 @@ fn call_mapping(callee: ir::Value) -> Mapping {
         ],
         returns: vec![whole(A, 32)],
         calls: BTreeMap::from([(
-            callee,
+            (callee, 0x1000),
             CallSite {
                 arguments: vec![
                     Source::Register(whole(A, 32)),
@@ -670,7 +670,7 @@ fn differential_compares_call_arguments() {
 fn differential_catches_a_wrong_stack_argument() {
     let (l1, callee) = call_l1(false);
     let mut mapping = call_mapping(callee);
-    mapping.calls.get_mut(&callee).unwrap().arguments[1] = Source::Stack {
+    mapping.calls.get_mut(&(callee, 0x1000)).unwrap().arguments[1] = Source::Stack {
         offset: 0,
         bytes: 8,
     };
