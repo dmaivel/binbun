@@ -194,6 +194,12 @@
 #   nothrow-x86_64.elf GCC, -O2 -fexceptions -fno-builtin: a call of
 #                      `strchr` (never throws) in a cleanup's range
 #
+# and from fallthrough.c:
+#
+#   fallthrough-x86_64.elf  GCC, -O2, -fno-pic, -no-pie, -nostdlib (entry
+#                      `dispatch`): a switch case falling into the next,
+#                      whose dispatch passes a value as it came
+#
 # and from ifunc.c:
 #
 #   ifunc-x86_64.elf   GCC, -O2, -fno-builtin, -rdynamic: an exported
@@ -525,6 +531,7 @@ gcc -O2 -g0 -fPIC -shared -fstack-protector-strong -o guarded-x86_64.so guarded.
 gcc -O2 -g0 -fno-builtin -rdynamic -o ifunc-x86_64.elf ifunc.c
 gcc -O2 -g0 -o bits-x86_64.elf bits.c
 gcc -O2 -g0 -fexceptions -fno-builtin -o nothrow-x86_64.elf nothrow.c
+gcc -O2 -g0 -fno-pic -no-pie -nostdlib -Wl,-e,dispatch -o fallthrough-x86_64.elf fallthrough.c
 gcc -O2 -g0 -o x87-x86_64.elf x87.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o aggregates-x86_64.exe aggregates-win.c
 x86_64-w64-mingw32-gcc -O2 -g0 -o saves-x86_64.exe saves-win.c

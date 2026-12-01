@@ -477,7 +477,9 @@ impl Plan {
     /// Places in its switch arm a join of the switch that the previous
     /// arm's block (placed in its arm) also reaches, and only it, unless
     /// it is the switch's immediate post-dominator or the target of a last
-    /// default arm (then it is the code after the switch).
+    /// default arm (then it is the code after the switch), or the switch's
+    /// edge to it has copies: the arm writes them first, and what falls
+    /// into it from the previous arm would run them too.
     fn fall_through(&mut self, cfg: &Cfg, analysis: &Analysis, forward: &[Vec<(u32, u32)>]) {
         for (switch, block) in cfg.nodes.iter().enumerate() {
             let switch = number(switch);
@@ -501,6 +503,7 @@ impl Plan {
                 let placed = previous.is_some_and(|before| {
                     follow != Some(target)
                         && !last_default
+                        && edge.copies.is_empty()
                         && into.iter().filter(|edge| edge.0 == switch).count() == 1
                         && list(&self.after, switch).contains(&target)
                         && into
