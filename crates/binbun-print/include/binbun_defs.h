@@ -129,25 +129,39 @@ typedef __typeof__(**(va_list *)0) binbun_va_tag;
 #define BINBUN_CAT_(a, b) a##b
 #define BINBUN_CAT(a, b) BINBUN_CAT_(a, b)
 
+/* Plain char is a type of its own to _Generic, neither signed char nor
+ * unsigned char: it joins the associations of the signedness the target
+ * gives it (`BINBUN_UCHAR(f)` where it is unsigned, `BINBUN_SCHAR(f)`
+ * where it is signed). */
+#if defined(__CHAR_UNSIGNED__)
+#define BINBUN_UCHAR(f) char : f,
+#define BINBUN_SCHAR(f)
+#else
+#define BINBUN_UCHAR(f)
+#define BINBUN_SCHAR(f) char : f,
+#endif
+
 /* Dispatch on the type of x over the unsigned widths. The associations
  * are C's standard integer types, which every <stdint.h> typedef is one
  * of on any target (uint64_t is `unsigned long` on Linux, `unsigned long
  * long` on Windows): so x may be spelled either way. */
 #define BINBUN_UNSIGNED(x, name)                                              \
-    _Generic((x), unsigned char: name##8, unsigned short: name##16,           \
-             unsigned int: name##32,                                          \
+    _Generic((x), BINBUN_UCHAR(name##8) unsigned char: name##8,              \
+             unsigned short: name##16, unsigned int: name##32,                \
              unsigned long: BINBUN_CAT(name, BINBUN_LONG_BITS),               \
              unsigned long long: name##64, binbun_u128: name##128)
 /* Dispatch on the type of x over the signed widths. */
 #define BINBUN_SIGNED(x, name)                                                \
-    _Generic((x), signed char: name##8, short: name##16, int: name##32,       \
+    _Generic((x), BINBUN_SCHAR(name##8) signed char: name##8,                \
+             short: name##16, int: name##32,                                  \
              long: BINBUN_CAT(name, BINBUN_LONG_BITS), long long: name##64,  \
              binbun_i128: name##128)
 /* Dispatch on the type of x between up to 64 bits and 128. */
 #define BINBUN_WIDE(x, name)                                                  \
-    _Generic((x), unsigned char: name##64, unsigned short: name##64,          \
-             unsigned int: name##64, unsigned long: name##64,                 \
-             unsigned long long: name##64, binbun_u128: name##128)
+    _Generic((x), BINBUN_UCHAR(name##64) unsigned char: name##64,            \
+             unsigned short: name##64, unsigned int: name##64,                \
+             unsigned long: name##64, unsigned long long: name##64,           \
+             binbun_u128: name##128)
 
 /* Defines a helper `name` for each width W as body (with T the unsigned
  * type, S the signed one). */
@@ -364,12 +378,14 @@ static inline int16_t binbun_smulh16(int16_t a, int16_t b) { return (int16_t)((i
 static inline int32_t binbun_smulh32(int32_t a, int32_t b) { return (int32_t)((int64_t)a * b >> 32); }
 static inline int64_t binbun_smulh64(int64_t a, int64_t b) { return (int64_t)((binbun_i128)a * b >> 64); }
 #define umulh(a, b)                                                           \
-    _Generic((a), unsigned char: binbun_umulh8, unsigned short: binbun_umulh16, \
+    _Generic((a), BINBUN_UCHAR(binbun_umulh8) unsigned char: binbun_umulh8,  \
+             unsigned short: binbun_umulh16,                                  \
              unsigned int: binbun_umulh32,                                    \
              unsigned long: BINBUN_CAT(binbun_umulh, BINBUN_LONG_BITS),       \
              unsigned long long: binbun_umulh64)(a, b)
 #define smulh(a, b)                                                           \
-    _Generic((a), signed char: binbun_smulh8, short: binbun_smulh16,          \
+    _Generic((a), BINBUN_SCHAR(binbun_smulh8) signed char: binbun_smulh8,    \
+             short: binbun_smulh16,                                           \
              int: binbun_smulh32,                                             \
              long: BINBUN_CAT(binbun_smulh, BINBUN_LONG_BITS),                \
              long long: binbun_smulh64)(a, b)

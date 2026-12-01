@@ -61,6 +61,15 @@ int main(void) {
     CHECK(ashr((int16_t)8, (uint16_t)16), 0);
     CHECK(rotl((uint8_t)0x81, (uint8_t)1), 0x03);
     CHECK(rotl((uint8_t)0x81, (uint8_t)9), 0x03);
+    /* Plain char, a type of its own to _Generic, as the 8-bit type of
+     * its signedness. */
+#if defined(__CHAR_UNSIGNED__)
+    CHECK(rotl((char)0x81, (uint8_t)1), 0x03);
+    CHECK(umulh((char)0x80, (char)0x80), 0x40);
+#else
+    CHECK(ashr((char)-8, 1u), -4);
+    CHECK(smulh((char)-128, (char)-128), 0x40);
+#endif
     CHECK(rotr((uint32_t)1, (uint32_t)33), 0x80000000);
     CHECK(rotr((uint64_t)1, (uint64_t)0), 1);
     CHECK(rotl_n((uint64_t)0x10, 1, 5), 0x01);
@@ -222,6 +231,15 @@ fn header_compiles_cleanly_and_its_helpers_give_l0s_values() {
                 "{compiler} {opt}"
             );
         }
+        // Plain char unsigned, as AArch64's ABIs make it.
+        scratch
+            .compile(
+                compiler,
+                &["-Werror", "-funsigned-char", "-o", "checks"],
+                &["checks.c", "-lm"],
+            )
+            .unwrap_or_else(|e| panic!("{compiler} -funsigned-char: {e}"));
+        assert_eq!(scratch.run("checks"), "ok\n", "{compiler} -funsigned-char");
     }
     if compilers.contains(&"clang") {
         // The header alone, for AArch64 (the system call's other branch,
