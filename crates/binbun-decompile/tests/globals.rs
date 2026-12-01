@@ -11,7 +11,13 @@
 //! variable, a computed function entry passed on is the function; an
 //! immediate in a position-independent image, a store into read-only
 //! memory, and a pointer passed where no `char *` is declared stay
-//! numbers. A constant base plus an index whose values keep the access in
+//! numbers. Text passed, stored or returned where no pointer to anything
+//! wider than a byte is declared is a string (an empty one where it ends
+//! another's characters), but not a NUL after a NUL nor a character
+//! reading as a 32-bit unit; other data no object names is its
+//! variable's address, and a variable holding a named object's constant
+//! address plus an index nothing bounds holds the object's address plus
+//! it. A constant base plus an index whose values keep the access in
 //! data no object names is an element of a table there (as is an access at
 //! a constant address inside it); one whose index nothing bounds, or whose
 //! bytes reach a named object, stays address arithmetic. Every result is
@@ -95,8 +101,29 @@ const OBJECTS: [Object; 3] = [
 const FUNCTION: u64 = 0x1_0000_7000;
 
 /// A position-independent image: data from 0x3000 to 0x6000 (read-only
-/// from 0x4000), the objects, and the string "hi" at 0x5010.
+/// from 0x4000), the objects, and the bytes of [`rodata`].
 struct Image;
+
+/// The byte at `address` of the read-only data whose bytes the image says,
+/// 0x5000 to 0x5050: zero but for "hi" at 0x5010, "ab" at 0x5020 (its NUL
+/// at 0x5022 another string's merged tail, ""), 'a' at 0x5030 (three
+/// zeros after it: a UTF-32 "a"'s first unit) and "cd" at 0x5040.
+fn rodata(address: u64) -> Option<u8> {
+    const TEXT: [(u64, &[u8]); 4] = [
+        (0x5010, b"hi"),
+        (0x5020, b"ab"),
+        (0x5030, b"a"),
+        (0x5040, b"cd"),
+    ];
+    if !(0x5000..0x5050).contains(&address) {
+        return None;
+    }
+    let byte = TEXT.iter().find_map(|&(start, text)| {
+        let offset = usize::try_from(address.checked_sub(start)?).ok()?;
+        text.get(offset).copied()
+    });
+    Some(byte.unwrap_or(0))
+}
 
 impl Data for Image {
     fn object(&self, address: u64) -> Option<Object> {
@@ -111,12 +138,15 @@ impl Data for Image {
     }
 
     fn string(&self, address: u64) -> Option<u64> {
-        (address == 0x5010).then_some(2)
+        let mut length = 0;
+        while rodata(address + length)? != 0 {
+            length += 1;
+        }
+        Some(length)
     }
 
     fn constant(&self, address: u64, bytes: u64) -> Option<Vec<u8>> {
-        let bytes = usize::try_from(bytes).ok()?;
-        (address == 0x5010).then(|| b"hi\0".get(..bytes).map(<[u8]>::to_vec))?
+        (address..address + bytes).map(rodata).collect()
     }
 
     fn relocatable(&self) -> bool {
@@ -124,20 +154,30 @@ impl Data for Image {
     }
 }
 
-/// `void put(char *, char *)` at 0x6000.
+/// `void put(char *, char *)` at 0x6000, `void count(int32_t *, void *)`
+/// at 0x6100.
 struct Put;
 
 impl Prototypes for Put {
     fn of(&self, address: u64, types: &mut Types) -> Option<Prototype> {
-        if address != 0x6000 {
-            return None;
-        }
-        let character = types.intern(Type::Char { signed: true });
-        let string = types.intern(Type::Pointer(Some(character)));
+        let (name, parameters) = match address {
+            0x6000 => {
+                let character = types.intern(Type::Char { signed: true });
+                let string = types.intern(Type::Pointer(Some(character)));
+                ("put", vec![string, string])
+            }
+            0x6100 => {
+                let int = types.intern(Type::Int(32));
+                let ints = types.intern(Type::Pointer(Some(int)));
+                let any = types.intern(Type::Pointer(None));
+                ("count", vec![ints, any])
+            }
+            _ => return None,
+        };
         Some(Prototype {
-            name: Some("put".to_owned()),
+            name: Some(name.to_owned()),
             signature: types.intern(Type::Code(Signature {
-                parameters: vec![string, string],
+                parameters,
                 returns: None,
                 variadic: false,
             })),
@@ -423,6 +463,104 @@ fn global(l2: &Ast, address: u64) -> VarId {
     VarId(u32::try_from(index).unwrap())
 }
 
+/// `count(<0x5040>, <0x5030>); count(<0x3100>, <0x5020>); *b = <0x5022>;
+/// p = <0x3020> + b * 4; *p = *p + 1; return b & 1 ? <0x5010> :
+/// <0x5013>`, every constant computed: "cd" for an `int32_t *`, a UTF-32
+/// unit for a `void *`, writable data no object names, "ab" for a `void
+/// *`, the NUL ending "ab", the named object `B` plus an index nothing
+/// bounds, then "hi" or the NUL after its NUL.
+fn passing() -> Function {
+    let (mut l1, [_, b, sp, mut memory]) = L1::new();
+    let eight = l1.constant(64, 8);
+    let pushed = l1.pure(Op::Binary(Binary::Sub, sp, eight), 64);
+    let target = l1.constant(64, 0x6100);
+    for (back, ints, any) in [(0x1100, 0x5040, 0x5030), (0x1104, 0x3100, 0x5020)] {
+        let back = l1.constant(64, back);
+        let stored = l1.store(memory, pushed, back);
+        let ints = l1.computed(ints, 0);
+        let any = l1.computed(any, 0);
+        let results = l1.inst(
+            Op::Call {
+                target,
+                return_address: back,
+                memory: stored,
+                registers: vec![ints, any, pushed],
+                changes: vec![A],
+            },
+            &[L1Type::Memory, L1Type::Bits(64)],
+        );
+        memory = results[0];
+    }
+    let tail = l1.computed(0x5020, 2);
+    let memory = l1.store(memory, b, tail);
+    let four = l1.constant(64, 4);
+    let scaled = l1.pure(Op::Binary(Binary::Mul, b, four), 64);
+    let named = l1.computed(0x3020, 0);
+    let element = l1.pure(Op::Binary(Binary::Add, named, scaled), 64);
+    let old = l1.load(memory, element, 4);
+    let one = l1.constant(32, 1);
+    let new = l1.pure(Op::Binary(Binary::Add, old, one), 32);
+    let memory = l1.store(memory, element, new);
+    let condition = l1.pure(
+        Op::Extract {
+            value: b,
+            offset: 0,
+            width: 1,
+        },
+        1,
+    );
+    let text = l1.computed(0x5010, 0);
+    let zeros = l1.computed(0x5010, 3);
+    let chosen = l1.pure(
+        Op::Select {
+            condition,
+            then: text,
+            otherwise: zeros,
+        },
+        64,
+    );
+    l1.ret(chosen, b, sp, memory);
+    l1.f
+}
+
+/// The arguments of `l2`'s calls, in order.
+fn arguments(l2: &Ast) -> Vec<Vec<ExprId>> {
+    l2.stmts
+        .iter()
+        .filter_map(|stmt| {
+            if let Stmt::Call { call, .. } = stmt {
+                Some(call.arguments.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The address and length (its NUL included) of the string whose address
+/// `id` is, if it is one's: a `char` array's.
+fn string(l2: &Ast, id: ExprId) -> Option<(u64, u64)> {
+    let Some(&Expr::AddressOf(var)) = l2.expr(id) else {
+        return None;
+    };
+    let variable = l2.var(var)?;
+    let VarKind::Global(address) = variable.kind else {
+        return None;
+    };
+    let &Type::Array { element, length } = l2.types.get(variable.ty)? else {
+        return None;
+    };
+    matches!(l2.types.get(element), Some(Type::Char { .. })).then_some((address, length?))
+}
+
+/// Whether `id` is the address of a variable at `address` that is no
+/// string.
+fn data_at(l2: &Ast, id: ExprId, address: u64) -> bool {
+    string(l2, id).is_none()
+        && matches!(l2.expr(id), Some(&Expr::AddressOf(var))
+            if l2.var(var).is_some_and(|v| v.kind == VarKind::Global(address)))
+}
+
 /// The expressions of `l2` that are loads at `address`'s expression.
 fn loads_at(l2: &Ast, address: impl Fn(&Ast, ExprId) -> bool) -> usize {
     l2.exprs
@@ -590,5 +728,93 @@ fn unbounded_and_overlapping_indices_stay_address_arithmetic() {
         l2.variables
             .iter()
             .all(|variable| variable.kind != VarKind::Global(0x3010))
+    );
+}
+
+#[test]
+fn text_passed_stored_or_returned_where_bytes_may_be_is_a_string() {
+    let l2 = lowered(&passing());
+    let arguments = arguments(&l2);
+    assert_eq!(arguments.len(), 2);
+    // "ab" for a `void *`.
+    assert_eq!(string(&l2, arguments[1][1]), Some((0x5020, 3)));
+    // The NUL ending "ab", stored: "".
+    let stored = l2
+        .stmts
+        .iter()
+        .find_map(|stmt| {
+            if let Stmt::Assign {
+                place: Place::Memory { .. },
+                value,
+            } = *stmt
+                && string(&l2, value).is_some()
+            {
+                Some(value)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(string(&l2, stored), Some((0x5022, 1)));
+    // A select's arms are passed on: "hi", and the NUL after its NUL,
+    // which may be any zeros, stays a number.
+    let Some(&Expr::Select {
+        then, otherwise, ..
+    }) = l2.expr(returned(&l2))
+    else {
+        panic!("returns {:?}", l2.expr(returned(&l2)));
+    };
+    assert_eq!(string(&l2, then), Some((0x5010, 3)));
+    assert!(constant(&l2, otherwise, 0x5013));
+}
+
+#[test]
+fn no_string_where_wider_units_are_declared_or_read() {
+    let l2 = lowered(&passing());
+    let arguments = arguments(&l2);
+    // "cd" for an `int32_t *`, and 'a' then three zeros at a multiple of
+    // 4 (a UTF-32 string's unit, an integer) for a `void *`: the
+    // variables there, by address.
+    assert!(data_at(&l2, arguments[0][0], 0x5040));
+    assert!(data_at(&l2, arguments[0][1], 0x5030));
+}
+
+#[test]
+fn data_no_object_names_passed_is_its_variables_address() {
+    let l2 = lowered(&passing());
+    assert!(data_at(&l2, arguments(&l2)[1][0], 0x3100));
+}
+
+#[test]
+fn a_named_object_plus_an_index_held_in_a_variable_is_named() {
+    let l2 = lowered(&passing());
+    // `p = &B + b * 4`: the object's address, the index nothing bounds
+    // kept, its constant address in no definition.
+    let named = global(&l2, 0x3020);
+    let definitions: Vec<(ExprId, ExprId)> = l2
+        .stmts
+        .iter()
+        .filter_map(|stmt| {
+            if let Stmt::Assign {
+                place: Place::Var(_),
+                value,
+            } = *stmt
+                && let Some(&Expr::Binary(Binary::Add, a, b)) = l2.expr(value)
+            {
+                Some((a, b))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let at_named = |id: ExprId| l2.expr(id) == Some(&Expr::AddressOf(named));
+    assert!(
+        definitions.iter().any(|&(a, b)| at_named(a) || at_named(b)),
+        "{definitions:?}"
+    );
+    assert!(
+        definitions
+            .iter()
+            .all(|&(a, b)| !constant(&l2, a, 0x3020) && !constant(&l2, b, 0x3020))
     );
 }

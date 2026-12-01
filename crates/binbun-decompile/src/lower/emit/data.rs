@@ -57,11 +57,25 @@
 //! - A constant passed, stored or returned that is the image's address of
 //!   a function is that function (a cast of the constant to its code
 //!   type); one inside a named object is the object's address plus an
-//!   offset. In position-independent code an immediate is never an
+//!   offset. One in data no object names is the text there where it is
+//!   text (a string in read-only data of printable UTF-8, in no table)
+//!   and no pointer to anything but bytes is declared for it: a `char`
+//!   array's `Global` variable, by address, as a `char *` argument's;
+//!   else a table's element's address where a table holds its byte, else
+//!   the address of the `Global` variable there. An empty string is text
+//!   only where its NUL ends another's characters (a linker's merged
+//!   tail), a one-character one only where it does not read as a 32-bit
+//!   unit (at a multiple of 4 with its NUL and the next two bytes zero, a
+//!   UTF-32 string's or an integer's). A select's arms are passed on as
+//!   such constants are. In position-independent code an immediate is never an
 //!   address of the image (addresses are computed from the program
 //!   counter, or loaded), so only a computed constant, or one passed for
 //!   a declared pointer, is taken as one: an immediate that happens to
 //!   equal an address stays a number.
+//! - A variable defined as a constant inside a named object plus anything
+//!   else (an index nothing bounds, a pointer's bits) holds the object's
+//!   address plus the constant's offset plus that, where it is no
+//!   element above: the object's name, its arithmetic kept.
 //!
 //! Every replacement has the constant's value: `&g + k` is the address
 //! `g` lives at plus `k`, the cast keeps the bits.
@@ -261,7 +275,8 @@ impl Emit<'_, '_, '_> {
     /// of type `ty` (if declared): a string's variable's address where a
     /// `char *` is expected and it points to a string in read-only data;
     /// else as [`value`](Self::value), a declared pointer being evidence
-    /// that a constant is an address.
+    /// that a constant is an address, and text no answer where a pointer
+    /// to anything but bytes is declared.
     pub(super) fn argument(
         &mut self,
         expr: ExprId,
@@ -281,6 +296,12 @@ impl Emit<'_, '_, '_> {
         let wide = pointee
             .flatten()
             .filter(|&target| types.get(target) == Some(&Type::UInt(16)));
+        let text = pointee.flatten().is_none_or(|target| {
+            matches!(
+                types.get(target),
+                Some(Type::Char { .. } | Type::Int(8) | Type::UInt(8) | Type::Bits(8))
+            )
+        });
         let relocatable = self.lw.cx.data.relocatable();
         let computed = value.is_some_and(|value| !self.lw.immediate(value));
         if let Some(character) = character
@@ -305,22 +326,23 @@ impl Emit<'_, '_, '_> {
         {
             return self.address_of(var);
         }
-        self.value(expr, computed || (declared && !relocatable))
+        self.value(expr, computed || (declared && !relocatable), text)
     }
 
     /// `expr`, of L1 value `value`, passed, stored or returned:
     /// [`value`](Self::value), with evidence that a constant is an
-    /// address where it is computed.
+    /// address where it is computed, text an answer.
     pub(super) fn passed(&mut self, expr: ExprId, value: Value) -> ExprId {
         let evidence = !self.lw.immediate(value);
-        self.value(expr, evidence)
+        self.value(expr, evidence, true)
     }
 
     /// A constant `expr` passed, stored or returned, where there is
     /// `evidence` that it is an address: the function whose entry it is,
-    /// or the address of the named object holding it plus an offset; else
-    /// `expr` as it is.
-    fn value(&mut self, expr: ExprId, evidence: bool) -> ExprId {
+    /// or the address of the named object holding it plus an offset, or
+    /// in data no object names as [`unnamed`](Self::unnamed) (`text`: its
+    /// type allows text); else `expr` as it is.
+    fn value(&mut self, expr: ExprId, evidence: bool, text: bool) -> ExprId {
         if !evidence {
             return expr;
         }
@@ -335,11 +357,86 @@ impl Emit<'_, '_, '_> {
             return expr;
         }
         let Some(object) = self.object(address) else {
-            return expr;
+            return self.unnamed(expr, address, text);
         };
         let var = self.object_var(object);
         let base = self.address_of(var);
         self.plus(base, address - object.start)
+    }
+
+    /// A constant `expr`, an address (`address`) in data no object names:
+    /// where `text`, the variable of the text there
+    /// ([`text_var`](Self::text_var)), by address; else, in the image's
+    /// data, the address of its element where a table holds its byte
+    /// (none where a table holds only part of it: `expr` as it is), else
+    /// of the variable there; but a NUL in read-only data that is no
+    /// text (an empty string's, or zeros) and anything outside the
+    /// image's data are `expr` as it is.
+    fn unnamed(&mut self, expr: ExprId, address: u64, text: bool) -> ExprId {
+        if text && let Some(var) = self.text_var(address) {
+            return self.address_of(var);
+        }
+        let data = self.lw.cx.data;
+        let Some(read_only) = data.data(address, 1) else {
+            return expr;
+        };
+        if read_only && data.string(address) == Some(0) {
+            return expr;
+        }
+        if let Some((start, holds)) = self.table_bytes(address, 1) {
+            let Some(var) = holds.then(|| self.table_var(start)).flatten() else {
+                return expr;
+            };
+            let base = self.address_of(var);
+            return self.plus(base, address - start);
+        }
+        let var = self.anonymous_var(address, 8);
+        self.address_of(var)
+    }
+
+    /// The variable of the text at `address`, in data no object names: a
+    /// string in read-only data, in no table, whose characters are
+    /// printable UTF-8 (a tab, a newline, a return and an escape too); an
+    /// empty one only where its NUL ends another's characters (a linker's
+    /// merged tail: a NUL after a NUL may be any zeros), a one-character
+    /// one only where it does not read as a 32-bit unit (at a multiple of
+    /// 4, its NUL and the next two bytes zero: a UTF-32 string's or an
+    /// integer's). A `char` array, its NUL included.
+    fn text_var(&mut self, address: u64) -> Option<VarId> {
+        let data = self.lw.cx.data;
+        let length = data.string(address)?;
+        match length {
+            0 => {
+                let before = data.constant(address.checked_sub(1)?, 1)?;
+                if before.first().is_none_or(|&byte| byte == 0) {
+                    return None;
+                }
+            }
+            1 if address.is_multiple_of(4)
+                && data
+                    .constant(address.saturating_add(1), 3)
+                    .is_some_and(|after| after.iter().all(|&byte| byte == 0)) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let bytes = data.constant(address, length)?;
+        let text = core::str::from_utf8(&bytes).ok()?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x1b'))
+        {
+            return None;
+        }
+        if self
+            .table_bytes(address, length.saturating_add(1))
+            .is_some()
+        {
+            return None;
+        }
+        let character = self.ast.types.intern(Type::Char { signed: true });
+        self.string_var(address, length, character)
     }
 
     /// Whether the constant part of address `v` (an L1 value: a constant,
@@ -675,6 +772,7 @@ impl Emit<'_, '_, '_> {
     /// become its variable's address plus the index.
     pub(super) fn finish_globals(&mut self) {
         let held = self.held_addresses();
+        self.named_bases();
         let globals: Vec<Global> = self.globals.vars.values().cloned().collect();
         for global in globals {
             let Some(size) = global.size else {
@@ -726,6 +824,65 @@ impl Emit<'_, '_, '_> {
             return Some(bits.low_u64());
         }
         None
+    }
+
+    /// The definitions of variables `v = C + x`, `C` a constant inside a
+    /// named object that may be one of the image's addresses (`v`'s L1
+    /// value's, [`image_address`](Self::image_address)) and `x` no
+    /// constant: `C` becomes the object's address plus its offset, the
+    /// sum kept. One [`held_addresses`](Self::held_addresses) finds an
+    /// element of is rewritten again after. A definition rewritten is a
+    /// new expression with the old one's origins.
+    fn named_bases(&mut self) {
+        let definitions: Vec<(StmtId, ExprId, Value)> = (0..)
+            .zip(&self.ast.stmts)
+            .filter_map(|(id, stmt)| {
+                let &Stmt::Assign {
+                    place: Place::Var(_),
+                    value,
+                } = stmt
+                else {
+                    return None;
+                };
+                let stmt = StmtId(id);
+                let defined = self.ast.provenance.stmt(stmt).iter().find_map(|origin| {
+                    if let Origin::Value(v) = *origin {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })?;
+                Some((stmt, value, defined))
+            })
+            .collect();
+        for (stmt, old, defined) in definitions {
+            let Some(&Expr::Binary(Binary::Add, a, b)) = self.ast.expr(old) else {
+                continue;
+            };
+            let (constant, first) = match (self.pointer_constant(a), self.pointer_constant(b)) {
+                (Some(constant), None) => (constant, true),
+                (None, Some(constant)) => (constant, false),
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            if !self.image_address(defined) {
+                continue;
+            }
+            let Some(object) = self.object(constant) else {
+                continue;
+            };
+            let var = self.object_var(object);
+            let base = self.address_of(var);
+            let base = self.plus(base, constant - object.start);
+            let (a, b) = if first { (base, b) } else { (a, base) };
+            let new = self.add(Expr::Binary(Binary::Add, a, b), self.lw.pointer);
+            let origins = self.ast.provenance.expr(old).to_vec();
+            if !origins.is_empty() {
+                self.ast.provenance.set_expr(new, &origins);
+            }
+            if let Some(Stmt::Assign { value, .. }) = self.ast.stmts.get_mut(stmt.0 as usize) {
+                *value = new;
+            }
+        }
     }
 
     /// The width of variable `var`'s value, if it has one.

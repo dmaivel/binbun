@@ -1792,10 +1792,17 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                 {
                     return self.m(if bits.is_zero() { otherwise } else { then });
                 }
+                // Its arms are what it passes on: a constant address there
+                // is one passed ([`passed`](Self::passed)).
+                let condition = self.m(condition);
+                let [then, otherwise] = [then, otherwise].map(|arm| {
+                    let expr = self.m(arm);
+                    self.passed(expr, arm)
+                });
                 Expr::Select {
-                    condition: self.m(condition),
-                    then: self.m(then),
-                    otherwise: self.m(otherwise),
+                    condition,
+                    then,
+                    otherwise,
                 }
             }
             Op::Lanes {
