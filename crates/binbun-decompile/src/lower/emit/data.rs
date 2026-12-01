@@ -62,7 +62,9 @@
 //!   and no pointer to anything but bytes is declared for it: a `char`
 //!   array's `Global` variable, by address, as a `char *` argument's;
 //!   else a table's element's address where a table holds its byte, else
-//!   the address of the `Global` variable there. An empty string is text
+//!   the address of the `Global` variable there, but a switch's table's
+//!   first byte (the jump's, no variable) stays a number. An empty
+//!   string is text
 //!   only where its NUL ends another's characters (a linker's merged
 //!   tail), a one-character one only where it does not read as a 32-bit
 //!   unit (at a multiple of 4 with its NUL and the next two bytes zero, a
@@ -80,7 +82,7 @@
 //! Every replacement has the constant's value: `&g + k` is the address
 //! `g` lives at plus `k`, the cast keeps the bits.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -93,6 +95,7 @@ use binbun_ssa::ir::{InstId, Op, Value};
 use super::{Emit, Kind, scalar};
 use crate::data::Object;
 use crate::lower::calls::MAX_SCALAR;
+use crate::lower::facts::Lowering;
 use crate::typing::{GlobalShape, StructId};
 
 /// The largest object (in bytes) that is a variable: a symbol's size past
@@ -213,6 +216,10 @@ pub(super) struct Globals {
     /// The accesses through a constant base plus a bounded index, found on
     /// first use.
     tables: Option<Tables>,
+    /// The first bytes of the switches' tables the function reads
+    /// ([`Switches::reads_table`](binbun_ssa::jump::Switches::reads_table)),
+    /// found on first use.
+    switch_tables: Option<BTreeSet<u64>>,
 }
 
 impl Emit<'_, '_, '_> {
@@ -375,6 +382,10 @@ impl Emit<'_, '_, '_> {
     fn unnamed(&mut self, expr: ExprId, address: u64, text: bool) -> ExprId {
         if text && let Some(var) = self.text_var(address) {
             return self.address_of(var);
+        }
+        // A switch's table is the jump's, no variable of the program's.
+        if self.switch_tables().contains(&address) {
+            return expr;
         }
         let data = self.lw.cx.data;
         let Some(read_only) = data.data(address, 1) else {
@@ -830,9 +841,11 @@ impl Emit<'_, '_, '_> {
     /// named object that may be one of the image's addresses (`v`'s L1
     /// value's, [`image_address`](Self::image_address)) and `x` no
     /// constant: `C` becomes the object's address plus its offset, the
-    /// sum kept. One [`held_addresses`](Self::held_addresses) finds an
-    /// element of is rewritten again after. A definition rewritten is a
-    /// new expression with the old one's origins.
+    /// sum kept, and the loads and stores through `v` count into the
+    /// object as accesses at `C` do ([`count`](Self::count)). One
+    /// [`held_addresses`](Self::held_addresses) finds an element of is
+    /// rewritten again after. A definition rewritten is a new expression
+    /// with the old one's origins.
     fn named_bases(&mut self) {
         let definitions: Vec<(StmtId, ExprId, Value)> = (0..)
             .zip(&self.ast.stmts)
@@ -855,6 +868,8 @@ impl Emit<'_, '_, '_> {
                 Some((stmt, value, defined))
             })
             .collect();
+        let lw = self.lw;
+        let mut through: Option<BTreeMap<Value, Vec<u16>>> = None;
         for (stmt, old, defined) in definitions {
             let Some(&Expr::Binary(Binary::Add, a, b)) = self.ast.expr(old) else {
                 continue;
@@ -871,6 +886,10 @@ impl Emit<'_, '_, '_> {
                 continue;
             };
             let var = self.object_var(object);
+            let widths = through.get_or_insert_with(|| accesses_through(lw));
+            for &bits in widths.get(&lw.canonical(defined)).into_iter().flatten() {
+                self.count(object.start, constant - object.start, bits / 8);
+            }
             let base = self.address_of(var);
             let base = self.plus(base, constant - object.start);
             let (a, b) = if first { (base, b) } else { (a, base) };
@@ -1087,6 +1106,42 @@ impl Emit<'_, '_, '_> {
             self.globals.tables = Some(tables);
         }
         self.globals.tables.get_or_insert_default()
+    }
+
+    /// The first bytes of the function's switches' tables
+    /// ([`Globals::switch_tables`]): the constant part of the address of
+    /// each load that reads one.
+    fn switch_tables(&mut self) -> &BTreeSet<u64> {
+        let lw = self.lw;
+        self.globals.switch_tables.get_or_insert_with(|| {
+            let mut bases = BTreeSet::new();
+            for (_, block) in lw.blocks() {
+                for &inst in &block.insts {
+                    let Some((&Op::Load { address, .. }, results)) =
+                        lw.l1.inst(inst).map(|i| (&i.op, &i.results))
+                    else {
+                        continue;
+                    };
+                    if !results
+                        .first()
+                        .is_some_and(|&result| lw.switches.reads_table(result))
+                    {
+                        continue;
+                    }
+                    let Some(&Op::Binary(Binary::Add, a, b)) =
+                        lw.defining(lw.canonical(address)).map(|(_, op)| op)
+                    else {
+                        continue;
+                    };
+                    for operand in [a, b] {
+                        if let Kind::Const(bits) = lw.kind(operand) {
+                            bases.insert(bits.low_u64());
+                        }
+                    }
+                }
+            }
+            bases
+        })
     }
 
     /// The loads and stores (not the frame's) at a constant base plus an
@@ -1488,4 +1543,30 @@ fn most(widths: &BTreeMap<u16, usize>) -> Option<u16> {
         .iter()
         .max_by_key(|&(&width, &count)| (count, width))
         .map(|(&width, _)| width)
+}
+
+/// The widths (in bits) of the loads and stores (not the frame's) of
+/// `lw`'s function at each address that is no constant, by the address's
+/// canonical value.
+fn accesses_through(lw: &Lowering<'_, '_>) -> BTreeMap<Value, Vec<u16>> {
+    let mut through: BTreeMap<Value, Vec<u16>> = BTreeMap::new();
+    for (_, block) in lw.blocks() {
+        for &inst in &block.insts {
+            let (address, bits) = match lw.l1.inst(inst).map(|i| &i.op) {
+                Some(&Op::Load { address, bytes, .. }) => (address, bytes.saturating_mul(8)),
+                Some(&Op::Store { address, value, .. }) => (address, lw.width(value)),
+                Some(_) | None => continue,
+            };
+            if bits == 0
+                || !bits.is_multiple_of(8)
+                || bits > MAX_SCALAR
+                || lw.frame.accesses.contains_key(&inst)
+                || matches!(lw.kind(address), Kind::Const(_))
+            {
+                continue;
+            }
+            through.entry(lw.canonical(address)).or_default().push(bits);
+        }
+    }
+    through
 }

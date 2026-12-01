@@ -789,8 +789,14 @@ fn data_no_object_names_passed_is_its_variables_address() {
 fn a_named_object_plus_an_index_held_in_a_variable_is_named() {
     let l2 = lowered(&passing());
     // `p = &B + b * 4`: the object's address, the index nothing bounds
-    // kept, its constant address in no definition.
+    // kept, its constant address in no definition; the load and store
+    // through `p` make `B` an array of their 4 32-bit elements.
     let named = global(&l2, 0x3020);
+    let ty = l2.var(named).unwrap().ty;
+    let &Type::Array { element, length } = l2.types.get(ty).unwrap() else {
+        panic!("B is {:?}", l2.types.get(ty));
+    };
+    assert_eq!((l2.types.width(element), length), (Some(32), Some(4)));
     let definitions: Vec<(ExprId, ExprId)> = l2
         .stmts
         .iter()
