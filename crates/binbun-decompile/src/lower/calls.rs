@@ -970,18 +970,39 @@ impl<'c> Lowering<'_, 'c> {
     }
 
     /// Whether value `v` is an immediate: a constant operand, through
-    /// extensions and extractions (or a block parameter: not computed
-    /// either), rather than computed by an operation or loaded. In
-    /// position-independent code only a computed constant can be one of
-    /// the image's addresses.
+    /// extensions and extractions, and through a block parameter every
+    /// value passed in is (an entry value is not computed either), rather
+    /// than computed by an operation or loaded. In position-independent
+    /// code only a computed constant can be one of the image's addresses:
+    /// one computed on each of several paths stays computed where they
+    /// meet. No more than [`FITS`] values are followed; past that, it is
+    /// one.
     pub(super) fn immediate(&self, v: Value) -> bool {
-        let mut v = self.canonical(v);
-        for _ in 0..FITS {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![self.canonical(v)];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > FITS {
+                return true;
+            }
             match self.defining(v).map(|(_, op)| op) {
                 Some(&(Op::Extend { value, .. } | Op::Extract { value, .. })) => {
-                    v = self.canonical(value);
+                    work.push(self.canonical(value));
                 }
-                Some(Op::Const(_)) | None => return true,
+                Some(Op::Const(_)) => {}
+                None => {
+                    if let Some(&ValueInfo {
+                        definition: Definition::Parameter { block, index },
+                        ..
+                    }) = self.l1.value(v)
+                    {
+                        for (_, argument) in self.incoming(block, index as usize) {
+                            work.push(self.canonical(argument));
+                        }
+                    }
+                }
                 Some(_) => return false,
             }
         }
@@ -2398,7 +2419,15 @@ impl Lowering<'_, '_> {
             let ok = match self.kind(value) {
                 Kind::Entry(entry) if entry == register && !argument => return None,
                 Kind::Const(bits) => {
-                    bits.width() <= 32 || bits.extract(32, bits.width() - 32).is_zero()
+                    // An address of the image's data is a pointer, as wide
+                    // as one whatever its value here: one computed from
+                    // the program counter (the loader places the image
+                    // where it chooses), or any in an image it does not.
+                    let data = self.cx.data;
+                    let address = data.data(bits.low_u64(), 1).is_some()
+                        && (!data.relocatable() || !self.immediate(value));
+                    !address
+                        && (bits.width() <= 32 || bits.extract(32, bits.width() - 32).is_zero())
                 }
                 // Bits the architecture leaves undefined are not chosen
                 // to be zero.

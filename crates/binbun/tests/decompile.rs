@@ -497,6 +497,34 @@ fn a_float_returned_in_an_integer_register_is_returned_as_its_bits() {
     }
 }
 
+/// `one` and `untranslate` (`tests/fixtures/statics.c`) return a static
+/// buffer's address, computed from the program counter: on one path, and
+/// on several that meet at the return. The image is loaded where the
+/// loader chooses, so the address is a pointer's width whatever its value
+/// in the image (here under 2^32): never a 32-bit return.
+#[test]
+fn an_address_computed_from_the_program_counter_returns_whole() {
+    let data = fixture("statics-x86_64.so");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    for function in ["one", "untranslate"] {
+        let id = database.find_function(function).unwrap();
+        for view in [View::Exact, View::Reading] {
+            let c = bare_c_in(&data, function, view);
+            assert!(!c.contains(&format!("int32_t{function}(")), "{c}");
+            let options = verify::Options {
+                view,
+                ..verify::Options::default()
+            };
+            let verdict = verify::verify(&database, id, &options).verdict;
+            assert!(
+                matches!(verdict, Verdict::Agreed(_)),
+                "{function} {view:?}: {verdict:?}"
+            );
+        }
+    }
+}
+
 /// `both` (`tests/fixtures/interfaces-x86_64.s`) writes `dl` and then
 /// reads `edx` only in an `and` with a value that is 0 or 1: no bit of
 /// the entry value of `rdx` reaches its result, so it has two parameters,
