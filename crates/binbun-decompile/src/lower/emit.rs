@@ -113,11 +113,17 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             ast.returns = Some(any);
         }
         // What is returned in a vector register is, to C, a
-        // floating-point value.
-        if let ([piece], Some(ty)) = (&lw.returns.pieces[..], ast.returns)
-            && lw.cx.convention.float_results.contains(&piece.register)
-        {
-            ast.returns = Some(vector_class(&mut ast.types, ty));
+        // floating-point value or a vector, and what is returned in
+        // another register is not: the definition returns where its
+        // callers' declarations ([`classed`]) say it does.
+        if let ([piece], Some(ty)) = (&lw.returns.pieces[..], ast.returns) {
+            ast.returns = Some(
+                if lw.cx.convention.float_results.contains(&piece.register) {
+                    vector_class(&mut ast.types, ty)
+                } else {
+                    integer_class(&mut ast.types, ty)
+                },
+            );
         }
         if let Some(va) = &lw.va {
             ast.variadic = true;

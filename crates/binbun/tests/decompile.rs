@@ -473,6 +473,30 @@ fn a_register_a_call_changed_on_some_path_is_no_argument_nor_result() {
     }
 }
 
+/// `bits2` (`tests/fixtures/floatbits.c`) computes in `xmm1` and returns
+/// the float's bits in `eax`: its definition returns an integer, as its
+/// caller's declaration of it says, since C returns a `float` in `xmm0`;
+/// and the C agrees with the machine code in both views.
+#[test]
+fn a_float_returned_in_an_integer_register_is_returned_as_its_bits() {
+    let data = fixture("floatbits-x86_64.so");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let id = database.find_function("bits2").unwrap();
+    for view in [View::Exact, View::Reading] {
+        let c = bare_c_in(&data, "bits2", view);
+        assert!(c.contains("int32_tbits2(floata1,floata2)"), "{c}");
+        let caller = bare_c_in(&data, "caller", view);
+        assert!(caller.contains("int32_tbits2(float,float);"), "{caller}");
+        let options = verify::Options {
+            view,
+            ..verify::Options::default()
+        };
+        let verdict = verify::verify(&database, id, &options).verdict;
+        assert!(matches!(verdict, Verdict::Agreed(_)), "{view:?}: {verdict:?}");
+    }
+}
+
 /// `both` (`tests/fixtures/interfaces-x86_64.s`) writes `dl` and then
 /// reads `edx` only in an `and` with a value that is 0 or 1: no bit of
 /// the entry value of `rdx` reaches its result, so it has two parameters,
