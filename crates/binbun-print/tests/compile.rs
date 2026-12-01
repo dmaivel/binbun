@@ -812,6 +812,43 @@ fn a_union_larger_than_its_members_keeps_its_size() {
 }
 
 #[test]
+fn an_element_through_a_pointer_to_an_array_subscripts_the_array() {
+    // `int32_t (*p)[4]`: the `int32_t` 4 bytes on is `(*p)[1]`, read and
+    // written; `p[1]` would be the array 16 bytes on (and no lvalue a
+    // store could take).
+    let mut b = Builder::new(0x9540, "row");
+    let int32 = b.int(32);
+    let four = b.ty(Type::Array {
+        element: int32,
+        length: Some(4),
+    });
+    let to_row = b.ty(Type::Pointer(Some(four)));
+    b.f.returns = Some(int32);
+    let p = b.param(to_row);
+    let (base, eight, seven) = (b.read(p), b.c(64, 8), b.c(32, 7));
+    let address = b.bin(Binary::Add, base, eight);
+    let set = b.s(Stmt::Assign {
+        place: Place::Memory { address, ty: int32 },
+        value: seven,
+    });
+    let base = b.read(p);
+    let second = b.load_at(base, 4, int32);
+    let ret = b.ret(second);
+    let f = b.done(vec![set, ret]);
+    let (text, _) = print_with(&f, &Style::kr(), &symbols);
+    assert!(text.contains("(*a1)[2] = 7;"), "{text}");
+    assert!(text.contains("return (*a1)[1];"), "{text}");
+    let scratch = Scratch::new("row");
+    scratch.write("out.c", &text);
+    for compiler in compilers() {
+        let stderr = scratch
+            .compile(compiler, &["-c", "-o", "out.o"], &["out.c"])
+            .unwrap_or_else(|e| panic!("{compiler} failed on\n{text}\n{e}"));
+        assert_eq!(warnings(&stderr), 0, "{compiler}:\n{text}\n{stderr}");
+    }
+}
+
+#[test]
 fn the_frame_struct_and_promoted_objects_are_spelled_as_objects() {
     // A frame struct of 12 bytes (an `int64_t` at entry−0x18, an
     // `int32_t` at entry−0x10): `struct frame_<function> frame`, not packed

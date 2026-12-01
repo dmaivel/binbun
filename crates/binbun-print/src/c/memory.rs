@@ -825,6 +825,19 @@ impl Printer<'_> {
                 return Ok(self.lvalue(doc, Op::Unary, depth));
             }
             Form::Subscript(constant) => {
+                // Through a pointer to an array, an element of that array:
+                // `(*p)[k]` (`p[k]` would be the k-th array on).
+                let object = if !is_object
+                    && let Some((Some(target), _)) = self.pointee(object.ty)
+                    && matches!(self.types.get(target), Some(Type::Array { .. }))
+                {
+                    let mut doc = vec![Doc::op("*", node)];
+                    let operand = self.operand(object, Op::Unary, false);
+                    self.append(&mut doc, operand);
+                    self.lvalue(doc, Op::Unary, depth)
+                } else {
+                    object
+                };
                 let mut doc = self.operand(object, Op::Postfix, false);
                 let subscript = self.subscript(index, constant)?;
                 doc.push(Doc::punct("[", node));
