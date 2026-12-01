@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "../README.md"
-publish = false
 
 # Linux only, as the debugger is (`research/debugger-gui-design.md` §2):
 # elsewhere the crate is empty and its exec helper says so.
