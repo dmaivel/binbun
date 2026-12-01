@@ -2440,8 +2440,20 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                 &callee.arguments,
                 &callee.results,
             )
-        } else {
+        } else if callee.declared {
             signature
+        } else {
+            // The convention's guess, as rounding refined it for the value
+            // called through.
+            lw.typed
+                .as_ref()
+                .and_then(|typed| {
+                    typed
+                        .refined
+                        .get(&(lw.canonical(target), signature))
+                        .copied()
+                })
+                .unwrap_or(signature)
         };
         let mut parameters = self
             .ast

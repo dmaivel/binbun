@@ -528,6 +528,56 @@ fn an_address_computed_from_the_program_counter_returns_whole() {
     }
 }
 
+/// A call through a pointer no prototype describes has the convention's
+/// guess of a signature (`tests/fixtures/indirect.c`): a parameter at
+/// which every call passes an address is a `void *`, so `frame`'s stack
+/// array and `member`'s member address go as themselves, not cast to
+/// integers, through a pointer of that type; `twice` calls one pointer
+/// with two arguments (the pointer is still in `rsi`) and then one, each
+/// call with its own signature. (Its runs are not compared: the mapping
+/// knows a call by the value called, so its two calls share one.)
+#[test]
+fn an_address_passed_through_an_unknown_pointer_stays_one() {
+    let data = fixture("indirect-x86_64.so");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let codes = [
+        ("frame", "(*(*v11))(int64_t,void*)"),
+        ("member", "(*a2)(int64_t,void*)"),
+        ("twice", "(*a2)(void*)"),
+    ];
+    for (function, code) in codes {
+        let id = database.find_function(function).unwrap();
+        for view in [View::Exact, View::Reading] {
+            let c = bare_c_in(&data, function, view);
+            // The reading view's code types (the exact one's pass every
+            // argument register).
+            if matches!(view, View::Reading) {
+                assert!(c.contains(code), "{function}: {c}");
+            }
+            // No address passed is cast to a number (the exact view's
+            // alignment checks cast the frame's: no argument).
+            let casts = [",(uint64_t)&", ",(uint64_t)((uint8_t*)", "((uint64_t)(a1+"];
+            assert!(
+                casts.iter().all(|cast| !c.contains(cast)),
+                "{function} {view:?}: {c}"
+            );
+            if function == "twice" {
+                continue;
+            }
+            let options = verify::Options {
+                view,
+                ..verify::Options::default()
+            };
+            let verdict = verify::verify(&database, id, &options).verdict;
+            assert!(
+                matches!(verdict, Verdict::Agreed(_)),
+                "{function} {view:?}: {verdict:?}"
+            );
+        }
+    }
+}
+
 /// `both` (`tests/fixtures/interfaces-x86_64.s`) writes `dl` and then
 /// reads `edx` only in an `and` with a value that is 0 or 1: no bit of
 /// the entry value of `rdx` reaches its result, so it has two parameters,

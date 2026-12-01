@@ -205,6 +205,12 @@
 #                      floats and ints, with DWARF, filled from
 #                      constants several elements per move
 #
+# and from indirect.c:
+#
+#   indirect-x86_64.so GCC, -O2, -fPIC -shared: calls through function
+#                      pointers no prototype describes, passed a
+#                      stack array's address and a member's
+#
 # and from bits.c:
 #
 #   bits-x86_64.elf    GCC, -O2: `bsr` on a value tested for zero first
@@ -556,6 +562,7 @@ gcc -O2 -g0 -fPIC -shared -o killed-x86_64.so killed.c
 gcc -O2 -g0 -fPIC -shared -o floatbits-x86_64.so floatbits.c
 gcc -O2 -g0 -fPIC -shared -o statics-x86_64.so statics.c
 gcc -O2 -g -fPIC -shared -o lanes-x86_64.so lanes.c
+gcc -O2 -g0 -fPIC -shared -o indirect-x86_64.so indirect.c
 gcc -O2 -g0 -fno-builtin -rdynamic -o ifunc-x86_64.elf ifunc.c
 gcc -O2 -g0 -o bits-x86_64.elf bits.c
 gcc -O2 -g0 -fexceptions -fno-builtin -o nothrow-x86_64.elf nothrow.c

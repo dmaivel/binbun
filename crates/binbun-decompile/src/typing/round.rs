@@ -117,7 +117,7 @@ use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use binbun_ast::types::{Enumeration, Evidence as Stated, Type, TypeId, Types};
+use binbun_ast::types::{Enumeration, Evidence as Stated, Signature, Type, TypeId, Types};
 use binbun_semantics::ir::{Binary, Format as Lane};
 use binbun_ssa::ir::{Definition, InstId, Op, Value};
 use binbun_typeinfer::{Answer, Atom, Bound, Format, Level, Solution, Strength, Term, Var};
@@ -163,6 +163,11 @@ pub(crate) struct Rounded {
     /// The signature of each callee whose scheme was instantiated, by its
     /// entry, where its instances type a parameter or the result.
     pub(crate) signatures: BTreeMap<u64, TypeId>,
+    /// The signature of each call through a value with the convention's
+    /// guess, by the call's target and that guess (calls through one
+    /// value may pass different counts), where rounding refines it
+    /// ([`Rounder::refined`]).
+    pub(crate) refined: BTreeMap<(Value, TypeId), TypeId>,
     /// Classes whose members rounded to different types.
     pub(crate) disagreements: usize,
     /// Pointer families that are arrays (a stride, and an element: a
@@ -247,6 +252,21 @@ pub(crate) fn round(
             && let Some(ty) = state.signature(callee, call.signature)
         {
             rounded.signatures.insert(callee, ty);
+        }
+    }
+    for call in view
+        .calls
+        .iter()
+        .filter(|call| call.indirect && call.guessed)
+    {
+        let Some(target) = generated.var(call.target) else {
+            continue;
+        };
+        let refined = state.refined(call.signature, target);
+        if refined != call.signature {
+            rounded
+                .refined
+                .insert((call.target, call.signature), refined);
         }
     }
     rounded.arrays = state.arrays();
@@ -1275,17 +1295,78 @@ impl<'r, 'a> Rounder<'r, 'a> {
 
     /// The signature of a call through a value whose code bound stands on
     /// `answer` (the strongest such, one a prototype or interface states
-    /// over the convention's guess), with its strength.
-    fn code(&self, answer: &Answer) -> Option<(TypeId, Strength)> {
-        self.stated_code(answer)
-            .map(|(signature, strength, _)| (signature, strength))
+    /// over the convention's guess, a guess refined by what its calls
+    /// pass: [`Self::refined`]), with its strength.
+    fn code(&mut self, answer: &Answer) -> Option<(TypeId, Strength)> {
+        let (signature, strength, guessed, called) = self.stated_code(answer)?;
+        let signature = match called.filter(|_| guessed) {
+            Some(target) => self.refined(signature, target),
+            None => signature,
+        };
+        Some((signature, strength))
+    }
+
+    /// `signature`, the convention's guess for the calls through `target`
+    /// (its parameters untyped `bits`), with each pointer-wide parameter
+    /// at which every value passed is an address ([`Self::address`]) a
+    /// `void *`: an address passed there needs no cast to a number.
+    fn refined(&mut self, signature: TypeId, target: Var) -> TypeId {
+        let generated = self.generated;
+        let Some(passed) = generated.guessed.get(&target) else {
+            return signature;
+        };
+        let Some(Type::Code(guess)) = self.types.get(signature).cloned() else {
+            return signature;
+        };
+        let untyped = Type::Bits(self.types.pointer_width());
+        let mut parameters = guess.parameters.clone();
+        let mut changed = false;
+        for (index, parameter) in parameters.iter_mut().enumerate() {
+            let addresses = passed.get(index).is_some_and(|values| {
+                !values.is_empty() && values.iter().all(|&v| self.address(v))
+            });
+            if addresses && self.types.get(*parameter) == Some(&untyped) {
+                *parameter = self.types.intern(Type::Pointer(None));
+                changed = true;
+            }
+        }
+        if !changed {
+            return signature;
+        }
+        self.types.intern(Type::Code(Signature {
+            parameters,
+            ..guess
+        }))
+    }
+
+    /// Whether the solution has `v` as a pointer, or `v` is one such plus
+    /// a constant (a member's address).
+    fn address(&self, v: Value) -> bool {
+        let pointer = |v: Value| {
+            self.generated
+                .var(v)
+                .is_some_and(|var| self.solution.answer(var).pointer)
+        };
+        if pointer(v) {
+            return true;
+        }
+        let Some(&Shape::Pure(inst)) = self.view.shape(v) else {
+            return false;
+        };
+        let Some(&Op::Binary(Binary::Add, a, b)) = self.view.l1.inst(inst).map(|i| &i.op) else {
+            return false;
+        };
+        [(a, b), (b, a)]
+            .into_iter()
+            .any(|(base, offset)| self.view.constant(offset).is_some() && pointer(base))
     }
 
     /// [`Self::code`], with whether the signature is the convention's
     /// guess (a call through an unknown pointer, the address of a
     /// function no prototype or interface describes yet): evidence that
-    /// the value is code, not of its signature.
-    fn stated_code(&self, answer: &Answer) -> Option<(TypeId, Strength, bool)> {
+    /// the value is code, not of its signature; and the variable called
+    /// through, where the signature is a call's.
+    fn stated_code(&self, answer: &Answer) -> Option<(TypeId, Strength, bool, Option<Var>)> {
         let solution = self.solution;
         answer
             .lower
@@ -1293,17 +1374,19 @@ impl<'r, 'a> Rounder<'r, 'a> {
             .chain(&answer.upper)
             .filter_map(|bound| {
                 let constraint = solution.constraint(solution.origin(bound.term)?)?;
-                let &(signature, guessed) = match (&constraint.lhs, &constraint.rhs) {
-                    (Term::Var(target), Term::Code(_)) => self.generated.called.get(target)?,
+                let (&(signature, guessed), called) = match (&constraint.lhs, &constraint.rhs) {
+                    (Term::Var(target), Term::Code(_)) => {
+                        (self.generated.called.get(target)?, Some(*target))
+                    }
                     (Term::Code(_), Term::Var(function)) => {
                         let address = self.generated.functions.get(function)?;
-                        self.view.codes.get(address)?
+                        (self.view.codes.get(address)?, None)
                     }
                     _ => return None,
                 };
-                Some((signature, bound.evidence.strength, guessed))
+                Some((signature, bound.evidence.strength, guessed, called))
             })
-            .max_by_key(|&(_, strength, guessed)| (strength, !guessed))
+            .max_by_key(|&(_, strength, guessed, _)| (strength, !guessed))
     }
 
     /// The functions whose addresses reach `var` (the origins of its code
@@ -2946,7 +3029,7 @@ impl Rounder<'_, '_> {
                 let guessed = matches!(ty, FieldType::Code { .. })
                     && self
                         .stated_code(&self.solution.answer(var))
-                        .is_some_and(|(_, _, guessed)| guessed);
+                        .is_some_and(|(_, _, guessed, _)| guessed);
                 Some(Field {
                     bits,
                     ty,

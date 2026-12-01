@@ -334,6 +334,11 @@ pub(crate) struct Generated {
     /// parameter), with the declared code type (a call's wins); each with
     /// whether it is the convention's guess ([`Call::guessed`]).
     pub(crate) called: BTreeMap<Var, (TypeId, bool)>,
+    /// The values each call passes at each parameter (by index, every
+    /// call's) to the variables called through with the convention's
+    /// guess of a signature ([`Call::guessed`]), whose parameters
+    /// rounding types from them.
+    pub(crate) guessed: BTreeMap<Var, Vec<Vec<Value>>>,
     /// The variables a declaration types as a pointer to an aggregate or
     /// a vector, a target its term does not carry ([`Generator::term`]).
     pub(crate) pointees: BTreeSet<Var>,
@@ -1938,6 +1943,17 @@ impl Generator<'_, '_> {
                 self.out
                     .called
                     .insert(target, (call.signature, call.guessed));
+                if call.guessed {
+                    let passed = self.out.guessed.entry(target).or_default();
+                    for (index, values) in call.arguments.iter().enumerate() {
+                        if passed.len() <= index {
+                            passed.resize_with(index + 1, Vec::new);
+                        }
+                        if let Some(at) = passed.get_mut(index) {
+                            at.extend_from_slice(values);
+                        }
+                    }
+                }
             }
             if self.schemes
                 && let Some(callee) = call.callee
