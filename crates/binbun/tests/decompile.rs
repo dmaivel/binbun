@@ -455,6 +455,24 @@ fn the_stack_protectors_scratch_is_no_return_value() {
     }
 }
 
+/// `walk` and `start` (`tests/fixtures/killed.c`) are exported, so their
+/// callers are unseen. `walk`'s loop calls `each` with one argument:
+/// `rsi` there is `each` on the first call and what the previous call
+/// left on the others, which passes nothing. `start` leaves in `eax`
+/// what `free` left on one path: it returns nothing.
+#[test]
+fn a_register_a_call_changed_on_some_path_is_no_argument_nor_result() {
+    let data = fixture("killed-x86_64.so");
+    for view in [View::Exact, View::Reading] {
+        let walk = bare_c_in(&data, "walk", view);
+        assert!(!walk.contains("_clobbered"), "{walk}");
+        assert!(walk.contains("(*a2)(int64_t))"), "{walk}");
+        let start = bare_c_in(&data, "start", view);
+        assert!(start.contains("voidstart(void)"), "{start}");
+        assert!(!start.contains("_clobbered"), "{start}");
+    }
+}
+
 /// `both` (`tests/fixtures/interfaces-x86_64.s`) writes `dl` and then
 /// reads `edx` only in an `and` with a value that is 0 or 1: no bit of
 /// the entry value of `rdx` reaches its result, so it has two parameters,

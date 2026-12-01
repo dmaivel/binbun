@@ -696,9 +696,11 @@ impl<'c> Lowering<'_, 'c> {
 
     /// The convention's integer argument registers after the first `used`
     /// that call `site` may pass something in: up to the last whose value
-    /// at the call is not undefined on every path. An undefined value
-    /// (another call's clobber) passes nothing the callee can depend on; the
-    /// caller's own entry value untouched is kept, since in-place
+    /// at the call is neither undefined on every path nor what an earlier
+    /// call may change on some path ([`Self::killed`]). Such a value
+    /// passes nothing the callee can depend on: a callee reading the
+    /// register would read what that call left on the path through it.
+    /// The caller's own entry value untouched is kept, since in-place
     /// forwarding of its parameter looks the same.
     fn passed(&self, site: Site, used: usize) -> Vec<Source> {
         let registers = self.site_registers(site);
@@ -715,7 +717,7 @@ impl<'c> Lowering<'_, 'c> {
             .rposition(|register| {
                 registers
                     .get(usize::from(register.0))
-                    .is_some_and(|&value| !self.undefined(value))
+                    .is_some_and(|&value| !self.undefined(value) && !self.killed(value))
             })
             .map_or(0, |last| last + 1);
         candidates
@@ -849,6 +851,49 @@ impl<'c> Lowering<'_, 'c> {
             }
         }
         true
+    }
+
+    /// Whether `value` is, on some path (through block parameters), a
+    /// register a call may change and does not return in
+    /// ([`Unknown::Call`]: the callee's summary, or the convention's
+    /// registers not preserved across a call). No more than [`STEPS`]
+    /// values are followed; past that, it is not.
+    fn killed(&self, value: Value) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![self.canonical(value)];
+        while let Some(value) = work.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            if seen.len() > STEPS {
+                return false;
+            }
+            match self.kind(value) {
+                Kind::Undefined(_, Unknown::Call { .. }) => return true,
+                Kind::Phi => {
+                    let Some(&ValueInfo {
+                        definition: Definition::Parameter { block, index },
+                        ..
+                    }) = self.l1.value(value)
+                    else {
+                        continue;
+                    };
+                    for (_, argument) in self.incoming(block, index as usize) {
+                        work.push(self.canonical(argument));
+                    }
+                }
+                Kind::None
+                | Kind::Undefined(..)
+                | Kind::Const(_)
+                | Kind::Address(_)
+                | Kind::Entry(_)
+                | Kind::Pure(_)
+                | Kind::Load(_)
+                | Kind::Result(_)
+                | Kind::CallView { .. } => {}
+            }
+        }
+        false
     }
 
     /// A callee known only by its address: the convention's integer
@@ -2232,7 +2277,9 @@ impl Lowering<'_, '_> {
     /// zero-extended. A tail call to code that never returns is no exit:
     /// what it leaves in `register` is never returned. An exit leaving the
     /// stack protector's scratch there ([`Self::protector_scratch`])
-    /// writes no result.
+    /// writes no result, nor one leaving there what a call may change on
+    /// some path ([`Self::killed`]): a function returning a value sets it
+    /// on every path.
     fn result_narrow(&self, register: RegisterId) -> Option<bool> {
         let mut exits = 0usize;
         let mut narrow = true;
@@ -2240,7 +2287,10 @@ impl Lowering<'_, '_> {
             match &block.terminator {
                 Terminator::Return { state, .. } => {
                     let value = *state.registers.get(usize::from(register.0))?;
-                    if self.kind(value) == Kind::Entry(register) || self.protector_scratch(value) {
+                    if self.kind(value) == Kind::Entry(register)
+                        || self.protector_scratch(value)
+                        || self.killed(value)
+                    {
                         return None;
                     }
                     narrow &= self.returned_width(value, register)?;

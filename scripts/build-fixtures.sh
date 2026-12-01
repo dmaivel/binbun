@@ -181,6 +181,12 @@
 #                      exported functions, one returning nothing, whose
 #                      canary check leaves its difference in rax
 #
+# and from killed.c:
+#
+#   killed-x86_64.so   GCC, -O2, -fPIC -shared: exported functions in
+#                      which a register a call may change reaches a
+#                      later call, or the return, on some paths
+#
 # and from bits.c:
 #
 #   bits-x86_64.elf    GCC, -O2: `bsr` on a value tested for zero first
@@ -528,6 +534,7 @@ gcc -O2 -g0 -fPIC -shared -o forwarded-x86_64.so forwarded.c
 gcc -O2 -g0 -o futex-x86_64.elf futex.c
 gcc -O2 -g0 -fstack-protector-all -o cycles-x86_64.elf cycles.c
 gcc -O2 -g0 -fPIC -shared -fstack-protector-strong -o guarded-x86_64.so guarded.c
+gcc -O2 -g0 -fPIC -shared -o killed-x86_64.so killed.c
 gcc -O2 -g0 -fno-builtin -rdynamic -o ifunc-x86_64.elf ifunc.c
 gcc -O2 -g0 -o bits-x86_64.elf bits.c
 gcc -O2 -g0 -fexceptions -fno-builtin -o nothrow-x86_64.elf nothrow.c
