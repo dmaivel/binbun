@@ -339,7 +339,10 @@ fn wide_stores_into_a_declared_array_store_its_elements() {
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
-        assert!(matches!(verdict, Verdict::Agreed(_)), "{view:?}: {verdict:?}");
+        assert!(
+            matches!(verdict, Verdict::Agreed(_)),
+            "{view:?}: {verdict:?}"
+        );
     }
 }
 

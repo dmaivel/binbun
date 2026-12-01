@@ -493,7 +493,10 @@ fn a_float_returned_in_an_integer_register_is_returned_as_its_bits() {
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
-        assert!(matches!(verdict, Verdict::Agreed(_)), "{view:?}: {verdict:?}");
+        assert!(
+            matches!(verdict, Verdict::Agreed(_)),
+            "{view:?}: {verdict:?}"
+        );
     }
 }
 

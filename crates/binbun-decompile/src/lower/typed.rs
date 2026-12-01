@@ -320,9 +320,10 @@ impl Lowering<'_, '_> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, slot)| {
-                    let user = self.user.at(slot.offset).filter(|&ty| {
-                        self.types.width(ty) == slot.bytes().checked_mul(8)
-                    });
+                    let user = self
+                        .user
+                        .at(slot.offset)
+                        .filter(|&ty| self.types.width(ty) == slot.bytes().checked_mul(8));
                     user.or_else(|| self.declared_lanes(slot.offset, slot.bytes()))
                         .map(|ty| (index, ty))
                 })
@@ -378,8 +379,9 @@ impl Lowering<'_, '_> {
     fn declared_lanes(&self, offset: i64, bytes: u64) -> Option<TypeId> {
         let debug = self.debug.as_ref()?;
         let end = offset.checked_add(i64::try_from(bytes).ok()?)?;
-        let local_end =
-            |offset: i64, bytes: u64| offset.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+        let local_end = |offset: i64, bytes: u64| {
+            offset.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX))
+        };
         let mut holders = debug
             .locals
             .iter()
