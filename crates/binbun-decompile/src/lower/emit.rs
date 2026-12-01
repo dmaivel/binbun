@@ -1791,32 +1791,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                 condition,
                 then,
                 otherwise,
-            } => {
-                // A constant condition between a value and an unknown one
-                // (SHRD's OF, for a count other than 1): the arm it takes,
-                // exactly, so the unknown value shows where it is taken
-                // and nowhere else.
-                let lw = self.lw;
-                if let Kind::Const(bits) = lw.kind(condition)
-                    && [then, otherwise]
-                        .into_iter()
-                        .any(|arm| matches!(lw.kind(arm), Kind::Undefined(..)))
-                {
-                    return self.m(if bits.is_zero() { otherwise } else { then });
-                }
-                // Its arms are what it passes on: a constant address there
-                // is one passed ([`passed`](Self::passed)).
-                let condition = self.m(condition);
-                let [then, otherwise] = [then, otherwise].map(|arm| {
-                    let expr = self.m(arm);
-                    self.passed(expr, arm)
-                });
-                Expr::Select {
-                    condition,
-                    then,
-                    otherwise,
-                }
-            }
+            } => return self.select(condition, then, otherwise, width),
             Op::Lanes {
                 lanes,
                 op,
@@ -1861,6 +1836,35 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             | Op::Call { .. }
             | Op::SystemCall { .. }
             | Op::Landing { .. } => Expr::Undefined(width, Unknown::Lowering, None),
+        };
+        self.add(expr, width)
+    }
+
+    /// `then` if the 1-bit `condition` holds, else `otherwise`, `width`
+    /// bits wide.
+    fn select(&mut self, condition: Value, then: Value, otherwise: Value, width: u16) -> ExprId {
+        // A constant condition between a value and an unknown one (SHRD's
+        // OF, for a count other than 1): the arm it takes, exactly, so the
+        // unknown value shows where it is taken and nowhere else.
+        let lw = self.lw;
+        if let Kind::Const(bits) = lw.kind(condition)
+            && [then, otherwise]
+                .into_iter()
+                .any(|arm| matches!(lw.kind(arm), Kind::Undefined(..)))
+        {
+            return self.m(if bits.is_zero() { otherwise } else { then });
+        }
+        // Its arms are what it passes on: a constant address there is one
+        // passed ([`passed`](Self::passed)).
+        let condition = self.m(condition);
+        let [then, otherwise] = [then, otherwise].map(|arm| {
+            let expr = self.m(arm);
+            self.passed(expr, arm)
+        });
+        let expr = Expr::Select {
+            condition,
+            then,
+            otherwise,
         };
         self.add(expr, width)
     }
