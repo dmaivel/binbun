@@ -770,6 +770,48 @@ fn a_union_field_is_accessed_through_the_member_of_each_width() {
 }
 
 #[test]
+fn a_union_larger_than_its_members_keeps_its_size() {
+    // A union of an `int32_t` and an `int16_t` that takes 16 bytes (as
+    // `__attribute__((aligned(16)))` makes it): its padding member spans
+    // all 16, so `p[1]` is 16 bytes past `p` as in the machine code, not
+    // 12 (the padding past the largest member alone).
+    let mut b = Builder::new(0x9500, "wide");
+    let (int16, int32) = (b.int(16), b.int(32));
+    let wide = b.ty(Type::Union(Aggregate {
+        name: Some("lanes".into()),
+        size: 16,
+        fields: [(int32, "x"), (int16, "y")]
+            .into_iter()
+            .map(|(ty, name)| Field {
+                offset: 0,
+                ty,
+                name: Some(name.to_owned()),
+            })
+            .collect(),
+    }));
+    let to_wide = b.ty(Type::Pointer(Some(wide)));
+    b.f.returns = Some(int32);
+    let p = b.param(to_wide);
+    let base = b.read(p);
+    let second = b.load_at(base, 16, int32);
+    let ret = b.ret(second);
+    let f = b.done(vec![ret]);
+    let (text, _) = print_with(&f, &Style::kr(), &symbols);
+    assert!(text.contains("pad_0[16];"), "{text}");
+    let scratch = Scratch::new("wide");
+    scratch.write(
+        "out.c",
+        &format!("{text}\n_Static_assert(sizeof(union lanes) == 16, \"size\");\n"),
+    );
+    for compiler in compilers() {
+        let stderr = scratch
+            .compile(compiler, &["-c", "-o", "out.o"], &["out.c"])
+            .unwrap_or_else(|e| panic!("{compiler} failed on\n{text}\n{e}"));
+        assert_eq!(warnings(&stderr), 0, "{compiler}:\n{text}\n{stderr}");
+    }
+}
+
+#[test]
 fn the_frame_struct_and_promoted_objects_are_spelled_as_objects() {
     // A frame struct of 12 bytes (an `int64_t` at entry−0x18, an
     // `int32_t` at entry−0x10): `struct frame_<function> frame`, not packed

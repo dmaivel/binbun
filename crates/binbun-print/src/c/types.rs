@@ -949,11 +949,18 @@ impl Printer<'_> {
         packed |= !frame && !aggregate.size.is_multiple_of(align);
         // Reached through pointers, of which no alignment is known.
         packed |= !frame && self.unaligned;
-        // Trailing bytes shorter than the alignment, in a struct of a
-        // multiple of it, are the padding C adds itself: not spelled out.
-        let natural_tail = !union && !packed && (frame || aggregate.size - at < align);
+        // The size C gives the members itself (the end of the last, or the
+        // largest, rounded up to the alignment) needs no padding member.
+        let natural_tail =
+            !packed && ((frame && !union) || aggregate.size == at.next_multiple_of(align));
         if aggregate.size > at && !natural_tail {
-            members.push(self.padding(if union { 0 } else { at }, aggregate.size - at));
+            // A union's members all start at 0: its padding member spans it
+            // whole, so that the union is as large.
+            members.push(if union {
+                self.padding(0, aggregate.size)
+            } else {
+                self.padding(at, aggregate.size - at)
+            });
         }
         Ok((members, packed))
     }
