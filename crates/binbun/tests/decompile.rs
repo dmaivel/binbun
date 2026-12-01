@@ -528,6 +528,32 @@ fn an_address_computed_from_the_program_counter_returns_whole() {
     }
 }
 
+/// `enlist` (`tests/fixtures/statics.c`) stores its pointer argument into
+/// the named array `devices` at a count's index: the array is one of the
+/// pointers stored, so the store needs no cast.
+#[test]
+fn a_named_array_takes_the_type_of_what_is_stored_in_it() {
+    let data = fixture("statics-x86_64.so");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let id = database.find_function("enlist").unwrap();
+    for view in [View::Exact, View::Reading] {
+        let c = bare_c_in(&data, "enlist", view);
+        // Pointers (`binbun_i32_u *` in the exact view: alignment 1).
+        assert!(c.contains("*devices[8];"), "{view:?}: {c}");
+        assert!(!c.contains("(uint64_t)a1"), "{view:?}: {c}");
+        let options = verify::Options {
+            view,
+            ..verify::Options::default()
+        };
+        let verdict = verify::verify(&database, id, &options).verdict;
+        assert!(
+            matches!(verdict, Verdict::Agreed(_)),
+            "{view:?}: {verdict:?}"
+        );
+    }
+}
+
 /// A call through a pointer no prototype describes has the convention's
 /// guess of a signature (`tests/fixtures/indirect.c`): a parameter at
 /// which every call passes an address is a `void *`, so `frame`'s stack

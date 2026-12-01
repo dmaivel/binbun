@@ -1944,7 +1944,8 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         }
         let value = address;
         let address = self.m(value);
-        if let Some(value) = self.data_load(address, value, bytes) {
+        let rounded = self.rounded_access(inst);
+        if let Some(value) = self.data_load(address, value, bytes, rounded) {
             return value;
         }
         let ty = self.access_type(inst, width);
@@ -2365,7 +2366,8 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         } else {
             let value = address;
             let address = self.expr(value);
-            if let Some(place) = self.data_store(address, value, width / 8) {
+            let rounded = self.rounded_access(inst);
+            if let Some(place) = self.data_store(address, value, width / 8, rounded) {
                 place
             } else {
                 let ty = self.access_type(inst, width);

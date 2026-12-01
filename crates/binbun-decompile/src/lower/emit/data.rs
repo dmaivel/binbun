@@ -124,6 +124,9 @@ pub(super) struct Global {
     /// How many accesses through its address there are of each width (in
     /// bits), at an offset that is a multiple of their size.
     widths: BTreeMap<u16, usize>,
+    /// The one type rounding gives every access of each width counted in
+    /// [`widths`](Self::widths), where they all have one and the same.
+    typed: BTreeMap<u16, Option<TypeId>>,
 }
 
 /// Where an access at a constant address goes.
@@ -227,16 +230,17 @@ pub(super) struct Globals {
 
 impl Emit<'_, '_, '_> {
     /// The value of a load of `bytes` bytes at `address` (of L1 value
-    /// `value`), if the address is in the image's data: the variable read,
-    /// or a load at its address.
+    /// `value`; of rounded type `ty`, if any), if the address is in the
+    /// image's data: the variable read, or a load at its address.
     pub(super) fn data_load(
         &mut self,
         address: ExprId,
         value: Value,
         bytes: u16,
+        ty: Option<TypeId>,
     ) -> Option<ExprId> {
         let width = bytes.saturating_mul(8);
-        match self.data_access(address, value, bytes, false)? {
+        match self.data_access(address, value, bytes, false, ty)? {
             Access::Var(var) => Some(self.read(var)),
             Access::Address(address) => {
                 let ty = self.bits(width);
@@ -246,16 +250,18 @@ impl Emit<'_, '_, '_> {
     }
 
     /// The place of a store of `bytes` bytes at `address` (of L1 value
-    /// `value`), if the address is in the image's data (and not
-    /// read-only): the variable written, or the bytes at its address.
+    /// `value`; of rounded type `ty`, if any), if the address is in the
+    /// image's data (and not read-only): the variable written, or the
+    /// bytes at its address.
     pub(super) fn data_store(
         &mut self,
         address: ExprId,
         value: Value,
         bytes: u16,
+        ty: Option<TypeId>,
     ) -> Option<Place> {
         let width = bytes.saturating_mul(8);
-        Some(match self.data_access(address, value, bytes, true)? {
+        Some(match self.data_access(address, value, bytes, true, ty)? {
             Access::Var(var) => Place::Var(var),
             Access::Address(address) => Place::Memory {
                 address,
@@ -274,7 +280,7 @@ impl Emit<'_, '_, '_> {
         bytes: u16,
         write: bool,
     ) -> ExprId {
-        match self.data_access(address, value, bytes, write) {
+        match self.data_access(address, value, bytes, write, None) {
             Some(Access::Var(var)) => self.address_of(var),
             Some(Access::Address(address)) => address,
             None => address,
@@ -353,6 +359,14 @@ impl Emit<'_, '_, '_> {
     pub(super) fn compared(&mut self, expr: ExprId, value: Value) -> ExprId {
         let evidence = !self.lw.immediate(value);
         self.value(expr, evidence, false)
+    }
+
+    /// The type rounding gives load or store `inst`, if it gives one.
+    pub(super) fn rounded_access(&self, inst: InstId) -> Option<TypeId> {
+        self.lw
+            .typed
+            .as_ref()
+            .and_then(|typed| typed.accesses.get(&inst).copied())
     }
 
     /// A constant `expr` passed, stored or returned, where there is
@@ -483,7 +497,9 @@ impl Emit<'_, '_, '_> {
     }
 
     /// The access of `bytes` bytes at `address` (of L1 value `value`;
-    /// `write`: a store), if the address is a constant in the image's
+    /// `write`: a store; of rounded type `ty`, if any, which it counts
+    /// with: [`count_typed`](Self::count_typed)), if the address is a
+    /// constant in the image's
     /// data, or a named object's constant address plus a computed index,
     /// or a constant plus an index its values keep inside a named object
     /// or a table ([`Tables::indexed`]), and may be one of the image's
@@ -494,12 +510,13 @@ impl Emit<'_, '_, '_> {
         value: Value,
         bytes: u16,
         write: bool,
+        ty: Option<TypeId>,
     ) -> Option<Access> {
         if bytes == 0 || bytes.saturating_mul(8) > MAX_SCALAR || !self.image_address(value) {
             return None;
         }
         if let Some(constant) = self.pointer_constant(address) {
-            return self.constant_access(constant, bytes, write);
+            return self.constant_access(constant, bytes, write, ty);
         }
         let Some(&Expr::Binary(Binary::Add, a, b)) = self.ast.expr(address) else {
             return None;
@@ -539,7 +556,7 @@ impl Emit<'_, '_, '_> {
         }
         let var = self.object_var(object);
         let offset = constant - object.start;
-        self.count(object.start, offset, bytes);
+        self.count_typed(object.start, offset, bytes, ty);
         let base = self.address_of(var);
         let pointer = self.lw.pointer;
         let indexed = self.add(Expr::Binary(Binary::Add, base, index), pointer);
@@ -547,8 +564,15 @@ impl Emit<'_, '_, '_> {
     }
 
     /// The access of `bytes` bytes at constant address `address`
-    /// (`write`: a store), if it is in the image's data.
-    fn constant_access(&mut self, address: u64, bytes: u16, write: bool) -> Option<Access> {
+    /// (`write`: a store; of rounded type `ty`, if any), if it is in the
+    /// image's data.
+    fn constant_access(
+        &mut self,
+        address: u64,
+        bytes: u16,
+        write: bool,
+        ty: Option<TypeId>,
+    ) -> Option<Access> {
         let size = u64::from(bytes);
         let width = bytes.saturating_mul(8);
         if let Some(object) = self.object(address) {
@@ -563,7 +587,7 @@ impl Emit<'_, '_, '_> {
                 }
                 return Some(Access::Var(var));
             }
-            self.count(object.start, offset, bytes);
+            self.count_typed(object.start, offset, bytes, ty);
             let base = self.address_of(var);
             return Some(Access::Address(self.plus(base, offset)));
         }
@@ -648,6 +672,7 @@ impl Emit<'_, '_, '_> {
                 size: Some(object.size),
                 whole: declared.is_some() || solved.is_some(),
                 widths: BTreeMap::new(),
+                typed: BTreeMap::new(),
             },
         );
         var
@@ -705,6 +730,7 @@ impl Emit<'_, '_, '_> {
                 size: None,
                 whole: true,
                 widths: BTreeMap::new(),
+                typed: BTreeMap::new(),
             },
         );
         var
@@ -777,16 +803,28 @@ impl Emit<'_, '_, '_> {
     /// Counts an access of `bytes` bytes at `offset` into the object at
     /// `start`, if the offset is a multiple of its size.
     fn count(&mut self, start: u64, offset: u64, bytes: u16) {
+        self.count_typed(start, offset, bytes, None);
+    }
+
+    /// [`count`](Self::count), the access of type `ty` where rounding
+    /// gives it one.
+    fn count_typed(&mut self, start: u64, offset: u64, bytes: u16, ty: Option<TypeId>) {
         if bytes == 0 || !offset.is_multiple_of(u64::from(bytes)) {
             return;
         }
         if let Some(global) = self.globals.vars.get_mut(&start) {
-            *global.widths.entry(bytes.saturating_mul(8)).or_default() += 1;
+            let bits = bytes.saturating_mul(8);
+            *global.widths.entry(bits).or_default() += 1;
+            let typed = global.typed.entry(bits).or_insert(ty);
+            if *typed != ty {
+                *typed = None;
+            }
         }
     }
 
     /// Types the named objects' variables not accessed whole: an array of
-    /// the elements most of their aligned accesses are, where the object
+    /// the elements most of their aligned accesses are (of the scalar type
+    /// rounding gives all of them, where it gives one), where the object
     /// is a whole number of them (counting the accesses through variables
     /// holding an address that is a constant plus an index into a named
     /// object or a table: [`held_addresses`](Self::held_addresses)); then
@@ -812,7 +850,14 @@ impl Emit<'_, '_, '_> {
             let Some(width) = most(&fits) else {
                 continue;
             };
-            let element = self.bits(width);
+            let types = &self.ast.types;
+            let element = global
+                .typed
+                .get(&width)
+                .copied()
+                .flatten()
+                .filter(|&ty| types.value_width(ty) == Some(width) && scalar(types.get(ty)))
+                .unwrap_or_else(|| self.bits(width));
             let ty = self.ast.types.intern(Type::Array {
                 element,
                 length: Some(size / u64::from(width / 8)),
@@ -880,7 +925,7 @@ impl Emit<'_, '_, '_> {
             })
             .collect();
         let lw = self.lw;
-        let mut through: Option<BTreeMap<Value, Vec<u16>>> = None;
+        let mut through: Option<Accesses> = None;
         for (stmt, old, defined) in definitions {
             let Some(&Expr::Binary(Binary::Add, a, b)) = self.ast.expr(old) else {
                 continue;
@@ -897,9 +942,9 @@ impl Emit<'_, '_, '_> {
                 continue;
             };
             let var = self.object_var(object);
-            let widths = through.get_or_insert_with(|| accesses_through(lw));
-            for &bits in widths.get(&lw.canonical(defined)).into_iter().flatten() {
-                self.count(object.start, constant - object.start, bits / 8);
+            let accesses = through.get_or_insert_with(|| accesses_through(lw));
+            for &(bits, ty) in accesses.get(&lw.canonical(defined)).into_iter().flatten() {
+                self.count_typed(object.start, constant - object.start, bits / 8, ty);
             }
             let base = self.address_of(var);
             let base = self.plus(base, constant - object.start);
@@ -1556,11 +1601,14 @@ fn most(widths: &BTreeMap<u16, usize>) -> Option<u16> {
         .map(|(&width, _)| width)
 }
 
-/// The widths (in bits) of the loads and stores (not the frame's) of
-/// `lw`'s function at each address that is no constant, by the address's
-/// canonical value.
-fn accesses_through(lw: &Lowering<'_, '_>) -> BTreeMap<Value, Vec<u16>> {
-    let mut through: BTreeMap<Value, Vec<u16>> = BTreeMap::new();
+/// The width (in bits) and rounded type, if any, of each load and store
+/// at an address, by the address's canonical value.
+type Accesses = BTreeMap<Value, Vec<(u16, Option<TypeId>)>>;
+
+/// The loads and stores (not the frame's) of `lw`'s function at each
+/// address that is no constant ([`Accesses`]).
+fn accesses_through(lw: &Lowering<'_, '_>) -> Accesses {
+    let mut through = Accesses::new();
     for (_, block) in lw.blocks() {
         for &inst in &block.insts {
             let (address, bits) = match lw.l1.inst(inst).map(|i| &i.op) {
@@ -1576,7 +1624,14 @@ fn accesses_through(lw: &Lowering<'_, '_>) -> BTreeMap<Value, Vec<u16>> {
             {
                 continue;
             }
-            through.entry(lw.canonical(address)).or_default().push(bits);
+            let ty = lw
+                .typed
+                .as_ref()
+                .and_then(|typed| typed.accesses.get(&inst).copied());
+            through
+                .entry(lw.canonical(address))
+                .or_default()
+                .push((bits, ty));
         }
     }
     through

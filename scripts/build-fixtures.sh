@@ -197,7 +197,8 @@
 #
 #   statics-x86_64.so  GCC, -O2, -fPIC -shared: functions returning a
 #                      static buffer's address computed from the
-#                      program counter, on one path or several
+#                      program counter, on one path or several; one
+#                      storing a pointer into an array at a count
 #
 # and from lanes.c:
 #
