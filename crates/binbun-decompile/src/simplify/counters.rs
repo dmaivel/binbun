@@ -47,8 +47,10 @@ enum Def {
     Const(u64),
     /// `v = v + c` (`v - c` as `v + -c`).
     Step(u64),
-    /// `v = x · f` (`x << k` with `f = 2^k`): `x` and `f`.
-    Scaled(ExprId, u64),
+    /// `v = x · f` (`x << k` with `f = 2^k`): `f`. `x` is read from the
+    /// statement when it is rewritten: rewriting another counter first
+    /// may have rebuilt it (`v = u << 2` with `u` a counter too).
+    Scaled(u64),
 }
 
 impl Def {
@@ -56,7 +58,7 @@ impl Def {
     fn whole(self, size: u64) -> bool {
         match self {
             Self::Const(c) | Self::Step(c) => c.cast_signed() % size.cast_signed() == 0,
-            Self::Scaled(_, factor) => factor == size,
+            Self::Scaled(factor) => factor == size,
         }
     }
 
@@ -65,7 +67,7 @@ impl Def {
     fn even(self) -> bool {
         match self {
             Self::Const(c) | Self::Step(c) => c % 2 == 0,
-            Self::Scaled(..) => true,
+            Self::Scaled(_) => true,
         }
     }
 }
@@ -237,11 +239,11 @@ fn def(function: &Function, var: VarId, stmt: &Stmt, width: u16) -> Option<Def> 
         }
         Binary::Shl => {
             let factor = 1u64.checked_shl(u32::try_from(constant(function, y, width)?).ok()?)?;
-            (matches!(factor, 2 | 4 | 8 | 16) && !reads_var(x)).then_some(Def::Scaled(x, factor))
+            (matches!(factor, 2 | 4 | 8 | 16) && !reads_var(x)).then_some(Def::Scaled(factor))
         }
         Binary::Mul => {
             let factor = constant(function, y, width)?;
-            (matches!(factor, 2 | 4 | 8 | 16) && !reads_var(x)).then_some(Def::Scaled(x, factor))
+            (matches!(factor, 2 | 4 | 8 | 16) && !reads_var(x)).then_some(Def::Scaled(factor))
         }
         Binary::UDiv
         | Binary::URem
@@ -340,7 +342,11 @@ fn rewrite(
                 Expr::Const(Bits::from_u64(width, count(c))),
                 value,
             ),
-            Def::Scaled(x, _) => x,
+            // The scaled value as the statement now has it.
+            Def::Scaled(_) => match function.expr(value) {
+                Some(&Expr::Binary(Binary::Shl | Binary::Mul, x, _)) => x,
+                _ => continue,
+            },
         };
         if let Some(stmt) = function.stmts.get_mut(def.0 as usize) {
             *stmt = Stmt::Assign {

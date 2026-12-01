@@ -2046,13 +2046,15 @@ fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
 /// by the size of the elements it reads and writes (up from 0, and down
 /// from `n << 3`), is a count of the elements: the elements are
 /// subscripts, not bytes, and the C agrees with the machine code in
-/// both views.
+/// both views. In `nested` the inner offset starts at the outer one
+/// times 4: the inner count starts at the outer count times 4, never at
+/// the outer offset its rewrite took away.
 #[test]
 fn a_count_of_bytes_stepped_by_the_elements_size_counts_elements() {
     let data = fixture("counters-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for function in ["copy", "back"] {
+    for function in ["copy", "back", "nested"] {
         let id = database.find_function(function).unwrap();
         for view in [View::Exact, View::Reading] {
             let options = verify::Options {
@@ -2077,6 +2079,8 @@ fn a_count_of_bytes_stepped_by_the_elements_size_counts_elements() {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     assert!(!c.contains("uint8_t"), "{c}");
+    let c = bare_c_in(&data, "nested", View::Reading);
+    assert!(c.contains("int64_tv14=v13<<2;"), "{c}");
 }
 
 /// A variadic definition that walks its `va_list` in place (the

@@ -59,6 +59,32 @@ back:
     ret
     .size back, . - back
 
+// nested(p, q, n): for i from n - 1 down to 0, p[i] and q[4i] down to
+// q[0] summed: the inner offset starts at the outer one times 4, so
+// rewriting one counter rebuilds the other's start.
+    .globl nested
+    .type nested, %function
+nested:
+    xor     %r8d, %r8d
+    test    %rdx, %rdx
+    jz      .Lnested
+    shl     $2, %rdx
+.Louter:
+    sub     $4, %rdx
+    add     (%rdi,%rdx), %r8d
+    mov     %rdx, %rcx
+    shl     $2, %rcx
+.Linner:
+    add     (%rsi,%rcx), %r8d
+    sub     $4, %rcx
+    jns     .Linner
+    test    %rdx, %rdx
+    jne     .Louter
+.Lnested:
+    mov     %r8d, %eax
+    ret
+    .size nested, . - nested
+
     .data
 ints:
     .long   1, 2, 3, 4
