@@ -2,7 +2,7 @@
 //! threads and findings in the code, a thread started on the cursor's
 //! line, the mentions' badge.
 //!
-//! - **In the code**: the mark column of the C and the listing, a line's
+//! - **In the code**: the debug column of the C and the listing, a line's
 //!   mark the more urgent of its threads and findings (a thread's bubble:
 //!   the accent while unread, muted once seen, the placeholder's resolved;
 //!   a finding's status icon), a dot in the other's colour where it has
@@ -10,7 +10,9 @@
 //!   finding`). Pointed at, the mark opens its hover card: a block per
 //!   item (a finding's status, title and line; a thread's first post, who
 //!   is in it and its line), Reply (`R`) and Open Thread; a click on the
-//!   mark opens what it shows.
+//!   card's block opens what it shows (a click on the mark is the debug
+//!   column's: a breakpoint toggled). Beside a breakpoint or the stop
+//!   arrow, the mark is a dot at its corner.
 //! - **Starting a thread** (Start Thread, `Ctrl+K C`, the code's context
 //!   menu): on the cursor's line of the listing, the graph or the C,
 //!   anchored as the engine anchors (a listing line by its instruction or
@@ -94,7 +96,6 @@ use crate::theme::{hsla, solid, with_alpha};
 use crate::ui::avatar;
 use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::ui::button::Kind;
-use crate::ui::code_mark::COLUMN;
 use crate::ui::popover::Dismiss;
 use crate::ui::scale::{
     AVATAR_GAP, CODE_CARD, GROUP_GAP, ICON_GAP, ICON_SMALL, INSET, RADIUS, ROW_INSIDE, ROW_OUTSIDE,
@@ -2755,45 +2756,41 @@ impl Workspace {
         }
     }
 
-    /// The mark of line `line` of pane `pane`, the mark column's: what
-    /// `mark` shows, the whole column's width and its `row`'s height
-    /// (its top left in the window) to point at. Pointed at, it opens its
-    /// hover card under the row; a click opens what it shows.
+    /// The mark of line `line` of pane `pane`, in the debug column: what
+    /// `mark` shows, its icon where the column shows nothing else on the
+    /// line, else (`beside` a breakpoint or a stop arrow) a dot at that
+    /// one's corner; the column's width and its `row`'s height (its top
+    /// left in the window) to point at. Pointed at, it opens its hover
+    /// card under the row, which opens what it shows; a click goes to the
+    /// column under it (a breakpoint toggled).
     pub(crate) fn code_mark(
         &self,
         (pane, line): (PaneId, usize),
         mark: LineMark,
         row: (Point<Pixels>, f32),
+        beside: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ui = self.ui();
         let (glyph, color) = self.glyph_look(mark.glyph);
-        let dot = mark.dot.map(|glyph| self.glyph_look(glyph).1);
-        let first = mark.first();
-        let drawn = ui.code_mark(glyph, color, dot, self.theme.editor);
+        let drawn = if beside {
+            ui.code_dot(color, self.theme.editor)
+        } else {
+            let dot = mark.dot.map(|glyph| self.glyph_look(glyph).1);
+            ui.code_mark(glyph, color, dot, self.theme.editor)
+        };
         div()
             .id(("code-mark", line))
             .absolute()
-            .left(ui.z(DEBUG_COLUMN))
+            .left_0()
             .top_0()
-            .w(ui.z(COLUMN))
+            .w(ui.z(DEBUG_COLUMN))
             .h(px(row.1))
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.hover_mark((pane, line), *hovered, mark.clone(), row, window, cx);
-            }))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.close_mark_card();
-                if let Some(first) = first {
-                    this.open_item(first, window, cx);
-                }
             }))
             .child(drawn)
             .into_any_element()

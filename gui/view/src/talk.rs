@@ -136,7 +136,7 @@ pub fn c_marks(
     marks
 }
 
-/// A thread's state, as its bubble in the code's mark column is colored.
+/// A thread's state, as its bubble in the code's gutter is colored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bubble {
     /// Something in it this person has not seen: the accent.
@@ -182,7 +182,7 @@ pub enum LineItem {
     Thread(OpId),
 }
 
-/// A line's mark in the code's mark column, and what its hover card
+/// A line's mark in the code's gutter, and what its hover card
 /// lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineMark {

@@ -43,9 +43,11 @@ const ARROW: [(f32, f32); 7] = [
 /// short of the column's end, the dot a pixel in from the pane's edge.
 const BESIDE: (f32, f32) = (4.0, -2.0);
 
-/// The debug column's width: a gutter's icon and 2 on each side, as the
-/// mark column's.
-pub const COLUMN: f32 = super::code_mark::COLUMN;
+/// The debug column's width: a gutter's icon and 2 on each side. It is
+/// the code's whole gutter before the line numbers (the C's) or the
+/// branch arrows (the listing's): a line's threads and findings show in
+/// it too ([`super::code_mark`]).
+pub const COLUMN: f32 = 16.0;
 
 /// Someone else's avatar on their stop's row, in the debug column: a
 /// gutter's icon.

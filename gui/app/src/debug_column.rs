@@ -1,6 +1,7 @@
-//! The debugger in the listing and the C: the debug column left of the
-//! mark column (the pc's arrow, breakpoints, a ghost dot where a click
-//! sets one; a click toggles one), as the unified listing's rows and the
+//! The debugger in the listing and the C: the debug column (the pc's
+//! arrow, breakpoints, a ghost dot where a click sets one; a click toggles
+//! one; a line's threads and findings show in it too), as the unified
+//! listing's rows and the
 //! graph's blocks carry it row by row; the stop's and a caller's rows
 //! ([`Workspace::debug_band`]), "pc is elsewhere" at the edge of a pane
 //! on its own that does not show the pc, and the pc and the breakpoints

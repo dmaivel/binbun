@@ -1,8 +1,7 @@
 //! A C pane: the function's C in rows, the debug column (the pc's arrow,
 //! breakpoints; the stop's line and a caller frame's in their bands, a
-//! token that came from the pc underlined), the mark column (a line's
-//! threads and findings, the cursor line's hint at its end) left of a
-//! line-number
+//! token that came from the pc underlined; a line's threads and
+//! findings, the cursor line's hint at its end) left of a line-number
 //! gutter whose numbers carry the statements' link tints, the tokens a
 //! hovered instruction
 //! came to, and the rename field in place (a variable's or a member's:
@@ -54,7 +53,6 @@ use crate::struct_editor::GUTTER;
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla, over, solid};
 use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
-use crate::ui::code_mark::COLUMN;
 use crate::workspace::{CHighlight, FieldEdit, Link, Renamed, TabKind, Workspace, f};
 
 /// The C text's left margin after the gutter (logical pixels).
@@ -65,8 +63,9 @@ const REVEAL: f32 = 3.0;
 
 impl Workspace {
     /// The C gutter's width for `document` in pane `id`, zoomed: the debug
-    /// column, the mark column, then the line numbers' (or the struct
-    /// editor's while a definition is edited in place there).
+    /// column (where the lines' threads and findings show too), then the
+    /// line numbers' (or the struct editor's while a definition is edited
+    /// in place there).
     pub(crate) fn c_gutter(&self, id: PaneId, document: &CDocument) -> f32 {
         let digits = document.lines.len().max(1).to_string().len().max(3);
         let chars = if self.inline_struct.as_ref().is_some_and(|s| s.pane == id) {
@@ -74,7 +73,7 @@ impl Workspace {
         } else {
             digits as u64 + 2
         };
-        f32::from(self.z(DEBUG_COLUMN + COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
+        f32::from(self.z(DEBUG_COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
     }
 
     /// The C text's left edge in pane `id` showing `document`, before any
@@ -402,9 +401,9 @@ impl Workspace {
         };
         let bookmarked = bookmarked_lines(&document, &self.bookmark_colors(), inside);
         let talked = c_marks(&self.threads.all, &document, inside);
-        // The debug and mark columns' width; a thread being started on a
-        // line keeps it lit.
-        let column = f32::from(self.z(DEBUG_COLUMN + COLUMN));
+        // The debug column's width; a thread being started on a line
+        // keeps it lit.
+        let column = f32::from(self.z(DEBUG_COLUMN));
         // The stop's and a caller's lines, the breakpoints.
         let debug = self.c_debug(&document);
         let pc_underline = UnderlineStyle {
@@ -604,7 +603,7 @@ impl Workspace {
                 .h(px(row_h))
                 .overflow_hidden()
                 .when_some(background, |d, b| d.bg(hsla(b)));
-            // The gutter stays put (the numbers past the mark column); the
+            // The gutter stays put (the numbers past the debug column); the
             // rest, laid out from the row's left edge, scrolls sideways
             // past it.
             let numbers = div()
@@ -818,6 +817,9 @@ impl Workspace {
             // line made from instructions can take one.
             let settable = !line.addresses.is_empty();
             let glyph = debug.breakpoints.get(&n).map(|b| b.glyph);
+            // The debug column shows something of its own on the line: a
+            // mark there is a dot at its corner.
+            let beside = arrow.is_some() || followed_here.is_some() || glyph.is_some();
             row = row.children(self.debug_cell(
                 (id, n as u64),
                 (arrow, followed_here),
@@ -825,10 +827,10 @@ impl Workspace {
                 settable,
                 (ground, row_h),
             ));
-            // The line's threads and findings, in the mark column.
+            // The line's threads and findings, in the debug column.
             if let Some(mark) = mark {
-                let at = gpui_kit::point(origin.x + self.z(DEBUG_COLUMN), origin.y + px(y));
-                row = row.child(self.code_mark((id, n), mark, (at, row_h), cx));
+                let at = gpui_kit::point(origin.x, origin.y + px(y));
+                row = row.child(self.code_mark((id, n), mark, (at, row_h), beside, cx));
             }
             // A caret scrolled under the gutter is not drawn.
             let caret_at =

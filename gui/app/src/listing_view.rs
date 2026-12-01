@@ -1,8 +1,8 @@
 //! A listing pane: the listing's lines drawn in rows,
 //! the debug column (the pc's arrow, breakpoints; the stop's row and a
-//! caller frame's in their bands), the mark column (a line's threads and
-//! findings, the cursor line's hint at its end) and the branch-arrow
-//! gutter, the function under the cursor
+//! caller frame's in their bands; a line's threads and findings, the
+//! cursor line's hint at its end) and the branch-arrow gutter, the
+//! function under the cursor
 //! as a lit area
 //! (a lighter background and a 2 px edge band), the C statements' tints
 //! on their instructions' addresses, the links a hovered C token makes,
@@ -47,7 +47,6 @@ use crate::search_view::{FindKind, marked};
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla, over, solid};
 use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
-use crate::ui::code_mark::COLUMN;
 use crate::variables_view::RegisterAt;
 use crate::workspace::{Link, PULSE, TabKind, Workspace, f};
 
@@ -61,9 +60,9 @@ impl Workspace {
     }
 
     /// The listing text's left edge, before any sideways scroll: past the
-    /// debug column, the mark column and the arrow gutter.
+    /// debug column and the arrow gutter.
     pub fn listing_left(&self) -> f32 {
-        f32::from(self.z(DEBUG_COLUMN + COLUMN)) + self.gutter_width()
+        f32::from(self.z(DEBUG_COLUMN)) + self.gutter_width()
     }
 
     /// The C document linked to the listing panes: the first synced pane
@@ -192,8 +191,8 @@ impl Workspace {
         };
         // The text scrolled sideways, the cursor's token kept in view.
         let gutter = self.listing_left();
-        // Past the debug column and the mark column.
-        let column = f32::from(self.z(DEBUG_COLUMN + COLUMN));
+        // Past the debug column.
+        let column = f32::from(self.z(DEBUG_COLUMN));
         let char_w = self.char_width.unwrap_or(8.0);
         let view = self.sideways_view(id, gutter);
         let cursor_band = self.panes.get(&id).map(|s| {
@@ -513,6 +512,8 @@ impl Workspace {
                 row = row.children(self.bookmark_marks(colors, row_h, column));
             }
             // The pc's arrow and the breakpoint, in the debug column.
+            // A mark there beside one of them is a dot at its corner.
+            let beside = arrow.is_some() || followed_here.is_some() || glyph.is_some();
             row = row.children(self.debug_cell(
                 (id, n),
                 (arrow, followed_here),
@@ -520,11 +521,11 @@ impl Workspace {
                 settable,
                 (ground, row_h),
             ));
-            // The line's threads and findings, in the mark column.
+            // The line's threads and findings, in the debug column.
             if let Some(mark) = mark {
-                let at = gpui_kit::point(origin.x + self.z(DEBUG_COLUMN), origin.y + px(y));
+                let at = gpui_kit::point(origin.x, origin.y + px(y));
                 let line = usize::try_from(n).unwrap_or(usize::MAX);
-                row = row.child(self.code_mark((id, line), mark, (at, row_h), cx));
+                row = row.child(self.code_mark((id, line), mark, (at, row_h), beside, cx));
             }
             // A caret scrolled under the gutter is not drawn.
             let caret_at = |column: u32| {
@@ -724,8 +725,8 @@ impl Workspace {
         let b = state.bounds.get();
         let x = f32::from(position.x - b.origin.x);
         let y = f32::from(position.y - b.origin.y);
-        // The arrows' own coordinates: past the debug and mark columns.
-        let x = x - f32::from(self.z(DEBUG_COLUMN + COLUMN));
+        // The arrows' own coordinates: past the debug column.
+        let x = x - f32::from(self.z(DEBUG_COLUMN));
         arrows::hit_at(&state.listing.arrow_hits, x, y)
             .filter(|_| (0.0..self.gutter_width()).contains(&x))
     }
@@ -1190,7 +1191,7 @@ impl Workspace {
         let gutter = div()
             .absolute()
             .top_0()
-            .left(self.z(DEBUG_COLUMN + COLUMN))
+            .left(self.z(DEBUG_COLUMN))
             .w(px(g.width))
             .h_full()
             .child(arrows::paint(drawn.quads))
