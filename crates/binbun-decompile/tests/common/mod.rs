@@ -31,13 +31,14 @@ pub fn z3(script: &str) -> Option<Vec<String>> {
             return None;
         }
     };
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // Written beside the reading: z3 answers as it reads, and a script
+    // whose answers fill the pipe before it is all written would wait on
+    // itself (z3 blocked on its output, the test on z3's input).
+    let output = thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(script.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
     let text = String::from_utf8(output.stdout).unwrap();
     Some(text.lines().map(str::to_owned).collect())
 }

@@ -706,12 +706,18 @@ fn z3(script: &str, rlimit: u64) -> Answers {
         .spawn()
         .expect("z3 on the PATH");
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(script.as_bytes()).unwrap();
-    stdin
-        .write_all(b"(get-info :reason-unknown)\n(get-info :rlimit)\n")
-        .unwrap();
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    // Written beside the reading: z3 answers as it reads, and a script
+    // whose answers fill the pipe before it is all written would wait on
+    // itself.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            stdin.write_all(script.as_bytes()).unwrap();
+            stdin
+                .write_all(b"(get-info :reason-unknown)\n(get-info :rlimit)\n")
+                .unwrap();
+        });
+        child.wait_with_output().unwrap()
+    });
     let mut lines: Vec<String> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()

@@ -52,13 +52,14 @@ fn z3(script: &str) -> Option<Vec<String>> {
             return None;
         }
     };
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // Written beside the reading: z3 answers as it reads, and a script
+    // whose answers fill the pipe before it is all written would wait on
+    // itself.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(script.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
     Some(
         String::from_utf8(output.stdout)
             .unwrap()
