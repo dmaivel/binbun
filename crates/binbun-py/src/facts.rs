@@ -697,7 +697,7 @@ pub(crate) struct StageText {
     name: String,
     /// What the viewer calls it.
     label: String,
-    /// `machine`, `l1`, `l2` or `c`.
+    /// `machine`, `l0`, `l1`, `l2` or `c`.
     level: &'static str,
     /// Its text.
     text: String,
@@ -716,6 +716,7 @@ impl StageText {
 const fn level_name(level: Level) -> &'static str {
     match level {
         Level::Machine => "machine",
+        Level::L0 => "l0",
         Level::L1 => "l1",
         Level::L2 => "l2",
         Level::C => "c",

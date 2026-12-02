@@ -141,7 +141,54 @@ int square(int x) { return x * x; }
 0x1135  ret
 ```
 
-**2. L1: every effect spelled out.** `imul edi, edi` takes the low 32 bits of `rdi` (`v7`) twice, sign-extends both to 64 bits, multiplies them and keeps the low 32 bits. The flags `imul` sets and the checks `ret` makes are spelled out too: 37 lines in all.
+**2. L0: each instruction on its own.** The lifter spells out what each instruction does, reading and writing registers by name. `imul` reads the low 32 bits of `rdi` twice (`l0`, `l1`), sign-extends both to 64 bits, multiplies them and keeps the low 32 bits (`e5`), then writes `rdi` and the flags; `mov` copies `edi` into `rax`, zero-extended; `ret` checks that `rsp` and the return address it loads are canonical, then returns:
+
+```text
+0x1130  imul edi, edi
+  (semantics
+    (locals 32 32 1 1 1 1 1)
+    (exprs
+      (e0 32 (local l0))
+      (e1 32 (local l1))
+      (e2 64 (sext e0))
+      (e3 64 (sext e1))
+      (e4 64 (mul e2 e3))
+      (e5 32 (extract e4 0 32))
+      ...
+      (e9 64 (zext e5))
+      ...)
+    (body
+        (read l0 rdi 0 32)
+        (read l1 rdi 0 32)
+        ...
+        (write rdi 0 64 e9)
+        ...))
+0x1133  mov eax, edi
+  (semantics
+    (locals 32)
+    (exprs
+      (e0 32 (local l0))
+      (e1 64 (zext e0)))
+    (body
+        (read l0 rdi 0 32)
+        (write rax 0 64 e1)))
+0x1135  ret
+  (semantics
+    (locals 64 64)
+    (exprs
+      ...)
+    (body
+        (read l0 rsp 0 64)
+        (if e3 (then
+          (trap stack)) (else))
+        (load l1 e0 8)
+        (write rsp 0 64 e6)
+        (if e9 (then
+          (trap protection)) (else))
+        (return e4)))
+```
+
+**3. L1: the whole function.** Lifting joins the instructions into one function in SSA form: reading a register gives the value it holds (`v7` is `rdi` at entry), so `imul`'s `e0` to `e5` become `v84` to `v89`. The flags and the checks `ret` makes come along: 37 lines in all.
 
 ```text
 0x1130  v84:32 = extract v7, 0, 32
@@ -152,7 +199,7 @@ int square(int x) { return x * x; }
 0x1130  v89:32 = extract v88, 0, 32
 ```
 
-**3. L2: statements over variables.** Lowering keeps only what the result depends on (the flags go) and turns values into variables; `v0` is the parameter in `rdi`:
+**4. L2: statements over variables.** Lowering keeps only what the result depends on (the flags go) and turns values into variables; `v0` is the parameter in `rdi`:
 
 ```text
 v1 = sext.64(v0)
@@ -160,13 +207,13 @@ v2 = zext.64(extract(mul(v1, v1), 0, 32))
 return extract(v2, 0, 32)
 ```
 
-**4. Simplified.** Passes substitute the variables and cancel the widening and narrowing: the low 32 bits of a 64-bit product of sign-extended values are the 32-bit product.
+**5. Simplified.** Passes substitute the variables and cancel the widening and narrowing: the low 32 bits of a 64-bit product of sign-extended values are the 32-bit product.
 
 ```text
 return mul(v0, v0)
 ```
 
-**5. C.** The printer gives it types and names:
+**6. C.** The printer gives it types and names:
 
 ```c
 int32_t square(int32_t a1)

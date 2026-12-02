@@ -698,6 +698,10 @@ fn numbered(word: &str, prefix: char) -> bool {
 /// The tokens of line `text` of a stage of `level`, by role, in order and
 /// covering it (whitespace as [`Role::Plain`]).
 pub fn roles(level: Level, text: &str) -> Vec<(Range<usize>, Role)> {
+    // L0's instruction lines are the machine stage's.
+    if level == Level::L0 && !text.starts_with(' ') {
+        return roles(Level::Machine, text);
+    }
     let bytes = text.as_bytes();
     let mut out: Vec<(Range<usize>, Role)> = Vec::new();
     let mut at = 0;
@@ -714,8 +718,9 @@ pub fn roles(level: Level, text: &str) -> Vec<(Range<usize>, Role)> {
         let rest = from(at);
         let c = rest.chars().next().unwrap_or(' ');
         let start = at;
-        // Comments: L2's provenance, C's.
-        if (level == Level::L2 && rest.starts_with("  ; "))
+        // Comments: L2's provenance, L0's note on an instruction without
+        // semantics, C's.
+        if (matches!(level, Level::L0 | Level::L2) && rest.starts_with("  ; "))
             || (level == Level::C && (rest.starts_with("/*") || rest.starts_with("//")))
         {
             push(&mut out, start..text.len(), Role::Comment);
@@ -788,13 +793,13 @@ fn leading(text: &str) -> usize {
 }
 
 /// The length of the word at the start of `text` (letters, digits, `_`;
-/// in L1 and L2 also `-` and `.`, which their operation names take).
+/// in L0, L1 and L2 also `-` and `.`, which their operation names take).
 fn word_len(text: &str, level: Level) -> usize {
     text.char_indices()
         .find(|&(_, c)| {
             !(c.is_alphanumeric()
                 || c == '_'
-                || (matches!(level, Level::L1 | Level::L2) && matches!(c, '-' | '.')))
+                || (matches!(level, Level::L0 | Level::L1 | Level::L2) && matches!(c, '-' | '.')))
         })
         .map_or(text.len(), |(i, _)| i)
 }
@@ -824,6 +829,13 @@ fn word_role(level: Level, word: &str, next: Option<char>, mnemonic: &mut bool) 
                 Role::Plain
             } else {
                 Role::Register
+            }
+        }
+        Level::L0 => {
+            if numbered(word, 'e') {
+                Role::Value
+            } else {
+                Role::Operation
             }
         }
         Level::L1 => {

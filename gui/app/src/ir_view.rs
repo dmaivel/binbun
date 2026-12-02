@@ -122,6 +122,7 @@ fn change_color(theme: &Theme, change: Option<Change>) -> u32 {
 fn level_name(level: Level) -> &'static str {
     match level {
         Level::Machine => "asm",
+        Level::L0 => "L0",
         Level::L1 => "L1",
         Level::L2 => "L2",
         Level::C => "C",

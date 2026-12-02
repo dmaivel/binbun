@@ -5,19 +5,21 @@
 //!
 //! 1. `machine`: the function's instructions, block by block, as its
 //!    decoder prints them;
-//! 2. `lifting`: L1 as built ([`binbun_ssa::text::print`]);
-//! 3. L1 after each L1 pass that changed it (`assume-canonical`,
+//! 2. `semantics`: L0, each instruction's semantics on its own as its
+//!    lifter gives them ([`binbun_semantics::text::print`]), under it;
+//! 3. `lifting`: L1 as built ([`binbun_ssa::text::print`]);
+//! 4. L1 after each L1 pass that changed it (`assume-canonical`,
 //!    `fold-branches`, `fold-implied-branches`; in the reading view then
 //!    `assume-dereferenced-canonical` and `fold-branches` again);
-//! 4. `lowering`: L2 as lowered ([`binbun_ast::text::print`]);
-//! 5. L2 after each L2 pass that changed it, in the pass manager's order
+//! 5. `lowering`: L2 as lowered ([`binbun_ast::text::print`]);
+//! 6. L2 after each L2 pass that changed it, in the pass manager's order
 //!    ([`l2_passes`](crate::decompile::l2_passes));
-//! 6. `naming`: L2 with its variables named, if naming changed it;
-//! 7. `c`: the C, as `binbun decompile` prints it.
+//! 7. `naming`: L2 with its variables named, if naming changed it;
+//! 8. `c`: the C, as `binbun decompile` prints it.
 //!
-//! Each stage's lines say which instructions they stand for (L1 lines
-//! carry their addresses, L2's come through provenance, the C's through
-//! its tokens' nodes), what they define (L1 values, L2 statements and
+//! Each stage's lines say which instructions they stand for (L0 and L1
+//! lines carry their addresses, L2's come through provenance, the C's
+//! through its tokens' nodes), what they define (L1 values, L2 statements and
 //! variables) and, within a level, how they differ from the stage before
 //! ([`diff`]: by identity where a line has one, by text otherwise), with
 //! the lines removed. Where a pass records why it did something (the
@@ -40,11 +42,13 @@ use binbun_ast::text::print as print_l2;
 use binbun_decompile::names;
 use binbun_decompile::pass::{Feeds, L2Env};
 use binbun_decompile::structure::Rotated;
+use binbun_loader::Image;
 use binbun_print::c::function as print_c;
 use binbun_print::layout::{Span, render_spans};
 use binbun_print::style::{IntSpelling, Naming, Placement, Spacing, Style};
 use binbun_semantics::core::pass::{PassStats, Refusal};
 use binbun_semantics::ir::Declarations;
+use binbun_semantics::text::print as print_l0;
 use binbun_ssa::ir::{Definition, Function, Value};
 use binbun_ssa::text::print as print_l1;
 
@@ -54,7 +58,7 @@ use crate::decompile::{
     Assumed, Passed, View, exact_l1, l2_passes_recorded, lift_l1, lower_function, reading_comment,
     reading_l1_recorded,
 };
-use crate::lift::disassemble;
+use crate::lift::{Kind, decode_and_lift, disassemble};
 
 /// How a function's stages are made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +100,8 @@ impl Default for Options {
 pub enum Level {
     /// Machine instructions.
     Machine,
+    /// L0 (each instruction's semantics on its own).
+    L0,
     /// L1 (SSA over L0).
     L1,
     /// L2 (the structured AST).
@@ -218,8 +224,8 @@ pub struct Removed {
 /// One stage of a function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
-    /// Its name: `machine`, `lifting`, the pass that made it, `lowering`,
-    /// `naming` or `c`.
+    /// Its name: `machine`, `semantics`, `lifting`, the pass that made it,
+    /// `lowering`, `naming` or `c`.
     pub name: &'static str,
     /// Its name, numbered (`sink#2`) where a pass made more than one.
     pub label: String,
@@ -450,7 +456,11 @@ impl Maker<'_, '_> {
             .function(id)
             .ok_or_else(|| "not a function of the program".to_owned())?;
         let entry = function.entry;
-        let mut raw = vec![self.machine(id)];
+        let instructions = self.instructions(id);
+        let mut raw = vec![
+            machine(&instructions),
+            semantics(image, &instructions, declarations),
+        ];
         let (_, interfaces) = database.prepare_in(id, self.options.view, disabled);
         if self.cancelled() {
             return Ok(None);
@@ -564,9 +574,10 @@ impl Maker<'_, '_> {
         }))
     }
 
-    /// The `machine` stage: function `id`'s instructions, block by block
-    /// in address order.
-    fn machine(&self, id: FunctionId) -> Raw {
+    /// Function `id`'s instructions, block by block in address order:
+    /// each address and its decoder's text, or why it does not decode (the
+    /// rest of its block then left out).
+    fn instructions(&self, id: FunctionId) -> Vec<(u64, Result<String, String>)> {
         let database = self.database;
         let program = database.program();
         let mut blocks: Vec<(u64, u64)> = database
@@ -582,41 +593,104 @@ impl Maker<'_, '_> {
             .unwrap_or_default();
         blocks.sort_unstable();
         blocks.dedup();
-        let mut text = String::new();
-        let mut lines = Vec::new();
+        let mut out = Vec::new();
         for (start, end) in blocks {
             let mut at = start;
             while at < end {
-                let begin = text.len();
                 let next = match disassemble(database.image(), at) {
                     Ok((instruction, next)) => {
-                        let _ = write!(text, "{at:#x}  {instruction}");
+                        out.push((at, Ok(instruction)));
                         next
                     }
                     Err(error) => {
-                        let _ = write!(text, "{at:#x}  ?? {error}");
+                        out.push((at, Err(error.to_string())));
                         end
                     }
                 };
-                lines.push(Line {
-                    range: begin..text.len(),
-                    key: Some(Key::Instruction(at)),
-                    addresses: vec![at],
-                    defines: Vec::new(),
-                    change: None,
-                    was: None,
-                    reason: None,
-                });
-                text.push('\n');
                 at = next.max(at.saturating_add(1));
             }
         }
-        Raw {
-            name: "machine",
-            level: Level::Machine,
-            text,
-            lines,
+        out
+    }
+}
+
+/// Instruction `at`'s line (`instruction`, its decoder's text, or why it
+/// does not decode) onto `text` and `lines`.
+fn instruction_line(
+    text: &mut String,
+    lines: &mut Vec<Line>,
+    at: u64,
+    instruction: &Result<String, String>,
+) {
+    let begin = text.len();
+    let _ = match instruction {
+        Ok(instruction) => write!(text, "{at:#x}  {instruction}"),
+        Err(error) => write!(text, "{at:#x}  ?? {error}"),
+    };
+    lines.push(Line {
+        addresses: vec![at],
+        ..bare(begin..text.len(), Some(Key::Instruction(at)))
+    });
+    text.push('\n');
+}
+
+/// The `machine` stage: `instructions` ([`Maker::instructions`]), a line
+/// each.
+fn machine(instructions: &[(u64, Result<String, String>)]) -> Raw {
+    let mut text = String::new();
+    let mut lines = Vec::new();
+    for (at, instruction) in instructions {
+        instruction_line(&mut text, &mut lines, *at, instruction);
+    }
+    Raw {
+        name: "machine",
+        level: Level::Machine,
+        text,
+        lines,
+    }
+}
+
+/// The `semantics` stage: each of `instructions` ([`Maker::instructions`])
+/// of `image` and, indented under it, its L0 as lifting it alone gives
+/// ([`decode_and_lift`]), or why it has none. An instruction without
+/// semantics yet says so above the over-approximation that stands for it.
+fn semantics(
+    image: &Image<'_>,
+    instructions: &[(u64, Result<String, String>)],
+    declarations: &Declarations,
+) -> Raw {
+    let mut text = String::new();
+    let mut lines = Vec::new();
+    for (at, instruction) in instructions {
+        let at = *at;
+        instruction_line(&mut text, &mut lines, at, instruction);
+        if instruction.is_err() {
+            continue;
         }
+        let body = match decode_and_lift(image, at).and_then(|lifted| lifted.semantics) {
+            Ok((semantics, Kind::Semantics)) => print_l0(&semantics, declarations),
+            Ok((semantics, Kind::Opaque)) => format!(
+                "; no semantics yet: an over-approximation\n{}",
+                print_l0(&semantics, declarations)
+            ),
+            Err(error) => format!("?? {error}\n"),
+        };
+        for row in body.lines() {
+            let begin = text.len();
+            text.push_str("  ");
+            text.push_str(row);
+            lines.push(Line {
+                addresses: vec![at],
+                ..bare(begin..text.len(), None)
+            });
+            text.push('\n');
+        }
+    }
+    Raw {
+        name: "semantics",
+        level: Level::L0,
+        text,
+        lines,
     }
 }
 

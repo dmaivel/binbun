@@ -101,7 +101,12 @@ fn the_last_stages_are_what_decompilation_prints_in_both_views() {
                 assert_eq!(made.entry, function.entry);
                 let at = |level| made.stages.iter().rposition(|s| s.level == level).unwrap();
                 let names: Vec<&str> = made.stages.iter().map(|s| s.name).collect();
-                assert_eq!(names[..2], ["machine", "lifting"]);
+                assert_eq!(names[..3], ["machine", "semantics", "lifting"]);
+                // L0 lists every instruction the machine stage does.
+                let instructions = |stage: &binbun::stages::Stage| -> Vec<_> {
+                    stage.lines.iter().filter_map(|line| line.key).collect()
+                };
+                assert_eq!(instructions(&made.stages[1]), instructions(&made.stages[0]));
                 assert_eq!(made.stages[at(Level::C)].text, decompiled.c.unwrap().text);
                 assert_eq!(
                     made.stages[at(Level::L2)].text,

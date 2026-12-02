@@ -1161,8 +1161,8 @@ One stage of a function's decompilation, as text. Unstable.
 `label: str`
 : What the viewer calls it.
 
-`level: Literal['machine', 'l1', 'l2', 'c']`
-: `machine`, `l1`, `l2` or `c`.
+`level: Literal['machine', 'l0', 'l1', 'l2', 'c']`
+: `machine`, `l0`, `l1`, `l2` or `c`.
 
 `text: str`
 : Its text.

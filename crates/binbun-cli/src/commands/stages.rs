@@ -121,6 +121,7 @@ pub fn stages_command(args: &[String]) -> Result<String, String> {
 fn level_name(level: Level) -> &'static str {
     match level {
         Level::Machine => "machine",
+        Level::L0 => "L0",
         Level::L1 => "L1",
         Level::L2 => "L2",
         Level::C => "C",
