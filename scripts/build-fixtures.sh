@@ -339,7 +339,9 @@
 #   interfaces-x86_64.elf  clang and ld.lld, static: functions whose
 #                      parameters are what their code reads (a register's
 #                      bits an `and` masks off, stack arguments after
-#                      ones not read), and a conditional move from memory
+#                      ones not read), a conditional move from memory, and
+#                      a call through a register set after one an earlier
+#                      call left
 #
 # and from textstrings-x86_64.s:
 #

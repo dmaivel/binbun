@@ -282,8 +282,9 @@ pub struct Callers {
     /// too, that register, by entry ([`preferred`]).
     pub preferred: BTreeMap<u64, RegisterId>,
     /// Whether these are the reading view's: lowering with them takes its
-    /// `futex` assumption ([`Context::assume_futex`](binbun_decompile::lower::Context::assume_futex))
-    /// and its frame's ([`Context::assume_forward_reach`](binbun_decompile::lower::Context::assume_forward_reach)).
+    /// `futex` assumption ([`Context::assume_futex`](binbun_decompile::lower::Context::assume_futex)),
+    /// its frame's ([`Context::assume_forward_reach`](binbun_decompile::lower::Context::assume_forward_reach))
+    /// and its calls' ([`Context::assume_arguments_in_order`](binbun_decompile::lower::Context::assume_arguments_in_order)).
     pub assume: bool,
 }
 

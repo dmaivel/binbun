@@ -818,6 +818,13 @@ pub struct Context<'a> {
     /// slots below every such address are variables of their own, not
     /// memory ([`Found::steps_back`]; step 3 of the [module](self)).
     pub assume_forward_reach: bool,
+    /// The reading view's assumption that a call passes its arguments in
+    /// order, each one set (C evaluates and passes every argument, by
+    /// position): a call passes nothing in an argument register its
+    /// callee's declaration or interface does not place a parameter in,
+    /// at or after the first such register it leaves undefined or as an
+    /// earlier call may have left it ([`Found::gapped_arguments`]).
+    pub assume_arguments_in_order: bool,
 }
 
 impl fmt::Debug for Context<'_> {
@@ -873,6 +880,7 @@ impl<'a> Context<'a> {
             specialisations: &NO_SPECIALISATIONS,
             assume_futex: false,
             assume_forward_reach: false,
+            assume_arguments_in_order: false,
         }
     }
 
@@ -1147,10 +1155,16 @@ pub struct Found {
     /// the entry stack pointer may step back from where it points
     /// ([`Context::assume_forward_reach`]).
     pub steps_back: bool,
-    /// What [`interface`] finds of it with [`Context::assume_futex`] and
-    /// [`Context::assume_forward_reach`], where that may differ
-    /// ([`Self::unsettled_futex`] or [`Self::steps_back`] without them):
-    /// the reading view's.
+    /// Whether a call passes an argument register after one it leaves
+    /// undefined or as an earlier call may have left it, where neither is
+    /// one its callee's declaration or interface places a parameter in
+    /// ([`Context::assume_arguments_in_order`]).
+    pub gapped_arguments: bool,
+    /// What [`interface`] finds of it with [`Context::assume_futex`],
+    /// [`Context::assume_forward_reach`] and
+    /// [`Context::assume_arguments_in_order`], where that may differ
+    /// ([`Self::unsettled_futex`], [`Self::steps_back`] or
+    /// [`Self::gapped_arguments`] without them): the reading view's.
     pub assumed: Option<Box<Found>>,
     /// The callee-saved registers it keeps as its convention says: each
     /// saved in a stack slot that holds nothing else, and holding its
@@ -1274,6 +1288,7 @@ pub fn interface(
         signature: crate::typing::FunctionTypes::default(),
         unsettled_futex: lowering.unsettled_futex,
         steps_back: lowering.frame.steps_back,
+        gapped_arguments: lowering.gapped_arguments(),
         assumed: None,
         kept: lowering.kept_registers(),
     })
@@ -1354,6 +1369,7 @@ pub fn lower_ahead(
         signature: crate::typing::FunctionTypes::default(),
         unsettled_futex: lowering.unsettled_futex,
         steps_back: lowering.frame.steps_back,
+        gapped_arguments: lowering.gapped_arguments(),
         assumed: None,
         kept: lowering.kept_registers(),
     };

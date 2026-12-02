@@ -702,6 +702,10 @@ impl<'c> Lowering<'_, 'c> {
     /// register would read what that call left on the path through it.
     /// The caller's own entry value untouched is kept, since in-place
     /// forwarding of its parameter looks the same.
+    /// Under [`Context::assume_arguments_in_order`](crate::lower::Context::assume_arguments_in_order)
+    /// (the reading view), none at or after the first such register
+    /// either: C passes every argument it passes, by position, so a call
+    /// that sets nothing there takes nothing there or after it.
     fn passed(&self, site: Site, used: usize) -> Vec<Source> {
         let registers = self.site_registers(site);
         let candidates: Vec<RegisterId> = self
@@ -712,19 +716,61 @@ impl<'c> Lowering<'_, 'c> {
             .skip(used)
             .copied()
             .collect();
-        let kept = candidates
+        let holds = |register: &RegisterId| self.holds_value(registers, *register);
+        let last = candidates
             .iter()
-            .rposition(|register| {
-                registers
-                    .get(usize::from(register.0))
-                    .is_some_and(|&value| !self.undefined(value) && !self.killed(value))
-            })
+            .rposition(holds)
             .map_or(0, |last| last + 1);
+        let kept = if self.cx.assume_arguments_in_order {
+            candidates
+                .iter()
+                .position(|register| !holds(register))
+                .map_or(last, |first| first.min(last))
+        } else {
+            last
+        };
         candidates
             .iter()
             .take(kept)
             .map(|&register| self.whole(register))
             .collect()
+    }
+
+    /// Whether `register` holds a value at a call whose state is
+    /// `registers`: neither undefined on every path nor what an earlier
+    /// call may change on some path ([`Self::passed`]).
+    fn holds_value(&self, registers: &[Value], register: RegisterId) -> bool {
+        registers
+            .get(usize::from(register.0))
+            .is_some_and(|&value| !self.undefined(value) && !self.killed(value))
+    }
+
+    /// Whether a call passes an argument register that holds a value
+    /// after one that holds none ([`Self::holds_value`]), both past the
+    /// parameters its callee's declaration or interface places: what
+    /// [`Context::assume_arguments_in_order`](crate::lower::Context::assume_arguments_in_order)
+    /// cuts ([`Self::passed`]).
+    pub(super) fn gapped_arguments(&self) -> bool {
+        self.callees.iter().any(|(&site, callee)| {
+            let placed = if callee.declared || callee.interfaced {
+                self.types
+                    .signature(callee.signature)
+                    .map_or(0, |signature| signature.parameters.len())
+            } else {
+                0
+            };
+            let registers = self.site_registers(site);
+            let mut gap = false;
+            callee.arguments.iter().skip(placed).any(|source| {
+                let Source::Register(piece) = source else {
+                    return false;
+                };
+                let holds = self.holds_value(registers, piece.register);
+                let after = gap && holds;
+                gap |= !holds;
+                after
+            })
+        })
     }
 
     /// The vector argument registers after those among `named` that call

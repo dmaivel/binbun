@@ -176,6 +176,27 @@ chosen:
     ret
     .size chosen, . - chosen
 
+// `h(); fp(a);` as unoptimised code has it: `h` is called through a
+// pointer, so it may change every scratch register; then `fp` goes into
+// `rdx`, after `rsi`, which holds what `h` left.
+    .globl gapped
+    .type gapped, @function
+gapped:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, rdx
+    call    rsi
+    mov     rdx, r12
+    mov     rdi, rbx
+    call    rdx
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+    .size gapped, . - gapped
+
     .bss
     .globl named
     .type named, @object

@@ -980,6 +980,38 @@ fn a_goto_over_code_from_merged_tests_is_an_if() {
     assert!(c.contains("named[0]=1;named[1]=2;"), "{c}");
 }
 
+/// `gapped` (`tests/fixtures/interfaces-x86_64.s`) calls `fp(a)` through
+/// `rdx`, after `rsi`, which holds what an earlier call left. The reading
+/// view assumes a call passes its arguments in order, each one set, so
+/// the call passes `a` alone; the exact view passes every register up to
+/// `rdx`, `rsi` as the earlier call left it. Both agree with the machine.
+#[test]
+fn a_call_passes_nothing_after_an_argument_register_it_left_unset() {
+    let data = fixture("interfaces-x86_64.elf");
+    let reading = bare_c_in(&data, "gapped", View::Reading);
+    assert!(reading.contains("returna3(a1);"), "{reading}");
+    assert!(!reading.contains("_clobbered"), "{reading}");
+    let exact = bare_c_in(&data, "gapped", View::Exact);
+    assert!(
+        exact.contains("returna3(a1,_RSI_clobbered,(uint64_t)a3);"),
+        "{exact}"
+    );
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let id = database.find_function("gapped").unwrap();
+    for view in [View::Exact, View::Reading] {
+        let options = verify::Options {
+            view,
+            ..verify::Options::default()
+        };
+        let verdict = verify::verify(&database, id, &options).verdict;
+        assert!(
+            matches!(verdict, Verdict::Agreed(_)),
+            "{view:?}: {verdict:?}"
+        );
+    }
+}
+
 /// `escaped` (`tests/fixtures/interfaces-x86_64.s`) passes the address of
 /// the bottom of its 24-byte frame to a callee and accesses none of it:
 /// nothing says where the object there ends, and the callee may write

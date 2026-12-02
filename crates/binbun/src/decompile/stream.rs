@@ -455,11 +455,14 @@ pub(super) fn lower_ahead(
             let mut ahead = lowering::lower_ahead(&prepared.l1, &prepared.facts, context)
                 .map_err(|e| e.to_string())?;
             let found = &mut ahead.found;
-            let reading = context.assume_futex && context.assume_forward_reach;
-            if (found.unsettled_futex || found.steps_back) && !reading {
+            let reading = context.assume_futex
+                && context.assume_forward_reach
+                && context.assume_arguments_in_order;
+            if (found.unsettled_futex || found.steps_back || found.gapped_arguments) && !reading {
                 let assumed = Context {
                     assume_futex: true,
                     assume_forward_reach: true,
+                    assume_arguments_in_order: true,
                     ..*context
                 };
                 found.assumed = lowering::interface(&prepared.l1, &prepared.facts, &assumed)
