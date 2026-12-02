@@ -701,6 +701,15 @@ impl Lowering<'_, '_> {
                 arguments,
                 result,
                 callee: callee.target.filter(|_| callee.interfaced),
+                import: if callee.declared {
+                    None
+                } else {
+                    callee.import.or_else(|| {
+                        callee
+                            .target
+                            .filter(|&address| self.cx.prototypes.imported(address))
+                    })
+                },
                 sources: callee.arguments.clone(),
                 alloc_size: callee.alloc_size,
             });

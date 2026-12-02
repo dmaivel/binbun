@@ -80,6 +80,13 @@ pub(crate) struct Call {
     /// The function called, where its arguments and result are its
     /// interface's (no prototype): its scheme, if any, applies.
     pub(crate) callee: Option<u64>,
+    /// The import it calls where no declaration types it: its thunk's
+    /// address ([`Prototypes::imported`]), or the slot it calls through.
+    /// Another image's code: only its calls' arguments say anything of
+    /// its parameters.
+    ///
+    /// [`Prototypes::imported`]: crate::prototype::Prototypes::imported
+    pub(crate) import: Option<u64>,
     /// Where each argument is, in the state at the call.
     pub(crate) sources: Vec<Source>,
     /// The parameters its declaration says give the size of the object
@@ -339,6 +346,9 @@ pub(crate) struct Generated {
     /// guess of a signature ([`Call::guessed`]), whose parameters
     /// rounding types from them.
     pub(crate) guessed: BTreeMap<Var, Vec<Vec<Value>>>,
+    /// Likewise for the imports no declaration types ([`Call::import`]),
+    /// whose parameters rounding types from them.
+    pub(crate) guessed_imports: BTreeMap<u64, Vec<Vec<Value>>>,
     /// The variables a declaration types as a pointer to an aggregate or
     /// a vector, a target its term does not carry ([`Generator::term`]).
     pub(crate) pointees: BTreeSet<Var>,
@@ -1945,15 +1955,12 @@ impl Generator<'_, '_> {
                     .insert(target, (call.signature, call.guessed));
                 if call.guessed {
                     let passed = self.out.guessed.entry(target).or_default();
-                    for (index, values) in call.arguments.iter().enumerate() {
-                        if passed.len() <= index {
-                            passed.resize_with(index + 1, Vec::new);
-                        }
-                        if let Some(at) = passed.get_mut(index) {
-                            at.extend_from_slice(values);
-                        }
-                    }
+                    add_passed(passed, &call.arguments);
                 }
+            }
+            if let Some(import) = call.import {
+                let passed = self.out.guessed_imports.entry(import).or_default();
+                add_passed(passed, &call.arguments);
             }
             if self.schemes
                 && let Some(callee) = call.callee
@@ -2479,6 +2486,19 @@ pub(super) const fn format_of(format: Lane) -> Format {
         Lane::Single => Format::Single,
         Lane::Double => Format::Double,
         Lane::Extended => Format::Extended,
+    }
+}
+
+/// Adds a call's `arguments` (the values at each parameter) to
+/// `passed`, every call's values at each parameter.
+fn add_passed(passed: &mut Vec<Vec<Value>>, arguments: &[Vec<Value>]) {
+    for (index, values) in arguments.iter().enumerate() {
+        if passed.len() <= index {
+            passed.resize_with(index + 1, Vec::new);
+        }
+        if let Some(at) = passed.get_mut(index) {
+            at.extend_from_slice(values);
+        }
     }
 }
 

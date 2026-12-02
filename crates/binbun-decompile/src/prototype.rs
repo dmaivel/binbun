@@ -135,6 +135,14 @@ pub trait Prototypes {
         None
     }
 
+    /// Whether the function at `address` is an import's thunk (a PLT
+    /// stub, a PE import thunk): code of another image, whose parameters
+    /// no definition of the program types. False by default.
+    fn imported(&self, address: u64) -> bool {
+        let _ = address;
+        false
+    }
+
     /// The names the declaration of the prototype of the function at
     /// `address` ([`of`](Self::of)) gives its parameters, in order
     /// (`None`: unnamed), as declared (`__fd`). Empty by default, and

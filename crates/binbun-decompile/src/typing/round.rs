@@ -161,12 +161,13 @@ pub(crate) struct Rounded {
     /// Each global object's type, by its first byte.
     pub(crate) globals: BTreeMap<u64, TypeId>,
     /// The signature of each callee whose scheme was instantiated, by its
-    /// entry, where its instances type a parameter or the result.
+    /// entry, where its instances type a parameter or the result; an
+    /// import thunk's, where rounding refines it ([`Rounder::refined`]).
     pub(crate) signatures: BTreeMap<u64, TypeId>,
-    /// The signature of each call through a value with the convention's
-    /// guess, by the call's target and that guess (calls through one
-    /// value may pass different counts), where rounding refines it
-    /// ([`Rounder::refined`]).
+    /// The signature of each call with the convention's guess, through a
+    /// value or to an import, by the call's target and that guess (calls
+    /// through one value may pass different counts), where rounding
+    /// refines it ([`Rounder::refined`]).
     pub(crate) refined: BTreeMap<(Value, TypeId), TypeId>,
     /// Classes whose members rounded to different types.
     pub(crate) disagreements: usize,
@@ -254,19 +255,38 @@ pub(crate) fn round(
             rounded.signatures.insert(callee, ty);
         }
     }
-    for call in view
-        .calls
-        .iter()
-        .filter(|call| call.indirect && call.guessed)
-    {
-        let Some(target) = generated.var(call.target) else {
+    // The signature of a value called through with the convention's
+    // guess, or of an import no declaration types, refined by what the
+    // function's calls through it or to it pass: an import thunk's
+    // interface (as typed) for every call to it, any other by call.
+    for call in &view.calls {
+        let passed = match call.import {
+            Some(import) => generated.guessed_imports.get(&import),
+            None if call.indirect && call.guessed => generated
+                .var(call.target)
+                .and_then(|target| generated.guessed.get(&target)),
+            None => None,
+        };
+        let Some(passed) = passed else {
             continue;
         };
-        let refined = state.refined(call.signature, target);
-        if refined != call.signature {
-            rounded
-                .refined
-                .insert((call.target, call.signature), refined);
+        if let Some(callee) = call.callee {
+            let signature = rounded
+                .signatures
+                .get(&callee)
+                .copied()
+                .unwrap_or(call.signature);
+            let refined = state.refined(signature, passed);
+            if refined != signature {
+                rounded.signatures.insert(callee, refined);
+            }
+        } else {
+            let refined = state.refined(call.signature, passed);
+            if refined != call.signature {
+                rounded
+                    .refined
+                    .insert((call.target, call.signature), refined);
+            }
         }
     }
     rounded.arrays = state.arrays();
@@ -1299,22 +1319,23 @@ impl<'r, 'a> Rounder<'r, 'a> {
     /// pass: [`Self::refined`]), with its strength.
     fn code(&mut self, answer: &Answer) -> Option<(TypeId, Strength)> {
         let (signature, strength, guessed, called) = self.stated_code(answer)?;
-        let signature = match called.filter(|_| guessed) {
-            Some(target) => self.refined(signature, target),
+        let generated = self.generated;
+        let passed = called
+            .filter(|_| guessed)
+            .and_then(|target| generated.guessed.get(&target));
+        let signature = match passed {
+            Some(passed) => self.refined(signature, passed),
             None => signature,
         };
         Some((signature, strength))
     }
 
-    /// `signature`, the convention's guess for the calls through `target`
-    /// (its parameters untyped `bits`), with each pointer-wide parameter
-    /// at which every value passed is an address ([`Self::address`]) a
-    /// `void *`: an address passed there needs no cast to a number.
-    fn refined(&mut self, signature: TypeId, target: Var) -> TypeId {
-        let generated = self.generated;
-        let Some(passed) = generated.guessed.get(&target) else {
-            return signature;
-        };
+    /// `signature`, the convention's guess for calls that pass `passed`
+    /// (every call's values at each parameter; its parameters untyped
+    /// `bits`), with each pointer-wide parameter at which every value
+    /// passed is an address ([`Self::address`]) a `void *`: an address
+    /// passed there needs no cast to a number.
+    fn refined(&mut self, signature: TypeId, passed: &[Vec<Value>]) -> TypeId {
         let Some(Type::Code(guess)) = self.types.get(signature).cloned() else {
             return signature;
         };
@@ -1340,7 +1361,9 @@ impl<'r, 'a> Rounder<'r, 'a> {
     }
 
     /// Whether the solution has `v` as a pointer, or `v` is one such plus
-    /// a constant (a member's address).
+    /// a constant (a member's address), or a constant in the image's data
+    /// that may be one of its addresses (computed, or anything in an image
+    /// at a fixed address: a string's, a global's).
     fn address(&self, v: Value) -> bool {
         let pointer = |v: Value| {
             self.generated
@@ -1349,6 +1372,12 @@ impl<'r, 'a> Rounder<'r, 'a> {
         };
         if pointer(v) {
             return true;
+        }
+        let view = self.view;
+        if let Some(Shape::Const(bits)) = view.shape(v) {
+            return bits.width() == self.types.pointer_width()
+                && (!view.data.relocatable() || !view.immediate(v))
+                && view.data.data(bits.low_u64(), 1).is_some();
         }
         let Some(&Shape::Pure(inst)) = self.view.shape(v) else {
             return false;

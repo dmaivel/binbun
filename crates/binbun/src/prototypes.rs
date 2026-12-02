@@ -680,6 +680,12 @@ impl Prototypes for LibraryPrototypes<'_> {
         self.import(module.as_deref(), name, types)
     }
 
+    fn imported(&self, address: u64) -> bool {
+        self.imports
+            .thunks
+            .contains_key(&self.imports.stands_for(address))
+    }
+
     fn parameter_names(&self, address: u64) -> Vec<Option<String>> {
         let address = self.imports.stands_for(address);
         if let Some((module, name)) = self.imports.thunks.get(&address) {

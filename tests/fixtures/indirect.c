@@ -32,3 +32,11 @@ void twice(struct state *s, void (*report)(unsigned *))
     report(&s->names[0]);
     report(&s->names[2]);
 }
+
+/* An import no declaration describes, passed a string. */
+void declared_nowhere(const char *, long);
+
+void imported(long n)
+{
+    declared_nowhere("text", n * 3);
+}

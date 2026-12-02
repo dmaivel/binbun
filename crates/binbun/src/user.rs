@@ -341,6 +341,10 @@ impl Prototypes for UserPrototypes<'_> {
         self.library.through(slot, types)
     }
 
+    fn imported(&self, address: u64) -> bool {
+        self.library.imported(address)
+    }
+
     fn parameter_names(&self, address: u64) -> Vec<Option<String>> {
         let mut types = Types::new(64);
         if self.stated(address, &mut types).is_some()

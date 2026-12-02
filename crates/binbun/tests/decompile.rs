@@ -561,7 +561,9 @@ fn a_named_array_takes_the_type_of_what_is_stored_in_it() {
 /// integers, through a pointer of that type; `twice` calls one pointer
 /// with two arguments (the pointer is still in `rsi`) and then one, each
 /// call with its own signature and, for the comparison of runs, its own
-/// arguments (the mapping knows a call by its instruction too).
+/// arguments (the mapping knows a call by its instruction too). An import
+/// no declaration describes is refined so too, for all of a function's
+/// calls to it: `imported` passes it a string as itself.
 #[test]
 fn an_address_passed_through_an_unknown_pointer_stays_one() {
     let data = fixture("indirect-x86_64.so");
@@ -571,6 +573,7 @@ fn an_address_passed_through_an_unknown_pointer_stays_one() {
         ("frame", "(*(*v11))(int64_t,void*)"),
         ("member", "(*a2)(int64_t,void*)"),
         ("twice", "(*a2)(void*)"),
+        ("imported", "declared_nowhere(void*,int64_t)"),
     ];
     for (function, code) in codes {
         let id = database.find_function(function).unwrap();
@@ -583,7 +586,12 @@ fn an_address_passed_through_an_unknown_pointer_stays_one() {
             }
             // No address passed is cast to a number (the exact view's
             // alignment checks cast the frame's: no argument).
-            let casts = [",(uint64_t)&", ",(uint64_t)((uint8_t*)", "((uint64_t)(a1+"];
+            let casts = [
+                ",(uint64_t)&",
+                ",(uint64_t)((uint8_t*)",
+                "((uint64_t)(a1+",
+                "(uint64_t)\"",
+            ];
             assert!(
                 casts.iter().all(|cast| !c.contains(cast)),
                 "{function} {view:?}: {c}"
