@@ -657,6 +657,48 @@ impl Workspace {
         }
     }
 
+    /// Pane `id`'s rows made again after function `entry`'s frame layout
+    /// was opened or folded (the listing laid again): the cursor on its
+    /// fold row, `screen` rows from the top as it was, as the listing
+    /// keeps it. Made again on their own, the rows would keep the cursor
+    /// wherever it was, found by its address, which the fold row shares
+    /// with the slots and the first instruction (where it would land).
+    fn unified_keep_fold(&mut self, id: PaneId, entry: u64, screen: u64) {
+        let Some(sources) = self.unified_sources() else {
+            return;
+        };
+        self.unified.kept.remove(&id);
+        if let Some(state) = self.panes.get_mut(&id) {
+            state.unified.target = None;
+        }
+        let Some(flat) = self.unified_flat(id, &sources) else {
+            return;
+        };
+        let Some(fold) = sources.1.fold_line(entry) else {
+            return;
+        };
+        let Some(row) = flat.rows.iter().position(|r| r.kind == RowKind::Line(fold)) else {
+            return;
+        };
+        let visible = self.rows(id, self.settings.listing_line_height);
+        let Some(state) = self.panes.get_mut(&id) else {
+            return;
+        };
+        // Where it was to the pixel: the view as far into its top row.
+        let offset = state.unified.scroll.anchor.offset;
+        state
+            .unified
+            .land(&flat, row, Landing::Kept(screen), visible);
+        if state.unified.scroll.anchor.line == (row as u64).saturating_sub(screen) {
+            state.unified.scroll.anchor.offset = offset;
+        }
+        state.listing.cursor = fold;
+        state.listing.lit = None;
+        state.listing.selection.clear();
+        state.listing.token = None;
+        self.moved(id);
+    }
+
     /// Pane `id`'s cursor to the address the sync group or a jump moved
     /// it to, if any.
     fn unified_follow(&mut self, id: PaneId, sources: &Sources, flat: &Flat) {
@@ -1178,13 +1220,16 @@ impl Workspace {
         if self.open_name(id, named, name_click(e, cx), window, cx) {
             return;
         }
-        // A frame layout's fold row: its slots shown or hidden.
+        // A frame layout's fold row: its slots shown or hidden, the row
+        // kept where it was on screen ([`Self::unified_keep_fold`]).
         if e.button == MouseButton::Left
             && let Some(RowKind::Line(line)) = flat.rows.get(row).map(|r| &r.kind)
             && sources.1.layout_row(*line) == Some(0)
             && let Some(at) = sources.1.line(*line)
         {
+            let screen = (row as u64).saturating_sub(anchor.line);
             self.toggle_frame(at.address);
+            self.unified_keep_fold(id, at.address, screen);
             cx.notify();
             return;
         }
