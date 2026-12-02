@@ -152,41 +152,18 @@ impl Workspace {
     }
 
     /// The cross-references tab's tools in pane `id`'s toolbar: the
-    /// callers table's toggle and keeping the tab.
+    /// callers table's toggle. A preview tab is kept as an editor keeps
+    /// one, by a double click on its title or Keep Tab, with no button.
     pub fn xrefs_tools(&self, id: PaneId, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !matches!(self.layout.active(id), Some(TabKind::Xrefs { .. })) {
             return None;
         }
         let facts = self.facts();
-        let preview = self
-            .layout
-            .pane(id)
-            .and_then(|p| p.tabs.get(p.active))
-            .is_some_and(|t| t.preview);
-        let focus = move |this: &mut Self| {
-            this.layout.focus(id);
-        };
         Some(
             div()
                 .flex()
                 .items_center()
                 .gap(self.z(2.0))
-                .when(preview, |d| {
-                    d.child(
-                        self.icon_button(
-                            ("keep-tab", id.0),
-                            IconName::Pin,
-                            Command::KeepTab,
-                            true,
-                            false,
-                            cx,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, _| focus(this)),
-                        ),
-                    )
-                })
                 .child(
                     self.icon_button(
                         ("caller-arguments", id.0),
@@ -198,7 +175,9 @@ impl Workspace {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, _| focus(this)),
+                        cx.listener(move |this, _, _, _| {
+                            this.layout.focus(id);
+                        }),
                     ),
                 )
                 .into_any_element(),
