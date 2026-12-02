@@ -205,7 +205,7 @@ def test_a_document_links_lines_tokens_and_instructions(fixture_db: binbun.Datab
     db = fixture_db
     checked = by_name(db, "checked")
     doc = checked.decompile()
-    assert doc is not None and doc.function == checked and doc.view is binbun.View.EXACT
+    assert doc is not None and doc.function == checked and doc.view is binbun.View.READING
     assert doc.text == db.decompile(checked.entry).text
     lines = doc.lines
     assert "\n".join(l.text for l in lines) == doc.text
@@ -255,7 +255,7 @@ def test_facts_are_answered_and_kept(fixture_db: binbun.Database) -> None:
     verified = loop_sum.verify()
     assert verified.verdict == "agreed" and verified.agreed == verified.states > 0
     assert verified.function == loop_sum
-    assert verified.view is binbun.View.EXACT and verified.fuel == 1000
+    assert verified.view is binbun.View.READING and verified.fuel == 1000
     why = loop_sum.why()
     assert why.function == loop_sum
     assert why.items and all(isinstance(i, binbun.ExplanationItem) for i in why.items)

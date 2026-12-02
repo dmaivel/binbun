@@ -14,7 +14,7 @@ binbun verify tests/fixtures/program-x86_64.elf classify
 The verdict from the checked-in fixture was:
 
 ```text
-classify at 0x1190, exact view: agreed on 16 of 16 sampled states
+classify at 0x1190, reading view: agreed on 16 of 16 sampled states
 ```
 
 A separate line reports time spent lowering and checking. Omitting the function checks the recovered functions in the file. In the GUI, use **Analysis → Verify Function** for the current function and view. The **C** settings group also offers **Verify automatically** when the cursor rests.
@@ -22,7 +22,7 @@ A separate line reports time spent lowering and checking. Omitting the function 
 The default is 16 random states and up to 8 states shaped by the function's types. Shaped states supply objects, terminated strings and small counts where a parameter's type makes those useful; functions without such parameters need not produce extra states. The seed defaults to the function's entry address.
 
 ```sh
-binbun verify tests/fixtures/program-x86_64.elf classify --view reading --states 64 --shaped 8 --seed 1 --fuel 10000
+binbun verify tests/fixtures/program-x86_64.elf classify --states 64 --shaped 8 --seed 1 --fuel 10000
 ```
 
 That run reported `agreed on 64 of 64 sampled states`. `--fuel` bounds the number of lifted blocks entered per state. It is not a wall-clock timeout. Raising the sample count or fuel can explore more executions but cannot turn testing into proof.
@@ -69,6 +69,6 @@ Status 0 still means sampled agreement, not proof; read the report for the agree
 
 The comparison is between binbun's lifted and structured representations, not compiled C executing on a physical processor. A mistake shared by both models can escape it. Calls and memory are modelled; this is not a complete process with its operating system and external libraries.
 
-Exact and reading views have different inputs to the structural check. The reading view is checked against lifted code with its [stated assumptions](@/docs/decompiler.md) applied. A reading-view pass does not establish that the original program cannot take one of the hidden faults.
+Exact and reading views have different inputs to the structural check. The command line checks the reading view unless given `--view exact`. The reading view is checked against lifted code with its [stated assumptions](@/docs/decompiler.md) applied. A reading-view pass does not establish that the original program cannot take one of the hidden faults.
 
 `--project` loads recovery corrections from a project directory. Without it, a command-line check need not use the GUI's corrected function boundaries. `--profile` supplies a processor's rules for otherwise undefined values; a profile cannot supply rules it does not define. See [Profiles](@/docs/profiles.md) for comparisons between processors and replayable example states.

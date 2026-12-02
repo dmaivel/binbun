@@ -1357,7 +1357,7 @@ fn futex_reads_the_arguments_its_operation_takes() {
     }
     assert!(parameters_in(&database, "wake_shared", View::Exact) > 2);
     assert_eq!(parameters_in(&database, "wake_shared", View::Reading), 2);
-    assert!(View::ASSUMPTIONS.contains("futex"));
+    assert!(View::ASSUMPTIONS.iter().any(|a| a.contains("futex")));
 }
 
 /// `kept-x86_64.elf` is `tests/fixtures/kept-x86_64.s`. `root` saves and
@@ -1383,7 +1383,11 @@ fn a_register_a_function_keeps_is_no_argument_in_the_reading_view() {
             "{function}"
         );
     }
-    assert!(View::ASSUMPTIONS.contains("a register a function must keep, and saves and restores"));
+    assert!(
+        View::ASSUMPTIONS
+            .iter()
+            .any(|a| a.contains("a register a function must keep, and saves and restores"))
+    );
 }
 
 /// `callbacks-x86_64.elf` is `tests/fixtures/callbacks.c`. `apply` calls
@@ -1403,7 +1407,11 @@ fn a_call_through_a_pointer_takes_nothing_after_the_arguments_it_sets() {
     for view in [View::Exact, View::Reading] {
         assert_eq!(parameters_in(&database, "relay", view), 6, "{view:?}");
     }
-    assert!(View::ASSUMPTIONS.contains("to a call through a pointer after the last argument"));
+    assert!(
+        View::ASSUMPTIONS
+            .iter()
+            .any(|a| a.contains("to a call through a pointer after the last argument"))
+    );
 }
 
 /// `saves-x86_64.exe` is `tests/fixtures/saves-win.c`: `scaled` keeps its
@@ -1574,7 +1582,11 @@ fn what_a_pointer_points_to_asks_no_alignment_in_exact_c() {
     );
     let c = bare_c_in(&data, "twice", View::Reading);
     assert!(c.contains("twice(int32_t*a1,int32_t*a2)"), "{c}");
-    assert!(View::ASSUMPTIONS.contains("aligned for the type"));
+    assert!(
+        View::ASSUMPTIONS
+            .iter()
+            .any(|a| a.contains("aligned for the type"))
+    );
 }
 
 /// A byte tested only for being characters, two or more of them

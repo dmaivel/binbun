@@ -525,7 +525,9 @@ fn signatures_of(signatures: Option<&Bound<'_, PyAny>>) -> PyResult<SignatureOpt
 /// `--arch`. `signatures`: library functions named by the signature
 /// packs binbun reads (`True`: by identity at `Stage.SIGNATURES`, then by
 /// behaviour in the background; `"exact"`: by identity alone; `False`:
-/// none). `types`: how the C spells integer types (`"fixed"`: `int32_t`;
+/// none). `view`: which C its documents are by default (`"reading"`, as
+/// the app's, or `"exact"`). `types`: how the C spells integer types
+/// (`"fixed"`: `int32_t`;
 /// `"plain"`: `int`, `long`, as C programmers write them for the
 /// binary's platform). `declarations`: where the C declares locals
 /// (`"scoped"`: in the blocks using them; `"top"`: all at the top of
@@ -552,7 +554,7 @@ pub(crate) fn open(
     slice: Option<String>,
     signatures: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Database> {
-    let view = view_of(view, View::Exact)?;
+    let view = view_of(view, View::Reading)?;
     let mut options = Options {
         types: spelling_of(types)?,
         declarations: placement_of(declarations)?,

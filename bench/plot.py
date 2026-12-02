@@ -596,7 +596,7 @@ def decompile_notes(results):
         else ""
     )
     lines += [
-        "**Running the tools.** binbun runs as `binbun decompile FILE` (exact C) and "
+        "**Running the tools.** binbun runs as `binbun decompile FILE --view exact` (exact C) and "
         f"`binbun decompile FILE --view reading`, every function in parallel. {hexrays}"
         "Ghidra runs in `analyzeHeadless` with `bench/decompile/ghidra/DecompileAll.java`, which "
         "does what File > Export Program > C/C++ does (its decompiler options and default "

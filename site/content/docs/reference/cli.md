@@ -18,27 +18,27 @@ usage:
   binbun eval types FILE [--debug PATH] [--totals]
   binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                    [--disable-pass NAME]... [--debug PATH]
-                   [--view exact|reading] [--symbols[=always|never]]
+                   [--view reading|exact] [--symbols[=always|never]]
                    [--types fixed|plain] [--declarations scoped|top]
                    [--names numbered|registers]
                    [--spacing paragraphs|compact]
   binbun strings FILE [--min N] [--referenced]
   binbun xrefs FILE TARGET
   binbun xrefs FILE --from FUNCTION
-  binbun run FILE FUNCTION --state STATE.toml [--view exact|reading]
+  binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
+  binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
-  binbun why FILE FUNCTION [VAR] [--view exact|reading] [--project DIR]
-  binbun why FILE --all [--view exact|reading]
+  binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
+  binbun why FILE --all [--view reading|exact]
   binbun why FILE --global TARGET
-  binbun origin FILE FUNCTION VAR [--view exact|reading] [--depth N] [--steps N]
-  binbun origin FILE --sample N [--seed S] [--view exact|reading]
-  binbun stages FILE FUNCTION [--view exact|reading] [--stage NAME] [--diff]
+  binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
+  binbun origin FILE --sample N [--seed S] [--view reading|exact]
+  binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
                 [--types fixed|plain] [--declarations scoped|top]
                 [--names numbered|registers] [--spacing paragraphs|compact]
                 [--profile NAME|PATH]
@@ -70,6 +70,40 @@ usage:
 verify exits 0 when all it checked agrees (some functions may be not checkable),
   1 when a function differs (with --compare: between the processors), 2 when it
   fails (a file, a function or an argument wrong), 3 when nothing was checkable
+
+the reading view (the default; exact C: --view exact) assumes:
+  - every address a function dereferences (loads from, stores to, calls or jumps
+    to) is canonical, and aligned for the type it is read or written as
+  - the stack pointer is aligned at entry as the ABI says (x86-64: 16-byte
+    aligned at the call, before it pushed the return address)
+  - a return address signed with pointer authentication authenticates (AArch64)
+  - floating-point instructions run with the controls a process starts with (to
+    nearest, every exception masked, no flush to zero, denormals as they are)
+    unless the function loads the control register itself, a NaN is not told
+    from another and a float converted to an integer is in its range
+  - the x87 register stack is empty at a function's entry, TOP 0, and the x87
+    unit holds no argument (x86-64)
+  - a function the stack protector guards finds the canary (MSVC: the security
+    cookie) it saved at entry unchanged when it checks it before returning (no
+    write past a buffer reaches it), so it never calls __stack_chk_fail, and
+    MSVC's __security_check_cookie returns having changed only its scratch
+    registers, nothing else reading the saved cookie
+  - a futex operation made of a constant and another value has the constant's
+    command, the other value giving only its private and clock flags (Linux)
+  - no code steps back from an address of a function's stack frame that the
+    function passes or stores to the frame's bytes below it (as container_of
+    does)
+  - a register a function must keep, and saves and restores, holds no argument
+  - an argument register a function only passes on as it found it holds no
+    argument where the function's declaration places no parameter in it, where
+    some call of the program leaves it undefined, or where it goes past a
+    variadic function's named parameters, to an undeclared import, or to a call
+    through a pointer after the last argument that call sets, and no call sets
+    it
+  - a call passes its arguments in order, each one set, so past the parameters
+    its callee's declaration or interface places it passes nothing at or after
+    the first argument register it leaves undefined or as an earlier call may
+    have left it
 
 folders (each under BINBUN_HOME if set, else under its XDG variable if set;
 `binbun paths` lists them with their sizes):
@@ -112,7 +146,7 @@ binbun eval types FILE [--debug PATH] [--totals]
 ```text
 binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                  [--disable-pass NAME]... [--debug PATH]
-                 [--view exact|reading] [--symbols[=always|never]]
+                 [--view reading|exact] [--symbols[=always|never]]
                  [--types fixed|plain] [--declarations scoped|top]
                  [--names numbered|registers]
                  [--spacing paragraphs|compact]
@@ -134,7 +168,7 @@ binbun xrefs FILE --from FUNCTION
 ### binbun run
 
 ```text
-binbun run FILE FUNCTION --state STATE.toml [--view exact|reading]
+binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
            [--types fixed|plain] [--declarations scoped|top]
            [--names numbered|registers] [--spacing paragraphs|compact]
            [--depth N] [--steps N] [--profile NAME|PATH]
@@ -143,7 +177,7 @@ binbun run FILE FUNCTION --state STATE.toml [--view exact|reading]
 ### binbun verify
 
 ```text
-binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
+binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
               [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
 binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
               [--seed N] [--fuel N] [--save DIR] [--states-full]
@@ -152,22 +186,22 @@ binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shape
 ### binbun why
 
 ```text
-binbun why FILE FUNCTION [VAR] [--view exact|reading] [--project DIR]
-binbun why FILE --all [--view exact|reading]
+binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
+binbun why FILE --all [--view reading|exact]
 binbun why FILE --global TARGET
 ```
 
 ### binbun origin
 
 ```text
-binbun origin FILE FUNCTION VAR [--view exact|reading] [--depth N] [--steps N]
-binbun origin FILE --sample N [--seed S] [--view exact|reading]
+binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
+binbun origin FILE --sample N [--seed S] [--view reading|exact]
 ```
 
 ### binbun stages
 
 ```text
-binbun stages FILE FUNCTION [--view exact|reading] [--stage NAME] [--diff]
+binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
               [--types fixed|plain] [--declarations scoped|top]
               [--names numbered|registers] [--spacing paragraphs|compact]
               [--profile NAME|PATH]
@@ -237,9 +271,11 @@ Without FILE it works in the binbun window running (its binary opened again
 in the interpreter, following the window; writes made in the window, one undo
 step a call); with FILE, on FILE alone, without a window.
 
-  --python PYTHON    the Python with binbun installed (default $BINBUN_PYTHON, else python3)
+  --python PYTHON    the Python with binbun installed (default $BINBUN_PYTHON, else the
+                     app's Python setting, else python3)
   --socket PATH      the window's script socket (default $BINBUN_SOCKET, else the one running)
-  --database PATH    which of the window's binaries (default: the window focused last)
+  --database PATH    which of the window's binaries (default $BINBUN_DATABASE, else the window
+                     focused last)
 ```
 
 ### binbun update

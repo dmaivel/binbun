@@ -27,7 +27,7 @@ A width-based type is not a recovered source declaration. User declarations, deb
 
 ## Exact C and Reading View
 
-The command line defaults to exact C. The GUI offers **Exact C** and **Reading View** beside the C. The reading view is restructured under explicit assumptions, not merely a different colour scheme.
+The command line and the Python package default to the reading view; `--view exact` (in Python, `view="exact"`) gives exact C. The GUI offers **Exact C** and **Reading View** beside the C. The reading view is restructured under explicit assumptions, not merely a different colour scheme.
 
 It assumes that addresses used by loads, stores, calls and jumps are canonical, and that the stack pointer is aligned at entry as the ABI requires (on x86-64, 16-byte aligned at the call, before the return address is pushed), so an instruction needing an aligned stack address, such as `movaps`, finds it aligned. On AArch64 it also assumes that a signed return address authenticates. Checks settled by these assumptions, and their traps, are hidden. Integer wrapping and unknown values are not discarded.
 
@@ -35,9 +35,10 @@ It also assumes that no code steps back from an address of a function's stack fr
 
 ```sh
 binbun decompile tests/fixtures/program-x86_64.elf classify --view reading
+binbun decompile tests/fixtures/program-x86_64.elf classify --view exact
 ```
 
-Reading output begins with a comment naming these assumptions. Use exact C when investigating a fault they exclude. Exact output still rests on binbun's instruction semantics, recovered function boundaries and calling-convention model; “exact” is not a whole-program correctness guarantee.
+Reading output begins with one comment counting these assumptions, `/* Reading view: 11 assumptions (binbun --help lists them); exact C: --view exact. */`; `binbun --help` lists them in full. A function whose checks they settle has its own comment, such as `/* Reading view: 50 canonical-address checks assumed. */`. Use exact C when investigating a fault they exclude. Exact output still rests on binbun's instruction semantics, recovered function boundaries and calling-convention model; “exact” is not a whole-program correctness guarantee.
 
 ## Undefined is not zero
 

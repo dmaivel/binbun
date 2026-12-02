@@ -3,8 +3,9 @@
 //! addresses and the file each function compiles as.
 //!
 //! - binbun: `binbun decompile FILE` (`BINBUN`, default `binbun` on the
-//!   path), exact C and `--view reading`, each a file per function
-//!   including `binbun_defs.h`.
+//!   path), `--view exact` and `--view reading` (each named: the CLI's
+//!   default is the reading view), each a file per function including
+//!   `binbun_defs.h`.
 //! - Hex-Rays (only with `--private`: [`tools`]): `idat` with
 //!   `ida_decompile.py` (IDA's File > Produce file > Create C file); a
 //!   function's file is `defs.h` and the declarations the produced file
@@ -189,9 +190,7 @@ pub fn binbun(
     let out = work.join(format!("{tool}.c"));
     let mut command = Command::new(&places.binbun);
     command.arg("decompile").arg(file);
-    if reading {
-        command.args(["--view", "reading"]);
-    }
+    command.args(["--view", if reading { "reading" } else { "exact" }]);
     let seconds = finished(run(command, &out, timeout), "binbun")?;
     let text = std::fs::read_to_string(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let _ = std::fs::remove_file(&out);

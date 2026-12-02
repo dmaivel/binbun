@@ -18,21 +18,21 @@
 //!                                    information ([`crate::score`])
 //! binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
 //!                  [--disable-pass NAME]... [--debug PATH]
-//!                  [--view exact|reading] [--symbols[=always|never]]
+//!                  [--view reading|exact] [--symbols[=always|never]]
 //!                  [--types fixed|plain] [--declarations scoped|top]
 //!                  [--names numbered|registers]
 //!                  [--spacing paragraphs|compact]
 //! binbun strings FILE [--min N] [--referenced]
 //! binbun xrefs FILE TARGET           references to a name or address
 //! binbun xrefs FILE --from FUNCTION  what a function refers to
-//! binbun run FILE FUNCTION --state STATE.toml [--view exact|reading]
+//! binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
 //!            [--types fixed|plain] [--declarations scoped|top]
 //!            [--names numbered|registers] [--spacing paragraphs|compact]
 //!            [--depth N] [--steps N] [--profile NAME|PATH]
 //!                                    one function run from an example
 //!                                    state, its C with each line's values,
 //!                                    on a processor's profile if given
-//! binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
+//! binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
 //!               [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
 //!                                    a function (or every one) checked
 //!                                    against its L1 ([`binbun::queries::verify`]),
@@ -51,8 +51,8 @@
 //!                                    (either: exit status 0 all checked
 //!                                    agree, 1 one differs, 2 an error,
 //!                                    3 none checkable)
-//! binbun why FILE FUNCTION [VAR] [--view exact|reading] [--project DIR]
-//! binbun why FILE --all [--view exact|reading]
+//! binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
+//! binbun why FILE --all [--view reading|exact]
 //!                                    why the function has its name (a
 //!                                    library signature's, with the
 //!                                    project in DIR) and variables their
@@ -62,11 +62,11 @@
 //!                                    with every function's evidence and
 //!                                    each field's references
 //!                                    ([`binbun::Database::global_type`])
-//! binbun origin FILE FUNCTION VAR [--view exact|reading] [--depth N] [--steps N]
-//! binbun origin FILE --sample N [--seed S] [--view exact|reading]
+//! binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
+//! binbun origin FILE --sample N [--seed S] [--view reading|exact]
 //!                                    where a value comes from and goes
 //!                                    ([`binbun::queries::origin`])
-//! binbun stages FILE FUNCTION [--view exact|reading] [--stage NAME] [--diff]
+//! binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
 //!               [--types fixed|plain] [--declarations scoped|top]
 //!               [--names numbered|registers] [--profile NAME|PATH]
 //!                                    one function through every stage of
@@ -240,27 +240,27 @@ const USAGE: &str = "usage:
   binbun eval types FILE [--debug PATH] [--totals]
   binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                    [--disable-pass NAME]... [--debug PATH]
-                   [--view exact|reading] [--symbols[=always|never]]
+                   [--view reading|exact] [--symbols[=always|never]]
                    [--types fixed|plain] [--declarations scoped|top]
                    [--names numbered|registers]
                    [--spacing paragraphs|compact]
   binbun strings FILE [--min N] [--referenced]
   binbun xrefs FILE TARGET
   binbun xrefs FILE --from FUNCTION
-  binbun run FILE FUNCTION --state STATE.toml [--view exact|reading]
+  binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
+  binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
-  binbun why FILE FUNCTION [VAR] [--view exact|reading] [--project DIR]
-  binbun why FILE --all [--view exact|reading]
+  binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
+  binbun why FILE --all [--view reading|exact]
   binbun why FILE --global TARGET
-  binbun origin FILE FUNCTION VAR [--view exact|reading] [--depth N] [--steps N]
-  binbun origin FILE --sample N [--seed S] [--view exact|reading]
-  binbun stages FILE FUNCTION [--view exact|reading] [--stage NAME] [--diff]
+  binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
+  binbun origin FILE --sample N [--seed S] [--view reading|exact]
+  binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
                 [--types fixed|plain] [--declarations scoped|top]
                 [--names numbered|registers] [--spacing paragraphs|compact]
                 [--profile NAME|PATH]
@@ -315,6 +315,27 @@ fn files() -> String {
 /// function of a large binary takes longer than recovering it (node.exe's
 /// 89,361 take 17 s), so beyond this a deterministic sample is built.
 const L1_SAMPLE: usize = 5000;
+
+/// The reading view's assumptions, for `--help`
+/// ([`decompile::View::ASSUMPTIONS`]): each a bullet, wrapped at 80
+/// columns.
+fn assumptions() -> String {
+    let mut text = "the reading view (the default; exact C: --view exact) assumes:".to_owned();
+    for assumption in decompile::View::ASSUMPTIONS {
+        text.push_str("\n  -");
+        let mut column = 3;
+        for word in assumption.split(' ') {
+            if column + 1 + word.len() > 80 {
+                text.push_str("\n   ");
+                column = 3;
+            }
+            text.push(' ');
+            text.push_str(word);
+            column += 1 + word.len();
+        }
+    }
+    text
+}
 
 /// `--arch`: the slice of a universal Mach-O file every command opens.
 static ARCH: OnceLock<Option<String>> = OnceLock::new();
@@ -445,7 +466,8 @@ pub(crate) fn command(args: &[String], gui: bool) -> ExitCode {
                 .to_owned(),
         ),
         "--help" | "-h" | "help" => Ok(format!(
-            "{USAGE}\n\n{}{}\n",
+            "{USAGE}\n\n{}\n\n{}{}\n",
+            assumptions(),
             if gui { "" } else { WITHOUT_GUI_NOTE },
             files()
         )),
@@ -953,7 +975,7 @@ fn eval_types(args: &[String]) -> Result<String, String> {
 }
 
 /// `decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
-/// [--disable-pass NAME]... [--debug PATH] [--view exact|reading]
+/// [--disable-pass NAME]... [--debug PATH] [--view reading|exact]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact]`: the
 /// functions named (by name or address; each printed as it is asked for
@@ -1010,8 +1032,8 @@ fn decompile(args: &[String]) -> Result<String, String> {
     };
     let reading = if flags.view == decompile::View::Reading {
         format!(
-            "/* Reading view: assumes {}; the checks this settles and their traps are not shown (exact C: --view exact). */\n\n",
-            decompile::View::ASSUMPTIONS
+            "/* Reading view: {} assumptions (binbun --help lists them); exact C: --view exact. */\n\n",
+            decompile::View::ASSUMPTIONS.len()
         )
     } else {
         String::new()
@@ -1259,7 +1281,7 @@ fn decompile_arguments(args: &[String]) -> Result<(Flags, &str, Vec<&str>), Stri
         disabled: Vec::new(),
         debug: None,
         symbols: false,
-        view: decompile::View::Exact,
+        view: decompile::View::Reading,
         types: IntSpelling::Fixed,
         declarations: Placement::Scoped,
         names: Naming::Numbered,

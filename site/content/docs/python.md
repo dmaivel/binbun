@@ -27,7 +27,7 @@ with binbun.open("tests/fixtures/program-x86_64.elf", project=False) as db:
         print(f"{x.from_ea:#x} in {x.function.name}")
 ```
 
-The first line printed `0x1190 classify`. After the C, the two names printed were `classify_input` and `classify`, and the one call to `classify`, `0x11d8 in checked`. A transaction groups edits into one undo step. Without `project=False`, opening a binary normally uses its saved project. Close a database when finished; a context manager does that.
+The first line printed `0x1190 classify`. The C is the [reading view](@/docs/decompiler.md#exact-c-and-reading-view); `binbun.open(…, view="exact")` gives exact C, and `decompile(view=…)` chooses for one call. After the C, the two names printed were `classify_input` and `classify`, and the one call to `classify`, `0x11d8 in checked`. A transaction groups edits into one undo step. Without `project=False`, opening a binary normally uses its saved project. Close a database when finished; a context manager does that.
 
 Wherever an argument is an address, any binbun object at one address can stand in for it: a `Function` (its entry), a string, an instruction, a block, a section, a listing line, a name or comment record. `binbun.AddressLike` is that type, for annotations. An object with two addresses, such as an `Xref`, raises `TypeError` naming the attribute to give (`x.from_ea` or `x.to_ea`).
 

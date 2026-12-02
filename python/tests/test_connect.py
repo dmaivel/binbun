@@ -251,9 +251,9 @@ def test_functions_are_found_by_entry_or_by_an_address_they_hold_the_same_over_t
         assert inside not in remote.functions and there in remote.functions
         document = remote.decompile(there, view="exact", timeout=60)
         assert isinstance(document, binbun.RemoteDocument) and document.function == there
-        assert document == there.decompile(timeout=60)
+        assert document == there.decompile(view="exact", timeout=60)
         assert all(line.function == there for line in document.lines)
-        assert document.text == db.decompile(loop_sum).text
+        assert document.text == db.decompile(loop_sum, view="exact").text
 
 
 # Windows' socket is a named pipe, its owner's alone by its DACL, not by

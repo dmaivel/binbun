@@ -11,7 +11,7 @@ use binbun::stages::{Change, Level, Options, Stage, Stages, stages};
 
 use super::{USAGE, database, int_spelling, load, naming, placement, read, spacing};
 
-/// `stages FILE FUNCTION [--view exact|reading] [--stage NAME] [--diff]
+/// `stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact]
 /// [--profile NAME|PATH]`:
@@ -29,7 +29,7 @@ use super::{USAGE, database, int_spelling, load, naming, placement, read, spacin
 /// empty lines part its blocks' statements.
 pub fn stages_command(args: &[String]) -> Result<String, String> {
     let mut positional = Vec::new();
-    let mut view = View::Exact;
+    let mut view = View::Reading;
     let mut types = Options::default().types;
     let mut declarations = Options::default().declarations;
     let mut names = Options::default().names;

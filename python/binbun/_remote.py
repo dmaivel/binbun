@@ -74,7 +74,7 @@ def _hex(address: int) -> str:
 
 def _view(view: View | str | None) -> str:
     if view is None:
-        return View.EXACT.value
+        return View.READING.value
     return View(view).value
 
 

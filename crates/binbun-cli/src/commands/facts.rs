@@ -54,7 +54,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
     let query = Query::default();
     let mut out = Arguments {
         positional: Vec::new(),
-        view: View::Exact,
+        view: View::Reading,
         states: verify::STATES,
         shaped: verify::SHAPED,
         seed: None,
@@ -127,7 +127,7 @@ fn view_name(view: View) -> &'static str {
     }
 }
 
-/// `verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped
+/// `verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped
 /// N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]`: one
 /// function checked against its L1 (the
 /// structure check and the differential from N random states, 16 by
@@ -699,7 +699,7 @@ fn verify_every(database: &Database<'_>, path: &str, options: &Options) -> (Stri
     (out, status(agreeing + differs.len(), differs.len()))
 }
 
-/// `why FILE FUNCTION [VAR] [--view exact|reading] [--project DIR]`: where
+/// `why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]`: where
 /// the function's name comes from (with `--project`, the project's edits:
 /// the user's, or a library signature's with its pack and how it
 /// matched), then each variable (or `VAR` alone) and the return value
@@ -1043,7 +1043,7 @@ fn coverage(database: &Database<'_>, path: &str, view: View) -> String {
     out
 }
 
-/// `origin FILE FUNCTION VAR [--view exact|reading] [--depth N] [--steps
+/// `origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps
 /// N]`: where variable `VAR` (as the C names it) comes from and where it
 /// goes; `origin FILE --sample N [--seed S]`: N variables of N functions
 /// picked by the seed, with chain-length statistics.

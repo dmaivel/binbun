@@ -183,7 +183,7 @@ def test_nodes_print_in_l2s_own_form_and_say_their_constants(fixture_db: binbun.
 
 def test_the_reading_view_says_which_checks_it_assumed(cycles_db: binbun.Database) -> None:
     scan = cycles_db.functions.get_by_name("scan")
-    assert scan.l2().assumptions == ()
+    assert scan.l2(view="exact").assumptions == ()
     assumed = scan.l2(view="reading").assumptions
     assert "dereferenced" in {a.kind for a in assumed}
     assert all(any(s <= a.address < e for s, e in scan.ranges) for a in assumed)

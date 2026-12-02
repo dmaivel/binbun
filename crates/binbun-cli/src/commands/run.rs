@@ -17,7 +17,7 @@ use super::{USAGE, database, int_spelling, load, naming, placement, read, spacin
 /// The column values start at.
 const COLUMN: usize = 56;
 
-/// `run FILE FUNCTION --state STATE [--view exact|reading]
+/// `run FILE FUNCTION --state STATE [--view reading|exact]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact] [--depth N]
 /// [--steps N] [--profile NAME|PATH]`: the function's C (its integer
@@ -154,7 +154,10 @@ struct Arguments<'a> {
 fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
     let mut positional = Vec::new();
     let mut state = None;
-    let mut options = run::Options::default();
+    let mut options = run::Options {
+        view: View::Reading,
+        ..run::Options::default()
+    };
     let mut types = IntSpelling::Fixed;
     let mut declarations = Placement::Scoped;
     let mut names = Naming::Numbered;

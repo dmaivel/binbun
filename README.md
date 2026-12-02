@@ -51,13 +51,13 @@ The `binbun` executable opens the app with no arguments and runs a command with 
 ```sh
 binbun functions /usr/bin/bash                  # every function: entry, blocks, name
 binbun decompile /usr/bin/bash main             # one function's C; several names, or none for all
-binbun decompile /usr/bin/bash --view reading > bash.c
+binbun decompile /usr/bin/bash > bash.c
 binbun cfg /usr/bin/bash main                   # its blocks and instructions
 binbun xrefs /usr/bin/bash main                 # what refers to it
 binbun strings /usr/bin/bash --referenced
 ```
 
-C is exact by default: each check the processor makes on the way, such as a canonical address or an aligned stack, stays in the code. `--view reading` assumes them, as the app's Reading View does, and says at the top what it assumed. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
+C is in the reading view by default, as in the app: it assumes the checks the processor makes on the way, such as a canonical address or an aligned stack, and its first line counts those assumptions (`binbun --help` lists them). `--view exact` keeps each check in the code. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
 
 Two commands tell you how far to trust the C:
 
@@ -71,7 +71,7 @@ The same from Python:
 ```python
 import binbun
 
-with binbun.open("/usr/bin/bash", view="reading") as db:
+with binbun.open("/usr/bin/bash") as db:        # view="exact" for exact C
     main = db.functions.get_by_name("main")
     print(main.decompile().text)
     print(main.verify().verdict)                # agreed, differs or not_checkable
@@ -259,7 +259,7 @@ int32_t sum(int32_t *a1, int32_t a2)
 }
 ```
 
-In exact C, the loop also tests that each address it loads from is canonical, since the load would fault otherwise; the reading view assumes it and says so in its first comment.
+In exact C, the loop also tests that each address it loads from is canonical, since the load would fault otherwise; the reading view assumes it and says so in a comment above the function.
 
 ## Benchmarks
 
