@@ -44,6 +44,63 @@ cargo add binbun-disasm     # Rust: the disassemblers, x86 and AArch64
 
 For C and C++, `libbinbun` (the decoders, so far) and its headers are in every [release](https://github.com/dmaivel/binbun/releases).
 
+## Quickstart: the command line
+
+The `binbun` executable opens the app with no arguments and runs a command with one. Each command takes the binary first and prints to standard output. On Linux, with bash as the example (its addresses differ between builds):
+
+```sh
+binbun functions /usr/bin/bash                  # every function: entry, blocks, name
+binbun decompile /usr/bin/bash main             # one function's C; several names, or none for all
+binbun decompile /usr/bin/bash --view reading > bash.c
+binbun cfg /usr/bin/bash main                   # its blocks and instructions
+binbun xrefs /usr/bin/bash main                 # what refers to it
+binbun strings /usr/bin/bash --referenced
+```
+
+C is exact by default: each check the processor makes on the way, such as a canonical address or an aligned stack, stays in the code. `--view reading` assumes them, as the app's Reading View does, and says at the top what it assumed. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
+
+Two commands tell you how far to trust the C:
+
+```sh
+binbun why /usr/bin/bash main                   # where each name and type comes from
+binbun verify /usr/bin/bash main                # the C run against the machine code on sampled states
+```
+
+The same from Python:
+
+```python
+import binbun
+
+with binbun.open("/usr/bin/bash", view="reading") as db:
+    main = db.functions.get_by_name("main")
+    print(main.decompile().text)
+    print(main.verify().verdict)                # agreed, differs or not_checkable
+    for item in main.why().items:
+        print(item)
+```
+
+### Projects
+
+A project holds your edits to one binary: names, comments, types, threads. binbun keys it by the binary's contents and keeps it under `projects/` in its data folder (`binbun paths data`). The app, the commands and Python share it.
+
+```sh
+binbun edit /usr/bin/bash rename main bash_main
+binbun edit /usr/bin/bash comment 0x1c6c0 'parses the options, then runs the shell'   # main's entry, from `functions`
+binbun edit /usr/bin/bash state                 # changes 2, chains 1, conflicts 0, refused 0
+```
+
+`decompile` reads the binary alone. `why` and `verify` read a project when given its folder with `--project DIR`. Python opens the binary's project unless given `project=False`:
+
+```python
+with binbun.open("/usr/bin/bash") as db:         # the project the app opens
+    main = db.functions.get_by_name("bash_main")
+    with db.transaction("Name main"):            # one undo step
+        db.functions.set_name(main, "shell_main")
+    print(main.decompile().text)                 # void shell_main(int32_t a1, ...)
+```
+
+`binbun share FILE` puts a project online and prints a ticket; `binbun join TICKET` joins it ([Collaboration](https://binbun.org/docs/collaboration/)). Every command is in [The command line](https://binbun.org/docs/command-line/).
+
 ## Agents
 
 binbun lets you bring your own harness: it includes no model and needs no AI account. An agent can:
@@ -55,6 +112,154 @@ binbun lets you bring your own harness: it includes no model and needs no AI acc
 - **use binbun as tools** through `binbun mcp`, if its harness only calls tools.
 
 Setup for each harness is in [Agents](https://binbun.org/docs/agents/), or in the app under **File › Connect an Agent…**.
+
+## How it works
+
+A function goes from machine code to C through three intermediate representations:
+
+| Step | What it gives | Crates |
+|---|---|---|
+| Decode | Instructions | `binbun-x86`, `binbun-aarch64` |
+| Lift each instruction | **L0**: its effect on registers, flags and memory, from hand-written semantics checked against the processor (and, for AArch64, Arm's specification) | `binbun-x86-lift`, `binbun-aarch64-lift` |
+| Build the function | **L1**: SSA over every register, flag and memory | `binbun-ssa` |
+| Lower, simplify, structure and type | **L2**: statements over typed variables | `binbun-decompile`, `binbun-typeinfer` |
+| Print | C, over `binbun_defs.h` | `binbun-print` |
+
+Each L2 statement keeps the instructions and L1 values it came from, so every line of C leads back to its instructions. `verify` runs a function's L1 and the L2 its C prints on the same sampled states and compares what they do.
+
+`binbun stages FILE FUNCTION` lists the steps one function goes through; `--stage NAME` prints one, and `--diff` with it marks what changed from the step before. Here is `square`, compiled with `gcc -O2` (GCC 16, x86-64):
+
+```c
+int square(int x) { return x * x; }
+```
+
+```text
+0x1130  imul edi, edi
+0x1133  mov eax, edi
+0x1135  ret
+```
+
+Lifting gives 37 lines of L1. The entry block takes every register and flag as a value (`v7` is `rdi`, `v4` is `rsp`). `imul` multiplies the sign-extended halves at 64 bits, keeps the low 32 and sets the carry and overflow flags from whether the product fit. The flags the manual leaves undefined become `undefined` sites, which a processor profile (`--profile`) can answer. `ret` checks that the stack pointer and the return address are canonical before it returns.
+
+<details>
+<summary>L1 after lifting (the instructions' block)</summary>
+
+```text
+b1 @0x1130 ():
+  0x1130  v84:32 = extract v7, 0, 32
+  0x1130  v85:32 = extract v7, 0, 32
+  0x1130  v86:64 = sext v84
+  0x1130  v87:64 = sext v85
+  0x1130  v88:64 = mul v86, v87
+  0x1130  v89:32 = extract v88, 0, 32
+  0x1130  v90:64 = sext v89
+  0x1130  v91:1 = ne v90, v88
+  0x1130  v92:64 = zext v89
+  0x1130  v93:1 = undefined @imul2.sf(v84, v85, v21, v89, v91)
+  0x1130  v94:1 = undefined @imul2.zf(v84, v85, v20, v89, v91)
+  0x1130  v95:1 = undefined @imul2.af(v84, v85, v19, v89, v91)
+  0x1130  v96:1 = undefined @imul2.pf(v84, v85, v18, v89, v91)
+  0x1133  v97:32 = extract v92, 0, 32
+  0x1133  v98:64 = zext v97
+  0x1135  v99:48 = extract v4, 0, 48
+  0x1135  v100:64 = sext v99
+  0x1135  v101:1 = ne v100, v4
+  branch v101, b2(), b3()
+```
+
+</details>
+
+Lowering turns the L1 into L2 statements over variables, each annotated with what it came from (`%v86` an L1 value, `@0x1130` an instruction, `^b1` a block). The passes after it rewrite those statements:
+
+| After | `square`'s statements |
+|---|---|
+| `lowering` | `v1 = sext.64(v0)`, `v2 = zext.64(extract(mul(v1, v1), 0, 32))`, `return extract(v2, 0, 32)`, between gotos and labels |
+| `structure` | the same three, without the gotos |
+| `propagate`, `dead-code` | `v1 = sext.64(v0)`, `return extract(zext.64(extract(mul(v1, v1), 0, 32)), 0, 32)` |
+| `narrow` | `v4 = extract(sext.64(v0), 0, 32)`, `return extract(zext.64(extract(mul(sext.64(v4), sext.64(v4)), 0, 32)), 0, 32)` |
+| `rules` | `v4 = v0`, `return mul(v4, v4)`: the low 32 bits of a product of sign-extended values are the 32-bit product |
+| `propagate`, `dead-code` | `return mul(v0, v0)` |
+| `c` | `return a1 * a1;` |
+
+```c
+int32_t square(int32_t a1)
+{
+    return a1 * a1;
+}
+```
+
+A loop takes more passes. Here is `sum` from the same file, in the reading view:
+
+```c
+int sum(const int *values, int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++)
+        total += values[i];
+    return total;
+}
+```
+
+`structure` finds a `do … while` that walks a pointer, `array-loops` turns the pointer into an index, and `loops` makes the loop a `for`:
+
+<details>
+<summary>L2 after <code>structure</code>, <code>array-loops</code> and <code>loops</code> (statements only, their provenance left out)</summary>
+
+```text
+structure:
+  s5: if or(ne(extract(v2, 31, 1), 0x0:1), eq(v2, 0x0:32)) {
+    s43: return 0x0:32
+  }
+  s7: v3 = add(add(0x0:64, v0), mul(zext.64(v1), 0x4:64))
+  s8: v6 = 0x0:64
+  s44: do {
+    s11: v4 = extract(v6, 0, 32)
+    s12: v5 = add(0x0:64, v0)
+    s25: v6 = zext.64(add(v4, mem<bits32>(v5)))
+    s26: v0 = add(v0, 0x4:64)
+  } while ne(v0, v3)
+  s39: return extract(v6, 0, 32)
+
+array-loops:
+  s5: if sle(v1, 0x0:32) {
+    s43: return 0x0:32
+  }
+  s7: v3 = add(v0, mul(zext.64(v1), 0x4:64))
+  s8: v8 = 0x0:32
+  s45: v9 = 0x0:64
+  s44: do {
+    s25: v8 = add(v8, mem<bits32>(add(v0, mul(v9, 0x4:64))))
+    s26: v9 = add(v9, 0x1:64)
+  } while ne(v9, zext.64(v1))
+  s39: return v8
+
+loops:
+  s5: if sle(v1, 0x0:32) {
+    s43: return 0x0:32
+  }
+  s8: v8 = 0x0:32
+  s44: for (s45: v9 = 0x0:64; ult(v9, zext.64(v1)); s26: v9 = add(v9, 0x1:64)) {
+    s25: v8 = add(v8, mem<bits32>(add(v0, mul(v9, 0x4:64))))
+  }
+  s39: return v8
+```
+
+</details>
+
+```c
+int32_t sum(int32_t *a1, int32_t a2)
+{
+    if (a2 <= 0)
+        return 0;
+
+    int32_t result = 0;
+    for (uint64_t i = 0; i < (uint64_t)a2; i++)
+        result += a1[i];
+
+    return result;
+}
+```
+
+In exact C, the loop also tests that each address it loads from is canonical, since the load would fault otherwise; the reading view assumes it and says so in its first comment.
 
 ## Benchmarks
 
