@@ -150,6 +150,7 @@ always read by later versions.
 
 ### Fixed
 
+- GUI: the IR view's list of stages is no longer cut off at the bottom of its pane. It opens over the panes below it, no taller than the window (the rest scrolls), with the stage shown in view.
 - A function the stack protector guards that returns nothing no longer seems to return what its check left in the result register: `void seedrand32(void)` instead of `void *seedrand32(void) { … return __stack_chk_guard_ptr; }` (arm64, the guard's address) and `void internal_error(char *, …)` instead of `int64_t` (x86-64, the canary's difference), with their callers no longer taking a result; where the integer register was taken for the result, the float one now is (`double __strtod_nan(…)`). On bash about 120 signatures change on each architecture; each of the 103 named ones that became `void` is `void` in bash's source.
 - A switch case that falls into the next no longer drops what it computed when the switch passes that next case a value of its own: `case 0: result = a2 + shared; break; case 1: result = a2; break;` instead of `case 0: result = a2 + shared; /* fallthrough */ case 1: result = a2;`, which overwrote case 0's sum.
 - A loop counter of elements that starts at another's times the element size (an inner offset `rcx = rdx << 2` of an outer one stepped by 4) starts at the other counter: `int64_t v14 = v13 << 2;` instead of `int64_t v14 = v3;`, a local never assigned.

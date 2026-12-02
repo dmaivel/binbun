@@ -24,12 +24,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent,
-    StyledText, TextRun, Window, div, px,
+    Anchor, AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent,
+    StyledText, TextRun, Window, anchored, deferred, div, px,
 };
 
 use crate::listing_view::SCROLLBAR;
 use crate::panes::measured;
+use crate::popup;
 use crate::scrolling::{scrolled, wheel};
 use crate::sidebar::tabular;
 use crate::theme::{Theme, dim, hsla, solid, with_alpha};
@@ -127,6 +128,19 @@ fn level_name(level: Level) -> &'static str {
         Level::L2 => "L2",
         Level::C => "C",
     }
+}
+
+/// Stage `index`'s row among the dropdown's children: a separator comes
+/// before each level's first stage.
+fn dropdown_row(stages: &Stages, index: usize) -> usize {
+    index
+        + stages
+            .stages
+            .iter()
+            .zip(stages.stages.iter().skip(1))
+            .take(index)
+            .filter(|(before, stage)| before.level != stage.level)
+            .count()
 }
 
 /// The tooltip of stage `index`'s row in the dropdown: its pass's counts
@@ -545,6 +559,7 @@ impl Workspace {
             .map(|s| s.label.clone())
             .unwrap_or_default();
         let last = stages.stages.len().saturating_sub(1);
+        let row = dropdown_row(&stages, index);
         let focus =
             move |this: &mut Self, _: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>| {
                 this.layout.focus(id);
@@ -590,6 +605,9 @@ impl Workspace {
                 this.layout.focus(id);
                 if let Some(state) = this.panes.get_mut(&id) {
                     state.ir.dropdown = !state.ir.dropdown;
+                    if state.ir.dropdown {
+                        state.ir_stages_scroll.scroll_to_item(row);
+                    }
                 }
                 cx.notify();
             }))
@@ -839,21 +857,28 @@ impl Workspace {
         pane = pane.child(self.scrollbar(id, total as u64, cursor as u64, anchor, rows));
         pane = pane.children(self.measured_sideways(id, gutter, widest));
         if dropdown {
-            pane = pane.child(self.ir_dropdown(id, &stages, index, cx));
+            pane = pane.child(self.ir_dropdown(id, &stages, index, window, cx));
         }
         pane.into_any_element()
     }
 
     /// The dropdown of every stage: its label, level, lines and its
-    /// change against the stage before; the pass's counts on hover.
+    /// change against the stage before; the pass's counts on hover. No
+    /// taller than the window has room for below it, the rest scrolled
+    /// ([`Self::floating`]).
     fn ir_dropdown(
         &self,
         id: PaneId,
         stages: &Stages,
         shown: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
+        let Some(state) = self.panes.get(&id) else {
+            return div().into_any_element();
+        };
+        let top = state.bounds.get().origin.y + self.z(4.0);
         let row_h = self.ui_line() + crate::workspace::ROW_PAD;
         let width = stages
             .stages
@@ -866,11 +891,11 @@ impl Workspace {
         let char_w = self.settings.ui_font_size * 0.6;
         let mut list = div()
             .id(("ir-dropdown", id.0))
-            .absolute()
-            .top(self.z(4.0))
-            .right(self.z(SCROLLBAR + 4.0))
             .flex()
             .flex_col()
+            .max_h(popup::room(window, top))
+            .overflow_y_scroll()
+            .track_scroll(&state.ir_stages_scroll)
             .py(self.z(4.0))
             .bg(hsla(solid(theme.panel)))
             .border_1()
@@ -895,6 +920,7 @@ impl Workspace {
             if level.is_some_and(|l| l != stage.level) {
                 list = list.child(
                     div()
+                        .flex_none()
                         .my(self.z(3.0))
                         .h(px(1.0))
                         .bg(hsla(theme.border_variant)),
@@ -905,6 +931,7 @@ impl Workspace {
             let on = index == shown;
             let mut item = div()
                 .id(("ir-stage-item", index))
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(self.z(12.0))
@@ -946,7 +973,23 @@ impl Workspace {
             }
             list = list.child(item);
         }
-        list.into_any_element()
+        self.floating(list)
+    }
+
+    /// `list`, a pane's toolbar dropdown, floating over the panes from the
+    /// pane's top right, kept in the window: not cut off by the pane.
+    fn floating(&self, list: impl IntoElement) -> AnyElement {
+        div()
+            .absolute()
+            .top(self.z(4.0))
+            .right(self.z(SCROLLBAR + 4.0))
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::TopRight)
+                    .snap_to_window_with_margin(px(popup::MARGIN))
+                    .child(list),
+            ))
+            .into_any_element()
     }
 
     /// A stage's added, changed and removed counts, each in its colour.

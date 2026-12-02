@@ -228,6 +228,8 @@ pub struct PaneState {
     pub unified: UnifiedPane,
     /// Its C pane shown as the IR viewer.
     pub ir: IrPane,
+    /// Its IR viewer's dropdown of stages' scrolling.
+    pub ir_stages_scroll: ScrollHandle,
     /// Its listing shown as the call graph.
     pub calls: CallsPane,
     /// Its tab bar's sideways scroll (the wheel and a touchpad
@@ -1704,6 +1706,7 @@ impl Workspace {
             hex: HexPane::default(),
             unified: UnifiedPane::default(),
             ir: IrPane::default(),
+            ir_stages_scroll: ScrollHandle::new(),
             calls: CallsPane::default(),
             tab_scroll: ScrollHandle::new(),
             tab_revealed: Cell::new(None),
