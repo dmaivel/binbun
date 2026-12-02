@@ -12,7 +12,7 @@ use binbun::cfg::{
     Block as EngineBlock, BlockId, EdgeKind, Exit, Function as EngineFunction, FunctionId,
 };
 use binbun_protocol::{Correction, Write};
-use binbun_session::{Session, Typed, Unit};
+use binbun_session::{Session, Typed, Unit, View};
 use pyo3::prelude::*;
 
 use crate::database::{Address, Db, Entry, decompile, touch, view_of};
@@ -600,7 +600,9 @@ impl Function {
     }
 
     /// Whether its C does what its machine code does (`binbun verify`,
-    /// the interactive check's fuel): a `Verification`. On a processor's
+    /// the interactive check's fuel): a `Verification`, of its exact C
+    /// unless `view` says (the check that rests on no assumption,
+    /// whatever view the database was opened in). On a processor's
     /// `profile` (a shipped profile's name or a file) if given.
     #[pyo3(signature = (*, view = None, profile = None, timeout = None))]
     fn verify(
@@ -610,7 +612,7 @@ impl Function {
         profile: Option<&str>,
         timeout: Option<f64>,
     ) -> PyResult<Verification> {
-        facts::verify(py, self, view_of(view, self.db.view)?, profile, timeout)
+        facts::verify(py, self, view_of(view, View::Exact)?, profile, timeout)
     }
 
     /// Why each variable has its type and name (`binbun why`).

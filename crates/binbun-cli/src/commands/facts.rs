@@ -50,11 +50,13 @@ struct Arguments<'a> {
     states_full: bool,
 }
 
-fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
+/// The arguments of `args`, the view `view` unless `--view` says
+/// (`verify`'s exact, `why`'s and `origin`'s the reading view).
+fn arguments(args: &[String], view: View) -> Result<Arguments<'_>, String> {
     let query = Query::default();
     let mut out = Arguments {
         positional: Vec::new(),
-        view: View::Reading,
+        view,
         states: verify::STATES,
         shaped: verify::SHAPED,
         seed: None,
@@ -127,7 +129,7 @@ fn view_name(view: View) -> &'static str {
     }
 }
 
-/// `verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped
+/// `verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped
 /// N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]`: one
 /// function checked against its L1 (the
 /// structure check and the differential from N random states, 16 by
@@ -148,7 +150,8 @@ fn view_name(view: View) -> &'static str {
 /// The report and the exit status ([`status`]), or what went wrong (exit
 /// status [`FAILED`]).
 pub fn verify(args: &[String]) -> Result<(String, u8), String> {
-    let flags = arguments(args)?;
+    // Exact unless asked: the check that rests on no assumption.
+    let flags = arguments(args, View::Exact)?;
     let (path, wanted) = match flags.positional[..] {
         [path] => (path, None),
         [path, wanted] => (path, Some(wanted)),
@@ -710,7 +713,7 @@ fn verify_every(database: &Database<'_>, path: &str, options: &Options) -> (Stri
 /// a hexadecimal address) over the program, with every function's
 /// evidence and each field's references.
 pub fn why(args: &[String]) -> Result<String, String> {
-    let flags = arguments(args)?;
+    let flags = arguments(args, View::Reading)?;
     let Some((&path, rest)) = flags.positional.split_first() else {
         return Err(USAGE.to_owned());
     };
@@ -1048,7 +1051,7 @@ fn coverage(database: &Database<'_>, path: &str, view: View) -> String {
 /// goes; `origin FILE --sample N [--seed S]`: N variables of N functions
 /// picked by the seed, with chain-length statistics.
 pub fn origin(args: &[String]) -> Result<String, String> {
-    let flags = arguments(args)?;
+    let flags = arguments(args, View::Reading)?;
     let query = Query {
         view: flags.view,
         depth: flags.depth,

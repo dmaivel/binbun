@@ -63,7 +63,7 @@ Two commands tell you how far to trust the C:
 
 ```sh
 binbun why /usr/bin/bash main                   # where each name and type comes from
-binbun verify /usr/bin/bash main                # the C run against the machine code on sampled states
+binbun verify /usr/bin/bash main                # the exact C run against the machine code on sampled states
 ```
 
 The same from Python:

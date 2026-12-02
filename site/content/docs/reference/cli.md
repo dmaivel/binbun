@@ -29,7 +29,7 @@ usage:
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
+  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
@@ -71,7 +71,7 @@ verify exits 0 when all it checked agrees (some functions may be not checkable),
   1 when a function differs (with --compare: between the processors), 2 when it
   fails (a file, a function or an argument wrong), 3 when nothing was checkable
 
-the reading view (the default; exact C: --view exact) assumes:
+the reading view (the default; verify checks exact C; --view picks) assumes:
   - every address a function dereferences (loads from, stores to, calls or jumps
     to) is canonical, and aligned for the type it is read or written as
   - the stack pointer is aligned at entry as the ABI says (x86-64: 16-byte
@@ -177,7 +177,7 @@ binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
 ### binbun verify
 
 ```text
-binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
+binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
               [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
 binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
               [--seed N] [--fuel N] [--save DIR] [--states-full]

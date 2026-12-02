@@ -405,7 +405,7 @@ A function, by its entry: found again on each use (a function gone after a re-an
 : Unstable: its variables live on arrival at the instruction holding `ea` in `view`, each with where it is: `l2(view=view).locations.at(ea)` (a tuple of `binbun.ir.Location`).
 
 `verify(*, view: View | Literal['exact', 'reading'] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Verification`
-: Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`. On a processor's `profile` (a shipped profile's name or a file) if given.
+: Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`, of its exact C unless `view` says (the check that rests on no assumption, whatever view the database was opened in). On a processor's `profile` (a shipped profile's name or a file) if given.
 
 `why(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> Explanation`
 : Why each variable has its type and name (`binbun why`).

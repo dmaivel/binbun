@@ -255,7 +255,7 @@ def test_facts_are_answered_and_kept(fixture_db: binbun.Database) -> None:
     verified = loop_sum.verify()
     assert verified.verdict == "agreed" and verified.agreed == verified.states > 0
     assert verified.function == loop_sum
-    assert verified.view is binbun.View.READING and verified.fuel == 1000
+    assert verified.view is binbun.View.EXACT and verified.fuel == 1000
     why = loop_sum.why()
     assert why.function == loop_sum
     assert why.items and all(isinstance(i, binbun.ExplanationItem) for i in why.items)

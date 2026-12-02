@@ -27,7 +27,7 @@ A width-based type is not a recovered source declaration. User declarations, deb
 
 ## Exact C and Reading View
 
-The command line and the Python package default to the reading view; `--view exact` (in Python, `view="exact"`) gives exact C. The GUI offers **Exact C** and **Reading View** beside the C. The reading view is restructured under explicit assumptions, not merely a different colour scheme.
+The command line and the Python package default to the reading view; `--view exact` (in Python, `view="exact"`) gives exact C. [Verify](@/docs/verify.md) checks exact C unless asked for the reading view. The GUI offers **Exact C** and **Reading View** beside the C. The reading view is restructured under explicit assumptions, not merely a different colour scheme.
 
 It assumes that addresses used by loads, stores, calls and jumps are canonical, and that the stack pointer is aligned at entry as the ABI requires (on x86-64, 16-byte aligned at the call, before the return address is pushed), so an instruction needing an aligned stack address, such as `movaps`, finds it aligned. On AArch64 it also assumes that a signed return address authenticates. Checks settled by these assumptions, and their traps, are hidden. Integer wrapping and unknown values are not discarded.
 

@@ -32,7 +32,7 @@
 //!                                    one function run from an example
 //!                                    state, its C with each line's values,
 //!                                    on a processor's profile if given
-//! binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
+//! binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
 //!               [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
 //!                                    a function (or every one) checked
 //!                                    against its L1 ([`binbun::queries::verify`]),
@@ -251,7 +251,7 @@ const USAGE: &str = "usage:
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view reading|exact] [--states N] [--shaped N]
+  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
@@ -320,7 +320,8 @@ const L1_SAMPLE: usize = 5000;
 /// ([`decompile::View::ASSUMPTIONS`]): each a bullet, wrapped at 80
 /// columns.
 fn assumptions() -> String {
-    let mut text = "the reading view (the default; exact C: --view exact) assumes:".to_owned();
+    let mut text =
+        "the reading view (the default; verify checks exact C; --view picks) assumes:".to_owned();
     for assumption in decompile::View::ASSUMPTIONS {
         text.push_str("\n  -");
         let mut column = 3;
