@@ -58,7 +58,10 @@ Functions: db.functions (len, iterate, [entry]) .get_at(ea) \
 .user_name .name_source .prototype .ranges .blocks .callers() .callees() \
 .xrefs_to() .xrefs_from() .decompile(view="exact"|"reading") .why() \
 .verify() .stages().
-C: doc = f.decompile(); doc.text, doc.lines (CLine: .number .text \
+C: doc = f.decompile(), the reading view the user sees; for memory safety \
+and faults read and verify the exact C, f.decompile(view="exact") and \
+f.verify(view="exact"): the reading view assumes every address canonical \
+and the stack canary intact, so it hides those faults. doc.text, doc.lines (CLine: .number .text \
 .addresses .function), doc.variables (CVariable: .name .type .kind), \
 doc.variable("v1").rename("count"), .set_type("size_t"), \
 doc.lines_of(ea) (the CLines made from ea).
