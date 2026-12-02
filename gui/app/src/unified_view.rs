@@ -42,6 +42,7 @@ use gpui_kit::{
 };
 
 use crate::arrows::{self, GAP, Geometry, Hit, LABEL_SCALE, LANE, StubStyle};
+use crate::code_row::{self, painted, snap};
 use crate::collab::token_column;
 use crate::context_menu::OwnItem;
 use crate::debug_column::{Elsewhere, Overview};
@@ -1928,6 +1929,18 @@ impl Workspace {
         lit: &[usize],
         marks: &[(std::ops::Range<usize>, u32)],
     ) -> StyledText {
+        let (text, runs) = self.unified_runs(parts, lit, marks);
+        StyledText::new(text).with_runs(runs)
+    }
+
+    /// `parts` as one text and its runs, the parts `lit` on the highlight,
+    /// the find bar's `marks` (bytes of the text) on theirs.
+    fn unified_runs(
+        &self,
+        parts: Vec<Part>,
+        lit: &[usize],
+        marks: &[(std::ops::Range<usize>, u32)],
+    ) -> (String, Vec<TextRun>) {
         let mut text = String::new();
         let mut runs = Vec::with_capacity(parts.len());
         for (i, (part, color, bold)) in parts.into_iter().enumerate() {
@@ -1941,7 +1954,7 @@ impl Workspace {
             runs.push(run);
             text.push_str(&part);
         }
-        StyledText::new(text).with_runs(marked(runs, marks))
+        (text, marked(runs, marks))
     }
 
     /// Pane `id`'s unified listing.
@@ -2107,6 +2120,8 @@ impl Workspace {
         // The stop of the one followed, in their colour.
         let followed = self.followed_stop();
         let followed_row = mark_row(followed.as_ref().map(|f| f.address));
+        let scale = window.scale_factor();
+        let font_size = px(self.code_size());
         for (k, y, is_pinned) in entries {
             let Some(row) = flat.rows.get(k) else {
                 break;
@@ -2265,12 +2280,7 @@ impl Workspace {
                 (ui, ground, row_h),
                 cx,
             );
-            let words = self.unified_text_lit(parts, &lit, &marks);
-            let words = match frame {
-                Some((k, open)) => ui.frame_row(k, open, words, row_h),
-                None => div().flex_none().child(words).into_any_element(),
-            };
-            let element = div()
+            let shell = div()
                 .absolute()
                 .top(px(y))
                 .left_0()
@@ -2278,83 +2288,150 @@ impl Workspace {
                 .h(px(row_h))
                 .whitespace_nowrap()
                 .overflow_hidden()
-                .when_some(base, |d, b| d.bg(hsla(b)))
-                .when_some(wash, |d, w| {
-                    d.child(div().absolute().size_full().bg(hsla(w)))
-                })
-                .when_some(rule, |d, c| d.border_t_1().border_color(hsla(c)))
-                .when_some(stripe, |d, color| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(self.z(STRIPE))
-                            .bg(hsla(color)),
-                    )
-                })
-                .children(cell.map(|cell| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(self.z(STRIPE))
-                        .w(self.z(DEBUG_COLUMN))
-                        .child(cell)
-                }))
-                .when_some(fold, |d, open| d.child(at(cols.fold).child(chevron(open))))
-                .child(
-                    at(cols.address)
-                        .w(px(cols.bytes - cols.address - cw * 0.5))
-                        .when_some(tint, |d, t| d.bg(hsla(t)))
-                        .text_color(hsla(place_color))
-                        .child(place),
-                )
-                .when_some(bytes, |d, bytes| {
-                    d.child(
-                        at(cols.bytes)
-                            .w(px(cols.marks - cols.bytes))
-                            .overflow_hidden()
-                            .child(self.unified_text_lit(bytes, &[], &byte_marks)),
-                    )
-                })
-                .when_some(inline_fold, |d, open| {
-                    d.child(at(start - 2.0 * cw).child(chevron(open)))
-                })
-                .child(
-                    at(start)
-                        .right_0()
-                        .child(
+                .when_some(base, |d, b| d.bg(hsla(b)));
+            let cell = cell.map(|cell| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(self.z(STRIPE))
+                    .w(self.z(DEBUG_COLUMN))
+                    .child(cell)
+            });
+            // A row of only its address, bytes and text is painted, not
+            // laid out, each where its column's box would put it; a header
+            // and a row with more keep their elements.
+            let plain = header == Header::None
+                && !is_pinned
+                && frame.is_none()
+                && fold.is_none()
+                && inline_fold.is_none()
+                && badge.is_none()
+                && snippet.is_empty()
+                && strip.is_none()
+                && meta.is_none();
+            let element = if plain {
+                let address = snap(cols.address, scale);
+                let stripe = stripe.map(|color| {
+                    code_row::Piece::Quad(0.0, snap(f32::from(self.z(STRIPE)), scale), hsla(color))
+                });
+                let tint = tint.map(|t| {
+                    let width = snap(cols.bytes - cols.address - cw * 0.5, scale);
+                    code_row::Piece::Quad(address, width, hsla(t))
+                });
+                let place = code_row::Piece::Text {
+                    left: address,
+                    runs: vec![self.text_run(place.len(), place_color, None)],
+                    text: place.into(),
+                    clip: None,
+                    centered: true,
+                };
+                // The bytes shown in their column only.
+                let bytes = bytes.map(|bytes| {
+                    let left = snap(cols.bytes, scale);
+                    let (text, runs) = self.unified_runs(bytes, &[], &byte_marks);
+                    code_row::Piece::Text {
+                        left,
+                        text: text.into(),
+                        runs,
+                        clip: Some((left, left + snap(cols.marks - cols.bytes, scale))),
+                        centered: true,
+                    }
+                });
+                let (text, runs) = self.unified_runs(parts, &lit, &marks);
+                let text = code_row::Piece::Text {
+                    left: snap(start, scale),
+                    text: text.into(),
+                    runs,
+                    clip: None,
+                    centered: true,
+                };
+                let pieces = stripe
+                    .into_iter()
+                    .chain(tint)
+                    .chain([place])
+                    .chain(bytes)
+                    .chain([text])
+                    .collect();
+                shell
+                    .children(cell)
+                    .child(painted(pieces, font_size, row_h))
+            } else {
+                let words = self.unified_text_lit(parts, &lit, &marks);
+                let words = match frame {
+                    Some((k, open)) => ui.frame_row(k, open, words, row_h),
+                    None => div().flex_none().child(words).into_any_element(),
+                };
+                shell
+                    .when_some(wash, |d, w| {
+                        d.child(div().absolute().size_full().bg(hsla(w)))
+                    })
+                    .when_some(rule, |d, c| d.border_t_1().border_color(hsla(c)))
+                    .when_some(stripe, |d, color| {
+                        d.child(
                             div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .h_full()
-                                .when_some(mask, |d, m| d.bg(hsla(m)).pr(self.z(4.0)))
-                                .child(words)
-                                .children(badge)
-                                .when(!snippet.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .ml(self.z(12.0))
-                                            .child(self.unified_text(snippet)),
-                                    )
-                                }),
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(self.z(STRIPE))
+                                .bg(hsla(color)),
                         )
-                        .child(div().flex_1().min_w(px(2.0 * cw)))
-                        .children(strip.map(|s| self.strip_bar(s)))
-                        .when_some(meta, |d, meta| {
-                            d.child(
+                    })
+                    .children(cell)
+                    .when_some(fold, |d, open| d.child(at(cols.fold).child(chevron(open))))
+                    .child(
+                        at(cols.address)
+                            .w(px(cols.bytes - cols.address - cw * 0.5))
+                            .when_some(tint, |d, t| d.bg(hsla(t)))
+                            .text_color(hsla(place_color))
+                            .child(place),
+                    )
+                    .when_some(bytes, |d, bytes| {
+                        d.child(
+                            at(cols.bytes)
+                                .w(px(cols.marks - cols.bytes))
+                                .overflow_hidden()
+                                .child(self.unified_text_lit(bytes, &[], &byte_marks)),
+                        )
+                    })
+                    .when_some(inline_fold, |d, open| {
+                        d.child(at(start - 2.0 * cw).child(chevron(open)))
+                    })
+                    .child(
+                        at(start)
+                            .right_0()
+                            .child(
                                 div()
                                     .flex_none()
-                                    .pr(self.z(10.0))
-                                    .text_color(hsla(quiet))
-                                    .child(meta),
+                                    .flex()
+                                    .items_center()
+                                    .h_full()
+                                    .when_some(mask, |d, m| d.bg(hsla(m)).pr(self.z(4.0)))
+                                    .child(words)
+                                    .children(badge)
+                                    .when(!snippet.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .ml(self.z(12.0))
+                                                .child(self.unified_text(snippet)),
+                                        )
+                                    }),
                             )
-                        }),
-                );
+                            .child(div().flex_1().min_w(px(2.0 * cw)))
+                            .children(strip.map(|s| self.strip_bar(s)))
+                            .when_some(meta, |d, meta| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .pr(self.z(10.0))
+                                        .text_color(hsla(quiet))
+                                        .child(meta),
+                                )
+                            }),
+                    )
+            };
             // The last pinned header closes the stack.
             let element = element.when(is_pinned && last_pinned == Some(k), |d| {
                 d.border_b_1().border_color(hsla(theme.border))

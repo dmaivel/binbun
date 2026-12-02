@@ -41,7 +41,7 @@ use gpui_kit::{
     Point, ScrollEvent, SharedString, StyledText, TextRun, UnderlineStyle, Window, div, px,
 };
 
-use crate::code_row::{Number, Painted, painted};
+use crate::code_row::{Piece, painted, snap};
 use crate::collab::{c_column, caret_bar, caret_wash, selection_wash};
 use crate::debug_column::Elsewhere;
 use crate::facts_view::FoundReveals;
@@ -453,6 +453,7 @@ impl Workspace {
         let mut field_box = None;
         // The widest line drawn, from the text's left edge.
         let mut widest: f32 = 0.0;
+        let scale = window.scale_factor();
         if let (Ok(from), Ok(to)) = (
             usize::try_from(first),
             usize::try_from(first.saturating_add(rows + extra + freed + 1)),
@@ -741,31 +742,50 @@ impl Workspace {
                 && stub.is_none()
                 && here.is_empty()
                 && !(n == state.c.line && mark.is_some());
-            let number_painted = (!marked_number).then(|| Number {
-                run: self.text_run(number.len(), number_color, None),
-                text: number,
-                tint: line.tint.map(|t| hsla(theme.tint(t))),
-            });
-            let font_size = px(self.code_size());
-            let paint = |number, text, washes| {
-                painted(Painted {
-                    number,
-                    text,
-                    washes,
-                    column,
-                    gutter,
-                    pad: f32::from(self.z(PAD)),
-                    sideways: sx,
-                    font_size,
-                    row_h,
-                })
+            // The number, painted unless a mark is beside it: the line's
+            // tint, then the number.
+            let number_pieces = if marked_number {
+                Vec::new()
+            } else {
+                let at = snap(column, scale);
+                let tint = line
+                    .tint
+                    .map(|t| Piece::Quad(at, snap(gutter - column, scale), hsla(theme.tint(t))));
+                tint.into_iter()
+                    .chain([Piece::Text {
+                        left: at,
+                        runs: vec![self.text_run(number.len(), number_color, None)],
+                        text: number,
+                        clip: None,
+                        centered: false,
+                    }])
+                    .collect()
             };
+            let font_size = px(self.code_size());
             if plain {
-                row = row.child(paint(
-                    number_painted,
-                    Some((SharedString::from(shown.text), runs)),
-                    washes,
-                ));
+                // The washes and the text, shown past the gutter (as
+                // [`scrolled`] clips them), from the scrolled content's
+                // left edge: placed `-gutter - sx` from the gutter's.
+                let clip = snap(gutter, scale);
+                let content = clip - snap(gutter + sx, scale);
+                let mut pieces: Vec<Piece> = washes
+                    .iter()
+                    .filter_map(|&(x, width, color)| {
+                        let left = content + snap(x, scale);
+                        let right = left + snap(width, scale);
+                        let left = left.max(clip);
+                        (right > left).then_some(Piece::Quad(left, right - left, color))
+                    })
+                    .collect();
+                pieces.push(Piece::Text {
+                    left: content + clip + snap(f32::from(self.z(PAD)), scale),
+                    text: SharedString::from(shown.text),
+                    runs,
+                    clip: Some((clip, f32::INFINITY)),
+                    centered: false,
+                });
+                pieces.extend(number_pieces);
+                row = row.child(painted(pieces, font_size, row_h));
             } else {
                 let mut body =
                     div()
@@ -861,8 +881,8 @@ impl Workspace {
                 }
                 body = body.children(marks);
                 row = row.child(scrolled(gutter, sx, body));
-                if number_painted.is_some() {
-                    row = row.child(paint(number_painted, None, Vec::new()));
+                if !number_pieces.is_empty() {
+                    row = row.child(painted(number_pieces, font_size, row_h));
                 }
             }
             row = row.children(numbers);

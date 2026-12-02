@@ -38,6 +38,7 @@ use gpui_kit::{
 };
 
 use crate::arrows::{self, End, GAP, Geometry, Hit, LABEL_SCALE, LANE};
+use crate::code_row::{Piece, painted, snap};
 use crate::collab::{TickStyle, caret_bar, caret_wash, selection_wash, token_column};
 use crate::debug_column::Elsewhere;
 use crate::highlight::Highlight;
@@ -275,6 +276,8 @@ impl Workspace {
         // The variable selected or hovered in the C: its operands lit.
         let lit_variable = self.lit_variable();
         let ui = self.ui();
+        let scale = window.scale_factor();
+        let font_size = px(self.code_size());
         for n in first..end {
             let Some(line) = listing.line(n) else {
                 break;
@@ -466,26 +469,6 @@ impl Workspace {
                 .map(|mark| self.mark_hint(mark));
             // The text, laid out from the row's left edge past the arrows,
             // scrolls sideways; the gutter and its marks stay put.
-            let body = div()
-                .pl(px(gutter))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .child(StyledText::new(text).with_runs(runs))
-                .children(frame)
-                .when_some(written, |d, written| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .ml(self.z(16.0))
-                            .text_color(hsla(theme.text_muted))
-                            .child(written),
-                    )
-                })
-                .when(!here.is_empty(), |d| {
-                    d.child(self.line_badges(&here, row_h))
-                })
-                .children(hint);
             let mut row = div()
                 .absolute()
                 .top(px(y))
@@ -494,8 +477,43 @@ impl Workspace {
                 .h(px(row_h))
                 .overflow_hidden()
                 .when_some(background, |d, b| d.bg(hsla(b)))
-                .children(washes)
-                .child(scrolled(gutter, sx, body));
+                .children(washes);
+            if frame.is_none() && written.is_none() && here.is_empty() && hint.is_none() {
+                // Only its text: painted where [`scrolled`] would put it,
+                // past the gutter, from the scrolled content's left edge
+                // (placed `-gutter - sx` from the gutter's).
+                let clip = snap(gutter, scale);
+                let text = Piece::Text {
+                    left: clip - snap(gutter + sx, scale) + clip,
+                    text: text.into(),
+                    runs,
+                    clip: Some((clip, f32::INFINITY)),
+                    centered: true,
+                };
+                row = row.child(painted(vec![text], font_size, row_h));
+            } else {
+                let body = div()
+                    .pl(px(gutter))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(StyledText::new(text).with_runs(runs))
+                    .children(frame)
+                    .when_some(written, |d, written| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .ml(self.z(16.0))
+                                .text_color(hsla(theme.text_muted))
+                                .child(written),
+                        )
+                    })
+                    .when(!here.is_empty(), |d| {
+                        d.child(self.line_badges(&here, row_h))
+                    })
+                    .children(hint);
+                row = row.child(scrolled(gutter, sx, body));
+            }
             if in_lit {
                 row = row.child(
                     div()
