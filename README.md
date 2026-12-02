@@ -44,9 +44,9 @@ cargo add binbun-disasm     # Rust: the disassemblers, x86 and AArch64
 
 For C and C++, `libbinbun` (the decoders, so far) and its headers are in every [release](https://github.com/dmaivel/binbun/releases).
 
-## Quickstart: the command line
+## Quickstart: CLI
 
-The `binbun` executable opens the app with no arguments and runs a command with one. Each command takes the binary first and prints to standard output. On Linux, with bash as the example (its addresses differ between builds):
+The `binbun` executable opens the app with no arguments and runs a command with one:
 
 ```sh
 binbun functions /usr/bin/bash                  # every function: entry, blocks, name
@@ -57,7 +57,7 @@ binbun xrefs /usr/bin/bash main                 # what refers to it
 binbun strings /usr/bin/bash --referenced
 ```
 
-C is in the reading view by default, as in the app: it assumes the checks the processor makes on the way, such as a canonical address or an aligned stack, and its first line counts those assumptions (`binbun --help` lists them). `--view exact` keeps each check in the code. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
+C is in the reading view by default, as in the app: it assumes the checks the processor makes on the way, such as a canonical address or an aligned stack. `--view exact` keeps each check in the code. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
 
 Two commands tell you how far to trust the C:
 
@@ -125,13 +125,15 @@ A function goes from machine code to C through three intermediate representation
 | Lower, simplify, structure and type | **L2**: statements over typed variables | `binbun-decompile`, `binbun-typeinfer` |
 | Print | C, over `binbun_defs.h` | `binbun-print` |
 
-Each L2 statement keeps the instructions and L1 values it came from, so every line of C leads back to its instructions. `verify` runs a function's L1 and the L2 its C prints on the same sampled states and compares what they do.
+Each line of C keeps the instructions it came from, so you can always trace it back. `verify` runs a function's L1 and its final L2 on the same sampled states and compares what they do.
 
-`binbun stages FILE FUNCTION` lists the steps one function goes through; `--stage NAME` prints one, and `--diff` with it marks what changed from the step before. Here is `square`, compiled with `gcc -O2` (GCC 16, x86-64):
+### Example: `square`
 
 ```c
 int square(int x) { return x * x; }
 ```
+
+**1. Machine code.** On x86-64, `gcc -O2` compiles it to three instructions:
 
 ```text
 0x1130  imul edi, edi
@@ -139,47 +141,32 @@ int square(int x) { return x * x; }
 0x1135  ret
 ```
 
-Lifting gives 37 lines of L1. The entry block takes every register and flag as a value (`v7` is `rdi`, `v4` is `rsp`). `imul` multiplies the sign-extended halves at 64 bits, keeps the low 32 and sets the carry and overflow flags from whether the product fit. The flags the manual leaves undefined become `undefined` sites, which a processor profile (`--profile`) can answer. `ret` checks that the stack pointer and the return address are canonical before it returns.
-
-<details>
-<summary>L1 after lifting (the instructions' block)</summary>
+**2. L1: every effect spelled out.** `imul edi, edi` takes the low 32 bits of `rdi` (`v7`) twice, sign-extends both to 64 bits, multiplies them and keeps the low 32 bits. The flags `imul` sets and the checks `ret` makes are spelled out too: 37 lines in all.
 
 ```text
-b1 @0x1130 ():
-  0x1130  v84:32 = extract v7, 0, 32
-  0x1130  v85:32 = extract v7, 0, 32
-  0x1130  v86:64 = sext v84
-  0x1130  v87:64 = sext v85
-  0x1130  v88:64 = mul v86, v87
-  0x1130  v89:32 = extract v88, 0, 32
-  0x1130  v90:64 = sext v89
-  0x1130  v91:1 = ne v90, v88
-  0x1130  v92:64 = zext v89
-  0x1130  v93:1 = undefined @imul2.sf(v84, v85, v21, v89, v91)
-  0x1130  v94:1 = undefined @imul2.zf(v84, v85, v20, v89, v91)
-  0x1130  v95:1 = undefined @imul2.af(v84, v85, v19, v89, v91)
-  0x1130  v96:1 = undefined @imul2.pf(v84, v85, v18, v89, v91)
-  0x1133  v97:32 = extract v92, 0, 32
-  0x1133  v98:64 = zext v97
-  0x1135  v99:48 = extract v4, 0, 48
-  0x1135  v100:64 = sext v99
-  0x1135  v101:1 = ne v100, v4
-  branch v101, b2(), b3()
+0x1130  v84:32 = extract v7, 0, 32
+0x1130  v85:32 = extract v7, 0, 32
+0x1130  v86:64 = sext v84
+0x1130  v87:64 = sext v85
+0x1130  v88:64 = mul v86, v87
+0x1130  v89:32 = extract v88, 0, 32
 ```
 
-</details>
+**3. L2: statements over variables.** Lowering keeps only what the result depends on (the flags go) and turns values into variables; `v0` is the parameter in `rdi`:
 
-Lowering turns the L1 into L2 statements over variables, each annotated with what it came from (`%v86` an L1 value, `@0x1130` an instruction, `^b1` a block). The passes after it rewrite those statements:
+```text
+v1 = sext.64(v0)
+v2 = zext.64(extract(mul(v1, v1), 0, 32))
+return extract(v2, 0, 32)
+```
 
-| After | `square`'s statements |
-|---|---|
-| `lowering` | `v1 = sext.64(v0)`, `v2 = zext.64(extract(mul(v1, v1), 0, 32))`, `return extract(v2, 0, 32)`, between gotos and labels |
-| `structure` | the same three, without the gotos |
-| `propagate`, `dead-code` | `v1 = sext.64(v0)`, `return extract(zext.64(extract(mul(v1, v1), 0, 32)), 0, 32)` |
-| `narrow` | `v4 = extract(sext.64(v0), 0, 32)`, `return extract(zext.64(extract(mul(sext.64(v4), sext.64(v4)), 0, 32)), 0, 32)` |
-| `rules` | `v4 = v0`, `return mul(v4, v4)`: the low 32 bits of a product of sign-extended values are the 32-bit product |
-| `propagate`, `dead-code` | `return mul(v0, v0)` |
-| `c` | `return a1 * a1;` |
+**4. Simplified.** Passes substitute the variables and cancel the widening and narrowing: the low 32 bits of a 64-bit product of sign-extended values are the 32-bit product.
+
+```text
+return mul(v0, v0)
+```
+
+**5. C.** The printer gives it types and names:
 
 ```c
 int32_t square(int32_t a1)
@@ -188,78 +175,7 @@ int32_t square(int32_t a1)
 }
 ```
 
-A loop takes more passes. Here is `sum` from the same file, in the reading view:
-
-```c
-int sum(const int *values, int n) {
-    int total = 0;
-    for (int i = 0; i < n; i++)
-        total += values[i];
-    return total;
-}
-```
-
-`structure` finds a `do … while` that walks a pointer, `array-loops` turns the pointer into an index, and `loops` makes the loop a `for`:
-
-<details>
-<summary>L2 after <code>structure</code>, <code>array-loops</code> and <code>loops</code> (statements only, their provenance left out)</summary>
-
-```text
-structure:
-  s5: if or(ne(extract(v2, 31, 1), 0x0:1), eq(v2, 0x0:32)) {
-    s43: return 0x0:32
-  }
-  s7: v3 = add(add(0x0:64, v0), mul(zext.64(v1), 0x4:64))
-  s8: v6 = 0x0:64
-  s44: do {
-    s11: v4 = extract(v6, 0, 32)
-    s12: v5 = add(0x0:64, v0)
-    s25: v6 = zext.64(add(v4, mem<bits32>(v5)))
-    s26: v0 = add(v0, 0x4:64)
-  } while ne(v0, v3)
-  s39: return extract(v6, 0, 32)
-
-array-loops:
-  s5: if sle(v1, 0x0:32) {
-    s43: return 0x0:32
-  }
-  s7: v3 = add(v0, mul(zext.64(v1), 0x4:64))
-  s8: v8 = 0x0:32
-  s45: v9 = 0x0:64
-  s44: do {
-    s25: v8 = add(v8, mem<bits32>(add(v0, mul(v9, 0x4:64))))
-    s26: v9 = add(v9, 0x1:64)
-  } while ne(v9, zext.64(v1))
-  s39: return v8
-
-loops:
-  s5: if sle(v1, 0x0:32) {
-    s43: return 0x0:32
-  }
-  s8: v8 = 0x0:32
-  s44: for (s45: v9 = 0x0:64; ult(v9, zext.64(v1)); s26: v9 = add(v9, 0x1:64)) {
-    s25: v8 = add(v8, mem<bits32>(add(v0, mul(v9, 0x4:64))))
-  }
-  s39: return v8
-```
-
-</details>
-
-```c
-int32_t sum(int32_t *a1, int32_t a2)
-{
-    if (a2 <= 0)
-        return 0;
-
-    int32_t result = 0;
-    for (uint64_t i = 0; i < (uint64_t)a2; i++)
-        result += a1[i];
-
-    return result;
-}
-```
-
-In exact C, the loop also tests that each address it loads from is canonical, since the load would fault otherwise; the reading view assumes it and says so in a comment above the function.
+To follow any function through every step, run `binbun stages FILE FUNCTION`; `--stage NAME` prints one step, and `--diff` shows what it changed.
 
 ## Benchmarks
 
