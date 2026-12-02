@@ -43,6 +43,7 @@ mod breakpoints_view;
 mod c_view;
 mod callers_view;
 mod calls_view;
+mod code_row;
 mod collab;
 #[cfg(feature = "collab")]
 mod collab_net;

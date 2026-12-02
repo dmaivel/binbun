@@ -38,9 +38,10 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollEvent, StyledText, TextRun, UnderlineStyle, Window, div, px,
+    Point, ScrollEvent, SharedString, StyledText, TextRun, UnderlineStyle, Window, div, px,
 };
 
+use crate::code_row::{Number, Painted, painted};
 use crate::collab::{c_column, caret_bar, caret_wash, selection_wash};
 use crate::debug_column::Elsewhere;
 use crate::facts_view::FoundReveals;
@@ -568,11 +569,12 @@ impl Workspace {
             } else {
                 runs
             };
-            let number = format!(
+            let number: SharedString = format!(
                 "{:>w$} ",
                 n + 1,
                 w = document.lines.len().to_string().len().max(3)
-            );
+            )
+            .into();
             let number_color = if n == state.c.line {
                 theme.active_line_number
             } else {
@@ -581,12 +583,14 @@ impl Workspace {
             let y = f(k) * row_h - offset + shift;
             let len = document.line_text(n).chars().count();
             let left = gutter + f32::from(self.z(PAD));
-            let washes = selections.iter().filter_map(|&(range, color)| {
-                let (start, end) = columns_on(range, n, len)?;
-                let x = left + f(start as u64) * char_w;
-                let width = f((end - start) as u64) * char_w;
-                Some(selection_wash(color, (x, Some(width)), row_h))
-            });
+            let washes: Vec<(f32, f32, Hsla)> = selections
+                .iter()
+                .filter_map(|&(range, color)| {
+                    let (start, end) = columns_on(range, n, len)?;
+                    let x = left + f(start as u64) * char_w;
+                    Some((x, f((end - start) as u64) * char_w, color))
+                })
+                .collect();
             let reveal = reveals.get(&n).map(|reveal| {
                 if state.c.reveal == Some(n) && !reveal.exact.is_empty() {
                     card = exact
@@ -605,28 +609,26 @@ impl Workspace {
                 .when_some(background, |d, b| d.bg(hsla(b)));
             // The gutter stays put (the numbers past the debug column); the
             // rest, laid out from the row's left edge, scrolls sideways
-            // past it.
-            let numbers = div()
-                .absolute()
-                .top_0()
-                .left(px(column))
-                .w(px(gutter - column))
-                .h_full()
-                .text_color(hsla(number_color))
-                .when_some(line.tint, |d, t| d.bg(hsla(theme.tint(t))))
-                .child(number)
-                .children(reveal)
-                .when_some(bookmarked.get(&n), |d, colors| {
-                    // Past the reveal mark: the first bar a pixel after it
-                    // (at 100%).
-                    d.children(self.bookmark_marks(colors, row_h, REVEAL - 1.0))
-                });
-            let mut body = div()
-                .flex()
-                .whitespace_nowrap()
-                .children(washes)
-                .child(div().flex_none().w(px(gutter)));
-            let text = div().flex().flex_none().pl(self.z(PAD));
+            // past it. The number is painted ([`painted`]) unless a mark is
+            // beside it.
+            let marked_number = reveal.is_some() || bookmarked.contains_key(&n);
+            let numbers = marked_number.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(column))
+                    .w(px(gutter - column))
+                    .h_full()
+                    .text_color(hsla(number_color))
+                    .when_some(line.tint, |d, t| d.bg(hsla(theme.tint(t))))
+                    .child(number.clone())
+                    .children(reveal)
+                    .when_some(bookmarked.get(&n), |d, colors| {
+                        // Past the reveal mark: the first bar a pixel after
+                        // it (at 100%).
+                        d.children(self.bookmark_marks(colors, row_h, REVEAL - 1.0))
+                    })
+            });
             let editing_line = shown.field.is_some() && editing;
             // Weak evidence: a dotted underline under each marked token.
             let marks: Vec<AnyElement> = why
@@ -726,93 +728,144 @@ impl Workspace {
                 .as_ref()
                 .filter(|(_, at, _)| *at == n)
                 .map(|(c, ..)| *c);
-            let text = match (
-                shown.field.and_then(|at| shown.pieces.get(at)),
-                self.field.as_ref().filter(|e| e.pane == id),
-                owner,
-            ) {
-                // The line's code, then `// ` where the field goes.
-                (_, _, Some(edit)) => {
-                    let end = document.code_end(n).min(shown.text.len());
-                    let code = shown.text.get(..end).unwrap_or("");
-                    let mut code_runs = runs_covering(&runs, 0, end);
-                    code_runs.push(self.text_run(4, theme.role(Role::Comment), None));
-                    let x = gutter
-                        + f32::from(self.z(PAD))
-                        + f(code.chars().count() as u64 + 4) * char_w;
-                    field_box = Some(self.comment_box(edit, x - sx, y, row_h));
-                    text.child(StyledText::new(format!("{code} // ")).with_runs(code_runs))
-                }
-                (Some(piece), Some(edit), None) => {
-                    let before = shown.text[..piece.range.start].to_owned();
-                    let after = shown.text[piece.range.end..].to_owned();
-                    let before_runs = runs_covering(&runs, 0, piece.range.start);
-                    let after_runs = runs_covering(&runs, piece.range.end, shown.text.len());
-                    let columns: usize = shown.text[piece.range.clone()]
-                        .chars()
-                        .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
-                        .sum();
-                    let width = f(columns.max(1) as u64 + 2) * self.char_width.unwrap_or(8.0);
-                    text.items_center()
-                        .when(!before.is_empty(), |d| {
-                            d.child(StyledText::new(before).with_runs(before_runs))
-                        })
-                        .child(
-                            div()
-                                .w(px(width))
-                                .h(px(row_h - 2.0))
-                                // The input lays its line out at the line
-                                // height it inherits: the box's inside, so
-                                // the name sits where the line's text does.
-                                .line_height(px(row_h - 4.0))
-                                .bg(hsla(solid(theme.editor)))
-                                .border_1()
-                                .rounded(px(2.0))
-                                .border_color(hsla(if edit.error {
-                                    theme.error
-                                } else {
-                                    theme.border_focused
-                                }))
-                                .text_color(hsla(theme.text))
-                                // A click in the field moves its caret; the
-                                // pane's own click would close the field.
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(FieldInput::new(&edit.input)),
-                        )
-                        .when(!after.is_empty(), |d| {
-                            d.child(StyledText::new(after).with_runs(after_runs))
-                        })
-                }
-                _ => text.child(StyledText::new(shown.text).with_runs(runs)),
+            let mark = talked.get(&n).and_then(|mark| self.line_mark_of(mark));
+            let here: Vec<_> = remote.get(&n).into_iter().flatten().collect();
+            let field_edit = shown.field.and_then(|at| shown.pieces.get(at)).is_some()
+                && self.field.as_ref().is_some_and(|e| e.pane == id);
+            // A row of only its text, its number and selections is painted,
+            // not laid out; one with more keeps its elements.
+            let plain = owner.is_none()
+                && !field_edit
+                && marks.is_empty()
+                && pills.is_empty()
+                && stub.is_none()
+                && here.is_empty()
+                && !(n == state.c.line && mark.is_some());
+            let number_painted = (!marked_number).then(|| Number {
+                run: self.text_run(number.len(), number_color, None),
+                text: number,
+                tint: line.tint.map(|t| hsla(theme.tint(t))),
+            });
+            let font_size = px(self.code_size());
+            let paint = |number, text, washes| {
+                painted(Painted {
+                    number,
+                    text,
+                    washes,
+                    column,
+                    gutter,
+                    pad: f32::from(self.z(PAD)),
+                    sideways: sx,
+                    font_size,
+                    row_h,
+                })
             };
-            body = body.child(text);
-            body = body.when(!pills.is_empty() || stub.is_some(), |d| {
-                d.child(
+            if plain {
+                row = row.child(paint(
+                    number_painted,
+                    Some((SharedString::from(shown.text), runs)),
+                    washes,
+                ));
+            } else {
+                let mut body =
                     div()
                         .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(self.z(4.0))
-                        .ml(self.z(16.0))
-                        .children(pills)
-                        .children(stub),
-                )
-            });
-            let mark = talked.get(&n).and_then(|mark| self.line_mark_of(mark));
-            // The cursor line's threads and findings, said at its end.
-            if n == state.c.line
-                && let Some(mark) = &mark
-            {
-                body = body.child(self.mark_hint(mark));
+                        .whitespace_nowrap()
+                        .children(washes.iter().map(|&(x, width, color)| {
+                            selection_wash(color, (x, Some(width)), row_h)
+                        }))
+                        .child(div().flex_none().w(px(gutter)));
+                let text = div().flex().flex_none().pl(self.z(PAD));
+                let text = match (
+                    shown.field.and_then(|at| shown.pieces.get(at)),
+                    self.field.as_ref().filter(|e| e.pane == id),
+                    owner,
+                ) {
+                    // The line's code, then `// ` where the field goes.
+                    (_, _, Some(edit)) => {
+                        let end = document.code_end(n).min(shown.text.len());
+                        let code = shown.text.get(..end).unwrap_or("");
+                        let mut code_runs = runs_covering(&runs, 0, end);
+                        code_runs.push(self.text_run(4, theme.role(Role::Comment), None));
+                        let x = gutter
+                            + f32::from(self.z(PAD))
+                            + f(code.chars().count() as u64 + 4) * char_w;
+                        field_box = Some(self.comment_box(edit, x - sx, y, row_h));
+                        text.child(StyledText::new(format!("{code} // ")).with_runs(code_runs))
+                    }
+                    (Some(piece), Some(edit), None) => {
+                        let before = shown.text[..piece.range.start].to_owned();
+                        let after = shown.text[piece.range.end..].to_owned();
+                        let before_runs = runs_covering(&runs, 0, piece.range.start);
+                        let after_runs = runs_covering(&runs, piece.range.end, shown.text.len());
+                        let columns: usize = shown.text[piece.range.clone()]
+                            .chars()
+                            .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
+                            .sum();
+                        let width = f(columns.max(1) as u64 + 2) * self.char_width.unwrap_or(8.0);
+                        text.items_center()
+                            .when(!before.is_empty(), |d| {
+                                d.child(StyledText::new(before).with_runs(before_runs))
+                            })
+                            .child(
+                                div()
+                                    .w(px(width))
+                                    .h(px(row_h - 2.0))
+                                    // The input lays its line out at the line
+                                    // height it inherits: the box's inside, so
+                                    // the name sits where the line's text does.
+                                    .line_height(px(row_h - 4.0))
+                                    .bg(hsla(solid(theme.editor)))
+                                    .border_1()
+                                    .rounded(px(2.0))
+                                    .border_color(hsla(if edit.error {
+                                        theme.error
+                                    } else {
+                                        theme.border_focused
+                                    }))
+                                    .text_color(hsla(theme.text))
+                                    // A click in the field moves its caret; the
+                                    // pane's own click would close the field.
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(FieldInput::new(&edit.input)),
+                            )
+                            .when(!after.is_empty(), |d| {
+                                d.child(StyledText::new(after).with_runs(after_runs))
+                            })
+                    }
+                    _ => text.child(StyledText::new(shown.text).with_runs(runs)),
+                };
+                body = body.child(text);
+                body = body.when(!pills.is_empty() || stub.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(self.z(4.0))
+                            .ml(self.z(16.0))
+                            .children(pills)
+                            .children(stub),
+                    )
+                });
+                // The cursor line's threads and findings, said at its end.
+                if n == state.c.line
+                    && let Some(mark) = &mark
+                {
+                    body = body.child(self.mark_hint(mark));
+                }
+                if !here.is_empty() {
+                    body = body.child(self.line_badges(&here, row_h));
+                }
+                body = body.children(marks);
+                row = row.child(scrolled(gutter, sx, body));
+                if number_painted.is_some() {
+                    row = row.child(paint(number_painted, None, Vec::new()));
+                }
             }
-            let here: Vec<_> = remote.get(&n).into_iter().flatten().collect();
-            if !here.is_empty() {
-                body = body.child(self.line_badges(&here, row_h));
-            }
-            body = body.children(marks);
-            row = row.child(scrolled(gutter, sx, body)).child(numbers);
+            row = row.children(numbers);
             // The pc's arrow and the breakpoint, in the debug column; a
             // line made from instructions can take one.
             let settable = !line.addresses.is_empty();
