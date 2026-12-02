@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use binbun_gui_view::FunctionId;
 use binbun_gui_view::graph_memory::{GraphMemory, Pan};
 use binbun_gui_view::hex::SideSplit;
-use binbun_gui_view::layout::{PaneId, Tab, TabId};
+use binbun_gui_view::layout::{Layout, PaneId, Tab, TabId};
 use binbun_gui_view::layout_file::{SavedLayout, SavedPlace, SavedSplit, SavedTab};
 use binbun_gui_view::session::{Project, Session};
 use binbun_gui_view::tabs::View;
@@ -216,7 +216,15 @@ impl Workspace {
             let i = functions.binary_search_by_key(&entry, |&(e, _)| e).ok()?;
             functions.get(i).map(|&(_, id)| id)
         };
-        let mut layout = split.layout.map_tabs(|tab| match tab {
+        // A terminal is the window's, not the binary's: with one running in
+        // the window's dock (which stays, below), the saved dock's stand
+        // for it and none starts again; else each reopening would add as
+        // many shells as were saved.
+        let mut saved = split.layout;
+        if self.dock_has_terminal() {
+            close_dock_terminals(&mut saved);
+        }
+        let mut layout = saved.map_tabs(|tab| match tab {
             SavedTab::Listing => Some(TabKind::Listing),
             SavedTab::C { entry, view } => Some(TabKind::C {
                 function: match entry {
@@ -279,5 +287,82 @@ impl Workspace {
             }
         }
         true
+    }
+
+    /// Whether the window's bottom dock holds a terminal of its own (not a
+    /// program's, which goes with its run).
+    fn dock_has_terminal(&self) -> bool {
+        self.layout
+            .dock()
+            .and_then(|id| self.layout.pane(id))
+            .is_some_and(|pane| {
+                pane.tabs.iter().any(|tab| {
+                    matches!(tab.content, TabKind::Terminal(id) if !self.is_program_terminal(id))
+                })
+            })
+    }
+}
+
+/// Closes the terminals of `saved`'s bottom dock, shown or hidden (the dock
+/// goes if nothing else is in it).
+fn close_dock_terminals(saved: &mut Layout<SavedTab>) {
+    let Some(dock) = saved.dock() else {
+        return;
+    };
+    while let Some(index) = saved.pane(dock).and_then(|pane| {
+        pane.tabs
+            .iter()
+            .position(|tab| tab.content == SavedTab::Terminal)
+    }) {
+        saved.close_tab(dock, index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved layout: a code pane holding `code`'s tab, a dock holding
+    /// `dock`'s, hidden or not (0 the console, 1 the listing, any other
+    /// number a terminal).
+    fn saved(code: u32, dock: &[u32], hidden: bool) -> Layout<SavedTab> {
+        let mut layout = Layout::new(code);
+        for &tab in dock {
+            layout.open_in_dock(tab, false);
+        }
+        if hidden {
+            layout.hide_dock();
+        }
+        layout.map_tabs(|&tab| {
+            Some(match tab {
+                0 => SavedTab::Console,
+                1 => SavedTab::Listing,
+                _ => SavedTab::Terminal,
+            })
+        })
+    }
+
+    /// The dock's terminals close, shown or hidden, the rest of it staying
+    /// as it was; a dock of terminals alone goes; a terminal in a pane of
+    /// code is not the dock's and stays.
+    #[test]
+    fn a_saved_docks_terminals_close() {
+        for hidden in [false, true] {
+            let mut layout = saved(1, &[2, 0, 3], hidden);
+            close_dock_terminals(&mut layout);
+            let dock = layout.dock().and_then(|id| layout.pane(id)).unwrap();
+            let tabs: Vec<&SavedTab> = dock.tabs.iter().map(|tab| &tab.content).collect();
+            assert_eq!(tabs, [&SavedTab::Console], "hidden: {hidden}");
+            assert_eq!(layout.dock_shown(), !hidden);
+
+            let mut layout = saved(4, &[2, 3], hidden);
+            close_dock_terminals(&mut layout);
+            assert_eq!(layout.dock(), None, "hidden: {hidden}");
+            let code: Vec<&SavedTab> = layout
+                .panes()
+                .flat_map(|pane| pane.tabs.iter().map(|tab| &tab.content))
+                .collect();
+            assert_eq!(code, [&SavedTab::Terminal]);
+        }
     }
 }
