@@ -117,7 +117,7 @@ impl Workspace {
         }
         match Pathfinder::load(&file) {
             Ok(question) => ui.question = question,
-            Err(error) => self.error = Some(error),
+            Err(error) => self.fail(error),
         }
         let ui = &mut self.calls.pathfinder;
         ui.loaded = Some(file);
@@ -130,7 +130,7 @@ impl Workspace {
         if let Some(file) = &self.calls.pathfinder.loaded
             && let Err(error) = self.calls.pathfinder.question.save(file)
         {
-            self.error = Some(error);
+            self.fail(error);
         }
         self.search_paths();
     }

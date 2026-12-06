@@ -1462,7 +1462,7 @@ impl Workspace {
                     (_, None) => Ok(()),
                 };
                 if let Err(error) = done {
-                    self.error = Some(error);
+                    self.fail(error);
                     if edit.field.var().is_none() {
                         self.field = Some(FieldEdit {
                             error: true,
@@ -1509,6 +1509,7 @@ impl Workspace {
             TabKind::Listing
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }

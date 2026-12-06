@@ -71,6 +71,7 @@ mod ir_view;
 mod layout_save;
 mod listing_view;
 mod lists;
+mod log_view;
 mod modules_view;
 mod overlays;
 mod panel_buttons;

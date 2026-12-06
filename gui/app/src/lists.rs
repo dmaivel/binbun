@@ -171,6 +171,7 @@ impl Workspace {
             | TabKind::C { .. }
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Struct(_)
             | TabKind::Found(_) => return,
@@ -231,6 +232,7 @@ impl Workspace {
             | TabKind::C { .. }
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Struct(_)
             | TabKind::Found(_) => None,
@@ -292,7 +294,7 @@ impl Workspace {
         let name = listing
             .shown_name(address, overlay)
             .map_or_else(|| format!("{address:X}"), |n| format!("{n} ({address:X})"));
-        self.error = Some(format!("{name} is outside every section of the image"));
+        self.fail(format!("{name} is outside every section of the image"));
         None
     }
 
@@ -465,6 +467,7 @@ impl Workspace {
                 | TabKind::C { .. }
                 | TabKind::Settings
                 | TabKind::Console
+                | TabKind::Log
                 | TabKind::Terminal(_)
                 | TabKind::Strings
                 | TabKind::Struct(_)

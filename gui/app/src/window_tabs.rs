@@ -59,7 +59,8 @@ impl Default for WindowTabs {
 }
 
 /// What a window tab of `layout` shows instead of a place (the settings,
-/// a struct, the console, a terminal): a lone pane holding only it.
+/// a struct, the console, a terminal, the log): a lone pane holding only
+/// it.
 fn tool_of(layout: &Layout<TabKind>) -> Option<&TabKind> {
     let mut panes = layout.code_panes();
     let pane = panes.next()?;
@@ -69,7 +70,11 @@ fn tool_of(layout: &Layout<TabKind>) -> Option<&TabKind> {
     let tab = pane.tabs.first()?;
     matches!(
         tab.content,
-        TabKind::Settings | TabKind::Struct(_) | TabKind::Console | TabKind::Terminal(_)
+        TabKind::Settings
+            | TabKind::Struct(_)
+            | TabKind::Console
+            | TabKind::Terminal(_)
+            | TabKind::Log
     )
     .then_some(&tab.content)
 }
@@ -460,6 +465,7 @@ impl Workspace {
                 TabKind::Struct(target) => self.struct_tab_label(target),
                 TabKind::Console => "Console".to_owned(),
                 TabKind::Terminal(id) => self.terminal_title(*id),
+                TabKind::Log => "Log".to_owned(),
                 TabKind::Settings
                 | TabKind::Listing
                 | TabKind::C { .. }

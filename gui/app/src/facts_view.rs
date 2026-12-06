@@ -464,14 +464,14 @@ impl Workspace {
             && let Ok(profile) = profile::resolve(name)
             && let Some(Err(why)) = self.processor_fit(&profile)
         {
-            self.error = Some(why);
+            self.fail(why);
             return;
         }
         let Some(session) = &self.session else {
             return;
         };
         if let Err(error) = session.core().set_processor(name) {
-            self.error = Some(error.to_string());
+            self.fail(error.to_string());
             return;
         }
         self.facts.ignored_processor = None;
@@ -576,7 +576,7 @@ impl Workspace {
                             shown.error = None;
                         }
                         Err(error) => {
-                            self.error = Some(error.clone());
+                            self.log.fail(error.clone());
                             shown.error = Some(error);
                         }
                     }
@@ -902,7 +902,7 @@ impl Workspace {
             return;
         };
         if let Err(error) = session.reject_signature(entry) {
-            self.error = Some(error);
+            self.fail(error);
             return;
         }
         self.facts.card = None;
@@ -955,7 +955,7 @@ impl Workspace {
             let at = self.current_address()?;
             listing.function_of(at).map(|(_, entry)| entry)
         }) else {
-            self.error = Some("No function at the cursor to run".to_owned());
+            self.fail("No function at the cursor to run".to_owned());
             return;
         };
         let shows_c = self.layout.panes().any(|p| {
@@ -1200,6 +1200,7 @@ impl Workspace {
             }
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -1516,7 +1517,7 @@ impl Workspace {
                 states.push(Arc::new(state.clone()));
                 states.sort_by(|a, b| a.name.cmp(&b.name));
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -1773,7 +1774,7 @@ impl Workspace {
         if parameters.is_empty() {
             self.facts.form = None;
             if let Err(error) = self.new_state(k, &function, &[]) {
-                self.error = Some(error);
+                self.fail(error);
             }
             return;
         }

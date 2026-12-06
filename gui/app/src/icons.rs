@@ -112,6 +112,7 @@ icon_assets!(
         Route,
         Rows2,
         Rows3,
+        ScrollText,
         Square,
         SquareCheck,
         TextAlignStart,

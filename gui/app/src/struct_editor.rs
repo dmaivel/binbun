@@ -269,7 +269,7 @@ impl Workspace {
             }
         }
         if let Some(why) = refused {
-            self.error = Some(why);
+            self.fail(why);
             return;
         }
         if let Some(state) = self.panes.get_mut(&id) {
@@ -718,6 +718,7 @@ impl Workspace {
                 | TabKind::C { .. }
                 | TabKind::Settings
                 | TabKind::Console
+                | TabKind::Log
                 | TabKind::Terminal(_)
                 | TabKind::Strings
                 | TabKind::Xrefs { .. }

@@ -143,7 +143,7 @@ impl Workspace {
             .ok_or_else(|| "no address at the cursor".to_owned())
             .and_then(|address| self.correct(op, address));
         if let Err(error) = done {
-            self.error = Some(error);
+            self.fail(error);
         }
         true
     }

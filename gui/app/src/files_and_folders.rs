@@ -53,7 +53,7 @@ impl Workspace {
             Command::FilesAndFolders => self.open_files_and_folders(window, cx),
             Command::RevealProjects => match Place::Projects.path() {
                 Some(dir) => self.reveal(&dir, cx),
-                None => self.error = Some(Place::Projects.missing()),
+                None => self.fail(Place::Projects.missing()),
             },
             _ => return false,
         }
@@ -64,11 +64,11 @@ impl Workspace {
     /// (and tagged if in binbun's cache); what fails is said.
     pub fn reveal(&mut self, dir: &Path, cx: &mut Context<Self>) {
         if let Err(error) = std::fs::create_dir_all(dir) {
-            self.error = Some(format!("{}: {error}", dir.display()));
+            self.fail(format!("{}: {error}", dir.display()));
             return;
         }
         if let Err(error) = binbun_paths::tag_cache(dir) {
-            self.error = Some(format!("{}: {error}", dir.display()));
+            self.fail(format!("{}: {error}", dir.display()));
         }
         cx.open_with_system(dir);
     }

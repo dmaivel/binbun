@@ -44,8 +44,8 @@ pub fn is_code(kind: Option<&TabKind>) -> bool {
 }
 
 /// Whether `kind` opens below the code, in the bottom dock: a list whose
-/// rows go places, the console, a terminal. A pane of them has a tab bar,
-/// and its tabs close and cycle there.
+/// rows go places, the console, a terminal, the log. A pane of them has a
+/// tab bar, and its tabs close and cycle there.
 pub fn is_below_code(kind: &TabKind) -> bool {
     matches!(
         kind,
@@ -55,6 +55,7 @@ pub fn is_below_code(kind: &TabKind) -> bool {
             | TabKind::Folder(_)
             | TabKind::Console
             | TabKind::Terminal(_)
+            | TabKind::Log
     )
 }
 
@@ -229,6 +230,7 @@ impl Workspace {
                 TabKind::Listing
                 | TabKind::Settings
                 | TabKind::Console
+                | TabKind::Log
                 | TabKind::Terminal(_)
                 | TabKind::Strings
                 | TabKind::Xrefs { .. }

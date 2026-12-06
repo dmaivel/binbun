@@ -63,6 +63,9 @@
 //!   symbol server, downloading it, or saying why not.
 //! - [`banners`]: the banners across the window, one stack: by priority,
 //!   one per kind, two shown and "+N more", closed for the session.
+//! - [`log`]: the window's log, the Log tab's: what went wrong, timed,
+//!   repeats counted, the newest unseen for the status bar, copied as
+//!   lines.
 //! - [`collab`]: a shared session as the window shows it: trust on first
 //!   use and impostors, avatars, follow mode, chat lines, conflict cards,
 //!   an analysis that differs from a peer's.
@@ -148,6 +151,7 @@ pub mod ir;
 pub mod key_bindings;
 pub mod layout;
 pub mod layout_file;
+pub mod log;
 pub mod map;
 pub mod peek;
 pub mod placement;

@@ -68,6 +68,7 @@ use crate::files_and_folders::FilesAndFoldersUi;
 use crate::folder_view::FolderUi;
 use crate::hex_view::HexUi;
 use crate::ir_view::IrUi;
+use crate::log_view::LogUi;
 use crate::project_files::ProjectsUi;
 use crate::python_setup::PythonUi;
 use crate::review_view::ReviewUi;
@@ -129,6 +130,8 @@ pub enum TabKind {
     /// its tab is shown, moved or hidden, and ends when its tab closes
     /// (`terminal_view`).
     Terminal(u32),
+    /// The window's log: what went wrong (`log_view`).
+    Log,
 }
 
 /// What the C view highlights: a node's occurrences (a variable), or
@@ -540,7 +543,8 @@ pub struct Workspace {
     /// Every function's entry, sorted, and its id.
     pub functions: Vec<(u64, FunctionId)>,
     pub stage: Stage,
-    pub error: Option<String>,
+    /// What went wrong, the status bar saying the newest unseen.
+    pub log: LogUi,
     pub layout: Layout<TabKind>,
     pub panes: HashMap<PaneId, PaneState>,
     /// Each tab's place and view.
@@ -830,7 +834,7 @@ impl Workspace {
             strings: Arc::default(),
             functions: Vec::new(),
             stage: Stage::Opening,
-            error: None,
+            log: LogUi::default(),
             layout: Layout::new(TabKind::Listing),
             panes: HashMap::new(),
             places: Places::default(),
@@ -1163,7 +1167,7 @@ impl Workspace {
             if chosen.of(&full) != Some(arch.as_str()) {
                 chosen.choose(&full, arch);
                 if let Err(why) = chosen.save(&file) {
-                    self.error = Some(why);
+                    self.fail(why);
                 }
             }
         }
@@ -1208,7 +1212,7 @@ impl Workspace {
                     }
                 }));
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => self.fail(error),
         }
         cx.notify();
     }
@@ -1235,7 +1239,7 @@ impl Workspace {
                 serving::focus(id);
                 self.served = Some((id, ui, hearing));
             }
-            Err(why) => self.error = Some(why),
+            Err(why) => self.fail(why),
         }
     }
 
@@ -1272,7 +1276,6 @@ impl Workspace {
         self.demangled.clear();
         self.maximized = None;
         self.stage = Stage::Opening;
-        self.error = None;
         self.trails = Trails::default();
         self.shared = None;
         self.places.clear();
@@ -1400,7 +1403,12 @@ impl Workspace {
                     self.hex_renamed();
                     self.lay_lines();
                 }
-                Event::Failed(message) => self.error = Some(message),
+                Event::Failed(message) => self.fail(message),
+                Event::Unresolved(edits) => {
+                    for edit in edits {
+                        self.warn(edit);
+                    }
+                }
                 // The bar reads the session's state as it draws, and the
                 // session panel its conflicts.
                 Event::Symbols(_) | Event::Conflicts(_) => {}
@@ -1623,6 +1631,7 @@ impl Workspace {
                     | TabKind::Listing
                     | TabKind::Settings
                     | TabKind::Console
+                    | TabKind::Log
                     | TabKind::Terminal(_)
                     | TabKind::Strings
                     | TabKind::Xrefs { .. }
@@ -1679,6 +1688,7 @@ impl Workspace {
             | TabKind::Listing
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -1739,10 +1749,13 @@ impl Workspace {
     }
 
     /// Whether the editor area is the start page: no binary is open and
-    /// the focused pane does not show the settings.
+    /// the focused pane does not show the settings or the log.
     pub fn shows_start(&self) -> bool {
         self.session.is_none()
-            && self.layout.active(self.layout.focused()) != Some(&TabKind::Settings)
+            && !matches!(
+                self.layout.active(self.layout.focused()),
+                Some(TabKind::Settings | TabKind::Log)
+            )
     }
 
     /// The cursor's address in pane `id`.
@@ -1776,6 +1789,7 @@ impl Workspace {
             }
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -1883,6 +1897,7 @@ impl Workspace {
             }
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -2448,6 +2463,7 @@ impl Workspace {
             right_sidebar: self.right_sidebar && !self.right_dock.is_empty(),
             console: self.console_shown(),
             bottom_dock: self.layout.dock_shown(),
+            log: self.log_shown(),
             feature_map: self.settings.feature_map != FeatureMap::Off,
             feature_map_top: self.settings.feature_map == FeatureMap::Top,
             folder: self.folder_key().is_some(),
@@ -2499,7 +2515,7 @@ impl Workspace {
             if (commands::edits(command) || command == Command::BringValues)
                 && let Some(off @ binbun_gui_view::sharing::EditsOff::Joining) = self.edits_off()
             {
-                self.error = Some(off.text());
+                self.fail(off.text());
                 cx.notify();
             }
             self.menu_subject = None;
@@ -2654,7 +2670,7 @@ impl Workspace {
             Command::SaveProject => {
                 self.apply_struct_tab(id, window, cx);
                 if let Some(Err(error)) = self.session.as_ref().map(Session::save) {
-                    self.error = Some(error);
+                    self.fail(error);
                 }
             }
             Command::Close => {
@@ -2677,7 +2693,7 @@ impl Workspace {
                         session.redo()
                     };
                     match done {
-                        Err(error) => self.error = Some(error),
+                        Err(error) => self.fail(error),
                         Ok(()) => {
                             if let Some(entry) = agents {
                                 self.collab.notice =
@@ -2771,6 +2787,7 @@ impl Workspace {
             Command::ToggleRightSidebar => self.toggle_right_dock(),
             Command::ToggleConsole => self.toggle_console(window, cx),
             Command::ToggleBottomDock => self.toggle_bottom_dock(window, cx),
+            Command::ToggleLog => self.show_log(true, window, cx),
             Command::NewTerminal => self.new_terminal(window, cx),
             Command::NewAgent => self.new_agent(window, cx),
             Command::ToggleAgents => self.toggle_agents(window, cx),
@@ -2952,6 +2969,7 @@ impl Workspace {
                 | TabKind::Settings
                 | TabKind::Struct(_)
                 | TabKind::Console
+                | TabKind::Log
                 | TabKind::Terminal(_),
             )
             | None => self.settings.listing_line_height,
@@ -3091,6 +3109,7 @@ impl Workspace {
             | TabKind::Struct(_)
             | TabKind::Found(_)
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_) => 0,
         };
         let Some(state) = self.panes.get_mut(&id) else {
@@ -3137,6 +3156,7 @@ impl Workspace {
             | TabKind::Struct(_)
             | TabKind::Found(_)
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_) => return,
         }
         self.moved(id);
@@ -3197,6 +3217,7 @@ impl Workspace {
             }
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }

@@ -121,6 +121,7 @@ impl Workspace {
             | TabKind::C { .. }
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -140,7 +141,7 @@ impl Workspace {
             && let Some(session) = self.session.as_mut()
         {
             if let Err(error) = session.comment(edit.field.address, text) {
-                self.error = Some(error);
+                self.fail(error);
             }
             // The C printed again: the cursor back on the commented line.
             if edit.line.is_some()

@@ -233,7 +233,7 @@ impl Workspace {
         let program = match std::env::current_exe() {
             Ok(program) => program,
             Err(error) => {
-                self.error = Some(format!("the debugger's helper: {error}"));
+                self.fail(format!("the debugger's helper: {error}"));
                 return false;
             }
         };
@@ -244,7 +244,7 @@ impl Workspace {
         let debugger = match Debugger::new(session.core(), Options::new(helper)) {
             Ok(debugger) => debugger,
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.fail(error.to_string());
                 return false;
             }
         };
@@ -416,7 +416,7 @@ impl Workspace {
                 dialog.error = Some(why.to_owned());
             }
             (_, Sent::Frames(_)) => {}
-            _ => self.error = Some(why.to_owned()),
+            _ => self.fail(why.to_owned()),
         }
     }
 
@@ -646,7 +646,7 @@ impl Workspace {
             Some(config) => match self.program_terminal(&config, window, cx) {
                 Ok(slave) => Some(slave),
                 Err(why) => {
-                    self.error = Some(why);
+                    self.fail(why);
                     None
                 }
             },
@@ -668,7 +668,7 @@ impl Workspace {
         let terminal = match self.program_terminal(&config, window, cx) {
             Ok(slave) => Some(slave),
             Err(why) => {
-                self.error = Some(why);
+                self.fail(why);
                 None
             }
         };

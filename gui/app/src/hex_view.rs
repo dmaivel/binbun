@@ -284,7 +284,7 @@ impl Workspace {
             let user = match loaded {
                 Some(Ok(user)) => user,
                 Some(Err(error)) => {
-                    self.error = Some(error);
+                    self.log.fail(error);
                     Vec::new()
                 }
                 None => Vec::new(),
@@ -982,7 +982,7 @@ impl Workspace {
             return;
         };
         if let Err(error) = save_overlays(&project.overlays(), &self.hex.user) {
-            self.error = Some(error);
+            self.fail(error);
         }
     }
 

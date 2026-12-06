@@ -409,7 +409,7 @@ impl Workspace {
         if let Some(session) = &mut self.session {
             if kind == Kind::PrivateBookmark {
                 if let Err(why) = session.bookmark_private(address, None) {
-                    self.error = Some(why);
+                    self.fail(why);
                 }
             } else {
                 session.bookmark(address, None);
@@ -487,7 +487,7 @@ impl Workspace {
         if let Some(session) = &mut self.session
             && let Err(why) = session.set_bookmark_private(address, private)
         {
-            self.error = Some(why);
+            self.fail(why);
         }
     }
 

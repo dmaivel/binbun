@@ -355,7 +355,7 @@ impl Workspace {
             Action::SetUpPython => self.set_up_python(window, cx),
             Action::SkipVersion => {
                 if let Err(error) = cx.default_global::<UpdateChecks>().0.skip() {
-                    self.error = Some(error);
+                    self.fail(error);
                 }
             }
             Action::CheckUpdates(yes) => {

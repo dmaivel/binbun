@@ -1079,7 +1079,7 @@ impl Workspace {
             None
         };
         if let Some(problem) = problem {
-            self.error = Some(problem);
+            self.fail(problem);
             cx.notify();
             return;
         }

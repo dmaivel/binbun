@@ -101,6 +101,7 @@ command_actions!(
     ToggleRightSidebar,
     ToggleConsole,
     ToggleBottomDock,
+    ToggleLog,
     NewTerminal,
     NewAgent,
     ToggleAgents,

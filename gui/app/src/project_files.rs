@@ -121,7 +121,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 match chosen {
                     Ok(Ok(Some(to))) => this.export_to(&project, &key, &to),
-                    Ok(Err(error)) => this.error = Some(error.to_string()),
+                    Ok(Err(error)) => this.fail(error.to_string()),
                     Ok(Ok(None)) | Err(_) => {}
                 }
                 cx.notify();
@@ -139,16 +139,16 @@ impl Workspace {
             .as_ref()
             .is_some_and(|session| !session.core().settled())
         {
-            self.error = Some(
+            self.fail(
                 "Changes a freeze withdrew are still being taken out of this project: try \
-                 exporting again in a moment."
+             exporting again in a moment."
                     .to_owned(),
             );
             return;
         }
         match project::export(project, key, to) {
             Ok(()) => self.projects.notice = Some(format!("Exported {}", to.display())),
-            Err(error) => self.error = Some(error),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -170,7 +170,7 @@ impl Workspace {
             }
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(error.to_string());
+                    this.fail(error.to_string());
                     cx.notify();
                 });
             }
@@ -185,13 +185,13 @@ impl Workspace {
         let bundle = match Bundle::read(file) {
             Ok(bundle) => bundle,
             Err(error) => {
-                self.error = Some(error);
+                self.fail(error);
                 cx.notify();
                 return;
             }
         };
         let Some(root) = project::root() else {
-            self.error = Some(binbun_paths::Place::Projects.missing());
+            self.fail(binbun_paths::Place::Projects.missing());
             cx.notify();
             return;
         };
@@ -236,7 +236,7 @@ impl Workspace {
             Ok(_) => {
                 self.projects.notice = Some(format!("Imported the project of {}", bundle.name()));
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => self.fail(error),
         }
     }
 

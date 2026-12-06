@@ -171,7 +171,7 @@ impl Workspace {
             (true, true) => self.start_agent(&name, &command, window, cx),
             (true, false) => {
                 self.set_setting("agents.default", &Setting::Text(name.clone()), window, cx);
-                self.error = Some(format!(
+                self.fail(format!(
                     "{name} has no command to start it: set one in Settings › Agents."
                 ));
             }

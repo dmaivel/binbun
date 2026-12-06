@@ -140,6 +140,9 @@ pub enum Command {
     /// Shows or hides the bottom dock as it is (the console, terminals,
     /// agents and lists open there); with none, opens the console there.
     ToggleBottomDock,
+    /// Shows the window's log (what went wrong, which the status bar
+    /// says the newest of) in the bottom dock, or closes it when shown.
+    ToggleLog,
     /// Opens a terminal in the bottom dock: the user's shell, in the
     /// binary's folder.
     NewTerminal,
@@ -2114,6 +2117,8 @@ pub const COMMANDS: &[Info] = &[
         &[],
         Window,
     ),
+    // In Help, as an app's own log usually is (View and Window are full).
+    info(C::ToggleLog, "help.log", "Log", Some(M::Help), &[], Window),
     info(
         C::About,
         "help.about",
@@ -2349,6 +2354,7 @@ const ICONS: &[(Command, &str)] = &[
     (C::ToggleConsole, "square-terminal"),
     (C::NewTerminal, "plus"),
     (C::ToggleAgents, "bot"),
+    (C::ToggleLog, "scroll-text"),
     (C::OpenAsTab, "app-window"),
     (C::SearchEverywhere, "search"),
     (C::GoAnywhere, "search"),
@@ -2623,6 +2629,8 @@ pub struct Facts {
     pub console: bool,
     /// The bottom dock is shown.
     pub bottom_dock: bool,
+    /// The log is shown.
+    pub log: bool,
     /// The feature map is shown.
     pub feature_map: bool,
     /// It is at the top of the panes (else at their right).
@@ -2966,6 +2974,8 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::ToggleLeftSidebar => pane_toggle(facts.left_sidebar),
         C::ToggleRightSidebar => pane_toggle(facts.right_sidebar),
         C::ToggleBottomDock => pane_toggle(facts.bottom_dock),
+        // The log is the window's: shown with no binary open too.
+        C::ToggleLog => toggle(facts.log),
         // Sharing needs the project's id, known once the image is parsed;
         // joining too, unless no binary is open (the host may send it). In
         // a session Share shows it (the ticket again, who is in, Stop).

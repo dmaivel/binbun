@@ -352,7 +352,7 @@ impl Workspace {
     /// The plan failed: said on stderr and in the window.
     fn rig_failed(&mut self, why: &str) -> Phase {
         eprintln!("rig-debug: failed: {why}");
-        self.error = Some(format!("rig-debug: {why}"));
+        self.fail(format!("rig-debug: {why}"));
         Phase::Over
     }
 }

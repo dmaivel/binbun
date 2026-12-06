@@ -290,6 +290,7 @@ impl Workspace {
             Some(
                 TabKind::Settings
                 | TabKind::Console
+                | TabKind::Log
                 | TabKind::Terminal(_)
                 | TabKind::Strings
                 | TabKind::Xrefs { .. }
@@ -393,6 +394,7 @@ impl Workspace {
             }
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }
@@ -437,7 +439,7 @@ impl Workspace {
         self.enum_choices
             .sort_by(|(a, _), (b, _)| enum_label(a).cmp(enum_label(b)));
         if self.enum_choices.is_empty() {
-            self.error = Some(format!("No enum names {:#x}", written.bits));
+            self.fail(format!("No enum names {:#x}", written.bits));
             return;
         }
         self.enum_number = Some((address, written));

@@ -49,7 +49,8 @@ impl Workspace {
             // A program's terminal goes with its run.
             TabKind::Terminal(id) if self.is_program_terminal(*id) => None,
             TabKind::Terminal(_) => Some(SavedTab::Terminal),
-            TabKind::Settings | TabKind::Struct(_) | TabKind::Found(_) => None,
+            // The log is the window's, for as long as it is open.
+            TabKind::Settings | TabKind::Struct(_) | TabKind::Found(_) | TabKind::Log => None,
         });
         let hex_sides = layout
             .panes()
@@ -150,7 +151,7 @@ impl Workspace {
         }
         if let Err(error) = saved.save(&file) {
             if !self.layout_ui.save_failed {
-                self.error = Some(error);
+                self.fail(error);
             }
             self.layout_ui.save_failed = true;
         }
@@ -173,7 +174,7 @@ impl Workspace {
             return;
         };
         let saved = SavedLayout::load(&file).unwrap_or_else(|error| {
-            self.error = Some(error);
+            self.fail(error);
             None
         });
         if let Some(saved) = saved {

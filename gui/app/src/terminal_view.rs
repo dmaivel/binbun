@@ -1218,8 +1218,8 @@ impl Workspace {
     }
 
     /// The status bar's console button's menu (a click or a right-click):
-    /// the console, each terminal, a new one, and the bottom dock shown or
-    /// hidden as it is.
+    /// the console, each terminal, a new one, the log, and the bottom dock
+    /// shown or hidden as it is.
     pub fn shell_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = |kind: &TabKind| self.place_of(kind).is_some_and(|(_, _, shown)| shown);
         let mut items = vec![OwnItem {
@@ -1250,6 +1250,13 @@ impl Workspace {
             key: commands::key_label(&self.keymap, Command::NewTerminal),
             icon: Some(IconName::Plus.path()),
             ..OwnItem::new("New Terminal", Workspace::new_terminal)
+        });
+        items.push(OwnItem {
+            checked: shown(&TabKind::Log),
+            icon: Some(IconName::ScrollText.path()),
+            ..OwnItem::new("Log", |this, window, cx| {
+                this.show_log(false, window, cx);
+            })
         });
         // The bottom dock as it is (a click on the button no longer
         // toggles it; Ctrl+Backtick does).
@@ -1718,7 +1725,7 @@ impl Workspace {
         if let Some(path) = agents::quiet_path()
             && let Err(error) = agents::write_quiet(&path, quiet)
         {
-            self.error = Some(error);
+            self.fail(error);
         }
     }
 }
@@ -1748,7 +1755,7 @@ impl Workspace {
         let tab = match self.open_program_terminal(&name, window, cx) {
             Ok(tab) => tab,
             Err(error) => {
-                self.error = Some(error);
+                self.fail(error);
                 return;
             }
         };

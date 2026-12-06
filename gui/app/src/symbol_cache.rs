@@ -105,7 +105,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.symbol_cache.clearing = None;
                 if let Err(error) = result {
-                    this.error = Some(format!("{shown}: {error}"));
+                    this.fail(format!("{shown}: {error}"));
                 }
                 // What is left, if anything could not be removed.
                 this.count_symbol_cache(window, cx);

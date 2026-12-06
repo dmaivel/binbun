@@ -71,7 +71,7 @@ impl Workspace {
         if let Some(file) = recent::path()
             && let Err(error) = recent::save(&file, &self.recent)
         {
-            self.error = Some(error);
+            self.fail(error);
         }
     }
 
@@ -402,7 +402,7 @@ impl Workspace {
         };
         if self.session.is_some() && self.settings.drop == Dropped::NewWindow {
             if !open_window(Some(&path), cx) {
-                self.error = Some("cannot open a window".to_owned());
+                self.fail("cannot open a window".to_owned());
             }
             return;
         }

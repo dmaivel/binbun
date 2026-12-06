@@ -714,7 +714,7 @@ impl Workspace {
                 };
                 match my_card(&name) {
                     Ok(card) => cx.write_to_clipboard(ClipboardItem::new_string(card)),
-                    Err(why) => self.error = Some(why),
+                    Err(why) => self.fail(why),
                 }
             }
             Command::LeaveSession => self.leave_session(None, cx),
@@ -1828,6 +1828,7 @@ impl Workspace {
             TabKind::Xrefs { .. } => Place::Xrefs,
             TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Struct(_)
@@ -3227,23 +3228,21 @@ impl Workspace {
             return;
         };
         if !self.share_open() {
-            self.error =
-                Some("Bring goes into a share's project: this one is not a share's".to_owned());
+            self.fail("Bring goes into a share's project: this one is not a share's".to_owned());
             return;
         }
         let Some(root) = project::root() else {
-            self.error = Some(binbun_paths::Place::Projects.missing());
+            self.fail(binbun_paths::Place::Projects.missing());
             return;
         };
         let from = match project::locate(&root, &key, &project::Choice::Private) {
             Ok(located) if located.chosen != project::Chosen::New => located.project,
             Ok(_) => {
-                self.error =
-                    Some("This binary has no project of your own to bring from".to_owned());
+                self.fail("This binary has no project of your own to bring from".to_owned());
                 return;
             }
             Err(why) => {
-                self.error = Some(why);
+                self.fail(why);
                 return;
             }
         };
@@ -3616,7 +3615,7 @@ impl Workspace {
                         .tooltip(ui.tooltip("Bring Into This Project", None))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Err(why) = this.bring(&again) {
-                                this.error = Some(why);
+                                this.fail(why);
                             }
                             cx.notify();
                         })),

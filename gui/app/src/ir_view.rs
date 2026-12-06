@@ -177,6 +177,7 @@ impl Workspace {
             | TabKind::Listing
             | TabKind::Settings
             | TabKind::Console
+            | TabKind::Log
             | TabKind::Terminal(_)
             | TabKind::Strings
             | TabKind::Xrefs { .. }

@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::layout::{Axis, Node, PaneId, Tab, TabDrop};
+use binbun_gui_view::log::Level;
 use binbun_gui_view::map::{Group, Kind};
 use binbun_gui_view::session::{Session, analysis_label};
 use binbun_gui_view::{Stage, View};
@@ -411,6 +412,7 @@ impl Workspace {
             Some(TabKind::Folder(key)) => self.render_folder(id, key, cx),
             Some(TabKind::Console) => self.render_console(window, cx),
             Some(TabKind::Terminal(terminal)) => self.render_terminal(id, *terminal, window, cx),
+            Some(TabKind::Log) => self.render_log(cx),
             None => {
                 let focus = self.panes.get(&id).map(|s| s.focus.clone());
                 div()
@@ -444,6 +446,7 @@ impl Workspace {
                                 | TabKind::Struct(_)
                                 | TabKind::Console
                                 | TabKind::Terminal(_)
+                                | TabKind::Log
                         )
                     ),
                 |d| d.child(self.toolbar(id, !bar, cx)),
@@ -606,6 +609,7 @@ impl Workspace {
                 .unwrap_or_else(|| "Folder".to_owned()),
             TabKind::Console => "Console".to_owned(),
             TabKind::Terminal(id) => self.terminal_title(*id),
+            TabKind::Log => "Log".to_owned(),
         }
     }
 
@@ -622,6 +626,7 @@ impl Workspace {
             TabKind::Found(_) => IconName::Search,
             TabKind::Console => IconName::SquareTerminal,
             TabKind::Terminal(_) => IconName::Terminal,
+            TabKind::Log => IconName::ScrollText,
             // The icon of the folder's items.
             TabKind::Folder(key) => {
                 let items = match Group::of_key(key) {
@@ -922,7 +927,11 @@ impl Workspace {
                 }
             }
             Some(
-                TabKind::Settings | TabKind::Struct(_) | TabKind::Console | TabKind::Terminal(_),
+                TabKind::Settings
+                | TabKind::Struct(_)
+                | TabKind::Console
+                | TabKind::Terminal(_)
+                | TabKind::Log,
             )
             | None => {}
         }
@@ -1296,16 +1305,49 @@ impl Workspace {
                 .hover(|s| s.bg(hsla(theme.element_hover)))
         };
         // The settings file's problems are a banner (`banners`).
-        let error = self.error.as_ref().map(|error| {
-            div()
-                .min_w_0()
-                .pl(self.z(6.0))
-                .text_color(hsla(theme.error))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(error.clone())
-        });
+        // The newest the log says that was not seen, its first line, and
+        // how many more came with it; a click shows the log.
+        let error = self
+            .log
+            .log
+            .unseen()
+            .filter(|_| !self.log_shown())
+            .map(|(entry, more)| {
+                let color = match entry.level {
+                    Level::Error => theme.error,
+                    Level::Warning => theme.warning,
+                };
+                let first = entry.text.lines().next().unwrap_or_default().to_owned();
+                div()
+                    .id("log-unseen")
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(self.z(6.0))
+                    .pl(self.z(6.0))
+                    .cursor_pointer()
+                    .text_color(hsla(color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(first),
+                    )
+                    .when(more > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(theme.text_muted))
+                                .child(format!("+{more}")),
+                        )
+                    })
+                    .tooltip(self.ui().tooltip("Show the Log", None))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.show_log(false, window, cx);
+                    }))
+            });
         let notice = self
             .projects
             .notice

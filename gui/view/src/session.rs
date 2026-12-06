@@ -146,9 +146,11 @@ pub enum Event {
         /// The answer.
         answer: Answer,
     },
-    /// Opening failed, an edit could not be saved, or edits do not
-    /// resolve.
+    /// Opening failed, or an edit could not be saved.
     Failed(String),
+    /// Edits that do not apply to what the binary is now (a rename the
+    /// view printed has no variable for), each said as a line.
+    Unresolved(Vec<String>),
     /// What became of the binary's debug information on a symbol server
     /// changed ([`Session::symbols_bar`]).
     Symbols(SymbolState),
@@ -655,6 +657,7 @@ impl Session {
                 Event::Listing(_)
                 | Event::Strings(_)
                 | Event::Failed(_)
+                | Event::Unresolved(_)
                 | Event::Answer { .. }
                 | Event::Reopened(_)
                 | Event::Conflicts(_)
@@ -1929,12 +1932,11 @@ fn pump(
                     result: result.map(|document| Arc::new(CDocument::new(&document))),
                 }
             }
-            SessionEvent::Unresolved(unresolved) => Event::Failed(
+            SessionEvent::Unresolved(unresolved) => Event::Unresolved(
                 unresolved
                     .iter()
                     .map(|u| format!("{}: {}", u.edit, u.why))
-                    .collect::<Vec<_>>()
-                    .join("; "),
+                    .collect(),
             ),
             SessionEvent::Failed(message) => Event::Failed(message),
             SessionEvent::Symbols(state) => Event::Symbols(state),
@@ -2445,6 +2447,7 @@ mod tests {
                 | Event::Document { .. }
                 | Event::Changed(_)
                 | Event::Failed(_)
+                | Event::Unresolved(_)
                 | Event::Symbols(_)
                 | Event::Answer { .. }
                 | Event::Reopened(_)
