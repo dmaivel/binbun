@@ -471,7 +471,7 @@ impl Session {
         if let Some(undone) = self.step_private(Journal::undo_private)? {
             return Ok(Some(undone));
         }
-        self.planned(Journal::plan_undo)
+        self.planned(Journal::plan_undo, None)
     }
 
     /// Makes the last step undone again (a change by compare-and-set, as
@@ -484,7 +484,30 @@ impl Session {
         if let Some(undone) = self.step_private(Journal::redo_private)? {
             return Ok(Some(undone));
         }
-        self.planned(Journal::plan_redo)
+        self.planned(Journal::plan_redo, None)
+    }
+
+    /// Undoes agent `by`'s last step not undone (one of
+    /// [`Self::add_agent`]'s), wherever it is among this install's steps,
+    /// as [`Self::undo`] the last: never a step the person or another agent
+    /// made, after it or not. The undo is the agent's, signed by its key.
+    /// What it did; `None` if none of the agent's is left to undo.
+    ///
+    /// # Errors
+    ///
+    /// A group is open ([`Error::Transaction`]).
+    pub fn undo_by(&self, by: PublicKey) -> Result<Option<Undone>, Error> {
+        self.planned(|journal| journal.plan_undo_by(by), Some(by))
+    }
+
+    /// Makes agent `by`'s last step undone again, as [`Self::undo_by`];
+    /// `None` if none of its steps is undone.
+    ///
+    /// # Errors
+    ///
+    /// A group is open ([`Error::Transaction`]).
+    pub fn redo_by(&self, by: PublicKey) -> Result<Option<Undone>, Error> {
+        self.planned(|journal| journal.plan_redo_by(by), Some(by))
     }
 
     /// Undoes change `id`: anyone's step (one of [`Self::history`]),
@@ -505,7 +528,10 @@ impl Session {
         chosen: Option<&[usize]>,
     ) -> Result<Option<Undone>, Error> {
         let chosen: Option<BTreeSet<usize>> = chosen.map(|chosen| chosen.iter().copied().collect());
-        self.planned(|journal| journal.plan_undo_change(id, chosen.as_ref()))
+        self.planned(
+            |journal| journal.plan_undo_change(id, chosen.as_ref()),
+            None,
+        )
     }
 
     /// Marks changes `changes` reviewed by this identity (`reviewed`), or
@@ -580,17 +606,19 @@ impl Session {
 
     /// Writes the step `plan` makes of the journal, planned again while a
     /// freeze marked between its planning and its commit refuses it (one
-    /// may have withdrawn a value it restores).
+    /// may have withdrawn a value it restores); made by agent `by` if
+    /// given.
     fn planned(
         &self,
         plan: impl Fn(&mut Journal) -> Option<Plan>,
+        by: Option<PublicKey>,
     ) -> Result<Option<Undone>, Error> {
         loop {
             let Some(planned) = self.plan(&plan)? else {
                 return Ok(None);
             };
             let freezes = planned.freezes;
-            match self.replay(planned) {
+            match self.replay(planned, by) {
                 Err(_) if self.shared.state().journal.freezes() != freezes => {}
                 made => return made.map(Some),
             }
@@ -606,8 +634,9 @@ impl Session {
         Ok(plan(&mut state.journal))
     }
 
-    /// Writes `plan` as one change, with its private bookmark's edit.
-    fn replay(&self, plan: Plan) -> Result<Undone, Error> {
+    /// Writes `plan` as one change (agent `by`'s if given), with its
+    /// private bookmark's edit.
+    fn replay(&self, plan: Plan, by: Option<PublicKey>) -> Result<Undone, Error> {
         let Plan {
             target,
             origin,
@@ -628,7 +657,7 @@ impl Session {
             self.shared
                 .state()
                 .journal
-                .begin_planned(&label, origin, freezes);
+                .begin_planned(&label, origin, by, freezes);
             for (key, value, change, retype) in effects {
                 self.write(&label, vec![(key, value)], change, retype)?;
             }

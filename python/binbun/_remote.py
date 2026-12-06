@@ -552,8 +552,9 @@ class RemoteDatabase:
         return self._connection.finish()
 
     def undo(self, *, wait: bool = True) -> HistoryEntry | None:
-        """Undoes this install's last change in the server; with ``wait``,
-        an undone correction's new analysis is waited for."""
+        """Undoes this install's last change in the server (connected as an
+        agent, the agent's own last, never the person's); with ``wait``, an
+        undone correction's new analysis is waited for."""
         if self._recording():
             raise _drafting("an undo")
         done = self._connection.undo()

@@ -904,7 +904,7 @@ fn an_undo_planned_before_a_freeze_is_planned_again_at_its_commit() {
     carl.settle(frozen, std::collections::BTreeSet::new(), &mut carl_edits);
     // The plan made as planned: refused, never her withdrawn value signed
     // as Carl's.
-    carl.begin_planned(&plan.label, plan.origin.clone(), plan.freezes);
+    carl.begin_planned(&plan.label, plan.origin.clone(), None, plan.freezes);
     for (key, value) in &plan.ops {
         carl.write(key, value.clone(), &mut carl_edits);
     }
@@ -914,7 +914,7 @@ fn an_undo_planned_before_a_freeze_is_planned_again_at_its_commit() {
     // Planned again: the value before Carl's is none.
     let plan = carl.plan_undo().unwrap();
     assert_eq!(plan.ops, [(key.clone(), Value::none(&key))]);
-    carl.begin_planned(&plan.label, plan.origin.clone(), plan.freezes);
+    carl.begin_planned(&plan.label, plan.origin.clone(), None, plan.freezes);
     for (key, value) in &plan.ops {
         carl.write(key, value.clone(), &mut carl_edits);
     }

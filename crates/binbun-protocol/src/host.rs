@@ -390,6 +390,26 @@ impl Host {
         self.replay(true)
     }
 
+    /// Undoes agent `by`'s own last step not undone (never the person's
+    /// nor another agent's, made after it or not), as [`Self::undo`]; the
+    /// undo signed by the agent.
+    ///
+    /// # Errors
+    ///
+    /// A transaction is open ([`FaultKind::Transaction`]).
+    pub fn undo_by(&self, by: PublicKey) -> Result<Option<HistoryItem>, Fault> {
+        self.step(false, |session| session.undo_by(by))
+    }
+
+    /// Makes agent `by`'s last step undone again, as [`Self::undo_by`].
+    ///
+    /// # Errors
+    ///
+    /// A transaction is open ([`FaultKind::Transaction`]).
+    pub fn redo_by(&self, by: PublicKey) -> Result<Option<HistoryItem>, Fault> {
+        self.step(true, |session| session.redo_by(by))
+    }
+
     /// An undo, or a redo if `redo`.
     fn replay(&self, redo: bool) -> Result<Option<HistoryItem>, Fault> {
         self.step(

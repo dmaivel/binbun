@@ -94,7 +94,8 @@ pub struct HistoryItem {
     /// review marks): what a review of changes lists.
     #[serde(default)]
     pub program: usize,
-    /// Whether this install made it.
+    /// Whether who asks made it: on an agent's connection the agent (its
+    /// own key), else this install ([`Self::seen_by`]).
     pub mine: bool,
     /// The keys an undo or redo left alone (changed by someone since),
     /// each as text; empty otherwise.
@@ -143,6 +144,17 @@ impl HistoryItem {
     #[must_use]
     pub fn reviewed(mut self, by: &[PublicKey]) -> Self {
         self.reviewed_by = by.iter().map(ToString::to_string).collect();
+        self
+    }
+
+    /// It as agent `agent` sees it, if an agent asks: its own when the
+    /// agent signed it, never the install's (else as made: the install's
+    /// own).
+    #[must_use]
+    pub fn seen_by(mut self, agent: Option<PublicKey>) -> Self {
+        if let Some(agent) = agent {
+            self.mine = self.key == agent.to_string();
+        }
         self
     }
 

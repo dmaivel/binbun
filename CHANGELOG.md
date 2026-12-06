@@ -151,6 +151,7 @@ always read by later versions.
 
 ### Fixed
 
+- An agent's undo (`db.undo()` in `binbun mcp`, or on a `binbun.connect(agent=...)` connection) undoes the agent's own last step, signed by it, and redo makes the agent's last undone step again. It undid the window's last step, whoever made it: the person's edit made after the agent's. On an agent's connection the session's members mark the agent as `you` and the history marks its own changes `mine`; both said the window's person.
 - GUI: the spinner in a terminal's tab turns while its program (Claude Code, Codex, Pi) says it is working, as do the spinners of a function's comparison, a review's C before and after, a suggestion's evidence being asked again and the debugger's busy state. They stood still.
 - Python: a copy of the window's binary (`binbun.connect(mode="local")`, an agent's `binbun mcp`) that cannot take one of the window's changes (one a newer binbun wrote) raises, naming the change and why, at the next commit, undo or settle. It dropped the change without a word: the agent saw its renames undone while the window and its history had them.
 - Python: `binbun.connect(mode="local")` (an agent's `binbun mcp`) raises `VersionError` against a window running another build of binbun, whose analysis is not its own, instead of following it with variables, names and edits that are not the window's; and it prints the C as the window does, so a variable has the name the window shows (`rax_2` with the window's register names, `v21` with numbered ones).

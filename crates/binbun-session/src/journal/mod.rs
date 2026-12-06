@@ -1329,13 +1329,21 @@ impl Journal {
     }
 
     /// Opens a group labelled `label` writing undo or redo `origin`,
-    /// planned when `freezes` freezes were marked ([`Plan::freezes`]): if
-    /// one is marked before it is committed, the commit is refused and the
-    /// step is to be planned again ([`Self::freezes`]), so that no value a
-    /// freeze withdrew is written back.
-    pub(crate) fn begin_planned(&mut self, label: &str, origin: Origin, freezes: u64) {
+    /// made by agent `by` (one of [`Self::add_agent`]'s; `None`: this
+    /// install), planned when `freezes` freezes were marked
+    /// ([`Plan::freezes`]): if one is marked before it is committed, the
+    /// commit is refused and the step is to be planned again
+    /// ([`Self::freezes`]), so that no value a freeze withdrew is written
+    /// back.
+    pub(crate) fn begin_planned(
+        &mut self,
+        label: &str,
+        origin: Origin,
+        by: Option<PublicKey>,
+        freezes: u64,
+    ) {
         let outer = self.pending.is_none();
-        self.begin(label, origin);
+        self.begin_as(label, origin, by);
         if outer && let Some(pending) = &mut self.pending {
             pending.planned = Some(freezes);
         }
@@ -1883,6 +1891,22 @@ impl Journal {
         Some(plan)
     }
 
+    /// Undoing `author`'s last step not undone (an agent's: its own,
+    /// among this install's steps, never one the person or another agent
+    /// made after it), wherever it is in the undo stack, as
+    /// [`Self::plan_undo`] the last. None if `author` has none.
+    pub(crate) fn plan_undo_by(&mut self, author: PublicKey) -> Option<Plan> {
+        let target = self
+            .undo
+            .iter()
+            .rev()
+            .filter_map(|step| step.change)
+            .find(|id| self.records.get(id).is_some_and(|r| r.author == author))?;
+        self.settle_step_keys(target);
+        let label = format!("Undo: {}", self.records.get(&target)?.body.label);
+        Some(self.inverse(&self.parts(target), Origin::Undo(target), label))
+    }
+
     /// Undoing change `id` (any author's, wherever it is in the undo
     /// stack, as [`Self::plan_undo`] its last): of its edits (in the order
     /// of [`Self::edits_of`]) those `chosen` (none: all), each key's value
@@ -1932,6 +1956,23 @@ impl Journal {
         let mut plan = self.inverse(&self.parts(undo), Origin::Redo(target), label);
         plan.private.clone_from(&step.private);
         Some(plan)
+    }
+
+    /// Making `author`'s last step undone again (an agent's own), wherever
+    /// it is among the steps undone, as [`Self::plan_redo`] the last. None
+    /// if none of `author`'s is undone.
+    pub(crate) fn plan_redo_by(&mut self, author: PublicKey) -> Option<Plan> {
+        let (target, undo) = self.redo.iter().rev().find_map(|(step, undo)| {
+            let (target, undo) = (step.change?, (*undo)?);
+            self.records
+                .get(&target)
+                .is_some_and(|r| r.author == author)
+                .then_some((target, undo))
+        })?;
+        self.settle_step_keys(undo);
+        let label = self.records.get(&target)?.body.label.clone();
+        self.records.get(&undo)?;
+        Some(self.inverse(&self.parts(undo), Origin::Redo(target), label))
     }
 
     /// The ops undoing those of `parts` (one step: a change, or a group's

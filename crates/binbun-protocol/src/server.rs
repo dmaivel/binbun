@@ -620,6 +620,9 @@ impl Connection {
     /// connection's transactions and writes through `host`.
     fn edit(&self, host: &Host, method: &str, params: Value) -> Result<Value, RpcError> {
         let owner = self.owner;
+        // An agent's undo and redo are its own steps', and its history
+        // says which changes are its own.
+        let by = self.by();
         let faulted = RpcError::fault;
         match method {
             method::BEGIN => {
@@ -635,7 +638,7 @@ impl Connection {
             method::COMMIT => {
                 let committed = host.commit(owner).map_err(faulted)?;
                 result(&CommitResult {
-                    entry: committed.entry,
+                    entry: committed.entry.map(|entry| entry.seen_by(by)),
                     reanalysing: committed.reanalysing,
                 })
             }
@@ -651,13 +654,36 @@ impl Connection {
                         .map_err(faulted)?,
                 )
             }
-            method::UNDO => result(&host.undo().map_err(faulted)?),
-            method::REDO => result(&host.redo().map_err(faulted)?),
-            method::HISTORY => result(&host.history()),
+            method::UNDO => {
+                let undone = match by {
+                    Some(agent) => host.undo_by(agent),
+                    None => host.undo(),
+                };
+                result(&undone.map_err(faulted)?.map(|item| item.seen_by(by)))
+            }
+            method::REDO => {
+                let redone = match by {
+                    Some(agent) => host.redo_by(agent),
+                    None => host.redo(),
+                };
+                result(&redone.map_err(faulted)?.map(|item| item.seen_by(by)))
+            }
+            method::HISTORY => result(
+                &host
+                    .history()
+                    .into_iter()
+                    .map(|item| item.seen_by(by))
+                    .collect::<Vec<_>>(),
+            ),
             method::REVERT => {
                 let revert: Revert = self::params(params)?;
                 let id = talk::parse_change(&revert.id).map_err(faulted)?;
-                result(&host.revert(id, revert.edits.as_deref()).map_err(faulted)?)
+                result(
+                    &host
+                        .revert(id, revert.edits.as_deref())
+                        .map_err(faulted)?
+                        .map(|item| item.seen_by(by)),
+                )
             }
             method::REVIEWED => {
                 let reviewed: Reviewed = self::params(params)?;
@@ -827,7 +853,8 @@ impl Connection {
 
     /// Who is in the session of `served`: the people its window knows
     /// (else the server's own user), and the agents its install signs
-    /// for, online while one of their connections is.
+    /// for, online while one of their connections is; `you` the agent on
+    /// an agent's connection, else the server's own user.
     fn members(&self, served: &Served) -> Vec<Member> {
         let people = match &served.ui {
             Some(ui) => ui.people(),
@@ -835,7 +862,14 @@ impl Connection {
         };
         let connected: Vec<PublicKey> =
             self.shared.agents().values().map(|&(_, key)| key).collect();
-        members(&served.host.session(), people, &connected)
+        let mut members = members(&served.host.session(), people, &connected);
+        if let Some(agent) = self.by() {
+            let agent = agent.to_string();
+            for member in &mut members {
+                member.you = member.key == agent;
+            }
+        }
+        members
     }
 
     /// Starts sending the lineage's events of `kinds` (all if empty) as
@@ -849,6 +883,7 @@ impl Connection {
         let lineage = Arc::downgrade(host.lineage());
         let writer = Arc::clone(&self.writer);
         let closed = Arc::clone(&self.closed);
+        let by = self.by();
         let wanted = |kind: &str| kinds.is_empty() || kinds.iter().any(|k| k == kind);
         let wants = [
             wanted(notification::HISTORY),
@@ -870,7 +905,7 @@ impl Connection {
                     let Some(lineage) = lineage.upgrade() else {
                         break;
                     };
-                    let note = notify(&lineage.session(), &event, wants);
+                    let note = notify(&lineage.session(), &event, wants, by);
                     drop(lineage);
                     if let Some(note) = note
                         && !send(&writer, &note)
@@ -883,8 +918,14 @@ impl Connection {
 }
 
 /// `event` as a notification, if it is one of those `wants` (history,
-/// changed, stage, reanalysed, thread, mentioned).
-fn notify(session: &Session, event: &Event, wants: [bool; 6]) -> Option<Message> {
+/// changed, stage, reanalysed, thread, mentioned); its history as agent
+/// `by` sees it, if an agent's connection is told.
+fn notify(
+    session: &Session,
+    event: &Event,
+    wants: [bool; 6],
+    by: Option<PublicKey>,
+) -> Option<Message> {
     let [history, changed, stage, reanalysed, thread, mentioned] = wants;
     let (method, params) = match event {
         Event::History(entries) if history => (
@@ -892,7 +933,7 @@ fn notify(session: &Session, event: &Event, wants: [bool; 6]) -> Option<Message>
             serde_json::to_value(HistoryNote {
                 entries: entries
                     .iter()
-                    .map(|entry| HistoryItem::of(entry, &[]))
+                    .map(|entry| HistoryItem::of(entry, &[]).seen_by(by))
                     .collect(),
             }),
         ),

@@ -235,7 +235,8 @@ pub(crate) struct HistoryEntry {
     /// review marks): what a review of changes lists.
     #[pyo3(get)]
     program: usize,
-    /// Whether this install made it.
+    /// Whether who asks made it: an agent's own change on an agent's
+    /// connection (`binbun.connect(agent=...)`), else this install's.
     #[pyo3(get)]
     mine: bool,
     /// What an undo or redo left alone (changed by someone since).

@@ -957,7 +957,8 @@ class Member:
     """Someone in the session: a person or an agent (``kind``), their
     ``name``, their ``role`` in the shared project (``owner``, ``editor``,
     ``viewer``, ``agent``; ``None`` unless it is shared), whether they are
-    ``online``, whether it is ``you`` (the binbun's own user), and
+    ``online``, whether it is ``you`` (the agent itself on an agent's
+    connection, ``binbun.connect(agent=...)``; else the binbun's own user), and
     ``key``, their identity (hexadecimal). A post mentions them by it
     (``mentions=[member]``)."""
 

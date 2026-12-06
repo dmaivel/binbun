@@ -208,7 +208,8 @@ pub struct Member {
     pub role: Option<String>,
     /// Whether they are here now.
     pub online: bool,
-    /// Whether it is the server's own user.
+    /// Whether it is who asks: the agent itself on an agent's connection,
+    /// else the server's own user.
     #[serde(default)]
     pub you: bool,
 }

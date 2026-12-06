@@ -213,6 +213,30 @@ def test_an_agent_connected_from_python_is_a_member_its_writes_its_own(
         assert again._connection.agent == helper.key
 
 
+def test_an_agents_undo_undoes_its_own_step_never_the_persons_after_it(
+    window: tuple[binbun.Database, binbun.Server],
+) -> None:
+    db, server = window
+    entry = shown_entry(db)
+    with binbun.connect(socket=server.socket, agent="Helper Bot") as remote:
+        remote.comments.set_at(entry, "the agent's")
+        remote.commit()
+        # The person comments after it, in the window.
+        db.comments.set_at(entry + 1, "the person's")
+        undone = remote.undo()
+        assert undone is not None and undone.mine, undone
+        assert db.comments.get_at(entry) is None
+        assert db.comments.get_at(entry + 1) == "the person's"
+        # On its connection, the agent is "you" and its changes its own.
+        members = remote.session.members
+        helper = next(m for m in members if m.kind == "agent")
+        person = next(m for m in members if m.kind == "person")
+        assert (helper.you, person.you) == (True, False)
+        history = remote.history
+        assert {h.author.key for h in history} == {helper.key, db.identity}
+        assert all(h.mine == (h.author.key == helper.key) for h in history), history
+
+
 def test_an_agents_local_copy_names_as_the_window_does_and_keeps_its_renames(tmp_path: Path) -> None:
     """An agent's copy of the window's binary (``mode="local"``, as
     ``binbun mcp`` connects) prints the C as the window does, its register

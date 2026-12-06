@@ -1205,9 +1205,11 @@ impl Database {
     }
 
     /// Undoes this install's last change not undone (a key changed by
-    /// someone since is left alone: `HistoryEntry.skipped`); the change
-    /// written, `None` if nothing is left to undo. With `wait`, an undone
-    /// correction's new analysis is waited for.
+    /// someone since is left alone: `HistoryEntry.skipped`); connected as
+    /// an agent (`binbun.connect(agent=...)`), the agent's own last, never
+    /// the person's. The change written, `None` if nothing is left to
+    /// undo. With `wait`, an undone correction's new analysis is waited
+    /// for.
     #[pyo3(signature = (*, wait = true))]
     fn undo(&self, py: Python<'_>, wait: bool) -> PyResult<Option<HistoryEntry>> {
         writes::replay(py, &self.db, false, wait)

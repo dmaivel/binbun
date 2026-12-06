@@ -884,7 +884,8 @@ impl Connection {
         Ok(self.link.finish(py)?.map(HistoryEntry::from))
     }
 
-    /// Undoes this install's last change in the server.
+    /// Undoes this install's last change in the server (an agent's
+    /// connection: the agent's own last).
     fn undo(&self, py: Python<'_>) -> PyResult<Option<HistoryEntry>> {
         Ok(self.link.replay(py, false)?.map(HistoryEntry::from))
     }

@@ -231,7 +231,7 @@ One binary opened (`binbun.open(path)`): analysed on threads of its own, its edi
 : A transaction: `with db.transaction("Name crypto helpers"):` makes the writes in it on this thread one undo step, made by `author` (`user`, `script:<name>`, `plugin:<id>`, `agent`; by default `script:` and the script's file name), rolled back if an exception leaves it. An inner one joins the outer. Corrections in it are analysed anew once, at commit; with `wait`, leaving it returns once the new analysis is in place.
 
 `undo(*, wait: bool = ...) -> HistoryEntry | None`
-: Undoes this install's last change not undone (a key changed by someone since is left alone: `HistoryEntry.skipped`); the change written, `None` if nothing is left to undo. With `wait`, an undone correction's new analysis is waited for.
+: Undoes this install's last change not undone (a key changed by someone since is left alone: `HistoryEntry.skipped`); connected as an agent (`binbun.connect(agent=...)`), the agent's own last, never the person's. The change written, `None` if nothing is left to undo. With `wait`, an undone correction's new analysis is waited for.
 
 `redo(*, wait: bool = ...) -> HistoryEntry | None`
 : Makes the last change undone again; as `undo`.
@@ -1325,7 +1325,7 @@ A change in the history: what it did, who made it, when.
 : Of those, the edits of the program (not of conversation nor of review marks): what a review of changes lists.
 
 `mine: bool`
-: Whether this install made it.
+: Whether who asks made it: an agent's own change on an agent's connection (`binbun.connect(agent=...)`), else this install's.
 
 `skipped: list[str]`
 : What an undo or redo left alone (changed by someone since).
@@ -1423,7 +1423,7 @@ A connection to a server (a running GUI, a script's `db.serve()`), found by its 
 : Commits the run group, if open: the change it made.
 
 `undo() -> HistoryEntry | None`
-: Undoes this install's last change in the server.
+: Undoes this install's last change in the server (an agent's connection: the agent's own last).
 
 `redo() -> HistoryEntry | None`
 : Makes the last change undone again.
@@ -2582,7 +2582,7 @@ A database open in a binbun GUI (or a script's `db.serve()`), read and written o
 : Commits the run group (the writes made outside a transaction so far): one undo step; the change it made.
 
 `undo(*, wait: bool = True) -> HistoryEntry | None`
-: Undoes this install's last change in the server; with `wait`, an undone correction's new analysis is waited for.
+: Undoes this install's last change in the server (connected as an agent, the agent's own last, never the person's); with `wait`, an undone correction's new analysis is waited for.
 
 `redo(*, wait: bool = True) -> HistoryEntry | None`
 : Makes the last change undone again; as `undo`.
@@ -3054,7 +3054,7 @@ A finding as it was read: its `title`, `kind`, `severity` (`None` unless given),
 
 ### Member {#binbun.Member}
 
-Someone in the session: a person or an agent (`kind`), their `name`, their `role` in the shared project (`owner`, `editor`, `viewer`, `agent`; `None` unless it is shared), whether they are `online`, whether it is `you` (the binbun's own user), and `key`, their identity (hexadecimal). A post mentions them by it (`mentions=[member]`).
+Someone in the session: a person or an agent (`kind`), their `name`, their `role` in the shared project (`owner`, `editor`, `viewer`, `agent`; `None` unless it is shared), whether they are `online`, whether it is `you` (the agent itself on an agent's connection, `binbun.connect(agent=...)`; else the binbun's own user), and `key`, their identity (hexadecimal). A post mentions them by it (`mentions=[member]`).
 
 `key: str`
 :
