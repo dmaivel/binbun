@@ -54,9 +54,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
     FocusHandle, Font, FontStyle, FontWeight, Hsla, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, StrikethroughStyle,
-    Subscription, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, outline,
-    point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString,
+    StrikethroughStyle, Subscription, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas,
+    div, fill, outline, point, px, size,
 };
 
 use crate::context_menu::{Beside, OwnItem};
@@ -1837,7 +1837,8 @@ fn rig_spawn(command: &str, program: &Program) -> Option<i32> {
 }
 
 /// `frame` painted in `bounds`: each run's background, selection and
-/// text, the cursor, where the grid is in the scrollback.
+/// text (a row's backgrounds before its text, which may run into the next
+/// run's blank cells), the cursor, where the grid is in the scrollback.
 fn paint_grid(
     frame: &Frame,
     look: &Look,
@@ -1849,10 +1850,10 @@ fn paint_grid(
     for (y, runs) in frame.rows.iter().enumerate() {
         #[expect(clippy::cast_precision_loss, reason = "a row in sight")]
         let top = bounds.origin.y + px(y as f32 * ch);
+        let left = |run: &Run| bounds.origin.x + px(f32::from(run.column) * cw);
         for run in runs {
-            let left = bounds.origin.x + px(f32::from(run.column) * cw);
             let cell = Bounds::new(
-                point(left, top),
+                point(left(run), top),
                 size(px(f32::from(run.columns) * cw), px(ch)),
             );
             if let Some(bg) = run.bg {
@@ -1861,6 +1862,8 @@ fn paint_grid(
             if run.selected {
                 window.paint_quad(fill(cell, look.selection));
             }
+        }
+        for (at, run) in runs.iter().enumerate() {
             if run.text.trim().is_empty() && !run.underline && !run.strikethrough {
                 continue;
             }
@@ -1869,21 +1872,50 @@ fn paint_grid(
             } else {
                 rgb(run.fg)
             };
-            paint_text(&run.text, run, color, point(left, top), look, window, cx);
+            let after = blank_cells(runs.get(at + 1..).unwrap_or_default());
+            let origin = point(left(run), top);
+            paint_text(&run.text, run, color, origin, after, look, window, cx);
         }
     }
     paint_cursor(frame, look, bounds, window, cx);
     paint_scroll(frame, look, bounds, window);
 }
 
+/// How many blank cells start `runs` (those after a run, up to four):
+/// the room a glyph wider than its cell may take there.
+fn blank_cells(runs: &[Run]) -> u16 {
+    let mut blank: u16 = 0;
+    for run in runs {
+        let spaces = run.text.chars().take_while(|&c| c == ' ').count();
+        if run.wide || spaces < run.text.chars().count() {
+            return blank.saturating_add(u16::try_from(spaces).unwrap_or(u16::MAX));
+        }
+        blank = blank.saturating_add(run.columns);
+        if blank >= 4 {
+            break;
+        }
+    }
+    blank
+}
+
 /// `text` in `run`'s style and `color` at `origin`, a glyph a column (a
 /// character the font lacks takes another's advance, which would push what
-/// follows it off its columns; a wide character is a run of its own).
+/// follows it off its columns; a wide character is a run of its own). A
+/// glyph wider than its cell (Iosevka draws `…`, `→` and `⏺` two columns
+/// wide where the terminal gives them one) runs on into the blank cells
+/// after it (`after` of them follow the run), as the font means it to;
+/// without the room it is drawn apart, shrunk to its cell on the line's
+/// baseline, a blank in its place: it covered the character after it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the text, its run and colour, where, the room after, the look and the window"
+)]
 fn paint_text(
     text: &str,
     run: &Run,
     color: Hsla,
     origin: Point<Pixels>,
+    after: u16,
     look: &Look,
     window: &mut Window,
     cx: &mut App,
@@ -1916,13 +1948,79 @@ fn paint_text(
             color: Some(color),
         }),
     };
+    let cw = px(look.cell.0);
+    let span = if run.wide { cw * 2.0 } else { cw };
+    // Each glyph too wide for its cell and the room after it: its byte,
+    // its character, its column and its width. ASCII fits.
+    let alone = |c: char| {
+        [TextRun {
+            len: c.len_utf8(),
+            underline: None,
+            strikethrough: None,
+            ..style.clone()
+        }]
+    };
+    let mut apart: Vec<(usize, char, u16, Pixels)> = Vec::new();
+    let mut column: u16 = 0;
+    for (at, c) in text.char_indices() {
+        if !c.is_ascii() {
+            let width = window
+                .text_system()
+                .shape_line(c.to_string().into(), look.size, &alone(c), None)
+                .width;
+            // A mark on the glyph before it.
+            if width <= px(0.0) {
+                continue;
+            }
+            let rest = &text[at + c.len_utf8()..];
+            let blanks = rest.chars().take_while(|&c| c == ' ').count();
+            let mut room = u16::try_from(blanks).unwrap_or(u16::MAX);
+            if blanks == rest.chars().count() {
+                room = room.saturating_add(after);
+            }
+            if width > span + cw * f32::from(room) + px(1.0) {
+                apart.push((at, c, column, width));
+            }
+        }
+        column = column.saturating_add(1);
+    }
+    let shown: SharedString = if apart.is_empty() {
+        text.to_owned().into()
+    } else {
+        text.char_indices()
+            .map(|(at, c)| {
+                if apart.iter().any(|&(a, ..)| a == at) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .into()
+    };
+    let len = shown.len();
     let line = window.text_system().shape_line(
-        text.to_owned().into(),
+        shown,
         look.size,
-        &[style],
-        Some(px(look.cell.0)),
+        &[TextRun {
+            len,
+            ..style.clone()
+        }],
+        Some(cw),
     );
     let _ = line.paint(origin, px(look.cell.1), TextAlign::Left, None, window, cx);
+    for (_, c, column, width) in apart {
+        let glyph = window.text_system().shape_line(
+            c.to_string().into(),
+            look.size * (span / width),
+            &alone(c),
+            None,
+        );
+        // On the line's baseline.
+        let lower = ((line.ascent - line.descent) - (glyph.ascent - glyph.descent)) / 2.0;
+        let at = point(origin.x + cw * f32::from(column), origin.y + lower);
+        let _ = glyph.paint(at, px(look.cell.1), TextAlign::Left, None, window, cx);
+    }
 }
 
 /// The cursor in its shape (its cell's outline where the terminal has not
@@ -1970,7 +2068,16 @@ fn paint_cursor(
                 });
             if let Some((c, run)) = under.filter(|(c, _)| !c.is_whitespace()) {
                 let text = c.to_string();
-                paint_text(&text, run, rgb(frame.background), origin, look, window, cx);
+                paint_text(
+                    &text,
+                    run,
+                    rgb(frame.background),
+                    origin,
+                    0,
+                    look,
+                    window,
+                    cx,
+                );
             }
         }
         Shape::Bar => window.paint_quad(fill(Bounds::new(origin, size(thin, px(ch))), color)),

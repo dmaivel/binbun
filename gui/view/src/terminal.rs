@@ -254,6 +254,8 @@ pub struct Run {
     pub column: u16,
     /// How many columns it covers.
     pub columns: u16,
+    /// Whether it is a wide character's (its one cell two columns wide).
+    pub wide: bool,
     /// Its text's colour (`0xRRGGBB`, inverse resolved).
     pub fg: u32,
     /// Its background's, where the program set one (or inverse did).
@@ -1393,6 +1395,7 @@ fn row_runs(
             text: String::new(),
             column: at,
             columns: width,
+            wide: width == 2,
             fg,
             bg,
             bold: style.bold,
