@@ -35,7 +35,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, MouseButton, Pixels, Point, Subscription, Task, Window, div, px,
 };
 
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::right_dock::Panel;
 use crate::theme::{Theme, hsla, solid};
 use crate::ui::tooltip::Tip;
@@ -741,15 +741,12 @@ impl Workspace {
                             cx.notify();
                         }))
                 })
-                .child(icon(
-                    if comparing {
-                        IconName::LoaderCircle
-                    } else {
-                        IconName::ArrowRightLeft
-                    },
-                    self.z(ICON),
-                    hsla(color),
-                ))
+                .child(if comparing {
+                    spinning(icon(IconName::LoaderCircle, self.z(ICON), hsla(color)))
+                        .into_any_element()
+                } else {
+                    icon(IconName::ArrowRightLeft, self.z(ICON), hsla(color)).into_any_element()
+                })
                 .into_any_element(),
         )
     }

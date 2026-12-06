@@ -10,10 +10,9 @@
 //! session's (`binbun_gui_view::search`); this only draws and routes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::f32::consts::TAU;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use binbun_gui_view::cdoc::CDocument;
@@ -33,11 +32,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, Entity, Focusable, Hsla, KeyDownEvent, MouseButton,
-    ScrollEvent, Stateful, StyledText, Subscription, TextRun, Transformation, Window, div, px,
-    radians,
+    ScrollEvent, Stateful, StyledText, Subscription, TextRun, Window, div, px,
 };
 
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::panes::measured;
 use crate::scrolling::wheel;
 use crate::sidebar::tabular;
@@ -49,9 +47,6 @@ use crate::workspace::{
 
 /// How many listing lines a find takes at a time.
 const FIND_CHUNK: u64 = 4096;
-
-/// When the spinners started turning.
-static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// What a find bar searches.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1330,7 +1325,6 @@ impl Workspace {
                 ],
                 ResultsKind::Immediate | ResultsKind::Bookmarks => Vec::new(),
             };
-            let turn = STARTED.elapsed().as_secs_f32().fract();
             div()
                 .flex()
                 .flex_none()
@@ -1365,12 +1359,11 @@ impl Workspace {
                         .justify_center()
                         .size(self.z(ICON_BUTTON))
                         .when(running, |d| {
-                            d.child(
-                                icon(IconName::LoaderCircle, self.z(ICON), hsla(theme.text_muted))
-                                    .with_transformation(Transformation::rotate(radians(
-                                        turn * TAU,
-                                    ))),
-                            )
+                            d.child(spinning(icon(
+                                IconName::LoaderCircle,
+                                self.z(ICON),
+                                hsla(theme.text_muted),
+                            )))
                         }),
                 )
                 .child(div().flex_1())

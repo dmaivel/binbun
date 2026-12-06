@@ -5,10 +5,15 @@
 //! and served in their avatar's square frame.
 
 use std::borrow::Cow;
+use std::f32::consts::TAU;
+use std::time::Duration;
 
 use binbun_gui_view::agents::{self, HARNESSES};
 use gpui_kit::assets::{Assets, IconName, icon_assets};
-use gpui_kit::{AssetSource, Hsla, Pixels, SharedString, Styled, Svg, svg};
+use gpui_kit::{
+    Animation, AnimationElement, AnimationExt as _, AssetSource, Hsla, Pixels, SharedString,
+    Styled, Svg, Transformation, radians, svg,
+};
 
 icon_assets!(
     ChromeIcons,
@@ -243,6 +248,17 @@ pub fn icon(name: IconName, size: Pixels, color: Hsla) -> Svg {
 /// `size` square, drawn in `color`.
 pub fn icon_at(path: SharedString, size: Pixels, color: Hsla) -> Svg {
     svg().path(path).flex_none().size(size).text_color(color)
+}
+
+/// `glyph` turning, a turn a second, while it is drawn (something
+/// running: [`IconName::LoaderCircle`]); every one in step, on the app's
+/// one clock; at rest where the system asks for reduced motion.
+pub fn spinning(glyph: Svg) -> AnimationElement<Svg> {
+    glyph.with_animation(
+        "spinning",
+        Animation::new(Duration::from_secs(1)).repeat_synced(),
+        |glyph, turn| glyph.with_transformation(Transformation::rotate(radians(turn * TAU))),
+    )
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ use gpui_kit::{
 use crate::context_menu::OwnItem;
 use crate::context_menu::Run as MenuRun;
 use crate::findings_view::{FindingsUi, Side};
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::right_dock::Panel;
 use crate::theme::{hsla, with_alpha};
 use crate::ui::button::Kind;
@@ -1025,11 +1025,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(self.z(space::S6))
-                    .child(icon(
+                    .child(spinning(icon(
                         IconName::LoaderCircle,
                         self.z(ICON_SMALL),
                         hsla(theme.text_muted),
-                    ))
+                    )))
                     .child(self.quiet("Making the C before and after\u{2026}"))
                     .into_any_element();
             }

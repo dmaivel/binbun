@@ -10,7 +10,6 @@
 //! of the interface font plus padding.
 
 use std::cell::Cell;
-use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -25,13 +24,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Bounds, Canvas, ClickEvent, Context, Div, DragMoveEvent, ElementId,
     ExternalPaths, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Render, SharedString, Stateful, Transformation, Window, canvas,
-    deferred, div, px, radians,
+    MouseMoveEvent, Pixels, Render, SharedString, Stateful, Window, canvas, deferred, div, px,
 };
 
 use crate::actions;
 use crate::context_menu::{OwnItem, STATUS_BAR};
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 
 use crate::sidebar::{MAX_WIDTH as SIDEBAR_MAX, MIN_WIDTH as SIDEBAR_MIN, kind_icon, tabular};
 use crate::tab_drag::{DraggedTab, TabPreview};
@@ -785,7 +783,15 @@ impl Workspace {
                             cx,
                         );
                     }))
-                    .child(icon(tab_icon, self.z(ICON), hsla(icon_color)))
+                    .child({
+                        let glyph = icon(tab_icon, self.z(ICON), hsla(icon_color));
+                        // A terminal's program at work: its spinner turns.
+                        if matches!(tab_icon, IconName::LoaderCircle) {
+                            spinning(glyph).into_any_element()
+                        } else {
+                            glyph.into_any_element()
+                        }
+                    })
                     .child(
                         div()
                             .text_color(hsla(label_color))
@@ -1387,7 +1393,6 @@ impl Workspace {
                 window.request_animation_frame();
                 let progress = self.session.as_ref().and_then(Session::progress);
                 let label = analysis_label(self.stage, again, progress);
-                let turn = STARTED.elapsed().as_secs_f32().fract();
                 div()
                     .id("spinner")
                     .flex()
@@ -1397,10 +1402,11 @@ impl Workspace {
                     .gap(self.z(6.0))
                     .whitespace_nowrap()
                     .font_features(tabular())
-                    .child(
-                        icon(IconName::LoaderCircle, self.z(ICON), hsla(theme.text_muted))
-                            .with_transformation(Transformation::rotate(radians(turn * TAU))),
-                    )
+                    .child(spinning(icon(
+                        IconName::LoaderCircle,
+                        self.z(ICON),
+                        hsla(theme.text_muted),
+                    )))
                     .child(label)
             });
         let cursor = match (&self.listing, &self.session, self.current_address()) {
@@ -1509,7 +1515,7 @@ impl Render for Workspace {
         }
         let theme = self.theme;
         let titlebar = self.render_titlebar(window, cx);
-        let banners = self.render_banners(window, cx);
+        let banners = self.render_banners(cx);
         let tree = match self.maximized {
             Some(id) => Node::Pane(id),
             None => self.layout.tree().clone(),

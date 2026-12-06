@@ -15,7 +15,6 @@
 //! launch, then hourly); it is fetched off the UI thread, failures
 //! silent, and every window draws the offer when it changes.
 
-use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use binbun_gui_view::banners::{self, Action, Banner, Kind, Shown, Stack, Tone, more_text};
@@ -25,12 +24,11 @@ use binbun_gui_view::updates::{self, Updates};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, FontWeight, Global, MouseButton, SharedString, Transformation,
-    Window, deferred, div, px, radians,
+    AnyElement, ClickEvent, Context, FontWeight, Global, MouseButton, SharedString, Window,
+    deferred, div, px,
 };
 
-use crate::STARTED;
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::theme::hsla;
 use crate::ui::button::Kind as ButtonKind;
 use crate::ui::popover::Dismiss;
@@ -119,11 +117,7 @@ impl Workspace {
     }
 
     /// The stack, when there is something to say.
-    pub fn render_banners(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub fn render_banners(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.banners.stack.arrange(self.offered_banners(cx));
         if shown.banners.is_empty() {
             return None;
@@ -133,7 +127,7 @@ impl Workspace {
             .banners
             .iter()
             .enumerate()
-            .map(|(index, banner)| self.render_banner(index, banner, window, cx))
+            .map(|(index, banner)| self.render_banner(index, banner, cx))
             .collect();
         Some(
             div()
@@ -148,13 +142,7 @@ impl Workspace {
     }
 
     /// One banner's line.
-    fn render_banner(
-        &self,
-        index: usize,
-        banner: &Banner,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_banner(&self, index: usize, banner: &Banner, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let (glyph, color) = match (banner.tone, banner.kind) {
             (Tone::Info, Kind::Update) => (IconName::CircleArrowUp, theme.accent),
@@ -171,12 +159,12 @@ impl Workspace {
             (Tone::Warning, _) => (IconName::ShieldAlert, theme.warning),
             (Tone::Error, _) => (IconName::CircleAlert, theme.error),
         };
-        let mut glyph = icon(glyph, self.z(ICON), hsla(color));
-        if banner.tone == Tone::Busy {
-            window.request_animation_frame();
-            let turn = STARTED.elapsed().as_secs_f32().fract();
-            glyph = glyph.with_transformation(Transformation::rotate(radians(turn * TAU)));
-        }
+        let glyph = icon(glyph, self.z(ICON), hsla(color));
+        let glyph = if banner.tone == Tone::Busy {
+            spinning(glyph).into_any_element()
+        } else {
+            glyph.into_any_element()
+        };
         let ui = self.ui();
         let details = banner
             .details()

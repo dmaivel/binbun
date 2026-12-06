@@ -26,7 +26,7 @@ use gpui_kit::{Div, ElementId, SharedString, Stateful, div};
 use super::Ui;
 use super::scale::{CONTROL, ICON, ICON_SMALL, RADIUS, SMALL, SMALL_LINE, TAG, space};
 use super::status::Status;
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::theme::{Theme, hsla, tag_wash};
 
 /// A tag's tone.
@@ -75,10 +75,13 @@ impl Ui {
 
     /// A state as a tag in `tone` led by `glyph` (12, in the tag's ink),
     /// `text` after it; the icon alone where `text` is none (a narrow
-    /// bar's: the debugger's state).
+    /// bar's: the debugger's state). The spinner
+    /// ([`IconName::LoaderCircle`]) turns.
     pub fn icon_tag(self, glyph: IconName, text: Option<SharedString>, tone: Tone) -> Div {
         let (color, ink) = tone.colors(self.theme);
         let padding = if text.is_some() { space::S6 } else { space::S4 };
+        let busy = matches!(glyph, IconName::LoaderCircle);
+        let glyph = icon(glyph, self.z(ICON_SMALL), hsla(ink));
         div()
             .flex()
             .flex_none()
@@ -91,7 +94,11 @@ impl Ui {
             .text_size(self.z(TAG))
             .line_height(self.z(SMALL_LINE))
             .whitespace_nowrap()
-            .child(icon(glyph, self.z(ICON_SMALL), hsla(ink)))
+            .child(if busy {
+                spinning(glyph).into_any_element()
+            } else {
+                glyph.into_any_element()
+            })
             .children(text)
     }
 

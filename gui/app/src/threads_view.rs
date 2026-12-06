@@ -88,7 +88,7 @@ use jiff::tz::TimeZone;
 use crate::collab_net::default_name;
 use crate::context_menu::OwnItem;
 use crate::findings_view::status_of;
-use crate::icons::icon;
+use crate::icons::{icon, spinning};
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::start_page::unix_now;
@@ -2485,11 +2485,11 @@ impl Workspace {
                         .gap(self.z(6.0))
                         .child(self.ui().section_header("Evidence").build())
                         .when(asking, |d| {
-                            d.child(icon(
+                            d.child(spinning(icon(
                                 IconName::LoaderCircle,
                                 self.z(12.0),
                                 hsla(theme.text_muted),
-                            ))
+                            )))
                         })
                         .children(recheck.map(Styled::ml_auto)),
                 )
