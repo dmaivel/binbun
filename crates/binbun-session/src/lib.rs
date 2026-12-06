@@ -204,11 +204,12 @@ use binbun_loader::Image;
 use binbun_print::c;
 use binbun_print::c::Image as _;
 use binbun_print::layout::render;
-use binbun_print::style::{IntSpelling, Style};
+use binbun_print::style::Style;
 
 pub use binbun::corrections::{self, Bounds, Corrections, Item};
 pub use binbun::decompile::View;
 pub use binbun_debuginfo::info::model::Unit;
+pub use binbun_print::style::IntSpelling;
 pub use binbun_print::style::Naming;
 pub use binbun_print::style::Placement;
 pub use binbun_print::style::Spacing;

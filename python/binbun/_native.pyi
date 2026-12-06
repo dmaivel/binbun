@@ -53,6 +53,7 @@ import binbun.aarch64
 import binbun.x86
 
 __version__: str
+_build: str
 
 # The decoders, re-exported (and typed) by `binbun.x86` and `binbun.aarch64`.
 x86: ModuleType
@@ -60,6 +61,7 @@ aarch64: ModuleType
 
 __all__ = [
     "__version__",
+    "_build",
     "open",
     "paths",
     "_startup_path",
@@ -1142,6 +1144,8 @@ class Connection:
     def protocol(self) -> int: ...
     @property
     def engine(self) -> str: ...
+    @property
+    def _build(self) -> str | None: ...
     @property
     def capabilities(self) -> list[str]: ...
     @property

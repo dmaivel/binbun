@@ -95,6 +95,26 @@ pub struct DatabaseInfo {
     /// the one focused last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused: Option<u64>,
+    /// How its C is printed, if the server says: a client opening the
+    /// binary in process prints it so too, naming what the window names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printing: Option<Printing>,
+}
+
+/// How a database's C is printed: its options as `binbun.open` and
+/// `Database.set_style` take them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Printing {
+    /// How integer types are spelled: `fixed` or `plain`.
+    pub types: String,
+    /// Where locals are declared: `scoped` or `top`.
+    pub declarations: String,
+    /// How a variable with no name of its own is named: `numbered` or
+    /// `registers`.
+    pub names: String,
+    /// Whether empty lines part a block's statements: `paragraphs` or
+    /// `compact`.
+    pub spacing: String,
 }
 
 /// `initialize`'s parameters: who the client is, what it speaks, which
@@ -141,6 +161,11 @@ pub struct Initialized {
     pub protocol: u32,
     /// The engine's version.
     pub engine: String,
+    /// The engine's build (`EngineVersion::build`), if the server says:
+    /// a client of another build analyses the binary otherwise, so it
+    /// cannot follow the server's analysis in process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     /// What it can do.
     pub capabilities: Vec<String>,
     /// The databases it has open.

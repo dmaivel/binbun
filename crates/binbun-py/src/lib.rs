@@ -63,6 +63,12 @@ use pyo3::prelude::*;
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // The engine's build: a connection follows only a server of the same
+    // (`binbun.connect(mode="local")`).
+    m.add(
+        "_build",
+        binbun_session::journal::EngineVersion::this().build,
+    )?;
     m.add_function(wrap_pyfunction!(database::open, m)?)?;
     m.add_function(wrap_pyfunction!(database::_touched, m)?)?;
     m.add_function(wrap_pyfunction!(database::_address, m)?)?;

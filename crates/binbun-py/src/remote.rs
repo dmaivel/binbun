@@ -41,8 +41,8 @@ use binbun_protocol::messages::{
 };
 use binbun_protocol::server::{ConnectedAgent, Server as Serving, Ui};
 use binbun_protocol::types::ChangeData;
-use binbun_protocol::{Applied, Fault, HistoryItem, Host, Owner, Write, sync, talk};
-use binbun_session::journal::Origin;
+use binbun_protocol::{Applied, Fault, FaultKind, HistoryItem, Host, Owner, Write, sync, talk};
+use binbun_session::journal::{Applied as Received, ChangeId, Origin};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -503,7 +503,7 @@ impl Link {
                 .reanalyse()
                 .map_err(|error| Fault::session(&error, None))?;
         }
-        Ok(())
+        untaken(&applied)
     }
 
     /// Ends the connection: the run group committed first if `commit`.
@@ -546,6 +546,41 @@ fn follow(link: &Arc<Link>) {
                 }
             }
         });
+}
+
+/// The server's changes `applied` says the mirror did not take, as a
+/// fault: the mirror is the server's session again, so one refused,
+/// stopped or failed leaves it showing what the server does not (a
+/// rename made there missing here), and the next pull meets it again.
+fn untaken(applied: &Received) -> Result<(), Fault> {
+    let id = |change: ChangeId| format!("{}:{}", change.chain, change.seq);
+    let mut why: Vec<String> = applied
+        .refused
+        .iter()
+        .map(|refused| match refused.change {
+            Some(change) => format!("{}: {}", id(change), refused.why),
+            None => refused.why.clone(),
+        })
+        .collect();
+    why.extend(
+        applied
+            .stopped
+            .iter()
+            .map(|stop| format!("{}: {:?}", id(stop.id), stop.why)),
+    );
+    why.extend(applied.failed.iter().cloned());
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(Fault::new(
+        FaultKind::Binbun,
+        format!(
+            "this copy of the binary did not take {} of the window's changes, so it does not show \
+             what the window does ({}); connect with mode=\"remote\" to read the window's own",
+            why.len(),
+            why.join("; ")
+        ),
+    ))
 }
 
 /// A connection to a server (a running GUI, a script's `db.serve()`),
@@ -665,6 +700,13 @@ impl Connection {
     #[getter]
     fn engine(&self) -> String {
         self.link.client.initialized().engine.clone()
+    }
+
+    /// The server's engine build (`binbun._native._build` of its
+    /// source), `None` if it does not say.
+    #[getter(_build)]
+    fn build(&self) -> Option<String> {
+        self.link.client.initialized().build.clone()
     }
 
     /// What the server can do.

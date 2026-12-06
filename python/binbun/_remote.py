@@ -34,7 +34,13 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal, TypeAlias, Union, cast
 
 from binbun._enums import Stage, View
-from binbun._errors import CapabilityError, InvalidAddressError, NoFunctionError, TransactionError
+from binbun._errors import (
+    CapabilityError,
+    InvalidAddressError,
+    NoFunctionError,
+    TransactionError,
+    VersionError,
+)
 from binbun._native import (
     Changed,
     Connection,
@@ -46,6 +52,7 @@ from binbun._native import (
     Server,
     StageReached,
     ThreadChanged,
+    _build,
     _event,
 )
 from binbun._native import open as _open
@@ -631,8 +638,10 @@ def connect(
 
     ``mode="remote"`` (the default): a :class:`RemoteDatabase`. ``mode="local"``: the
     binary opened in this process (nothing saved; the slice the server
-    opened, with the debug file its analysis read) following the GUI's
-    changes, its writes made in the GUI. ``label`` names the run group
+    opened, with the debug file its analysis read, its C printed as the
+    server prints it) following the GUI's changes, its writes made in the
+    GUI; ``VersionError`` if the server runs another build of binbun,
+    whose analysis is not this one's. ``label`` names the run group
     (the script's name unless given); ``author`` makes its writes
     (``script:<name>`` unless given).
 
@@ -693,9 +702,18 @@ _agent_defaults: _AgentDefaults | None = None
 
 def _follower(connection: Connection) -> Database:
     """The binary of ``connection``'s database opened in this process,
-    following the server (``mode="local"``); the connection closed if
-    that fails."""
+    following the server (``mode="local"``), its C printed as the
+    server's; the connection closed if that fails."""
     database = connection.database
+    served = connection._build
+    if served is not None and served != _build:
+        connection.close(commit=False)
+        raise VersionError(
+            f"this Python's binbun is build {_build}, the window's build {served}: another "
+            "build analyses the binary otherwise, so mode='local' cannot follow the window "
+            "(its names and edits would not be the window's). Install the window's binbun in "
+            "this Python (the app's Set Up Python), or connect with mode='remote'"
+        )
     try:
         # As the server read it: with its debug file, or none.
         db = _open(
@@ -705,6 +723,9 @@ def _follower(connection: Connection) -> Database:
             wait=Stage.ANALYSED,
             slice=database.get("arch"),
         )
+        # Its variables named as the window names them.
+        if printing := database.get("printing"):
+            db.set_style(**printing)
         db._follow(connection)
     except BaseException:
         connection.close(commit=False)

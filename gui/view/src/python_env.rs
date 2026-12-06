@@ -12,21 +12,28 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use binbun_session::journal::EngineVersion;
+
 /// The oldest Python binbun's package takes.
 const OLDEST: (u32, u32) = (3, 11);
 
-/// What [`check`] runs: the version, then the package.
+/// What [`check`] runs: the version, then the package, its engine's build
+/// written (none from a binbun older than the builds it tells).
 const CHECK: &str = "import sys\n\
 if sys.version_info < (3, 11): sys.exit('Python 3.11 or newer is needed, not ' + sys.version.split()[0])\n\
-import binbun\n";
+import binbun\n\
+from binbun import _native\n\
+sys.stdout.write(getattr(_native, '_build', ''))\n";
 
 /// Whether `interpreter` (a path, `~/` the home, or a name on `PATH`) runs
-/// binbun's Python side.
+/// binbun's Python side, of this binbun's build: another build analyses
+/// a binary otherwise, so an agent's `binbun mcp` could not follow the
+/// window (`binbun.connect(mode="local")`).
 ///
 /// # Errors
 ///
-/// Why not, said for a banner: no Python there, too old, or no `binbun`
-/// package in it.
+/// Why not, said for a banner: no Python there, too old, no `binbun`
+/// package in it, or one of another build.
 pub fn check(interpreter: &str) -> Result<(), String> {
     let out = command(&program(interpreter))
         .args(["-c", CHECK])
@@ -39,7 +46,19 @@ pub fn check(interpreter: &str) -> Result<(), String> {
             }
         })?;
     if out.status.success() {
-        return Ok(());
+        let theirs = String::from_utf8_lossy(&out.stdout);
+        let ours = EngineVersion::this().build;
+        return match theirs.trim() {
+            build if build == ours => Ok(()),
+            "" => Err(format!(
+                "{interpreter} has a binbun older than the app's (build {ours}): an agent's \
+                 binbun mcp cannot follow this window"
+            )),
+            build => Err(format!(
+                "{interpreter} has binbun build {build}, not the app's ({ours}): an \
+                 agent's binbun mcp cannot follow this window"
+            )),
+        };
     }
     let said = last_said(&out);
     if said.contains("No module named") && said.contains("binbun") {
@@ -166,17 +185,23 @@ pub fn last_said(out: &Output) -> String {
 mod tests {
     use super::*;
 
-    /// A Python without binbun is said to lack it; a program that is not
-    /// there is said to be missing.
+    /// A Python without binbun is said to lack it, one with another
+    /// build's to have that; a program that is not there is said to be
+    /// missing.
     #[test]
     fn a_python_without_binbun_is_said_so() {
         let python = base_python().map(|(program, _)| program);
         if let Some(python) = python {
             let python = python.to_string_lossy().into_owned();
             let said = check(&python);
-            // This machine's Python may have binbun; then it is fine.
+            // This machine's Python may have this build's binbun; then it
+            // is fine.
             if let Err(said) = said {
-                assert!(said.contains("has no binbun package"), "{said}");
+                assert!(
+                    said.contains("has no binbun package")
+                        || said.contains("cannot follow this window"),
+                    "{said}"
+                );
             }
         }
         assert_eq!(

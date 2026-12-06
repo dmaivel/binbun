@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use binbun::Database as Engine;
 use binbun::cfg::FunctionId;
-use binbun_session::journal::{Origin, PublicKey};
-use binbun_session::{Event, Key, Session};
+use binbun_session::journal::{EngineVersion, Origin, PublicKey};
+use binbun_session::{Event, IntSpelling, Key, Naming, Placement, Session, Spacing};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,7 +33,7 @@ use crate::base64;
 use crate::discovery::{self, Discovery};
 use crate::fault::{Fault, FaultKind};
 use crate::framing::{read_frame, write_frame};
-use crate::handshake::{DatabaseInfo, Initialize, Initialized, capability, negotiate};
+use crate::handshake::{DatabaseInfo, Initialize, Initialized, Printing, capability, negotiate};
 use crate::host::{Host, Owner};
 use crate::messages::{
     Apply, At, Begin, ChangedNote, Changes, ChangesSince, CommitResult, Cursor, Debugging, Entries,
@@ -177,6 +177,34 @@ fn info(id: u64, served: &Served) -> DatabaseInfo {
         stage: stage_number(session.stage()),
         revision: RevisionData::from(session.revision()),
         focused: served.focused,
+        printing: Some(printing(&session)),
+    }
+}
+
+/// How `session` prints its C, as told.
+fn printing(session: &Session) -> Printing {
+    let style = session.style();
+    Printing {
+        types: match style.int_spelling {
+            IntSpelling::Fixed => "fixed",
+            IntSpelling::Plain => "plain",
+        }
+        .to_owned(),
+        declarations: match style.declarations {
+            Placement::Scoped => "scoped",
+            Placement::Top => "top",
+        }
+        .to_owned(),
+        names: match style.naming {
+            Naming::Numbered => "numbered",
+            Naming::Registers => "registers",
+        }
+        .to_owned(),
+        spacing: match style.spacing {
+            Spacing::Paragraphs => "paragraphs",
+            Spacing::Compact => "compact",
+        }
+        .to_owned(),
     }
 }
 
@@ -742,6 +770,7 @@ impl Connection {
             server: self.shared.name.clone(),
             protocol,
             engine: env!("CARGO_PKG_VERSION").to_owned(),
+            build: Some(EngineVersion::this().build),
             capabilities,
             databases,
             database: chosen,
