@@ -40,6 +40,7 @@ use crate::identity;
 use crate::journal::{self, Journal, Of};
 use crate::listing::Overlay;
 use crate::project::{self, Key as ProjectKey, Project};
+use crate::ranked;
 use crate::signatures;
 use crate::symbols::{self, Slot, SymbolState, Symbols};
 use crate::write::Group;
@@ -1061,9 +1062,50 @@ pub(crate) fn document(
         state.documents.insert(key, Arc::clone(&printed));
         state.stale.remove(&key);
         drop(state);
-        shared.found_unresolved(printed.unresolved.clone());
+        shared.found_unresolved(unresolved_anywhere(shared, database, &edits, &printed));
         return Ok(printed);
     }
+}
+
+/// Of the renames that reach no variable of `printed`'s view, those that
+/// reach none in the other view either, where it is decompiled: a rename
+/// made in one view of what the other does not have (a register the
+/// reading view drops) is no failure. The other view, unprinted, counts
+/// every variable it keeps.
+fn unresolved_anywhere(
+    shared: &Shared,
+    database: &Database<'_>,
+    edits: &Edits,
+    printed: &Document,
+) -> Vec<Unresolved> {
+    if printed.unresolved.is_empty() {
+        return Vec::new();
+    }
+    let other = match printed.view {
+        View::Exact => View::Reading,
+        View::Reading => View::Exact,
+    };
+    let decompiled = shared
+        .state()
+        .decompiled
+        .get(&(printed.function, slot(other)))
+        .and_then(|decompiled| decompiled.clone().ok());
+    let (Some(decompiled), Some(declarations)) = (decompiled, database.declarations()) else {
+        return printed.unresolved.clone();
+    };
+    let frames = types::frame_structs(database, edits, printed.entry);
+    let every = ranked::every(&decompiled.l2);
+    let there: Vec<Edit> = ranked::ranked(&decompiled.l2, edits, declarations, &frames, &every)
+        .unresolved
+        .into_iter()
+        .map(|unresolved| unresolved.edit)
+        .collect();
+    printed
+        .unresolved
+        .iter()
+        .filter(|unresolved| there.contains(&unresolved.edit))
+        .cloned()
+        .collect()
 }
 
 /// Function `function`'s C in `view` printed with `edits` from its kept

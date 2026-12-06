@@ -62,8 +62,11 @@ C: doc = f.decompile(), the reading view the user sees; for memory safety \
 and faults read and verify the exact C, f.decompile(view="exact") and \
 f.verify(view="exact"): the reading view assumes every address canonical \
 and the stack canary intact, so it hides those faults. doc.text, doc.lines (CLine: .number .text \
-.addresses .function), doc.variables (CVariable: .name .type .kind), \
-doc.variable("v1").rename("count"), .set_type("size_t"), \
+.addresses .function), doc.variables (CVariable: .name .type .kind \
+.other_names), doc.variable("v1").rename("count"), .set_type("size_t") \
+(names as the window shows them; rename in the reading view the user sees: \
+an exact-view name reaches it only where it is unambiguous, else lands in \
+.other_names), \
 doc.lines_of(ea) (the CLines made from ea).
 Why and checks: f.why().items (ExplanationItem: .name .type .source .clues), \
 f.verify().verdict ("agreed", "differs", "not_checkable").
@@ -237,6 +240,7 @@ NAMES = (
     "CVariable.name",
     "CVariable.type",
     "CVariable.kind",
+    "CVariable.other_names",
     "CVariable.rename",
     "CVariable.set_type",
     "Explanation.items",

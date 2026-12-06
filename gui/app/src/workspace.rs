@@ -56,6 +56,7 @@ use crate::actions;
 use crate::agents_view::AgentChoice;
 use crate::arrows::Hit as ArrowHit;
 use crate::banners::BannerUi;
+use crate::c_view::AlsoNamed;
 use crate::calls_view::CallsUi;
 use crate::collab::{CollabUi, Tab};
 use crate::comment_field::CommentEdit;
@@ -594,6 +595,10 @@ pub struct Workspace {
     pub comment: Option<CommentEdit>,
     /// The rename committed, shown until its C is printed again.
     pub renamed: Option<Renamed>,
+    /// The variable the pointer is on in a C view, if the user's edits
+    /// name it otherwise too: its other names, said by a card at the
+    /// pointer (`c_view`).
+    pub also: Option<AlsoNamed>,
     /// The open Set type field.
     pub c_type: Option<CTypeField>,
     /// The open struct editors (one per struct tab).
@@ -861,6 +866,7 @@ impl Workspace {
             field: None,
             comment: None,
             renamed: None,
+            also: None,
             c_type: None,
             struct_editors: Vec::new(),
             inline_struct: None,

@@ -173,6 +173,7 @@ pub mod number;
 mod processor;
 pub mod project;
 pub mod provenance;
+mod ranked;
 mod remote;
 pub mod search;
 pub mod signatures;

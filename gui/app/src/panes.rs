@@ -1661,6 +1661,7 @@ impl Render for Workspace {
         let requests = self.render_join_requests(cx);
         let peek = self.render_peek(window, cx);
         let why = self.render_why_card(window, cx);
+        let also = self.render_also_named(window);
         let mark_card = self.render_mark_card(cx);
         let register_card = self.render_register_card();
         let start_thread = self.render_start_popover(window, cx);
@@ -1758,6 +1759,7 @@ impl Render for Workspace {
             .children(requests)
             .children(peek)
             .children(why)
+            .children(also)
             .children(mark_card)
             .children(register_card)
             .children(start_thread)

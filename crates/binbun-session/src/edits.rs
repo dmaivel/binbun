@@ -17,7 +17,7 @@
 //! disk, then renamed over it, so
 //! a crash leaves the old file or the new one, never a mix.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -148,6 +148,26 @@ fn origins(function: &Ast, var: VarId, declarations: &Declarations) -> Option<Ve
         });
     }
     Some(origins)
+}
+
+/// The identity of every variable of the L2 function `function` (registers
+/// named by `declarations`), by variable: [`Variable::of`] each, the
+/// origins made once.
+pub(crate) fn identities(function: &Ast, declarations: &Declarations) -> Vec<Option<Variable>> {
+    let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+    (0..function.variables.len())
+        .map(|var| {
+            let own = origins(function, VarId(u32::try_from(var).ok()?), declarations)?;
+            let ordinal = seen.entry(own.clone()).or_insert(0);
+            let identity = Variable {
+                function: function.address,
+                origins: own,
+                ordinal: *ordinal,
+            };
+            *ordinal += 1;
+            Some(identity)
+        })
+        .collect()
 }
 
 /// One edit, as [`Edits`] keeps it.

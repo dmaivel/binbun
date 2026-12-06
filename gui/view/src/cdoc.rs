@@ -182,6 +182,11 @@ pub struct CDocument {
     /// Each variable's name without the user's (what an empty field
     /// resets to).
     pub defaults: BTreeMap<VarId, String>,
+    /// Each variable's other names: what the user's edits name it besides
+    /// the name it prints, best first (the session's document's
+    /// [`Document::others`]; none made from parts): what the rename field
+    /// offers, and a hover over it says.
+    pub others: BTreeMap<VarId, Vec<String>>,
     /// The parameters, in order, with their printed names.
     pub parameters: Vec<(VarId, String)>,
     /// The function decompiled (what a run or a call site's state is made
@@ -455,6 +460,7 @@ impl CDocument {
         undefined.dedup();
         this.undefined_values = undefined;
         this.members = document.members.clone();
+        this.others = document.others.clone();
         this.operands = document.operand_names();
         this.variables.clone_from(&document.variables);
         this.comments = document
@@ -558,6 +564,7 @@ impl CDocument {
             operands: BTreeMap::new(),
             variables: None,
             members: BTreeMap::new(),
+            others: BTreeMap::new(),
             comments: BTreeMap::new(),
             function,
             entry,
@@ -1382,6 +1389,20 @@ impl Field {
                 .map_or(self.original.as_str(), String::as_str),
             Named::Member { .. } => &self.original,
         }
+    }
+
+    /// The names it offers: a variable's other names
+    /// ([`CDocument::others`]) but the one typed; none for a member.
+    pub fn offers<'d>(&self, doc: &'d CDocument) -> impl Iterator<Item = &'d str> {
+        let others = match self.named {
+            Named::Var(var) => doc.others.get(&var).map_or(&[][..], Vec::as_slice),
+            Named::Member { .. } => &[],
+        };
+        let typed = self.text.trim().to_owned();
+        others
+            .iter()
+            .map(String::as_str)
+            .filter(move |name| *name != typed)
     }
 
     /// Where the cursor goes back to once the name is `name` and the C is

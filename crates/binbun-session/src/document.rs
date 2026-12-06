@@ -31,9 +31,10 @@ use binbun_semantics::Declarations;
 use binbun_semantics::ir::RegisterId;
 use binbun_ssa::ir::Function as L1;
 
-use crate::edits::{Edit, Edits, NumberForm, Unresolved};
+use crate::edits::{Edits, NumberForm, Unresolved};
 use crate::number::{Radix, Written, by_name, parse};
 use crate::provenance::{Line, Provenance};
+use crate::ranked;
 use crate::types;
 use crate::variables::{self, Naming, Variables};
 
@@ -65,10 +66,16 @@ pub struct Document {
     /// The user's names of its variables that name none of them now.
     pub unresolved: Vec<Unresolved>,
     /// Each variable's name as the printer chooses it without the user's
-    /// variable names (with the function's and other globals' names as
-    /// the user set them; a global's without the user's name of it): what
-    /// renaming it to nothing prints.
+    /// own rename of it (with the names the user gave it otherwise: its
+    /// slot's, its frame struct member's, a rename made in the other view
+    /// of what it is made from, [`crate::ranked`]; the function's and
+    /// other globals' names as the user set them; a global's without the
+    /// user's name of it): what renaming it to nothing prints.
     pub defaults: BTreeMap<VarId, String>,
+    /// Each variable's other names: what the user's edits name it besides
+    /// the name it prints, best first ([`crate::ranked`]), for a front end
+    /// to offer.
+    pub others: BTreeMap<VarId, Vec<String>>,
     /// Each member name's span (on its line of a struct's definition, or
     /// where it is used: `p->name`, `v.name`) with the struct or union
     /// (of the L2's types) it is a member of. A use's span stands for
@@ -208,48 +215,59 @@ pub(crate) fn print(
         .declarations()
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
     let entry = database.function(function).map_or(0, |f| f.entry);
+    let frames = types::frame_structs(database, edits, entry);
+    let name_all = |l2: &mut Ast, names: &BTreeMap<VarId, String>| {
+        for (var, name) in names {
+            if let Some(slot) = usize::try_from(var.0)
+                .ok()
+                .and_then(|var| l2.variables.get_mut(var))
+            {
+                slot.name = Some(Name::new(name, NameOrigin::User));
+            }
+        }
+    };
     let mut l2 = decompiled.l2.clone();
     if let Some(name) = edits.function(entry) {
         l2.name = Some(name.to_owned());
-    }
-    let unnamed = (edits.variables_of(entry).next().is_some()).then(|| l2.clone());
-    let mut unresolved = Vec::new();
-    for (variable, name) in edits.variables_of(entry) {
-        match variable.resolve(&decompiled.l2, declarations) {
-            Ok(var) => {
-                if let Some(slot) = usize::try_from(var.0)
-                    .ok()
-                    .and_then(|var| l2.variables.get_mut(var))
-                {
-                    slot.name = Some(Name::new(name, NameOrigin::User));
-                }
-            }
-            Err(why) => unresolved.push(Unresolved {
-                edit: Edit::Variable {
-                    variable: variable.clone(),
-                    name: name.to_owned(),
-                },
-                why,
-            }),
-        }
     }
     let names = Named {
         data: database.data(),
         edits,
         own: &BTreeSet::new(),
     };
-    let printed = c::function(&l2, declarations, style, &names, view.opaque())
-        .map_err(|error| format!("cannot print: {error}"))?;
-    let (text, spans, items) = render_items(&printed.document, style);
+    let print = |l2: &Ast| {
+        let printed = c::function(l2, declarations, style, &names, view.opaque())
+            .map_err(|error| format!("cannot print: {error}"))?;
+        let (text, spans, items) = render_items(&printed.document, style);
+        Ok::<_, String>((printed.counts, text, spans, items))
+    };
+    // Printed without the user's names first: the variables it prints
+    // (the ones named), and their names but the user's.
+    let bare = print(&l2)?;
+    let mut defaults = variable_names(&bare.1, &bare.2);
+    let shown = defaults.keys().copied().collect();
+    let ranked = ranked::ranked(&decompiled.l2, edits, declarations, &frames, &shown);
+    name_all(&mut l2, &ranked.taken);
+    let unnamed = (!ranked.own.is_empty()).then(|| l2.clone());
+    name_all(&mut l2, &ranked.own);
+    let (counts, text, spans, items) = if ranked.own.is_empty() && ranked.taken.is_empty() {
+        bare
+    } else {
+        print(&l2)?
+    };
     // The definition is the printer's last item.
     let mut definition = items
         .last()
         .and_then(|&start| text.get(..start))
         .map_or(0, |before| before.matches('\n').count());
-    let mut defaults = match &unnamed {
-        None => variable_names(&text, &spans),
-        Some(unnamed) => printed_names(unnamed, declarations, style, &names, view.opaque())?,
-    };
+    // Without its own renames, a variable prints the name it takes.
+    match &unnamed {
+        None if !ranked.taken.is_empty() => defaults = variable_names(&text, &spans),
+        Some(unnamed) if !ranked.taken.is_empty() => {
+            defaults = printed_names(unnamed, declarations, style, &names, view.opaque())?;
+        }
+        None | Some(_) => {}
+    }
     // Renamed to nothing, a global the user named prints its own name.
     let renamed: BTreeSet<u64> = l2
         .variables
@@ -302,10 +320,11 @@ pub(crate) fn print(
         text,
         definition,
         spans,
-        counts: printed.counts,
+        counts,
         decompiled: Arc::clone(decompiled),
-        unresolved,
+        unresolved: ranked.unresolved,
         defaults,
+        others: ranked.others,
         members,
         comments,
         provenance,

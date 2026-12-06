@@ -249,6 +249,71 @@ fn record_layout(scope: &Scope<'_>, key: String, id: LibId) -> Option<StructLayo
     })
 }
 
+/// A struct (or union) the user typed a frame variable as: a variable of
+/// one frame slot, the frame laid out as a struct from there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameStruct {
+    /// The variable typed.
+    pub variable: Variable,
+    /// The slot it starts at (its offset from the stack pointer on entry).
+    pub base: i64,
+    /// Its members' names (not bit-fields'), by their offset in bytes
+    /// from its start; of members at one offset (a union's), the first.
+    pub members: BTreeMap<u64, String>,
+}
+
+/// The frame structs of function `entry` in `edits`: each variable of one
+/// frame slot the user typed as a struct or union (through its typedefs),
+/// laid out with the user's definitions and `database`'s type library in
+/// scope. None without such a type (the scope is not made).
+pub(crate) fn frame_structs(
+    database: &Database<'_>,
+    edits: &Edits,
+    entry: u64,
+) -> Vec<FrameStruct> {
+    let typed: Vec<(&Variable, i64, &str)> = edits
+        .types()
+        .iter()
+        .filter_map(|(typed, c)| match typed {
+            Typed::Variable(variable) if variable.function == entry => {
+                Some((variable, variable.slot()?, c.as_str()))
+            }
+            Typed::Variable(_) | Typed::Prototype(_) | Typed::Global(_) | Typed::Struct { .. } => {
+                None
+            }
+        })
+        .collect();
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    let (mut scope, _) = scope(database, edits);
+    typed
+        .into_iter()
+        .filter_map(|(variable, base, c)| {
+            let id = scope.type_name(c).ok()?;
+            let Some(LibType::Record(record)) = scope.types().ty(scope.resolve(id)) else {
+                return None;
+            };
+            let mut members = BTreeMap::new();
+            for field in record.fields.iter().flatten() {
+                if field.bit_width.is_some() {
+                    continue;
+                }
+                if let Some(name) = field.name.as_ref().filter(|name| !name.is_empty()) {
+                    members
+                        .entry(field.bit_offset.unwrap_or(0) / 8)
+                        .or_insert_with(|| name.clone());
+                }
+            }
+            Some(FrameStruct {
+                variable: variable.clone(),
+                base,
+                members,
+            })
+        })
+        .collect()
+}
+
 /// The layout of the struct, union or enumeration `c` defines (the last;
 /// an enumeration by its tag, or by the typedef naming it), in `scope`.
 ///

@@ -948,6 +948,9 @@ A variable of a function's C: its printed name, its default name, kind and type,
 `default_name: str | None`
 : Its name without the user's.
 
+`other_names: list[str]`
+: The other names the user's edits give it, besides the one printed, best first: renames made in the other view of what it is made from (where they disagree, or its own rename prints), its frame slot's name, the member of the frame struct over its slot.
+
 `kind: str`
 : `parameter`, `local`, `global`, `frame` or `environment`.
 

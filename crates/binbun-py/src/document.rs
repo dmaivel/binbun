@@ -296,6 +296,7 @@ impl CDocument {
                     var: var.0,
                     name: printed.get(&var).cloned().unwrap_or_default(),
                     default_name: document.default_name(var).map(str::to_owned),
+                    other_names: document.others.get(&var).cloned().unwrap_or_default(),
                     kind: match variable.kind {
                         VarKind::Parameter => "parameter",
                         VarKind::Local => "local",
@@ -596,6 +597,12 @@ pub(crate) struct CVariable {
     /// Its name without the user's.
     #[pyo3(get)]
     default_name: Option<String>,
+    /// The other names the user's edits give it, besides the one printed,
+    /// best first: renames made in the other view of what it is made from
+    /// (where they disagree, or its own rename prints), its frame slot's
+    /// name, the member of the frame struct over its slot.
+    #[pyo3(get)]
+    other_names: Vec<String>,
     /// `parameter`, `local`, `global`, `frame` or `environment`.
     #[pyo3(get)]
     kind: &'static str,

@@ -37,8 +37,9 @@ use gpui_kit::base::Input as FieldInput;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollEvent, SharedString, StyledText, TextRun, UnderlineStyle, Window, div, px,
+    AnyElement, ClickEvent, Context, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollEvent, SharedString, StyledText, TextRun, UnderlineStyle,
+    Window, div, px,
 };
 
 use crate::code_row::{Piece, painted, snap};
@@ -61,6 +62,19 @@ const PAD: f32 = 12.0;
 /// The width of a reveal mark at the gutter's left edge (pixels); the
 /// bookmark bars start a pixel past it.
 const REVEAL: f32 = 3.0;
+
+/// A variable the pointer is on whose user's edits name it otherwise too
+/// ([`CDocument::others`]): its other names, said by a card above the
+/// pointer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlsoNamed {
+    /// The variable: its function, view and number.
+    variable: (FunctionId, View, u32),
+    /// Its other names, best first.
+    names: Vec<String>,
+    /// Where the pointer came onto it, in the window.
+    position: Point<Pixels>,
+}
 
 impl Workspace {
     /// The C gutter's width for `document` in pane `id`, zoomed: the debug
@@ -276,6 +290,12 @@ impl Workspace {
             )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
                 this.c_move(id, e, window, cx);
+            }))
+            // The pointer gone, so is the card of a variable's other names.
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.also.take().is_some() {
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -818,11 +838,22 @@ impl Workspace {
                         let after = shown.text[piece.range.end..].to_owned();
                         let before_runs = runs_covering(&runs, 0, piece.range.start);
                         let after_runs = runs_covering(&runs, piece.range.end, shown.text.len());
-                        let columns: usize = shown.text[piece.range.clone()]
-                            .chars()
-                            .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
-                            .sum();
+                        let columns_of = |text: &str| -> usize {
+                            text.chars()
+                                .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
+                                .sum()
+                        };
+                        let columns = columns_of(&shown.text[piece.range.clone()]);
                         let width = f(columns.max(1) as u64 + 2) * self.char_width.unwrap_or(8.0);
+                        // The variable's other names, under the field.
+                        let offers: Vec<String> =
+                            edit.field.offers(&document).map(str::to_owned).collect();
+                        if !offers.is_empty() {
+                            let x = gutter
+                                + f32::from(self.z(PAD))
+                                + f(columns_of(&before) as u64) * char_w;
+                            field_box = Some(self.offered_names(&offers, (x - sx, y + row_h), cx));
+                        }
                         text.items_center()
                             .when(!before.is_empty(), |d| {
                                 d.child(StyledText::new(before).with_runs(before_runs))
@@ -1257,6 +1288,22 @@ impl Workspace {
             self.link = link;
             cx.notify();
         }
+        // A variable named otherwise too says so, unless renamed now.
+        let also = span
+            .as_ref()
+            .filter(|_| self.field.is_none())
+            .and_then(|(d, s)| {
+                let var = d.variable(*s)?;
+                Some(AlsoNamed {
+                    variable: (d.function, d.view, var.0),
+                    names: d.others.get(&var)?.clone(),
+                    position: e.position,
+                })
+            });
+        if also.as_ref().map(|a| a.variable) != self.also.as_ref().map(|a| a.variable) {
+            self.also = also;
+            cx.notify();
+        }
         if let Some((document, ..)) = &hit {
             let document = Arc::clone(document);
             let had = self.facts.card.is_some();
@@ -1500,6 +1547,92 @@ impl Workspace {
         if let Some(active) = self.layout.pane(id).map(|p| p.active) {
             self.layout.pin(id, active);
         }
+    }
+
+    /// The card of the other names of the variable the pointer is on
+    /// ([`AlsoNamed`]), above the pointer.
+    pub fn render_also_named(&self, window: &Window) -> Option<AnyElement> {
+        let also = self.also.as_ref()?;
+        let theme = self.theme;
+        let line = self.z(self.ui_line());
+        let height = line * f(also.names.len() as u64 + 1) + self.z(10.0);
+        let width = self.z(260.0);
+        let viewport = window.viewport_size();
+        let x = also
+            .position
+            .x
+            .min(viewport.width - width - self.z(8.0))
+            .max(px(0.0));
+        let y = (also.position.y - height - self.z(6.0)).max(px(0.0));
+        Some(
+            self.card()
+                .absolute()
+                .left(x)
+                .top(y)
+                .max_w(width)
+                .px(self.z(10.0))
+                .py(self.z(5.0))
+                .text_size(self.z(self.settings.ui_font_size))
+                .line_height(line)
+                .child(div().text_color(hsla(theme.text_muted)).child("Also named"))
+                .children(also.names.iter().map(|name| {
+                    div()
+                        .font_family(self.settings.code_font.clone())
+                        .text_color(hsla(theme.text))
+                        .child(name.clone())
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The rename field's offers, the variable's other names, under the
+    /// field at `(x, y)` in its pane: a click puts one in the field
+    /// (Enter renames to it).
+    fn offered_names(
+        &self,
+        names: &[String],
+        (x, y): (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        self.card()
+            .absolute()
+            .left(px(x))
+            .top(px(y + 2.0))
+            .py(self.z(3.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(self.z(8.0))
+                    .font_family(self.settings.ui_font.clone())
+                    .text_size(self.z(self.settings.ui_font_size))
+                    .text_color(hsla(theme.text_muted))
+                    .child("Also named"),
+            )
+            .children(names.iter().enumerate().map(|(i, name)| {
+                let chosen = name.clone();
+                div()
+                    .id(("offered-name", i))
+                    .px(self.z(8.0))
+                    .cursor_pointer()
+                    .text_color(hsla(theme.text))
+                    .hover(|s| s.bg(hsla(theme.element_hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(edit) = &mut this.field {
+                            edit.field.text.clone_from(&chosen);
+                            edit.error = false;
+                            edit.input.update(cx, |s, cx| {
+                                s.set_value(chosen.clone(), window, cx);
+                                let end = s.value().len();
+                                s.set_selected_range(end..end, cx);
+                                s.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(name.clone())
+            }))
+            .into_any_element()
     }
 
     /// The view pane `id`'s C is in.
