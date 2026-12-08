@@ -6,13 +6,19 @@
 //!
 //! Kinds are `claim`, `structure`, `vulnerability`; severities `info`,
 //! `low`, `medium`, `high`, `critical`; statuses `open`, `confirmed`,
-//! `rejected`, `closed`.
+//! `rejected`, `closed`. A rejection's reason is `false_premise`,
+//! `component_not_present`, `vulnerable_code_not_present`,
+//! `vulnerable_code_not_in_execute_path`,
+//! `vulnerable_code_cannot_be_controlled_by_adversary`,
+//! `inline_mitigations_already_exist`, `duplicate` or `out_of_scope`; a
+//! closing's `fixed`, `reported`, `applied`, `wont_fix` or
+//! `risk_accepted`. Either may have a note, in words.
 
 use std::collections::{HashMap, HashSet};
 
 use binbun_session::journal::{OpId, Origin, PublicKey};
 use binbun_session::talk::{
-    Activity, Finding, FindingKind, FindingOp, FindingStatus, Severity, Thread,
+    Activity, Closing, Finding, FindingKind, FindingOp, FindingStatus, Rejection, Severity, Thread,
 };
 use binbun_session::{NewFinding, Session};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -99,20 +105,125 @@ const fn status_name(status: &FindingStatus) -> &'static str {
     match status {
         FindingStatus::Open => "open",
         FindingStatus::Confirmed => "confirmed",
-        FindingStatus::Rejected(_) => "rejected",
-        FindingStatus::Closed(_) => "closed",
+        FindingStatus::Rejected { .. } => "rejected",
+        FindingStatus::Closed { .. } => "closed",
     }
 }
 
-/// The status `text` names, with `reason` (a rejection's or closing's).
-fn status_of(text: &str, reason: String) -> Result<FindingStatus, Fault> {
-    Ok(match text {
-        "open" => FindingStatus::Open,
-        "confirmed" => FindingStatus::Confirmed,
-        "rejected" => FindingStatus::Rejected(reason),
-        "closed" => FindingStatus::Closed(reason),
-        _ => return Err(bad("status", text)),
+/// The status's name `text` names, as sent (`open`...).
+fn status_named(text: &str) -> Result<&'static str, Fault> {
+    match text {
+        "open" => Ok("open"),
+        "confirmed" => Ok("confirmed"),
+        "rejected" => Ok("rejected"),
+        "closed" => Ok("closed"),
+        _ => Err(bad("status", text)),
+    }
+}
+
+/// The status `text` names, with `reason` (a rejection's or closing's,
+/// which it needs; no other status takes one) and `note`.
+fn status_of(text: &str, reason: Option<&str>, note: String) -> Result<FindingStatus, Fault> {
+    let needs = |what: &str, names: &[&str]| {
+        Fault::new(
+            FaultKind::Protocol,
+            format!("a {what} needs its reason: one of {}", names.join(", ")),
+        )
+    };
+    Ok(match (status_named(text)?, reason) {
+        ("rejected", Some(reason)) => FindingStatus::Rejected {
+            reason: Some(rejection_of(reason)?),
+            note,
+        },
+        ("rejected", None) => return Err(needs("rejection", &REJECTIONS.map(rejection_name))),
+        ("closed", Some(reason)) => FindingStatus::Closed {
+            reason: Some(closing_of(reason)?),
+            note,
+        },
+        ("closed", None) => return Err(needs("closing", &CLOSINGS.map(closing_name))),
+        ("open", None) => FindingStatus::Open,
+        ("confirmed", None) => FindingStatus::Confirmed,
+        (named, _) => {
+            return Err(Fault::new(
+                FaultKind::Protocol,
+                format!("a finding {named} takes no reason"),
+            ));
+        }
     })
+}
+
+/// Every rejection's reason.
+const REJECTIONS: [Rejection; 8] = [
+    Rejection::FalsePremise,
+    Rejection::ComponentNotPresent,
+    Rejection::VulnerableCodeNotPresent,
+    Rejection::VulnerableCodeNotInExecutePath,
+    Rejection::VulnerableCodeCannotBeControlledByAdversary,
+    Rejection::InlineMitigationsAlreadyExist,
+    Rejection::Duplicate,
+    Rejection::OutOfScope,
+];
+
+/// Every closing's reason.
+const CLOSINGS: [Closing; 5] = [
+    Closing::Fixed,
+    Closing::Reported,
+    Closing::Applied,
+    Closing::WontFix,
+    Closing::RiskAccepted,
+];
+
+/// A rejection's reason as sent.
+const fn rejection_name(reason: Rejection) -> &'static str {
+    match reason {
+        Rejection::FalsePremise => "false_premise",
+        Rejection::ComponentNotPresent => "component_not_present",
+        Rejection::VulnerableCodeNotPresent => "vulnerable_code_not_present",
+        Rejection::VulnerableCodeNotInExecutePath => "vulnerable_code_not_in_execute_path",
+        Rejection::VulnerableCodeCannotBeControlledByAdversary => {
+            "vulnerable_code_cannot_be_controlled_by_adversary"
+        }
+        Rejection::InlineMitigationsAlreadyExist => "inline_mitigations_already_exist",
+        Rejection::Duplicate => "duplicate",
+        Rejection::OutOfScope => "out_of_scope",
+    }
+}
+
+/// The rejection's reason `text` names.
+fn rejection_of(text: &str) -> Result<Rejection, Fault> {
+    REJECTIONS
+        .into_iter()
+        .find(|reason| rejection_name(*reason) == text)
+        .ok_or_else(|| bad("rejection reason", text))
+}
+
+/// A closing's reason as sent.
+const fn closing_name(reason: Closing) -> &'static str {
+    match reason {
+        Closing::Fixed => "fixed",
+        Closing::Reported => "reported",
+        Closing::Applied => "applied",
+        Closing::WontFix => "wont_fix",
+        Closing::RiskAccepted => "risk_accepted",
+    }
+}
+
+/// The closing's reason `text` names.
+fn closing_of(text: &str) -> Result<Closing, Fault> {
+    CLOSINGS
+        .into_iter()
+        .find(|reason| closing_name(*reason) == text)
+        .ok_or_else(|| bad("closing reason", text))
+}
+
+/// A rejection's or closing's reason as sent, if it has one (a status set
+/// before statuses had reasons has none).
+fn reason_name(status: &FindingStatus) -> Option<&'static str> {
+    match status {
+        FindingStatus::Rejected { reason, .. } => reason.map(rejection_name),
+        FindingStatus::Closed { reason, .. } => reason.map(closing_name),
+        FindingStatus::Open | FindingStatus::Confirmed => None,
+    }
 }
 
 /// No finding's `what` is `text`.
@@ -123,21 +234,25 @@ fn bad(what: &str, text: &str) -> Fault {
     )
 }
 
-/// What `op` did, in a few words (`status confirmed`, `rejected: <why>`,
-/// `title`, `kind vulnerability`, `severity high`, `evidence added`).
+/// What `op` did, in a few words (`status confirmed`, `rejected
+/// false_premise`, `closed fixed: <note>`, `title`, `kind vulnerability`,
+/// `severity high`, `evidence added`).
 fn what(op: &FindingOp) -> String {
-    let reasoned = |done: &str, why: &str| {
-        if why.is_empty() {
-            done.to_owned()
-        } else {
-            format!("{done}: {why}")
-        }
-    };
     match op {
         FindingOp::Open(_) => "filed".to_owned(),
-        FindingOp::Status(FindingStatus::Rejected(why)) => reasoned("rejected", why),
-        FindingOp::Status(FindingStatus::Closed(why)) => reasoned("closed", why),
-        FindingOp::Status(status) => format!("status {}", status_name(status)),
+        FindingOp::Status(status @ (FindingStatus::Rejected { .. } | FindingStatus::Closed { .. })) => {
+            let mut done = status_name(status).to_owned();
+            if let Some(reason) = reason_name(status) {
+                done = format!("{done} {reason}");
+            }
+            match status.note() {
+                Some(note) => format!("{done}: {note}"),
+                None => done,
+            }
+        }
+        FindingOp::Status(status @ (FindingStatus::Open | FindingStatus::Confirmed)) => {
+            format!("status {}", status_name(status))
+        }
         FindingOp::Title(_) => "title".to_owned(),
         FindingOp::Kind(kind) => format!("kind {}", kind_name(*kind)),
         FindingOp::Severity(Some(severity)) => format!("severity {}", severity_name(*severity)),
@@ -153,8 +268,9 @@ pub struct ActivityData {
     pub by: AuthorData,
     /// When (milliseconds since the Unix epoch).
     pub millis: u64,
-    /// What, in a few words (`status confirmed`, `rejected: <why>`,
-    /// `title`, `kind vulnerability`, `severity high`, `evidence added`).
+    /// What, in a few words (`status confirmed`, `rejected false_premise`,
+    /// `closed fixed: <note>`, `title`, `kind vulnerability`, `severity
+    /// high`, `evidence added`).
     pub what: String,
     /// Whether it counts (a title, kind or severity by anyone but its
     /// author does not).
@@ -196,9 +312,13 @@ pub struct FindingData {
     pub severity: Option<String>,
     /// Where it stands: `open`, `confirmed`, `rejected`, `closed`.
     pub status: String,
-    /// Why it was rejected or closed.
+    /// Why it was rejected, or how it was closed (none for a status set
+    /// before statuses had reasons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The rejection's or closing's note, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Who set its status, if anyone did since it was filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_by: Option<AuthorData>,
@@ -228,10 +348,6 @@ impl FindingData {
             .skip(usize::from(body.is_some()))
             .filter(|post| post.deleted.is_none())
             .count();
-        let reason = match &finding.status {
-            FindingStatus::Rejected(why) | FindingStatus::Closed(why) => Some(why.clone()),
-            FindingStatus::Open | FindingStatus::Confirmed => None,
-        };
         Self {
             id: id_text(finding.id),
             thread: id_text(finding.thread),
@@ -243,7 +359,8 @@ impl FindingData {
             title: finding.title.clone(),
             severity: finding.severity.map(|s| severity_name(s).to_owned()),
             status: status_name(&finding.status).to_owned(),
-            reason,
+            reason: reason_name(&finding.status).map(str::to_owned),
+            note: finding.status.note().map(str::to_owned),
             status_by: finding.status_by.as_ref().map(AuthorData::of),
             evidence: evidence_data(&finding.evidence),
             body: body.map(|post| post.body.clone()),
@@ -297,9 +414,12 @@ pub struct SetStatus {
     pub id: String,
     /// Its status now.
     pub status: String,
-    /// Why (a rejection's, a closing's).
+    /// Why it is rejected, or how it is closed (given with those alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A rejection's or closing's note, in words.
     #[serde(default)]
-    pub reason: String,
+    pub note: String,
 }
 
 /// `findings.update`'s parameters: what is given changes.
@@ -349,8 +469,8 @@ const fn status_label(status: &FindingStatus) -> &'static str {
     match status {
         FindingStatus::Open => "Reopen finding",
         FindingStatus::Confirmed => "Confirm finding",
-        FindingStatus::Rejected(_) => "Reject finding",
-        FindingStatus::Closed(_) => "Close finding",
+        FindingStatus::Rejected { .. } => "Reject finding",
+        FindingStatus::Closed { .. } => "Close finding",
     }
 }
 
@@ -373,11 +493,7 @@ pub fn answer(
     match method {
         method::LIST => {
             let list: ListFindings = read(params)?;
-            let status = list
-                .status
-                .as_deref()
-                .map(|status| status_of(status, String::new()).map(|s| status_name(&s)))
-                .transpose()?;
+            let status = list.status.as_deref().map(status_named).transpose()?;
             let kind = list.kind.as_deref().map(kind_of).transpose()?;
             listed(&session, |finding| {
                 status.is_none_or(|status| status == status_name(&finding.status))
@@ -407,7 +523,7 @@ pub fn answer(
         method::STATUS => {
             let set: SetStatus = read(params)?;
             let id = parse_id(&set.id)?;
-            let status = status_of(&set.status, set.reason)?;
+            let status = status_of(&set.status, set.reason.as_deref(), set.note)?;
             host.converse(owner, origin, by, status_label(&status), |session| {
                 session
                     .set_finding_status(id, status)

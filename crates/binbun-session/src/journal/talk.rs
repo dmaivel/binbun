@@ -371,15 +371,136 @@ pub enum Severity {
 
 /// Where a finding stands.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "StatusWire", into = "StatusWire")]
 pub enum FindingStatus {
     /// Claimed, not shown yet (again, if reopened).
     Open,
     /// Shown: by a run, the debugger, a person's reading.
     Confirmed,
-    /// Wrong: why.
-    Rejected(#[serde(deserialize_with = "wire::text")] String),
-    /// Acted on (reported, fixed, done): how.
-    Closed(#[serde(deserialize_with = "wire::text")] String),
+    /// Wrong, or not to be acted on here.
+    Rejected {
+        /// Why; none only in a change made before statuses had reasons,
+        /// whose words are its note.
+        reason: Option<Rejection>,
+        /// More, in words (empty: none).
+        note: String,
+    },
+    /// Acted on.
+    Closed {
+        /// How; none only in a change made before statuses had reasons,
+        /// whose words are its note.
+        reason: Option<Closing>,
+        /// More, in words (empty: none).
+        note: String,
+    },
+}
+
+impl FindingStatus {
+    /// Its note: a rejection's or closing's words, if any.
+    pub fn note(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { note, .. } | Self::Closed { note, .. } => {
+                Some(note.as_str()).filter(|note| !note.trim().is_empty())
+            }
+            Self::Open | Self::Confirmed => None,
+        }
+    }
+}
+
+/// Why a finding is rejected: the justifications for "not affected" of
+/// `OpenVEX`, and three more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Rejection {
+    /// The claim misreads the code.
+    FalsePremise,
+    /// The component is not in this binary.
+    ComponentNotPresent,
+    /// The vulnerable code is not in this binary.
+    VulnerableCodeNotPresent,
+    /// The vulnerable code is never run.
+    VulnerableCodeNotInExecutePath,
+    /// An attacker cannot give it what it needs.
+    VulnerableCodeCannotBeControlledByAdversary,
+    /// Something in the binary already stops it.
+    InlineMitigationsAlreadyExist,
+    /// Another finding is this one.
+    Duplicate,
+    /// Not what is looked for here.
+    OutOfScope,
+}
+
+/// How a finding was acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Closing {
+    /// Fixed.
+    Fixed,
+    /// Reported to whom fixes it.
+    Reported,
+    /// Applied: the names and types it found are given.
+    Applied,
+    /// It will not be fixed.
+    WontFix,
+    /// Its risk is accepted.
+    RiskAccepted,
+}
+
+/// [`FindingStatus`] as the log has it: a status without a reason (as
+/// changes made before reasons have it) keeps its place, so that those
+/// changes read; one with a reason comes after.
+#[derive(Clone, Serialize, Deserialize)]
+enum StatusWire {
+    Open,
+    Confirmed,
+    RejectedSaid(#[serde(deserialize_with = "wire::text")] String),
+    ClosedSaid(#[serde(deserialize_with = "wire::text")] String),
+    Rejected {
+        reason: Rejection,
+        #[serde(deserialize_with = "wire::text")]
+        note: String,
+    },
+    Closed {
+        reason: Closing,
+        #[serde(deserialize_with = "wire::text")]
+        note: String,
+    },
+}
+
+impl From<StatusWire> for FindingStatus {
+    fn from(wire: StatusWire) -> Self {
+        match wire {
+            StatusWire::Open => Self::Open,
+            StatusWire::Confirmed => Self::Confirmed,
+            StatusWire::RejectedSaid(note) => Self::Rejected { reason: None, note },
+            StatusWire::ClosedSaid(note) => Self::Closed { reason: None, note },
+            StatusWire::Rejected { reason, note } => Self::Rejected {
+                reason: Some(reason),
+                note,
+            },
+            StatusWire::Closed { reason, note } => Self::Closed {
+                reason: Some(reason),
+                note,
+            },
+        }
+    }
+}
+
+impl From<FindingStatus> for StatusWire {
+    fn from(status: FindingStatus) -> Self {
+        match status {
+            FindingStatus::Open => Self::Open,
+            FindingStatus::Confirmed => Self::Confirmed,
+            FindingStatus::Rejected { reason: None, note } => Self::RejectedSaid(note),
+            FindingStatus::Closed { reason: None, note } => Self::ClosedSaid(note),
+            FindingStatus::Rejected {
+                reason: Some(reason),
+                note,
+            } => Self::Rejected { reason, note },
+            FindingStatus::Closed {
+                reason: Some(reason),
+                note,
+            } => Self::Closed { reason, note },
+        }
+    }
 }
 
 /// What a post or suggestion cites: items any peer can ask again (the
@@ -793,8 +914,8 @@ impl Value {
             }
             Self::Finding(FindingOp::Title(title)) => long("a title", title, MAX_LABEL),
             Self::Finding(FindingOp::Status(
-                FindingStatus::Rejected(why) | FindingStatus::Closed(why),
-            )) => long("a reason", why, MAX_TEXT),
+                FindingStatus::Rejected { note, .. } | FindingStatus::Closed { note, .. },
+            )) => long("a note", note, MAX_TEXT),
             Self::Finding(FindingOp::Evidence(evidence)) => evidence.oversized(),
             Self::Thread(ThreadOp::Resolve(_))
             | Self::Post(PostOp::Delete)

@@ -7,19 +7,22 @@
 //!   long ago each was filed ([`ago`]).
 //! - **Moving** ([`step`]): the row J/K or the arrows select.
 //! - **Tags** ([`status_shown`], [`kind_text`], [`severity_text`]): a
-//!   status as its tag says it and is colored, with its reason.
+//!   status as its tag says it and is colored, with its reason and note.
 //! - **Activity** ([`activity_text`], [`activity_mark`]): what someone did
 //!   to a finding and its mark on the timeline, a title, kind or severity
 //!   from anyone but its author said not to count.
 //! - **In the code** ([`card_meta`]): a finding as the hover card of its
 //!   line's mark says it (the mark itself: `talk::line_mark`).
 //! - **Moves** ([`moves`]): the status buttons a finding offers, which
-//!   ask a reason ([`Move::asks`]), Close's quick picks ([`CLOSE_PICKS`]).
+//!   ask a reason ([`Move::asks`]), picked from a list ([`Move::picks`]),
+//!   a note beside it.
 
 use std::collections::BTreeSet;
 
 use binbun_session::journal::{OpId, PublicKey};
-use binbun_session::talk::{Activity, Finding, FindingKind, FindingOp, FindingStatus, Severity};
+use binbun_session::talk::{
+    Activity, Closing, Finding, FindingKind, FindingOp, FindingStatus, Rejection, Severity,
+};
 
 use crate::collab::shown_name;
 
@@ -151,7 +154,8 @@ pub enum Tone {
 pub struct StatusShown {
     /// The tag's text.
     pub text: &'static str,
-    /// Why it was rejected or closed, as shown.
+    /// Why it was rejected or how it was closed, and its note, as shown
+    /// (`False premise — bounded by the mask`).
     pub reason: Option<String>,
     /// Its color.
     pub tone: Tone,
@@ -159,18 +163,79 @@ pub struct StatusShown {
 
 /// `status` as its tag shows it.
 pub fn status_shown(status: &FindingStatus) -> StatusShown {
-    let (text, reason, tone) = match status {
-        FindingStatus::Open => ("Open", None, Tone::Open),
-        FindingStatus::Confirmed => ("Confirmed", None, Tone::Confirmed),
-        FindingStatus::Rejected(why) => ("Rejected", Some(why), Tone::Rejected),
-        FindingStatus::Closed(why) => ("Closed", Some(why), Tone::Closed),
+    let (text, tone) = match status {
+        FindingStatus::Open => ("Open", Tone::Open),
+        FindingStatus::Confirmed => ("Confirmed", Tone::Confirmed),
+        FindingStatus::Rejected { .. } => ("Rejected", Tone::Rejected),
+        FindingStatus::Closed { .. } => ("Closed", Tone::Closed),
     };
     StatusShown {
         text,
-        reason: reason
-            .filter(|why| !why.trim().is_empty())
-            .map(|why| shown_name(why)),
+        reason: reason_shown(status),
         tone,
+    }
+}
+
+/// A rejection's or closing's reason and note as shown: `False premise —
+/// bounded by the mask`, the reason alone, or (set before statuses had
+/// reasons) the note alone.
+fn reason_shown(status: &FindingStatus) -> Option<String> {
+    let reason = match status {
+        FindingStatus::Rejected { reason, .. } => reason.map(rejection_text),
+        FindingStatus::Closed { reason, .. } => reason.map(closing_text),
+        FindingStatus::Open | FindingStatus::Confirmed => None,
+    };
+    let note = status.note().map(shown_name);
+    match (reason, note) {
+        (Some(reason), Some(note)) => Some(format!("{reason} \u{2014} {note}")),
+        (Some(reason), None) => Some(reason.to_owned()),
+        (None, note) => note,
+    }
+}
+
+/// Every rejection's reason, in the order Reject… offers them.
+pub const REJECTIONS: [Rejection; 8] = [
+    Rejection::FalsePremise,
+    Rejection::VulnerableCodeNotInExecutePath,
+    Rejection::VulnerableCodeCannotBeControlledByAdversary,
+    Rejection::InlineMitigationsAlreadyExist,
+    Rejection::VulnerableCodeNotPresent,
+    Rejection::ComponentNotPresent,
+    Rejection::Duplicate,
+    Rejection::OutOfScope,
+];
+
+/// A rejection's reason as its pick says it.
+pub const fn rejection_text(reason: Rejection) -> &'static str {
+    match reason {
+        Rejection::FalsePremise => "False premise",
+        Rejection::VulnerableCodeNotInExecutePath => "Never run",
+        Rejection::VulnerableCodeCannotBeControlledByAdversary => "Not attacker-controlled",
+        Rejection::InlineMitigationsAlreadyExist => "Mitigated",
+        Rejection::VulnerableCodeNotPresent => "Code not present",
+        Rejection::ComponentNotPresent => "Component not present",
+        Rejection::Duplicate => "Duplicate",
+        Rejection::OutOfScope => "Out of scope",
+    }
+}
+
+/// Every closing's reason, in the order Close… offers them.
+pub const CLOSINGS: [Closing; 5] = [
+    Closing::Fixed,
+    Closing::Reported,
+    Closing::Applied,
+    Closing::WontFix,
+    Closing::RiskAccepted,
+];
+
+/// A closing's reason as its pick says it.
+pub const fn closing_text(reason: Closing) -> &'static str {
+    match reason {
+        Closing::Fixed => "Fixed",
+        Closing::Reported => "Reported",
+        Closing::Applied => "Applied",
+        Closing::WontFix => "Won\u{2019}t fix",
+        Closing::RiskAccepted => "Risk accepted",
     }
 }
 
@@ -206,7 +271,7 @@ pub enum Move {
     Confirm,
     /// Rejected, with why.
     Reject,
-    /// Closed (reported, fixed, done), with how.
+    /// Closed (fixed, reported, applied...), with how.
     Close,
     /// Open again.
     Reopen,
@@ -231,21 +296,39 @@ impl Move {
         }
     }
 
-    /// The status it sets, `reason` saying why (rejected) or how
-    /// (closed), trimmed.
-    pub fn status(self, reason: &str) -> FindingStatus {
-        let reason = reason.trim().to_owned();
+    /// The reasons it offers to pick from, as their picks say them: why
+    /// (Reject), how (Close); none for the others.
+    pub fn picks(self) -> Vec<&'static str> {
         match self {
-            Self::Confirm => FindingStatus::Confirmed,
-            Self::Reject => FindingStatus::Rejected(reason),
-            Self::Close => FindingStatus::Closed(reason),
-            Self::Reopen => FindingStatus::Open,
+            Self::Reject => REJECTIONS.map(rejection_text).to_vec(),
+            Self::Close => CLOSINGS.map(closing_text).to_vec(),
+            Self::Confirm | Self::Reopen => Vec::new(),
+        }
+    }
+
+    /// The status it sets, with the reason picked (by its place among
+    /// [`Move::picks`]) and `note` trimmed; none if it asks a reason and
+    /// none is picked.
+    pub fn status(self, pick: Option<usize>, note: &str) -> Option<FindingStatus> {
+        let note = note.trim().to_owned();
+        match self {
+            Self::Confirm => Some(FindingStatus::Confirmed),
+            Self::Reopen => Some(FindingStatus::Open),
+            Self::Reject => pick
+                .and_then(|pick| REJECTIONS.get(pick))
+                .map(|reason| FindingStatus::Rejected {
+                    reason: Some(*reason),
+                    note,
+                }),
+            Self::Close => pick
+                .and_then(|pick| CLOSINGS.get(pick))
+                .map(|reason| FindingStatus::Closed {
+                    reason: Some(*reason),
+                    note,
+                }),
         }
     }
 }
-
-/// Close's quick picks, besides a reason typed.
-pub const CLOSE_PICKS: [&str; 3] = ["Reported", "Fixed", "Done"];
 
 /// The moves a finding of `status` offers: each that changes it, in the
 /// order Confirm, Reject, Close, Reopen.
@@ -253,8 +336,8 @@ pub fn moves(status: &FindingStatus) -> Vec<Move> {
     let now = |status: &FindingStatus| match status {
         FindingStatus::Open => Move::Reopen,
         FindingStatus::Confirmed => Move::Confirm,
-        FindingStatus::Rejected(_) => Move::Reject,
-        FindingStatus::Closed(_) => Move::Close,
+        FindingStatus::Rejected { .. } => Move::Reject,
+        FindingStatus::Closed { .. } => Move::Close,
     };
     [Move::Confirm, Move::Reject, Move::Close, Move::Reopen]
         .into_iter()
@@ -312,12 +395,14 @@ pub fn activity_text(activity: &Activity) -> String {
         FindingOp::Open(_) => "filed it".to_owned(),
         FindingOp::Status(FindingStatus::Open) => "reopened it".to_owned(),
         FindingOp::Status(FindingStatus::Confirmed) => "confirmed it".to_owned(),
-        FindingOp::Status(FindingStatus::Rejected(why)) => {
-            format!("rejected it: {}", shown_name(why))
-        }
-        FindingOp::Status(FindingStatus::Closed(why)) => {
-            format!("closed it: {}", shown_name(why))
-        }
+        FindingOp::Status(status @ FindingStatus::Rejected { .. }) => match reason_shown(status) {
+            Some(reason) => format!("rejected it: {reason}"),
+            None => "rejected it".to_owned(),
+        },
+        FindingOp::Status(status @ FindingStatus::Closed { .. }) => match reason_shown(status) {
+            Some(reason) => format!("closed it: {reason}"),
+            None => "closed it".to_owned(),
+        },
         FindingOp::Title(title) => format!("retitled it \u{201c}{}\u{201d}", shown_name(title)),
         FindingOp::Kind(kind) => format!("made it a {}", kind_text(*kind).to_lowercase()),
         FindingOp::Severity(Some(severity)) => {
@@ -416,7 +501,10 @@ mod tests {
                 4,
                 2,
                 FindingKind::Structure,
-                FindingStatus::Closed("done".into()),
+                FindingStatus::Closed {
+                    reason: Some(Closing::Applied),
+                    note: String::new(),
+                },
             ),
         ];
         let ids = |list: Vec<&Finding>| list.iter().map(|f| f.id).collect::<Vec<_>>();
@@ -488,16 +576,34 @@ mod tests {
     }
 
     #[test]
-    fn a_status_says_its_reason_and_activity_says_what_did_not_count() {
-        let rejected = status_shown(&FindingStatus::Rejected("masked\u{202e}".into()));
+    fn a_status_says_its_reason_and_note_and_activity_says_what_did_not_count() {
+        let rejected = status_shown(&FindingStatus::Rejected {
+            reason: Some(Rejection::InlineMitigationsAlreadyExist),
+            note: "masked\u{202e}".into(),
+        });
         assert_eq!(
             (rejected.text, rejected.reason.as_deref(), rejected.tone),
-            ("Rejected", Some("masked\\u{202e}"), Tone::Rejected)
+            (
+                "Rejected",
+                Some("Mitigated \u{2014} masked\\u{202e}"),
+                Tone::Rejected
+            )
+        );
+        let closed = |reason, note: &str| FindingStatus::Closed {
+            reason,
+            note: note.to_owned(),
+        };
+        assert_eq!(
+            status_shown(&closed(Some(Closing::WontFix), " ")).reason.as_deref(),
+            Some("Won\u{2019}t fix"),
+            "a blank note: the reason alone"
         );
         assert_eq!(
-            status_shown(&FindingStatus::Closed(" ".into())).reason,
-            None
+            status_shown(&closed(None, "shipped in 2.1")).reason.as_deref(),
+            Some("shipped in 2.1"),
+            "set before reasons: its words alone"
         );
+        assert_eq!(status_shown(&closed(None, " ")).reason, None);
         let activity = |op, counts| Activity {
             by: author(2),
             time: Hlc::new(1, 0),
@@ -507,6 +613,17 @@ mod tests {
         assert_eq!(
             activity_text(&activity(FindingOp::Status(FindingStatus::Confirmed), true)),
             "confirmed it"
+        );
+        assert_eq!(
+            activity_text(&activity(
+                FindingOp::Status(closed(Some(Closing::Reported), "to the vendor")),
+                true
+            )),
+            "closed it: Reported \u{2014} to the vendor"
+        );
+        assert_eq!(
+            activity_text(&activity(FindingOp::Status(closed(None, "")), true)),
+            "closed it"
         );
         assert_eq!(
             activity_text(&activity(FindingOp::Title("Mine".into()), false)),
@@ -526,31 +643,55 @@ mod tests {
             "added 2 items of evidence"
         );
         assert_eq!(
-            activity_mark(&FindingOp::Status(FindingStatus::Rejected("no".into()))),
+            activity_mark(&FindingOp::Status(FindingStatus::Rejected {
+                reason: Some(Rejection::Duplicate),
+                note: String::new(),
+            })),
             Mark::Status(Tone::Rejected)
         );
         assert_eq!(activity_mark(&FindingOp::Severity(None)), Mark::Kind);
     }
 
     #[test]
-    fn the_moves_are_those_that_change_the_status_with_the_reason_trimmed() {
+    fn the_moves_are_those_that_change_the_status_with_a_reason_picked_and_the_note_trimmed() {
         assert_eq!(
             moves(&FindingStatus::Open),
             [Move::Confirm, Move::Reject, Move::Close]
         );
         assert_eq!(
-            moves(&FindingStatus::Rejected("no".into())),
+            moves(&FindingStatus::Rejected {
+                reason: None,
+                note: "no".into(),
+            }),
             [Move::Confirm, Move::Close, Move::Reopen]
         );
         assert_eq!(
             moves(&FindingStatus::Confirmed),
             [Move::Reject, Move::Close, Move::Reopen]
         );
+        // Each pick sets the reason it says.
+        for (pick, text) in Move::Reject.picks().into_iter().enumerate() {
+            let Some(FindingStatus::Rejected {
+                reason: Some(reason),
+                ..
+            }) = Move::Reject.status(Some(pick), "")
+            else {
+                panic!("pick {pick} rejects nothing");
+            };
+            assert_eq!(rejection_text(reason), text);
+        }
+        assert_eq!(Move::Reject.picks().len(), REJECTIONS.len());
         assert_eq!(
-            Move::Close.status(" Fixed "),
-            FindingStatus::Closed("Fixed".into())
+            Move::Close.status(Some(1), " to the vendor "),
+            Some(FindingStatus::Closed {
+                reason: Some(Closing::Reported),
+                note: "to the vendor".into(),
+            })
         );
-        assert_eq!(Move::Reopen.status("x"), FindingStatus::Open);
+        assert_eq!(Move::Close.status(None, "fixed"), None, "no reason picked");
+        assert_eq!(Move::Close.status(Some(CLOSINGS.len()), ""), None);
+        assert_eq!(Move::Reopen.status(None, "x"), Some(FindingStatus::Open));
+        assert_eq!(Move::Confirm.picks(), Vec::<&str>::new());
     }
 
     #[test]
@@ -570,10 +711,13 @@ mod tests {
         );
         f.kind = FindingKind::Vulnerability;
         f.severity = Some(Severity::High);
-        f.status = FindingStatus::Rejected("not reachable".into());
+        f.status = FindingStatus::Rejected {
+            reason: Some(Rejection::VulnerableCodeNotInExecutePath),
+            note: "not reachable".into(),
+        };
         assert_eq!(
             card_meta(&f, name, clock),
-            "Finding \u{b7} vulnerability, high \u{b7} Rejected by You: not reachable \u{b7} Codex, t1"
+            "Finding \u{b7} vulnerability, high \u{b7} Rejected by You: Never run \u{2014} not reachable \u{b7} Codex, t1"
         );
         // Reopened: open again, by no one in particular.
         f.status = FindingStatus::Open;

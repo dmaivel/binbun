@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use binbun_session::journal::{Key, Origin};
 use binbun_session::talk::{
-    Anchor, Evidence, EvidenceItem, EvidenceRef, FindingKind, FindingOp, FindingStatus, Severity,
+    Anchor, Closing, Evidence, EvidenceItem, EvidenceRef, FindingKind, FindingOp, FindingStatus,
+    Severity,
 };
 use binbun_session::{NewFinding, Options, Session, Stage, View};
 use common::Scratch;
@@ -106,13 +107,26 @@ fn a_finding_is_filed_once_with_its_thread_and_its_status_and_title_change() {
         .change_finding(id, FindingOp::Severity(Some(Severity::Info)))
         .unwrap();
     session
-        .set_finding_status(id, FindingStatus::Closed("reported".to_owned()))
+        .set_finding_status(
+            id,
+            FindingStatus::Closed {
+                reason: None,
+                note: "reported".to_owned(),
+            },
+        )
+        .unwrap_err();
+    let reported = FindingStatus::Closed {
+        reason: Some(Closing::Reported),
+        note: "to the vendor".to_owned(),
+    };
+    session
+        .set_finding_status(id, reported.clone())
         .unwrap();
     let found = session.finding(id).unwrap();
     assert_eq!(found.title, "A seven-entry table");
     assert_eq!(found.kind, FindingKind::Vulnerability);
     assert_eq!(found.severity, Some(Severity::Info));
-    assert_eq!(found.status, FindingStatus::Closed("reported".to_owned()));
+    assert_eq!(found.status, reported);
     assert_eq!(found.status_by.unwrap().key, session.identity());
     // Closed, filing the same title again files a new one.
     assert_ne!(

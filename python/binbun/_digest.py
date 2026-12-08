@@ -110,7 +110,9 @@ reviews them. f = db.findings.create(about, title, kind="claim" | \
 "structure" | "vulnerability", body=..., severity=..., evidence=[...]) \
 (filing the same open title at the same place again returns it); \
 db.findings.list(status=, kind=) .at(ea) .in_function(f); f.comment(text), \
-f.add_evidence([...]), f.recheck(), f.close(reason).
+f.add_evidence([...]), f.recheck(), f.reject(why, note), f.close(how, note) \
+(why: "false_premise", "vulnerable_code_not_in_execute_path", "duplicate"...; \
+how: "fixed", "reported", "applied", "wont_fix", "risk_accepted").
 Talking to people: use threads only to reach a person; there is no chat. \
 Open or reply to a thread at the \
 relevant place, attach evidence, mention members: \
@@ -377,6 +379,7 @@ NAMES = (
     "Finding.comment",
     "Finding.add_evidence",
     "Finding.recheck",
+    "Finding.reject",
     "Finding.close",
     "Events.subscribe",
     "EventQueue.get",

@@ -2615,7 +2615,7 @@ Threads, suggestions, findings and who is in the session: `db.threads`, `db.sugg
 - A **thread** is discussion about something in the binary (`db.threads.create(about, text)`: a `binbun.Function`, a `binbun.CLine` by the first instruction it was made from, a `binbun.CVariable`, a `Suggestion`, a `binbun.StringItem`, an address: the instruction or data item there; a type by `Anchor.type(key)`): it follows them across re-analysis, never printed into the C. Read back, what it is about is its `Anchor`.
 - A **post** is edited by its author only and deleted by its author or the project's owner (shown "removed by the owner"); `mentions` name whom it is for (`Member`\ s of `db.session.members`), told to them as `binbun.Mentioned`.
 - A **suggestion** proposes writes with what they rest on: `with db.suggestion("Name parse_args", rationale=..., evidence=[...]):` records the ordinary write calls made in its block (`db.functions.set_name`, `CVariable.rename`...) instead of making them. Nothing is written until a person accepts it, in whole or in part (one undo step of theirs, the suggestion's author named in the history); its author may supersede it with a new version (`db.suggestion(supersedes=s)`); its evidence can be asked again (stale items marked).
-- A **finding** is what is learnt about the program, with what it rests on (`db.findings.create(about, title, kind=..., body=..., evidence=[...])`): a `claim` about what code does, a `structure` (a type, a layout) or a `vulnerability` (with a `severity`). Its body and comments are the posts of a thread on `about` made with it (`Finding`'s `thread`); anyone who may edit sets its status (`open`, `confirmed`, `rejected`, `closed`), its author alone its title, kind and severity. Filing the same open finding again (same place, same title) gives the one filed.
+- A **finding** is what is learnt about the program, with what it rests on (`db.findings.create(about, title, kind=..., body=..., evidence=[...])`): a `claim` about what code does, a `structure` (a type, a layout) or a `vulnerability` (with a `severity`). Its body and comments are the posts of a thread on `about` made with it (`Finding`'s `thread`); anyone who may edit sets its status (`open`, `confirmed`, `rejected`, `closed`), its author alone its title, kind and severity; a rejection says why and a closing how, each from a list, with a note if wanted (`f.reject("false_premise", "the mask bounds it")`, `f.close("reported")`). Filing the same open finding again (same place, same title) gives the one filed.
 - **Evidence** (`evidence=`, of a suggestion or a post) is the query results it rests on, as they were got: C lines (a `binbun.CLine`, or a list of one document's; a `binbun.RemoteCLine` likewise), `db.xrefs.to_ea(ea)` (a `binbun.XrefsTo`: what refers to `ea`), a call's `binbun.Xref` (the call at its site), `f.verify()` (its verdict), an item of `f.why().items` (why its variable has its type and name), `db.strings.get_at(ea)` (the string there), a `str` (its author's own words), or an `Evidence` read back. Each is recorded as what it points at and quoted by the database when the post or suggestion is made; read back, it is an `Evidence`.
 - A **member** is someone in the session (`Member`): a person or an agent (an agent connected with `binbun.connect(agent=...)` or through `binbun mcp` has an identity of its own). Talk to people in threads, mentioning them (`mentions=[member]`); there is no chat from Python.
 
@@ -2925,7 +2925,7 @@ A suggestion as it was read: `state` is `pending`, `accepted`, `dismissed` or `s
 
 ### FindingActivity {#binbun.FindingActivity}
 
-Something done to a finding since it was filed: `by` whom, when (`time`), `what` in a few words (`status confirmed`, `rejected: <reason>`, `title`, `kind vulnerability`, `severity high`, `evidence added`), and whether it `counts` (a title, kind or severity set by anyone but its author does not).
+Something done to a finding since it was filed: `by` whom, when (`time`), `what` in a few words (`status confirmed`, `rejected false_premise`, `closed fixed: <note>`, `title`, `kind vulnerability`, `severity high`, `evidence added`), and whether it `counts` (a title, kind or severity set by anyone but its author does not).
 
 `by: Author`
 :
@@ -2941,7 +2941,7 @@ Something done to a finding since it was filed: `by` whom, when (`time`), `what`
 
 ### Finding {#binbun.Finding}
 
-A finding as it was read: its `title`, `kind`, `severity` (`None` unless given), `status` (`reason`: a rejection's or closing's; `status_by`: who set it, `None` if no one did since it was filed), who filed it (`author`) and when (`time`), what it rests on (`evidence`: as filed, then each addition), where it is (`anchor`), its `body` (its thread's first post; `None` if filed without one), how many `comments` its thread has besides, and `activity`: every change to it since it was filed, in order.
+A finding as it was read: its `title`, `kind`, `severity` (`None` unless given), `status` (`reason`: why it was rejected or how it was closed, `None` otherwise or if set before statuses had reasons; `note`: the rejection's or closing's words, if any; `status_by`: who set it, `None` if no one did since it was filed), who filed it (`author`) and when (`time`), what it rests on (`evidence`: as filed, then each addition), where it is (`anchor`), its `body` (its thread's first post; `None` if filed without one), how many `comments` its thread has besides, and `activity`: every change to it since it was filed, in order.
 
 `id: str`
 :
@@ -2964,7 +2964,10 @@ A finding as it was read: its `title`, `kind`, `severity` (`None` unless given),
 `status: _FindingStatus`
 :
 
-`reason: str | None`
+`reason: _Rejection | _Closing | None`
+:
+
+`note: str | None`
 :
 
 `status_by: Author | None`
@@ -2991,17 +2994,17 @@ A finding as it was read: its `title`, `kind`, `severity` (`None` unless given),
 `thread: Thread`
 : Its thread as it is now: its body and comments are its posts.
 
-`set_status(status: _FindingStatus, reason: str = '') -> Finding`
-: Sets its status (anyone's who may edit), saying why (`reason`: a rejection's or closing's): it as it is now.
+`set_status(status: _FindingStatus, reason: _Rejection | _Closing | None = None, note: str = '') -> Finding`
+: Sets its status (anyone's who may edit): `rejected` and `closed` with their `reason` (why, how) and a `note` if wanted, the others with neither. It as it is now.
 
 `confirm() -> Finding`
 : Confirms it (shown by a run, the debugger, a reading).
 
-`reject(reason: str) -> Finding`
-: Rejects it as wrong, saying why.
+`reject(reason: _Rejection, note: str = '') -> Finding`
+: Rejects it, saying why (`reason`), with `note` if given.
 
-`close(reason: str) -> Finding`
-: Closes it (reported, fixed, done), saying how.
+`close(reason: _Closing, note: str = '') -> Finding`
+: Closes it, saying how (`reason`), with `note` if given.
 
 `reopen() -> Finding`
 : Opens it again.

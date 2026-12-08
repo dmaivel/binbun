@@ -11,12 +11,12 @@
 //! - **A finding open** (Escape or the back button goes back to the list,
 //!   its row kept selected): its title (its author retitles it in place);
 //!   its properties in two columns: its status with why, and Confirm,
-//!   Reject… and Close… (each asking why, Close offering Reported, Fixed,
-//!   Done), Reopen; its kind and a vulnerability's severity (menus for its
-//!   author); where it is (a click goes there); who filed it and who set
-//!   its status. Then its body; its evidence as cards with Recheck; its
-//!   activity as a timeline; its comments as cards and the reply box (`@`
-//!   offers the participants).
+//!   Reject… and Close… (each asking why or how, picked from a list, and
+//!   a note if wanted), Reopen; its kind and a vulnerability's severity
+//!   (menus for its author); where it is (a click goes there); who filed
+//!   it and who set its status. Then its body; its evidence as cards with
+//!   Recheck; its activity as a timeline; its comments as cards and the
+//!   reply box (`@` offers the participants).
 //! - **Marks**: a gutter mark of a finding's thread is the finding's, in
 //!   its status's tone; a click opens it here.
 //!
@@ -27,8 +27,8 @@ use std::rc::Rc;
 
 use binbun_gui_view::collab::{local_full, shown_name};
 use binbun_gui_view::findings::{
-    self, CLOSE_PICKS, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text,
-    ago, kind_text, moves, severity_text, status_shown,
+    self, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text, ago,
+    kind_text, moves, severity_text, status_shown,
 };
 use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{PostGroup, group_posts, mentions_in};
@@ -75,7 +75,9 @@ struct Asking {
     finding: OpId,
     /// The move.
     verdict: Move,
-    /// Its box.
+    /// The reason picked, by its place among the move's picks.
+    pick: Option<usize>,
+    /// The note's box.
     input: Entity<InputState>,
 }
 
@@ -394,7 +396,7 @@ impl Workspace {
     }
 
     /// A move's button: Confirm and Reopen at once, Reject and Close
-    /// asking why first (pressed again: asked no more).
+    /// asking why or how first (pressed again: asked no more).
     fn move_finding(
         &mut self,
         id: OpId,
@@ -402,9 +404,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !verdict.asks() {
+        if let Some(status) = verdict.status(None, "") {
             self.review.findings.asking = None;
-            self.set_finding_status(id, verdict.status(""));
+            self.set_finding_status(id, status);
             cx.notify();
             return;
         }
@@ -420,19 +422,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let placeholder = match verdict {
-            Move::Close => "How: reported, fixed, done",
-            Move::Reject | Move::Confirm | Move::Reopen => "Why it is wrong",
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("A note (optional)"));
         let sub = cx.subscribe_in(
             &input,
             window,
-            |this, input, e: &InputEvent, window, cx| match e {
-                InputEvent::PressEnter { .. } => {
-                    let reason = input.read(cx).value().to_string();
-                    this.give_reason(&reason, window, cx);
-                }
+            |this, _, e: &InputEvent, window, cx| match e {
+                InputEvent::PressEnter { .. } => this.give_reason(window, cx),
                 InputEvent::Change => cx.notify(),
                 InputEvent::Focus | InputEvent::Blur => {}
             },
@@ -442,20 +437,36 @@ impl Workspace {
         self.review.findings.asking = Some(Asking {
             finding: id,
             verdict,
+            pick: None,
             input,
         });
         cx.notify();
     }
 
-    /// The reason asked given (none typed: still asked).
-    fn give_reason(&mut self, reason: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if reason.trim().is_empty() {
-            return;
-        }
-        let Some(asking) = self.review.findings.asking.take() else {
+    /// Reason `pick` picked for the move asking, the note's box focused
+    /// again.
+    fn pick_reason(&mut self, pick: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asking) = self.review.findings.asking.as_mut() else {
             return;
         };
-        self.set_finding_status(asking.finding, asking.verdict.status(reason));
+        asking.pick = Some(pick);
+        asking.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The reason picked given, with the note typed (none picked: still
+    /// asked).
+    fn give_reason(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asking) = self.review.findings.asking.as_ref() else {
+            return;
+        };
+        let note = asking.input.read(cx).value().to_string();
+        let Some(status) = asking.verdict.status(asking.pick, &note) else {
+            return;
+        };
+        let finding = asking.finding;
+        self.review.findings.asking = None;
+        self.set_finding_status(finding, status);
         self.focus_findings(window, cx);
         cx.notify();
     }
@@ -1220,37 +1231,35 @@ impl Workspace {
             )
     }
 
-    /// The reason asked: Close's quick picks, its box, Cancel and the
-    /// move (off until a reason is typed).
+    /// The reason asked: the move's reasons to pick from, the note's box,
+    /// Cancel and the move (off until a reason is picked).
     fn finding_reason(&self, asking: &Asking, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let ui = self.ui();
-        let typed = !asking.input.read(cx).value().trim().is_empty();
+        let picked = asking.pick.is_some();
         let close = asking.verdict == Move::Close;
-        let picks = close.then(|| {
-            ui.segmented(CLOSE_PICKS.iter().enumerate().map(|(k, &pick)| {
-                ui.segment(("finding-pick", k), pick, None, false)
+        let picks = asking
+            .verdict
+            .picks()
+            .into_iter()
+            .enumerate()
+            .map(|(k, pick)| {
+                ui.button(("finding-pick", k), Kind::Ghost)
+                    .label(pick)
+                    .selected(asking.pick == Some(k))
+                    .build()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.give_reason(pick, window, cx);
+                        this.pick_reason(k, window, cx);
                     }))
-            }))
-            .self_start()
-        });
+            });
         let done = ui
             .button("finding-reason-done", Kind::Primary)
             .label(if close { "Close" } else { "Reject" })
-            .enabled(typed)
+            .enabled(picked)
             .build()
-            .when(typed, |d| {
+            .when(picked, |d| {
                 d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let reason = this
-                        .review
-                        .findings
-                        .asking
-                        .as_ref()
-                        .map(|a| a.input.read(cx).value().to_string())
-                        .unwrap_or_default();
-                    this.give_reason(&reason, window, cx);
+                    this.give_reason(window, cx);
                 }))
             });
         let cancel = ui
@@ -1271,7 +1280,14 @@ impl Workspace {
                 })
                 .build(),
             )
-            .children(picks)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(self.z(space::S2))
+                    .ml(self.z(-space::S6))
+                    .children(picks),
+            )
             .child(
                 div()
                     .px(self.z(space::S6))

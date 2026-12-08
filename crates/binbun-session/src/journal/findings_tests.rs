@@ -2,11 +2,12 @@
 //! finding's author (anyone else's is in its activity, counting for
 //! nothing), a status from anyone, and evidence is every item added;
 //! concurrent statuses come to the same one on every peer in every
-//! order; a finding whose thread is not made is not shown.
+//! order; a finding whose thread is not made is not shown; a status
+//! written before statuses had reasons still reads.
 
 use super::talk::{
-    Anchor, Evidence, EvidenceItem, EvidenceRef, Filing, FindingKind, FindingOp, FindingStatus,
-    Opening, Severity, ThreadOp,
+    Anchor, Closing, Evidence, EvidenceItem, EvidenceRef, Filing, FindingKind, FindingOp,
+    FindingStatus, Opening, Rejection, Severity, ThreadOp,
 };
 use super::tests::{author, sealed, settled};
 use super::{Journal, Key, OpId, Origin, SignedChange, Value};
@@ -135,7 +136,10 @@ fn concurrent_statuses_come_to_one_on_every_peer() {
         &mut bob,
         &mut bob_edits,
         id,
-        FindingOp::Status(FindingStatus::Rejected("bounded by the mask".into())),
+        FindingOp::Status(FindingStatus::Rejected {
+            reason: Some(Rejection::FalsePremise),
+            note: "bounded by the mask".into(),
+        }),
     );
     let confirmed = on(
         &mut cat,
@@ -182,4 +186,49 @@ fn a_finding_whose_thread_is_not_made_is_not_shown() {
     ann.commit(&mut ann_edits).unwrap();
     assert!(ann.find_finding(id).is_none());
     assert_eq!(ann.findings(), Vec::new());
+}
+
+/// A status in a log written before statuses had reasons (its words
+/// alone) reads as one without a reason, its words its note, and is
+/// written back the same, so that its change's hash holds; a status with
+/// a reason is written apart from it.
+#[test]
+fn a_status_written_before_reasons_still_reads_and_writes_back_the_same() {
+    let words = "bounded by the mask";
+    for (variant, status) in [
+        (
+            2_u8,
+            FindingStatus::Rejected {
+                reason: None,
+                note: words.to_owned(),
+            },
+        ),
+        (
+            3,
+            FindingStatus::Closed {
+                reason: None,
+                note: words.to_owned(),
+            },
+        ),
+    ] {
+        // postcard: the variant's index, the string's length, its bytes.
+        let mut old = vec![variant, u8::try_from(words.len()).unwrap()];
+        old.extend_from_slice(words.as_bytes());
+        assert_eq!(postcard::from_bytes::<FindingStatus>(&old).unwrap(), status);
+        assert_eq!(postcard::to_allocvec(&status).unwrap(), old);
+    }
+    for status in [
+        FindingStatus::Rejected {
+            reason: Some(Rejection::Duplicate),
+            note: words.to_owned(),
+        },
+        FindingStatus::Closed {
+            reason: Some(Closing::Reported),
+            note: String::new(),
+        },
+    ] {
+        let bytes = postcard::to_allocvec(&status).unwrap();
+        assert!(bytes[0] >= 4, "{status:?} written as {bytes:?}");
+        assert_eq!(postcard::from_bytes::<FindingStatus>(&bytes).unwrap(), status);
+    }
 }

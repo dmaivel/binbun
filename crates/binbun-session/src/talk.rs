@@ -23,9 +23,10 @@ use binbun::cfg::FunctionId;
 use binbun::queries::verify::Verdict;
 
 pub use crate::journal::talk::{
-    Activity, Anchor, Author, Deleted, EditValue, Evidence, EvidenceItem, EvidenceRef, Finding,
-    FindingKind, FindingOp, FindingStatus, MAX_ITEMS, MAX_LABEL, MAX_QUOTE, MAX_TEXT, Mention,
-    Mentioned, Post, Proposal, Proposed, Severity, Suggestion, SuggestionState, Talked, Thread,
+    Activity, Anchor, Author, Closing, Deleted, EditValue, Evidence, EvidenceItem, EvidenceRef,
+    Finding, FindingKind, FindingOp, FindingStatus, MAX_ITEMS, MAX_LABEL, MAX_QUOTE, MAX_TEXT,
+    Mention, Mentioned, Post, Proposal, Proposed, Rejection, Severity, Suggestion,
+    SuggestionState, Talked, Thread,
 };
 use crate::journal::talk::{Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp};
 use crate::journal::{HistoryEntry, Journal, Key, OpId, Origin, PublicKey, Value};
@@ -422,22 +423,29 @@ impl Session {
         })
     }
 
-    /// Sets finding `id`'s status (anyone's who may edit, in a share).
+    /// Sets finding `id`'s status (anyone's who may edit, in a share): a
+    /// rejection or closing with its reason.
     ///
     /// # Errors
     ///
-    /// No such finding, a reason too large ([`Error::Conversation`]); the
-    /// change cannot be made.
+    /// No such finding, a rejection or closing without its reason, a note
+    /// too large ([`Error::Conversation`]); the change cannot be made.
     pub fn set_finding_status(&self, id: OpId, status: FindingStatus) -> Result<(), Error> {
         let label = match &status {
             FindingStatus::Open => "Reopen finding",
             FindingStatus::Confirmed => "Confirm finding",
-            FindingStatus::Rejected(why) => {
-                bounded("a reason", why, MAX_TEXT)?;
+            FindingStatus::Rejected { reason, note } => {
+                if reason.is_none() {
+                    return Err(refuse("a rejection says why: its reason"));
+                }
+                bounded("a note", note, MAX_TEXT)?;
                 "Reject finding"
             }
-            FindingStatus::Closed(why) => {
-                bounded("a reason", why, MAX_TEXT)?;
+            FindingStatus::Closed { reason, note } => {
+                if reason.is_none() {
+                    return Err(refuse("a closing says how: its reason"));
+                }
+                bounded("a note", note, MAX_TEXT)?;
                 "Close finding"
             }
         };

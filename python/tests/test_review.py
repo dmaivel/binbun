@@ -86,11 +86,20 @@ def test_a_finding_filed_over_the_socket_is_confirmed_and_commented_on_in_proces
         assert [f.id for f in hunter.findings.list(status="confirmed")] == [filed.id]
         assert hunter.findings.list(status="open") == []
         assert [f.id for f in hunter.findings.list(kind="vulnerability")] == [filed.id]
-        rejected = filed.reject("one return is an error")
-        assert (rejected.status, rejected.reason) == (
+        rejected = filed.reject("false_premise", "one return is an error")
+        assert (rejected.status, rejected.reason, rejected.note) == (
             "rejected",
+            "false_premise",
             "one return is an error",
         )
+        assert rejected.activity[-1].what == "rejected false_premise: one return is an error"
+        # A rejection says why, from the list; a closing how.
+        with pytest.raises(binbun.ProtocolError, match="needs its reason"):
+            filed.set_status("rejected")
+        with pytest.raises(binbun.ProtocolError, match="no finding closing reason"):
+            filed.close("done")  # type: ignore[arg-type]
+        closed = filed.close("reported")
+        assert (closed.status, closed.reason, closed.note) == ("closed", "reported", None)
         assert len(filed.recheck()) == 1
     # Findings are conversation: nothing to undo.
     assert db.undo() is None

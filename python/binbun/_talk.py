@@ -30,8 +30,10 @@ mode: they are the server's) or remote.
   body and comments are the posts of a thread on ``about`` made with it
   (:class:`Finding`'s ``thread``); anyone who may edit sets its status
   (``open``, ``confirmed``, ``rejected``, ``closed``), its author alone
-  its title, kind and severity. Filing the same open finding again (same
-  place, same title) gives the one filed.
+  its title, kind and severity; a rejection says why and a closing how,
+  each from a list, with a note if wanted (``f.reject("false_premise",
+  "the mask bounds it")``, ``f.close("reported")``). Filing the same
+  open finding again (same place, same title) gives the one filed.
 - **Evidence** (``evidence=``, of a suggestion or a post) is the query
   results it rests on, as they were got: C lines (a ``binbun.CLine``, or
   a list of one document's; a ``binbun.RemoteCLine`` likewise),
@@ -73,6 +75,26 @@ if TYPE_CHECKING:
 
     _FindingStatus: TypeAlias = Literal["open", "confirmed", "rejected", "closed"]
     """Where a finding stands: claimed, shown, wrong, acted on."""
+
+    _Rejection: TypeAlias = Literal[
+        "false_premise",
+        "component_not_present",
+        "vulnerable_code_not_present",
+        "vulnerable_code_not_in_execute_path",
+        "vulnerable_code_cannot_be_controlled_by_adversary",
+        "inline_mitigations_already_exist",
+        "duplicate",
+        "out_of_scope",
+    ]
+    """Why a finding is rejected: the claim misreads the code; the
+    component, or the vulnerable code, is not in this binary; that code is
+    never run; an attacker cannot give it what it needs; something in the
+    binary already stops it (OpenVEX's justifications for "not
+    affected"); another finding is this one; not what is looked for."""
+
+    _Closing: TypeAlias = Literal["fixed", "reported", "applied", "wont_fix", "risk_accepted"]
+    """How a finding was acted on: fixed; reported to whom fixes it; its
+    names and types given; not to be fixed; its risk accepted."""
 
 Caller = Callable[[str, Any], Any]
 """Calls a ``threads.*``, ``suggestions.*`` or ``findings.*`` method: its
@@ -736,9 +758,10 @@ class SuggestionDraft:
 class FindingActivity:
     """Something done to a finding since it was filed: ``by`` whom, when
     (``time``), ``what`` in a few words (``status confirmed``,
-    ``rejected: <reason>``, ``title``, ``kind vulnerability``, ``severity
-    high``, ``evidence added``), and whether it ``counts`` (a title, kind
-    or severity set by anyone but its author does not)."""
+    ``rejected false_premise``, ``closed fixed: <note>``, ``title``,
+    ``kind vulnerability``, ``severity high``, ``evidence added``), and
+    whether it ``counts`` (a title, kind or severity set by anyone but its
+    author does not)."""
 
     by: Author
     time: float
@@ -753,9 +776,11 @@ class FindingActivity:
 @dataclasses.dataclass(frozen=True)
 class Finding:
     """A finding as it was read: its ``title``, ``kind``, ``severity``
-    (``None`` unless given), ``status`` (``reason``: a rejection's or
-    closing's; ``status_by``: who set it, ``None`` if no one did since it
-    was filed), who filed it (``author``) and when (``time``), what it
+    (``None`` unless given), ``status`` (``reason``: why it was rejected
+    or how it was closed, ``None`` otherwise or if set before statuses had
+    reasons; ``note``: the rejection's or closing's words, if any;
+    ``status_by``: who set it, ``None`` if no one did since it was
+    filed), who filed it (``author``) and when (``time``), what it
     rests on (``evidence``: as filed, then each addition), where it is
     (``anchor``), its ``body`` (its thread's first post; ``None`` if filed
     without one), how many ``comments`` its thread has besides, and
@@ -768,7 +793,8 @@ class Finding:
     kind: _FindingKind
     severity: _Severity | None
     status: _FindingStatus
-    reason: str | None
+    reason: _Rejection | _Closing | None
+    note: str | None
     status_by: Author | None
     author: Author
     time: float
@@ -790,6 +816,7 @@ class Finding:
             severity=data.get("severity"),
             status=data["status"],
             reason=data.get("reason"),
+            note=data.get("note"),
             status_by=None if status_by is None else Author._of(status_by),
             author=Author._of(data["author"]),
             time=data["millis"] / 1000.0,
@@ -813,23 +840,27 @@ class Finding:
     def _update(self, **params: Any) -> Finding:
         return Finding._of(self._call, self._call("findings.update", {"id": self.id, **params}))
 
-    def set_status(self, status: _FindingStatus, reason: str = "") -> Finding:
-        """Sets its status (anyone's who may edit), saying why (``reason``:
-        a rejection's or closing's): it as it is now."""
-        data = self._call("findings.status", {"id": self.id, "status": status, "reason": reason})
+    def set_status(
+        self, status: _FindingStatus, reason: _Rejection | _Closing | None = None, note: str = ""
+    ) -> Finding:
+        """Sets its status (anyone's who may edit): ``rejected`` and
+        ``closed`` with their ``reason`` (why, how) and a ``note`` if
+        wanted, the others with neither. It as it is now."""
+        params = {"id": self.id, "status": status, "reason": reason, "note": note}
+        data = self._call("findings.status", params)
         return Finding._of(self._call, data)
 
     def confirm(self) -> Finding:
         """Confirms it (shown by a run, the debugger, a reading)."""
         return self.set_status("confirmed")
 
-    def reject(self, reason: str) -> Finding:
-        """Rejects it as wrong, saying why."""
-        return self.set_status("rejected", reason)
+    def reject(self, reason: _Rejection, note: str = "") -> Finding:
+        """Rejects it, saying why (``reason``), with ``note`` if given."""
+        return self.set_status("rejected", reason, note)
 
-    def close(self, reason: str) -> Finding:
-        """Closes it (reported, fixed, done), saying how."""
-        return self.set_status("closed", reason)
+    def close(self, reason: _Closing, note: str = "") -> Finding:
+        """Closes it, saying how (``reason``), with ``note`` if given."""
+        return self.set_status("closed", reason, note)
 
     def reopen(self) -> Finding:
         """Opens it again."""
