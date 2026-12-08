@@ -30,6 +30,7 @@ binbun-disasm = { path = "crates/binbun-disasm", version = "=0.1.0", default-fea
 binbun-isa = { path = "crates/binbun-isa", version = "=0.1.0" }
 binbun-loader = { path = "crates/binbun-loader", version = "=0.1.0" }
 binbun-macros = { path = "crates/binbun-macros", version = "=0.1.0" }
+binbun-mcp = { path = "crates/binbun-mcp", version = "=0.1.0" }
 binbun-paths = { path = "crates/binbun-paths", version = "=0.1.0" }
 binbun-print = { path = "crates/binbun-print", version = "=0.1.0" }
 binbun-semantics = { path = "crates/binbun-semantics", version = "=0.1.0" }

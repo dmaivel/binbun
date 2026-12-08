@@ -1,0 +1,24 @@
+[package]
+name = "binbun-mcp"
+description = "A code-mode MCP server for an agent: Python run in a persistent interpreter and its API described, as `binbun mcp` serves binbun's."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["mcp", "agent", "python", "reverse-engineering"]
+categories = ["development-tools"]
+
+[dependencies]
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+# The interpreter killed with what it started (its process group).
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

@@ -23,6 +23,7 @@ A binary goes through these crates in order; L0, L1 and L2 are binbun's three in
 | `binbun` | The engine: a binary as a program database; recovery, cross-references, decompilation on demand |
 | `binbun-session` | One opened binary for a front end: the engine on worker threads, edits, events |
 | `binbun-cli` | The `binbun` command |
+| `binbun-mcp` | The code-mode MCP server `binbun mcp` runs (`python` and `api`), for any tool's Python API |
 | `binbun-py` | The Python extension (`binbun._native`) |
 | `binbun-protocol` | The client protocol of the Python package and the GUI's server |
 | `binbun-collab` | Shared projects: the edit log synced between peers, end-to-end encrypted |

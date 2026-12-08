@@ -2,7 +2,9 @@
 --agent`` (cells' output cut with a marker and kept whole in ``Out``, a
 cell's writes one undo step labelled with the agent and its intent and
 signed by the agent's own key, its cursor where its code works, Ctrl+C,
-the ``doc`` request, ``--open FILE`` without a window); an agent connected
+the ``doc`` request, ``--open FILE`` without a window); ``serve_agent``
+with another tool's setup (no binary, its own names and ``api``, a setup
+that raises); an agent connected
 with ``binbun.connect(agent=...)`` among ``db.session.members``; the
 binary chosen by its file name, or none named among several; the ``api``
 tool's digest
@@ -359,6 +361,42 @@ def test_open_works_on_a_file_without_a_window() -> None:
         assert done["ok"] and "classify(" in done["result"]
     finally:
         agent.close()
+
+
+# Another tool's interpreter: no binary, its own names, its own `api`.
+SERVED = """
+import sys
+from binbun.console import AgentSetup, serve_agent
+
+def describe(query, detail, namespace):
+    return f"lab: {query} {detail} {sorted(name for name in namespace if name.startswith('lab'))}"
+
+setup = AgentSetup(namespace={"lab": 6}, describe=describe, ready={"mode": "lab"})
+sys.exit(serve_agent(lambda: setup, agent_name="Lab"))
+"""
+
+
+def test_another_tools_interpreter_starts_without_a_binary_with_its_own_names_and_api() -> None:
+    served = Process([sys.executable, "-c", SERVED])
+    try:
+        ready = served.expect(lambda e: e["event"] in ("ready", "failed"))[-1]
+        assert ready["event"] == "ready" and ready["mode"] == "lab" and ready["database"] == ""
+        served.send({"op": "run", "id": 1, "code": "print(db)\nlab * 7"})
+        done = served.expect(lambda e: e["event"] == "done" and e["id"] == 1)[-1]
+        assert done["ok"] and done["output"] == "None\n" and done["result"] == "42" and done["edits"] == 0
+        served.send({"op": "doc", "id": 2, "query": "run", "detail": "names"})
+        doc = served.expect(lambda e: e["event"] == "doc" and e["id"] == 2)[-1]
+        assert doc["text"] == "lab: run names ['lab']"
+    finally:
+        served.close()
+
+
+def test_a_setup_that_raises_is_said_failed() -> None:
+    code = "import sys\nfrom binbun.console import serve_agent\n\ndef setup():\n    raise ConnectionError('no host')\n\nsys.exit(serve_agent(setup))"
+    served = Process([sys.executable, "-c", code])
+    failed = served.expect(lambda e: e["event"] in ("ready", "failed"))[-1]
+    assert failed == {"event": "failed", "message": "ConnectionError: no host"}
+    assert served.process.wait(timeout=20) == 1
 
 
 def test_every_name_the_digest_mentions_exists() -> None:

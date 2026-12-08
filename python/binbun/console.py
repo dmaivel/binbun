@@ -80,6 +80,12 @@ marker naming ``Out[7]``, which keeps the whole output (a ``str``; its
 cell's frames as ``<cell 7>``. A cell's undo step is labelled with the
 agent's name and its intent (else its first line): ``Codex: Name the
 parser``.
+
+:func:`serve_agent` is ``--agent`` for another tool's code-mode server
+(``binbun-mcp``, the crate ``binbun mcp`` is built on): the same
+protocol, with what the caller's setup makes (:class:`AgentSetup`): the
+database cells start with as ``db``, if any, more names, and what
+``api`` answers.
 """
 
 from __future__ import annotations
@@ -106,6 +112,7 @@ import time
 import traceback
 import types
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -462,11 +469,14 @@ class Console:
         *,
         use_jedi: bool = True,
         connection: Any = None,
+        describe: Callable[[str, str, dict[str, Any]], str] | None = None,
     ) -> None:
         self.db = db
         self.channel = channel
         # The GUI's connection, if any: cells' undo steps, the cursor.
         self.connection = connection if connection is not None else getattr(db, "_connection", None)
+        # `--agent`: what the `api` tool answers (else binbun's digest).
+        self.describe = describe
         self.namespace: dict[str, Any] = {
             "__name__": "__console__",
             "__builtins__": builtins,
@@ -701,11 +711,14 @@ class Console:
 
     def doc(self, request: dict[str, Any]) -> None:
         """``--agent``: answers ``request`` (the ``api`` tool) from the
-        installed package."""
-        from binbun import _digest
+        installed package: binbun's digest, or the setup's own."""
+        describe = self.describe
+        if describe is None:
+            from binbun import _digest
 
+            describe = _digest.describe
         try:
-            text = _digest.describe(
+            text = describe(
                 str(request.get("query") or ""), str(request.get("detail") or "signatures"), self.namespace
             )
         except Exception as error:  # noqa: BLE001 - said, not raised
@@ -1037,6 +1050,178 @@ def _present(console: Console) -> None:
         console.tell_presence()
 
 
+@dataclass
+class AgentSetup:
+    """What an agent's interpreter starts with, as :func:`serve_agent`'s
+    setup makes it.
+
+    ``db``: the database cells start with as ``db`` (``None``: none, for a
+    tool with no binary open). ``connection``: its connection to the window
+    or host serving it, if any: a cell's writes are one undo step there,
+    the agent's cursor is told there, and ``binbun.connect()`` in a cell
+    connects as the same agent. ``namespace``: more names cells start
+    with. ``describe``: what the ``api`` tool answers,
+    ``describe(query, detail, namespace)``; ``None``: binbun's digest.
+    ``ready``: more fields of the ``ready`` event.
+    """
+
+    db: Any = None
+    connection: Any = None
+    namespace: dict[str, Any] = field(default_factory=dict)
+    describe: Callable[[str, str, dict[str, Any]], str] | None = None
+    ready: dict[str, Any] = field(default_factory=dict)
+
+
+def _take_streams(channel: Channel) -> tuple[int, list[Pipe]]:
+    """This process's standard input kept for requests (the user's code
+    reads an empty one), and what is written to file descriptors 1 and 2
+    forwarded on ``channel``. SIGINT is blocked from here, so that the
+    threads started meanwhile (the forwarders, a connection's) never take
+    it: :func:`_unblock_sigint` once connected."""
+    requests_fd = os.dup(0)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    if sys.platform != "win32":
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    pipes = [Pipe(1, channel, "stdout"), Pipe(2, channel, "stderr")]
+    sys.stdin = open(os.devnull, encoding="utf-8")  # noqa: SIM115 - for the process's life
+    sys.stdout = Stream(channel, "stdout", 1)
+    sys.stderr = Stream(channel, "stderr", 2)
+    return requests_fd, pipes
+
+
+def _unblock_sigint() -> None:
+    """SIGINT taken again in this thread: it lands in the main thread, in
+    the cell."""
+    if sys.platform != "win32":
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+
+def _serve_requests(console: Console, requests_fd: int, ready: dict[str, Any], startup: Path | None) -> None:
+    """Says ``ready`` (with ``ready``'s fields), then runs the cells
+    requested on ``requests_fd`` until it closes; ``startup``
+    (``startup.py``) first, if given."""
+    # Installed whatever SIGINT was on entry: a GUI started in a shell's
+    # background (`binbun bash &`) starts this process with SIGINT
+    # ignored, which Python would otherwise keep (Ctrl+C would do nothing).
+    signal.signal(signal.SIGINT, lambda number, frame: _sigint(number, frame, console))
+    channel = console.channel
+    channel.send(
+        {
+            "event": "ready",
+            "protocol": PROTOCOL,
+            "python": ".".join(map(str, sys.version_info[:3])),
+            "completer": console.completer,
+            **ready,
+        }
+    )
+    cells: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    assists: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    assist = _quiet_thread(lambda: _assist(console, assists), "binbun-console-assist")
+    _quiet_thread(lambda: _serve(console, _requests(requests_fd), cells, assists), "binbun-console-requests")
+    console.startup(startup)
+    while True:
+        try:
+            request = cells.get()
+        except KeyboardInterrupt:
+            continue
+        if request is None:
+            break
+        if console.agent:
+            console.run_agent(request)
+        else:
+            console.run(str(request.get("code", "")), request.get("id"))
+    channel.flush()
+    # jedi's first answer writes its parse caches (a pickle a file, written
+    # in place): a daemon thread ended in the middle of one leaves it cut
+    # short, and every console after fails to complete until the file's
+    # source changes. The assist thread ends once what it was doing is done.
+    assist.join()
+
+
+def _close(*closables: Any) -> None:
+    """Closes each of ``closables`` that has a ``close``, whatever it
+    raises (the GUI may be gone)."""
+    for closable in closables:
+        close = getattr(closable, "close", None)
+        if close is None:
+            continue
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - the GUI is gone
+            pass
+
+
+def serve_agent(
+    setup: Callable[[], AgentSetup],
+    *,
+    agent_name: str = AGENT,
+    agent_version: str | None = None,
+) -> int:
+    """Runs an agent's interpreter on this process's standard input and
+    output until its input closes, as ``--agent`` does (the module's
+    docstring): for ``binbun mcp``, or another tool's server built on
+    ``binbun-mcp``.
+
+    ``setup()`` runs once the streams are taken, and makes what the cells
+    start with (:class:`AgentSetup`); what it raises is said in the
+    ``failed`` event, and 1 returned. Cells' undo steps are labelled with
+    ``agent_name``; ``binbun.connect()`` in a cell connects as
+    ``agent_name`` and ``agent_version``. Returns 0 once the input closed,
+    the last database and its connection closed.
+    """
+    agent_name = " ".join(agent_name.split()) or AGENT
+    channel = AgentChannel(os.dup(1))
+    requests_fd, pipes = _take_streams(channel)
+    try:
+        made = setup()
+    except Exception as error:  # noqa: BLE001 - said to the server
+        channel.send({"event": "failed", "message": f"{type(error).__name__}: {error}"})
+        return 1
+    finally:
+        _unblock_sigint()
+    console = Console(made.db, channel, use_jedi=False, connection=made.connection, describe=made.describe)
+    console.pipes = pipes
+    console.agent_name = agent_name
+    console.namespace["Out"] = {}
+    console.namespace.update(made.namespace)
+    if made.connection is not None:
+        from binbun import _remote
+
+        # `binbun.connect(...)` in a cell: as this agent, the binary opened
+        # here, the database it connects becoming `db`.
+        _remote._agent_defaults = _remote._AgentDefaults(
+            agent=agent_name, version=agent_version, adopt=console.adopt
+        )
+        _quiet_thread(lambda: _present(console), "binbun-console-presence")
+    ready = {"database": getattr(made.db, "name", ""), "path": getattr(made.db, "path", ""), **made.ready}
+    _serve_requests(console, requests_fd, ready, None)
+    # The database the agent switched to last, if it did, and its
+    # connection.
+    _close(console.db, *([console.connection] if made.connection is not None else []))
+    return 0
+
+
+def _binbun_setup(args: argparse.Namespace, agent_name: str) -> AgentSetup:
+    """``--agent``'s setup: ``--open FILE`` opened here, else the GUI's
+    binary followed, connected as the agent."""
+    import binbun
+
+    if args.open is not None:
+        return AgentSetup(db=binbun.open(args.open, wait=binbun.Stage.ANALYSED), ready={"mode": "file"})
+    from binbun._remote import _follower
+
+    connection = binbun.Connection(
+        args.database,
+        socket=args.socket,
+        label=agent_name,
+        agent=agent_name,
+        agent_version=args.agent_version,
+    )
+    return AgentSetup(db=_follower(connection), connection=connection, ready={"mode": "gui"})
+
+
 def main(argv: list[str] | None = None) -> int:
     """Runs the console until the GUI closes its standard input."""
     parser = argparse.ArgumentParser(
@@ -1058,114 +1243,34 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.open is not None and not args.agent:
         parser.error("--open needs --agent")
-    agent_name = " ".join((args.agent_name or "").split()) or AGENT
+    if args.agent:
+        agent_name = " ".join((args.agent_name or "").split()) or AGENT
+        return serve_agent(
+            functools.partial(_binbun_setup, args, agent_name),
+            agent_name=agent_name,
+            agent_version=args.agent_version,
+        )
 
     # The channel keeps the process's own stdin and stdout; the user's
     # code reads an empty stdin, and what it writes to fds 1 and 2 is
     # forwarded as output.
-    channel = AgentChannel(os.dup(1)) if args.agent else Channel(os.dup(1))
-    requests_fd = os.dup(0)
-    null = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(null, 0)
-    os.close(null)
-    if sys.platform != "win32":
-        # Threads started from here (the forwarders, the connection's)
-        # never take SIGINT: it lands in the main thread, in the cell.
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-    pipes = [Pipe(1, channel, "stdout"), Pipe(2, channel, "stderr")]
-    sys.stdin = open(os.devnull, encoding="utf-8")  # noqa: SIM115 - for the process's life
-    sys.stdout = Stream(channel, "stdout", 1)
-    sys.stderr = Stream(channel, "stderr", 2)
+    channel = Channel(os.dup(1))
+    requests_fd, pipes = _take_streams(channel)
 
     import binbun
 
-    connection: Any = None
-    db: Any
     try:
-        if args.open is not None:
-            db = binbun.open(args.open, wait=binbun.Stage.ANALYSED)
-        elif args.agent:
-            from binbun._remote import _follower
-
-            connection = binbun.Connection(
-                args.database,
-                socket=args.socket,
-                label=agent_name,
-                agent=agent_name,
-                agent_version=args.agent_version,
-            )
-            db = _follower(connection)
-        else:
-            db = binbun.connect(args.database, socket=args.socket, label="console", author="script:console")
+        db = binbun.connect(args.database, socket=args.socket, label="console", author="script:console")
     except Exception as error:  # noqa: BLE001 - said to the GUI
         channel.send({"event": "failed", "message": f"{type(error).__name__}: {error}"})
         return 1
     finally:
-        if sys.platform != "win32":
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
-    console = Console(db, channel, use_jedi=not args.no_jedi and not args.agent, connection=connection)
+        _unblock_sigint()
+    console = Console(db, channel, use_jedi=not args.no_jedi)
     console.pipes = pipes
-    console.agent_name = agent_name
-    if args.agent:
-        console.namespace["Out"] = {}
-    if connection is not None and args.agent:
-        from binbun import _remote
-
-        # `binbun.connect(...)` in a cell: as this agent, the binary opened
-        # here, the database it connects becoming `db`.
-        _remote._agent_defaults = _remote._AgentDefaults(
-            agent=agent_name, version=args.agent_version, adopt=console.adopt
-        )
-        _quiet_thread(lambda: _present(console), "binbun-console-presence")
-    # Installed whatever SIGINT was on entry: a GUI started in a shell's
-    # background (`binbun bash &`) starts this process with SIGINT
-    # ignored, which Python would otherwise keep (Ctrl+C would do nothing).
-    signal.signal(signal.SIGINT, lambda number, frame: _sigint(number, frame, console))
-    channel.send(
-        {
-            "event": "ready",
-            "protocol": PROTOCOL,
-            "python": ".".join(map(str, sys.version_info[:3])),
-            "completer": console.completer,
-            "database": getattr(db, "name", ""),
-            "path": getattr(db, "path", ""),
-            **({"mode": "file" if args.open is not None else "gui"} if args.agent else {}),
-        }
-    )
-    cells: queue.Queue[dict[str, Any] | None] = queue.Queue()
-    assists: queue.Queue[dict[str, Any] | None] = queue.Queue()
-    assist = _quiet_thread(lambda: _assist(console, assists), "binbun-console-assist")
-    _quiet_thread(lambda: _serve(console, _requests(requests_fd), cells, assists), "binbun-console-requests")
-    if not args.no_startup and not args.agent:
-        console.startup(startup_path())
-    while True:
-        try:
-            request = cells.get()
-        except KeyboardInterrupt:
-            continue
-        if request is None:
-            break
-        if args.agent:
-            console.run_agent(request)
-        else:
-            console.run(str(request.get("code", "")), request.get("id"))
-    channel.flush()
-    # jedi's first answer writes its parse caches (a pickle a file, written
-    # in place): a daemon thread ended in the middle of one leaves it cut
-    # short, and every console after fails to complete until the file's
-    # source changes. The assist thread ends once what it was doing is done.
-    assist.join()
-    # The database the agent switched to last, if it did.
-    db, connection = console.db, console.connection if connection is not None else None
-    try:
-        db.close()
-    except Exception:  # noqa: BLE001 - the GUI is gone
-        pass
-    if connection is not None:
-        try:
-            connection.close()
-        except Exception:  # noqa: BLE001 - the GUI is gone
-            pass
+    ready = {"database": getattr(db, "name", ""), "path": getattr(db, "path", "")}
+    _serve_requests(console, requests_fd, ready, None if args.no_startup else startup_path())
+    _close(console.db)
     return 0
 
 

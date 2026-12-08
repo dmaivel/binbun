@@ -450,6 +450,7 @@ dependencies = [
  "binbun-debuginfo",
  "binbun-decompile",
  "binbun-loader",
+ "binbun-mcp",
  "binbun-paths",
  "binbun-print",
  "binbun-semantics",
@@ -458,8 +459,6 @@ dependencies = [
  "binbun-x86",
  "getrandom 0.4.3",
  "msvc-demangler",
- "rmcp",
- "rustix",
  "serde",
  "serde_json",
  "tikv-jemallocator",
@@ -579,6 +578,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "binbun-mcp"
+version = "0.1.0"
+dependencies = [
+ "rmcp",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

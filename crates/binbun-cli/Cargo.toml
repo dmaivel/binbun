@@ -26,6 +26,8 @@ binbun-collab = { workspace = true, optional = true }
 binbun-debuginfo = { workspace = true, features = ["symbols"] }
 binbun-decompile.workspace = true
 binbun-loader.workspace = true
+# `binbun mcp`: the code-mode server, with binbun's texts.
+binbun-mcp = { workspace = true, optional = true }
 binbun-paths.workspace = true
 binbun-semantics.workspace = true
 binbun-session.workspace = true
@@ -34,7 +36,6 @@ binbun-x86.workspace = true
 # The ids of requests to join (`collab`), drawn at random.
 getrandom = { workspace = true, optional = true }
 msvc-demangler.workspace = true
-rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
@@ -47,11 +48,6 @@ ureq.workspace = true
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
 
-# `binbun mcp`: the interpreter killed with what it started (its process
-# group).
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true }
-
 [features]
 default = ["collab", "mcp"]
 # `binbun id`, `share`, `join` and `edit`: projects shared between peers
@@ -59,8 +55,8 @@ default = ["collab", "mcp"]
 # code but the symbol servers' HTTP.
 collab = ["dep:binbun-collab", "dep:getrandom", "dep:tokio"]
 # `binbun mcp`: binbun's tools for an agent, an MCP server on standard
-# input and output (`rmcp`, on tokio), with the user's Python.
-mcp = ["dep:rmcp", "dep:rustix", "dep:tokio", "tokio/process"]
+# input and output (`binbun-mcp`, on tokio), with the user's Python.
+mcp = ["dep:binbun-mcp", "dep:tokio"]
 
 [lints]
 workspace = true
