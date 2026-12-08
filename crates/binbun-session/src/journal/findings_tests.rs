@@ -229,6 +229,9 @@ fn a_status_written_before_reasons_still_reads_and_writes_back_the_same() {
     ] {
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert!(bytes[0] >= 4, "{status:?} written as {bytes:?}");
-        assert_eq!(postcard::from_bytes::<FindingStatus>(&bytes).unwrap(), status);
+        assert_eq!(
+            postcard::from_bytes::<FindingStatus>(&bytes).unwrap(),
+            status
+        );
     }
 }

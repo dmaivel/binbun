@@ -25,8 +25,8 @@ use binbun::queries::verify::Verdict;
 pub use crate::journal::talk::{
     Activity, Anchor, Author, Closing, Deleted, EditValue, Evidence, EvidenceItem, EvidenceRef,
     Finding, FindingKind, FindingOp, FindingStatus, MAX_ITEMS, MAX_LABEL, MAX_QUOTE, MAX_TEXT,
-    Mention, Mentioned, Post, Proposal, Proposed, Rejection, Severity, Suggestion,
-    SuggestionState, Talked, Thread,
+    Mention, Mentioned, Post, Proposal, Proposed, Rejection, Severity, Suggestion, SuggestionState,
+    Talked, Thread,
 };
 use crate::journal::talk::{Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp};
 use crate::journal::{HistoryEntry, Journal, Key, OpId, Origin, PublicKey, Value};

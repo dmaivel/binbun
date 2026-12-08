@@ -240,7 +240,9 @@ fn bad(what: &str, text: &str) -> Fault {
 fn what(op: &FindingOp) -> String {
     match op {
         FindingOp::Open(_) => "filed".to_owned(),
-        FindingOp::Status(status @ (FindingStatus::Rejected { .. } | FindingStatus::Closed { .. })) => {
+        FindingOp::Status(
+            status @ (FindingStatus::Rejected { .. } | FindingStatus::Closed { .. }),
+        ) => {
             let mut done = status_name(status).to_owned();
             if let Some(reason) = reason_name(status) {
                 done = format!("{done} {reason}");

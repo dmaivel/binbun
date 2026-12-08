@@ -203,7 +203,8 @@ mod tests {
             let python = python.to_string_lossy().into_owned();
             let said = check(&python, "no such build").unwrap_err();
             assert!(
-                said.contains("has no binbun package") || said.contains("cannot follow this window"),
+                said.contains("has no binbun package")
+                    || said.contains("cannot follow this window"),
                 "{said}"
             );
         }

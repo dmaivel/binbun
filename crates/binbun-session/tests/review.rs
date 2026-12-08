@@ -119,9 +119,7 @@ fn a_finding_is_filed_once_with_its_thread_and_its_status_and_title_change() {
         reason: Some(Closing::Reported),
         note: "to the vendor".to_owned(),
     };
-    session
-        .set_finding_status(id, reported.clone())
-        .unwrap();
+    session.set_finding_status(id, reported.clone()).unwrap();
     let found = session.finding(id).unwrap();
     assert_eq!(found.title, "A seven-entry table");
     assert_eq!(found.kind, FindingKind::Vulnerability);
