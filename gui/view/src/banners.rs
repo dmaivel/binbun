@@ -12,7 +12,7 @@
 //! that differs from a peer's ([`crate::collab::analysis_banner`]), a
 //! coding agent running in a terminal without binbun's tools (the app's
 //! `terminal_view`), and binbun's Python unable to run binbun
-//! ([`crate::python_env`]).
+//! ([`binbun_mcp::python`]).
 
 use std::collections::HashSet;
 
@@ -93,7 +93,7 @@ pub enum Action {
     /// Never offers the harness named binbun's setup again.
     QuietAgent(String),
     /// Makes binbun a Python environment of its own and names it in the
-    /// settings ([`crate::python_env::make_env`]).
+    /// settings ([`binbun_mcp::python::make_env`]).
     SetUpPython,
 }
 

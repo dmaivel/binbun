@@ -19,6 +19,7 @@ binbun.workspace = true
 binbun-cli.workspace = true
 binbun-collab = { workspace = true, optional = true }
 binbun-gui-view.workspace = true
+binbun-mcp.workspace = true
 binbun-paths.workspace = true
 binbun-protocol.workspace = true
 binbun-session.workspace = true

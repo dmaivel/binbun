@@ -25,6 +25,9 @@ binbun-debuginfo = { path = "../crates/binbun-debuginfo" }
 binbun-decompile = { path = "../crates/binbun-decompile" }
 binbun-demangle = { path = "../crates/binbun-demangle" }
 binbun-loader = { path = "../crates/binbun-loader" }
+# binbun's Python checked, and an environment made for it
+# (`binbun_mcp::python`).
+binbun-mcp = { path = "../crates/binbun-mcp" }
 binbun-paths = { path = "../crates/binbun-paths" }
 binbun-protocol = { path = "../crates/binbun-protocol" }
 binbun-semantics = { path = "../crates/binbun-semantics" }

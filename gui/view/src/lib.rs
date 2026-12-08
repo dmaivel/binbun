@@ -156,7 +156,6 @@ pub mod map;
 pub mod peek;
 pub mod placement;
 pub mod projects;
-pub mod python_env;
 pub mod recent;
 pub mod review;
 pub mod scroll;

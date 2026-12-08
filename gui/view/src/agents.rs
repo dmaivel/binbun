@@ -12,6 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use binbun_mcp::python;
+
 use crate::collab::{AVATAR_INK, avatar_rgb, hue_slot, luminance};
 use crate::settings::Settings;
 
@@ -534,7 +536,7 @@ pub fn run_setup(command: &str) -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
-    Err(crate::python_env::last_said(&out))
+    Err(python::last_said(&out))
 }
 
 /// Where the harnesses not to offer binbun's setup to are kept

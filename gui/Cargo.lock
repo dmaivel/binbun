@@ -855,6 +855,7 @@ dependencies = [
  "binbun-collab",
  "binbun-debugger",
  "binbun-gui-view",
+ "binbun-mcp",
  "binbun-paths",
  "binbun-protocol",
  "binbun-session",
@@ -882,6 +883,7 @@ dependencies = [
  "binbun-decompile",
  "binbun-demangle",
  "binbun-loader",
+ "binbun-mcp",
  "binbun-paths",
  "binbun-print",
  "binbun-protocol",
@@ -928,6 +930,7 @@ dependencies = [
 name = "binbun-mcp"
 version = "0.1.0"
 dependencies = [
+ "binbun-paths",
  "rmcp",
  "rustix",
  "serde",

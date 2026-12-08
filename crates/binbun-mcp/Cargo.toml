@@ -11,6 +11,8 @@ keywords = ["mcp", "agent", "python", "reverse-engineering"]
 categories = ["development-tools"]
 
 [dependencies]
+# `~/` in an interpreter's path (`python::program`).
+binbun-paths.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

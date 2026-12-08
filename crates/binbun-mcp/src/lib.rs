@@ -21,9 +21,13 @@
 //! `notifications/progress` every five seconds with the cell's last line.
 //!
 //! The server listens on nothing: its client spawns it.
+//!
+//! Which interpreter runs binbun's Python side, and an environment made
+//! for one that does, are [`python`]'s.
 
 mod agent;
 mod interpreter;
+pub mod python;
 mod runner;
 
 use std::ffi::OsString;

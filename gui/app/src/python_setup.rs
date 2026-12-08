@@ -1,4 +1,4 @@
-//! binbun's Python (`binbun_gui_view::python_env`), checked when something
+//! binbun's Python (`binbun_mcp::python`), checked when something
 //! needs it (the console shown, a coding agent started in a terminal): the
 //! Python the settings name, once for each it names, off the UI thread.
 //! One that cannot run binbun gets a banner: Set Up Python makes binbun an
@@ -10,9 +10,10 @@
 
 use binbun_gui_view::banners::{Action, Banner, Button, Kind, Priority, Tone};
 use binbun_gui_view::commands::Command;
-use binbun_gui_view::python_env;
 use binbun_gui_view::settings::Setting;
+use binbun_mcp::python;
 use binbun_paths::Place;
+use binbun_session::journal::EngineVersion;
 use gpui_kit::{Context, Window};
 
 use crate::workspace::Workspace;
@@ -87,7 +88,7 @@ impl Workspace {
         let checked = interpreter.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { python_env::check(&checked) });
+            .spawn(async move { python::check(&checked, &EngineVersion::this().build) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -180,7 +181,13 @@ impl Workspace {
         self.python.setup = Some(Setup::Running);
         let task = cx
             .background_executor()
-            .spawn(async move { python_env::make_env(&dir, VERSION) });
+            .spawn(async move {
+                python::make_env(
+                    &dir,
+                    &[&format!("binbun=={VERSION}")],
+                    &EngineVersion::this().build,
+                )
+            });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {

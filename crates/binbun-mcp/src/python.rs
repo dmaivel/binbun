@@ -1,18 +1,17 @@
-//! binbun's Python: whether the interpreter the settings name
-//! (`python.interpreter`, the console's and the agents' `binbun mcp`'s)
-//! runs binbun's Python side, and an environment binbun makes for itself
-//! when it cannot ([`binbun_paths::Place::PythonEnv`]): a venv of the
-//! user's Python 3.11 or newer, the `binbun` package of the app's version
-//! installed in it from the Python Package Index. A system Python usually
-//! refuses packages
-//! installed into it (PEP 668), so a venv is the way.
+//! binbun's Python: whether an interpreter (binbun's app's
+//! `python.interpreter` setting, the console's and the agents' `binbun
+//! mcp`'s, or another tool's on this crate) runs binbun's Python side of
+//! the build its caller expects, and an environment made when it cannot
+//! (binbun's app's at [`binbun_paths::Place::PythonEnv`]): a venv of the
+//! user's Python 3.11 or newer, the `binbun` package pip is told installed
+//! in it (the app's version from the Python Package Index, or a wheel). A
+//! system Python usually refuses packages installed into it (PEP 668), so
+//! a venv is the way.
 //!
-//! Everything here blocks: the GUI runs it off its UI thread.
+//! Everything here blocks: a GUI runs it off its UI thread.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-use binbun_session::journal::EngineVersion;
 
 /// The oldest Python binbun's package takes.
 const OLDEST: (u32, u32) = (3, 11);
@@ -26,15 +25,16 @@ from binbun import _native\n\
 sys.stdout.write(getattr(_native, '_build', ''))\n";
 
 /// Whether `interpreter` (a path, `~/` the home, or a name on `PATH`) runs
-/// binbun's Python side, of this binbun's build: another build analyses
-/// a binary otherwise, so an agent's `binbun mcp` could not follow the
-/// window (`binbun.connect(mode="local")`).
+/// binbun's Python side, of engine build `build` (binbun's app's own,
+/// `binbun_session::journal::EngineVersion::this().build`): another build
+/// analyses a binary otherwise, so an agent's `binbun mcp` could not
+/// follow the window (`binbun.connect(mode="local")`).
 ///
 /// # Errors
 ///
 /// Why not, said for a banner: no Python there, too old, no `binbun`
 /// package in it, or one of another build.
-pub fn check(interpreter: &str) -> Result<(), String> {
+pub fn check(interpreter: &str, build: &str) -> Result<(), String> {
     let out = command(&program(interpreter))
         .args(["-c", CHECK])
         .output()
@@ -47,15 +47,14 @@ pub fn check(interpreter: &str) -> Result<(), String> {
         })?;
     if out.status.success() {
         let theirs = String::from_utf8_lossy(&out.stdout);
-        let ours = EngineVersion::this().build;
         return match theirs.trim() {
-            build if build == ours => Ok(()),
+            theirs if theirs == build => Ok(()),
             "" => Err(format!(
-                "{interpreter} has a binbun older than the app's (build {ours}): an agent's \
+                "{interpreter} has a binbun older than the app's (build {build}): an agent's \
                  binbun mcp cannot follow this window"
             )),
-            build => Err(format!(
-                "{interpreter} has binbun build {build}, not the app's ({ours}): an \
+            theirs => Err(format!(
+                "{interpreter} has binbun build {theirs}, not the app's ({build}): an \
                  agent's binbun mcp cannot follow this window"
             )),
         };
@@ -87,14 +86,17 @@ pub fn env_python(dir: &Path) -> PathBuf {
 }
 
 /// binbun's environment made (or brought up to date) at `dir` from the
-/// first Python 3.11 or newer on `PATH` with `venv`, `binbun` `version`
-/// installed in it from the Python Package Index and checked. Its Python.
+/// first Python 3.11 or newer on `PATH` with `venv`, `requirements`
+/// installed in it (`pip install`'s arguments: `binbun==<version>` from
+/// the Python Package Index, or a wheel's path) and [`check`]ed against
+/// `build`. Its Python.
 ///
 /// # Errors
 ///
 /// Which step failed and the last line it wrote: no Python, no `venv`
-/// (Debian's `python3-venv`), `pip` (no network, no such version).
-pub fn make_env(dir: &Path, version: &str) -> Result<PathBuf, String> {
+/// (Debian's `python3-venv`), `pip` (no network, no such version), or the
+/// package installed not of `build`.
+pub fn make_env(dir: &Path, requirements: &[&str], build: &str) -> Result<PathBuf, String> {
     let base = base_python().ok_or_else(|| {
         format!(
             "no Python {}.{} or newer with venv on PATH (python3, python): install one, \
@@ -114,9 +116,9 @@ pub fn make_env(dir: &Path, version: &str) -> Result<PathBuf, String> {
         "--disable-pip-version-check",
         "--upgrade",
     ])
-    .arg(format!("binbun=={version}"));
-    run(&mut pip).map_err(|said| format!("installing binbun {version}: {said}"))?;
-    check(&python.to_string_lossy())?;
+    .args(requirements);
+    run(&mut pip).map_err(|said| format!("installing {}: {said}", requirements.join(" ")))?;
+    check(&python.to_string_lossy(), build)?;
     Ok(python)
 }
 
@@ -183,30 +185,72 @@ pub fn last_said(out: &Output) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     /// A Python without binbun is said to lack it, one with another
-    /// build's to have that; a program that is not there is said to be
-    /// missing.
+    /// build's or none to have that, one of the build expected passes; a
+    /// program that is not there is said to be missing. Stand-in
+    /// interpreters (scripts answering as `CHECK` would) are written and
+    /// run in this one test, so that no other test's child holds one open
+    /// for writing as it starts (`ETXTBSY`).
     #[test]
-    fn a_python_without_binbun_is_said_so() {
+    fn an_interpreter_is_checked_for_binbun_of_the_build_expected() {
         let python = base_python().map(|(program, _)| program);
         if let Some(python) = python {
             let python = python.to_string_lossy().into_owned();
-            let said = check(&python);
-            // This machine's Python may have this build's binbun; then it
-            // is fine.
-            if let Err(said) = said {
-                assert!(
-                    said.contains("has no binbun package")
-                        || said.contains("cannot follow this window"),
-                    "{said}"
-                );
-            }
+            let said = check(&python, "no such build").unwrap_err();
+            assert!(
+                said.contains("has no binbun package") || said.contains("cannot follow this window"),
+                "{said}"
+            );
         }
         assert_eq!(
-            check("/nonexistent/python"),
+            check("/nonexistent/python", "0123abcd"),
             Err("there is no Python at /nonexistent/python".to_owned())
+        );
+
+        let dir = std::env::temp_dir().join(format!("binbun-mcp-python-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stand_in = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let ours = stand_in("ours", "printf 0123abcd");
+        let other = stand_in("other", "printf 4567ef01");
+        let older = stand_in("older", "true");
+        let without = stand_in(
+            "without",
+            "echo \"ModuleNotFoundError: No module named 'binbun'\" >&2; exit 1",
+        );
+        let failing = stand_in("failing", "echo first >&2; echo 'last words' >&2; exit 1");
+        let results = [
+            check(&ours, "0123abcd"),
+            check(&other, "0123abcd"),
+            check(&older, "0123abcd"),
+            check(&without, "0123abcd"),
+            check(&failing, "0123abcd"),
+        ];
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            results,
+            [
+                Ok(()),
+                Err(format!(
+                    "{other} has binbun build 4567ef01, not the app's (0123abcd): an agent's \
+                     binbun mcp cannot follow this window"
+                )),
+                Err(format!(
+                    "{older} has a binbun older than the app's (build 0123abcd): an agent's \
+                     binbun mcp cannot follow this window"
+                )),
+                Err(format!("{without} has no binbun package")),
+                Err(format!("{failing}: last words")),
+            ]
         );
     }
 }

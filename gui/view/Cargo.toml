@@ -17,6 +17,7 @@ binbun-cli.workspace = true
 binbun-debuginfo = { workspace = true, features = ["symbols"] }
 binbun-demangle.workspace = true
 binbun-loader.workspace = true
+binbun-mcp.workspace = true
 binbun-paths.workspace = true
 binbun-protocol.workspace = true
 binbun-semantics.workspace = true
