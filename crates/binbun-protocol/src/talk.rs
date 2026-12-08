@@ -422,7 +422,8 @@ pub enum EvidenceRefData {
 }
 
 impl EvidenceRefData {
-    fn of(reference: &EvidenceRef) -> Self {
+    /// `reference` as sent.
+    pub fn of(reference: &EvidenceRef) -> Self {
         match reference {
             EvidenceRef::Lines {
                 function,
@@ -459,7 +460,8 @@ impl EvidenceRefData {
         }
     }
 
-    fn reference(&self) -> EvidenceRef {
+    /// What it names, as the session takes it.
+    pub fn reference(&self) -> EvidenceRef {
         match self {
             Self::Lines {
                 function,
