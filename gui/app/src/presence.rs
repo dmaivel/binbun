@@ -30,10 +30,12 @@
 //!   their icon, one person leaving and joining again within minutes
 //!   folded; the times in the user's zone; gaps, no lines, between them;
 //!   a "New" label where unread starts; the places a message names as links, resolved when it was
-//!   sent (`binbun_gui_view::chat`), Insert Location's as chips, code in
-//!   the code font, mentions in the links' colour, `@You` washed and its
-//!   message barred in the accent; the framed message box with `@`
-//!   completion and Insert Location), or the conflicts or refused changes
+//!   sent (`binbun_gui_view::chat`), Insert Location's as chips, the text
+//!   as Markdown as Threads' posts (`markdown_view`: code in the code
+//!   font, lists, code blocks coloured as C, links opened), mentions in
+//!   the links' colour, `@You` washed and its message barred in the
+//!   accent; the framed message box with `@` completion and Insert
+//!   Location), or the conflicts or refused changes
 //!   the status bar opened.
 
 use std::cell::RefCell;
@@ -45,7 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use binbun_gui_view::cdoc::CDocument;
-use binbun_gui_view::chat::{self, Coming, Run};
+use binbun_gui_view::chat::{self, ChatLink, Coming, Marked, Run};
 use binbun_gui_view::collab::{
     Avatar, ChatGroup, ChatItem, ChatText, Colours, Cursor, Person, Place, Role, Selection, Trust,
     Whereabouts, fingerprint, group_chat, link_text, local_full, spread_ticks, stack,
@@ -54,6 +56,7 @@ use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::feature_map::Across;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{Listing, Role as TokenRole, Token};
+use binbun_gui_view::markdown::Inline;
 use binbun_gui_view::selection::{TextPos, item_lines};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::sharing::{
@@ -71,8 +74,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
-    HighlightStyle, Hsla, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, div, px,
+    Hsla, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ScrollAnchor, SharedString, Stateful, StyledText, UnderlineStyle, Window, div, px,
 };
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -82,10 +85,11 @@ use crate::collab_net::Net;
 use crate::context_menu::{Beside, OwnItem};
 use crate::icons::icon;
 use crate::listing_view::SCROLLBAR;
+use crate::markdown_view::InlineStyle;
 use crate::right_dock::Panel;
 use crate::selectable_text::SelectableText;
 use crate::theme::{hsla, solid, with_alpha};
-use crate::threads_view::{Completion, MENTION_WASH, type_mention};
+use crate::threads_view::{Completion, mention_style, type_mention};
 use crate::ui::avatar;
 use crate::ui::button::Kind as ButtonKind;
 use crate::ui::popover::Dismiss;
@@ -259,6 +263,20 @@ pub fn c_column(document: &CDocument, line: usize, span: Option<usize>) -> u32 {
             .map_or(0, |t| t.chars().take_while(|c| c.is_whitespace()).count()),
     };
     u32::try_from(chars).unwrap_or(u32::MAX)
+}
+
+/// A chat message as its texts draw: its id, how it shows, its links, and
+/// whether Ctrl (Cmd on macOS) is held.
+#[derive(Clone, Copy, Debug)]
+struct ChatDrawing<'a> {
+    /// The message's id.
+    id: u64,
+    /// How it shows.
+    shown: &'a chat::Shown,
+    /// Its links.
+    links: &'a [ChatLink],
+    /// Ctrl is held: an ordinary word that is a name links.
+    ctrl: bool,
 }
 
 /// Someone's caret on a line: their column (`None`: where the line's code
@@ -2763,10 +2781,8 @@ impl Workspace {
         .child(self.chat_message(text, heard, ctrl, cx))
     }
 
-    /// A chat message: its text ([`Self::chat_text`]), and each place
-    /// Insert Location wrote as a chip on one line, a click going there,
-    /// the pointer on it opening its peek card. `ctrl`: Ctrl (Cmd on
-    /// macOS) is held.
+    /// A chat message: its text as Markdown, each text in it as
+    /// [`Self::chat_runs`] draws it. `ctrl`: Ctrl (Cmd on macOS) is held.
     fn chat_message(
         &self,
         text: &ChatText,
@@ -2796,12 +2812,36 @@ impl Workspace {
         }
         marks.sort_by_key(|(range, _)| range.start);
         let shown = chat::shown(&text.text, &text.links, &marks);
-        let id = text.id;
-        let mut runs = chat::runs(&shown);
+        let drawing = ChatDrawing {
+            id: text.id,
+            shown: &shown,
+            links: &text.links,
+            ctrl,
+        };
+        let stem = format!("chat-text-{:x}", text.id);
+        self.markdown(&stem, &shown.doc, &mut |key, inline| {
+            self.chat_runs(drawing, key, inline, cx)
+        })
+        .into_any_element()
+    }
+
+    /// Text `inline` of a chat message (`m`), its ids from `key`: its text
+    /// ([`Self::chat_text`]), and each place Insert Location wrote as a
+    /// chip on one line, a click going there, the pointer on it opening
+    /// its peek card.
+    fn chat_runs(
+        &self,
+        m: ChatDrawing<'_>,
+        key: String,
+        inline: &Inline,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = m.id;
+        let mut runs = chat::runs(m.shown, inline, m.links);
         if let [Run::Text(_)] = runs.as_slice()
             && let Some(Run::Text(only)) = runs.pop()
         {
-            return self.chat_text(id, 0, only, ctrl, cx);
+            return self.chat_text(m, key, &only, cx);
         }
         let ui = self.ui();
         div()
@@ -2812,16 +2852,13 @@ impl Workspace {
             .gap_y(ui.z(STACK_GAP))
             .children(runs.into_iter().enumerate().map(|(k, run)| {
                 match run {
-                    Run::Text(shown) => self.chat_text(id, k, shown, ctrl, cx),
+                    Run::Text(text) => self.chat_text(m, format!("{key}-{k}"), &text, cx),
                     Run::Place {
                         link,
                         address,
                         label,
                     } => ui
-                        .place(
-                            ElementId::Name(format!("chat-place-{id:x}-{k}").into()),
-                            label,
-                        )
+                        .place(ElementId::Name(format!("{key}-place-{k}").into()), label)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.jump(address, cx);
                         }))
@@ -2840,21 +2877,21 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Run `k` of chat message `id`'s text, as `shown`: its links in the
-    /// links' colour (an ordinary word that is a name only while Ctrl is
-    /// held, underlined then), the one under the pointer underlined, a
-    /// click going there (the focused pane and its sync group), the pointer
-    /// resting on one opening its peek card; code in the code font;
-    /// mentions in the links' colour, this person's (`@You`) on a wash of
-    /// the accent, as in Threads.
+    /// Text `inline` of a chat message (`m`), id `key`, styled as
+    /// Markdown: its links in the links' colour (an ordinary word that is
+    /// a name only while Ctrl is held, underlined then), the one under the
+    /// pointer underlined, a click going there (the focused pane and its
+    /// sync group), the pointer resting on one opening its peek card; a
+    /// URL's link opened on a click; mentions as in Threads
+    /// ([`mention_style`]).
     fn chat_text(
         &self,
-        id: u64,
-        k: usize,
-        shown: chat::Shown,
-        ctrl: bool,
+        m: ChatDrawing<'_>,
+        key: String,
+        inline: &Inline,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let id = m.id;
         let theme = self.theme;
         let hovered = self
             .collab
@@ -2866,50 +2903,52 @@ impl Workspace {
             color: Some(accent),
             wavy: false,
         };
-        let code_font = SharedString::from(self.settings.code_font.clone());
-        let mut highlights = Vec::new();
-        let mut code = Vec::new();
-        let mut links: Vec<(Range<usize>, u64, usize)> = Vec::new();
-        for piece in &shown.pieces {
-            let mut style = HighlightStyle::default();
-            if let Some(mine) = piece.mention {
-                style.color = Some(accent);
-                style.font_weight = Some(FontWeight::SEMIBOLD);
-                if mine {
-                    style.background_color = Some(hsla(with_alpha(theme.accent, MENTION_WASH)));
+        // Each place's range, address and number among the links.
+        let mut places: Vec<(Range<usize>, u64, usize)> = Vec::new();
+        let InlineStyle {
+            highlights,
+            code,
+            urls,
+        } = self.inline_style(inline, &mut |n, range, style| match m.shown.mark(n) {
+            Some(Marked::Mention(me)) => mention_style(theme, me, style),
+            Some(Marked::Link(n)) => {
+                if let Some(link) = m.links.get(n)
+                    && (!link.word || m.ctrl)
+                {
+                    style.color = Some(accent);
+                    if link.word || hovered == Some(n) {
+                        style.underline = Some(underline);
+                    }
+                    places.push((range.clone(), link.address, n));
                 }
             }
-            if let Some((n, address, word)) = piece.link
-                && (!word || ctrl)
-            {
-                style.color = Some(accent);
-                if word || hovered == Some(n) {
-                    style.underline = Some(underline);
-                }
-                links.push((piece.range.clone(), address, n));
-            }
-            if piece.code {
-                code.push((piece.range.clone(), code_font.clone()));
-            }
-            highlights.push((piece.range.clone(), style));
-        }
-        let shown = SharedString::from(shown.text);
-        let styled = StyledText::new(shown.clone())
+            None => {}
+        });
+        let text = SharedString::from(inline.text.clone());
+        let styled = StyledText::new(text.clone())
             .with_highlights(highlights)
             .with_font_family_overrides(code);
-        let ranges: Vec<Range<usize>> = links.iter().map(|(range, _, _)| range.clone()).collect();
-        let goes: Vec<u64> = links.iter().map(|&(_, address, _)| address).collect();
+        // The places' ranges, then the URLs'.
+        let ranges: Vec<Range<usize>> = places
+            .iter()
+            .map(|(range, _, _)| range.clone())
+            .chain(urls.iter().map(|(range, _)| range.clone()))
+            .collect();
+        let goes: Vec<u64> = places.iter().map(|&(_, address, _)| address).collect();
         let this = cx.weak_entity();
         let hovering = this.clone();
         let interact = move |text: InteractiveText| {
             text.on_click(ranges, move |ix, _, cx| {
                 if let Some(&address) = goes.get(ix) {
                     let _ = this.update(cx, |this, cx| this.jump(address, cx));
+                } else if let Some((_, url)) = ix.checked_sub(goes.len()).and_then(|u| urls.get(u))
+                {
+                    cx.open_url(url);
                 }
             })
             .on_hover(move |index, event, window, cx| {
                 let on = index
-                    .and_then(|i| links.iter().find(|(range, _, _)| range.contains(&i)))
+                    .and_then(|i| places.iter().find(|(range, _, _)| range.contains(&i)))
                     .map(|&(_, address, n)| (n, address));
                 let _ = hovering.update(cx, |this, cx| {
                     this.hover_chat_link(id, on, event.position, window, cx);
@@ -2917,8 +2956,8 @@ impl Workspace {
             })
         };
         SelectableText::new(
-            ElementId::Name(format!("chat-text-{id:x}-{k}").into()),
-            shown,
+            ElementId::Name(key.into()),
+            text,
             styled,
             hsla(theme.selection),
             interact,

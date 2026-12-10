@@ -28,22 +28,27 @@
 //!   finding). A thread's row: what it is about (its first post, bold
 //!   while unread), who is in it, where, how many posts, who wrote last
 //!   and when; a dot for what is unread (red for a mention).
-//! - **A thread**: where it is (a click goes there), the line it is about,
-//!   its timeline: posts grouped by author as the chat groups messages
-//!   (their mentions marked, this person's as `@You`; what a post cites
-//!   folded to a line), a deleted post as a line, the suggestions made in
-//!   it where they were made (waiting: the card; decided: who did what
-//!   when, and why), its resolving; the reply box pinned under it (Enter
-//!   sends, Shift+Enter breaks the line; `@` offers the participants in a
-//!   menu over it), each post's menu (Edit and Delete one's own; the
-//!   owner's Remove on anyone's), Resolve and Reopen.
+//! - **A thread**: where it is (a click goes there), the line it is about
+//!   (coloured as C where it is C), its timeline: posts grouped by author
+//!   as the chat groups messages (their text as Markdown, `markdown_view`:
+//!   code, lists, quotes, code blocks coloured as C, links; their
+//!   mentions marked but in code, this person's as `@You`; Copy in their
+//!   menu the text as written; what a post cites folded to a line), a
+//!   deleted post as a line, the suggestions made in it where they were
+//!   made (waiting: the card; decided: who did what when, and why), its
+//!   resolving; the reply box pinned under it (Enter sends, Shift+Enter
+//!   breaks the line; `@` offers the participants in a menu over it),
+//!   each post's menu (Edit and Delete one's own; the owner's Remove on
+//!   anyone's), Resolve and Reopen.
 //! - **A suggestion's card**: who (an agent marked), what, why; each
 //!   proposed edit with a checkbox, what its key shows now against the
 //!   proposal and whether it moved since; the evidence, folded (a click
-//!   goes to what it cites), asked again as it unfolds and marked where it
-//!   no longer says what was quoted; Accept (the edits chosen, one undo
-//!   step) and Dismiss with a reason. Viewers see it, the buttons off, why
-//!   in their tooltips. One made in no thread opens on its own.
+//!   goes to what it cites; quotes of C coloured as the C pane colours
+//!   it, by a lexer as no document is at hand), asked again as it unfolds
+//!   and marked where it no longer says what was quoted; Accept (the
+//!   edits chosen, one undo step) and Dismiss with a reason. Viewers see
+//!   it, the buttons off, why in their tooltips. One made in no thread
+//!   opens on its own.
 //! - **Unread**: the status bar's Threads button's dot, the accent for
 //!   new threads and replies in threads one is part of, red for a mention;
 //!   a click opens the newest mention's thread, else the newest unread
@@ -62,11 +67,11 @@ use binbun_gui_view::session::Session;
 use binbun_gui_view::talk::{
     AnchorShown, Bubble, Chosen, Dot, EvidenceRow, Glyph, Goes, LineItem, LineMark, Mark,
     MentionOf, Moment, Names, Participant, PostGroup, PostLine, ThreadsUnread, YOU, anchor_shown,
-    c_marks, card_meta, complete, completions, decision_text, edit_rows, evidence_rows, gone_text,
-    line_hint, line_mark, mark_mentions, may_decide, mention_at, mentions_in, participant_meta,
-    quote_of, resolved_text, state_text, thread_summary, timeline,
+    c_marks, c_quote, card_meta, complete, completions, decision_text, edit_rows, evidence_rows,
+    gone_text, line_hint, line_mark, mark_mentions, may_decide, mention_at, mentions_in,
+    participant_meta, post_text, quote_of, resolved_text, state_text, thread_summary, timeline,
 };
-use binbun_gui_view::{FunctionId, View};
+use binbun_gui_view::{FunctionId, View, c_lexer};
 use binbun_session::journal::{Key, OpId, PublicKey};
 use binbun_session::talk::{
     Anchor, Evidence, Finding, Mention, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
@@ -88,11 +93,11 @@ use jiff::tz::TimeZone;
 use crate::collab_net::default_name;
 use crate::context_menu::OwnItem;
 use crate::findings_view::status_of;
+use crate::highlight::{self, Highlight};
 use crate::icons::{icon, spinning};
 use crate::right_dock::Panel;
-use crate::selectable_text::SelectableText;
 use crate::start_page::unix_now;
-use crate::theme::{hsla, solid, with_alpha};
+use crate::theme::{Theme, hsla, solid, with_alpha};
 use crate::ui::avatar;
 use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
 use crate::ui::button::Kind;
@@ -111,6 +116,16 @@ pub const DOCK_WIDTH: f32 = 380.0;
 /// The alpha of the accent's wash under a mention of this person (in the
 /// threads and the chat).
 pub(crate) const MENTION_WASH: u8 = 0x30;
+
+/// A mention's style (in the threads and the chat): the links' colour,
+/// semibold, this person's (`me`) on a wash of the accent.
+pub(crate) fn mention_style(theme: &Theme, me: bool, style: &mut HighlightStyle) {
+    style.color = Some(hsla(theme.text_accent));
+    style.font_weight = Some(FontWeight::SEMIBOLD);
+    if me {
+        style.background_color = Some(hsla(with_alpha(theme.accent, MENTION_WASH)));
+    }
+}
 
 /// The width of a popover in the code: a mark's hover card, Start
 /// Thread's.
@@ -1481,8 +1496,9 @@ impl Workspace {
             .collect()
     }
 
-    /// A line's text as a thread keeps it, in the code font.
-    pub(crate) fn code_quote(&self, quote: &str) -> Div {
+    /// A line's text as a thread keeps it, in the code font; coloured as
+    /// the C pane colours it if it is `c`.
+    pub(crate) fn code_quote(&self, quote: &str, c: bool) -> Div {
         let theme = self.theme;
         div()
             .px(self.z(6.0))
@@ -1494,12 +1510,25 @@ impl Workspace {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(quote.to_owned())
+            .child(self.quoted(quote, c))
+    }
+
+    /// `quote` as text, coloured as the C pane colours C if it is `c`.
+    fn quoted(&self, quote: &str, c: bool) -> StyledText {
+        let text = StyledText::new(quote.to_owned());
+        if !c {
+            return text;
+        }
+        let theme = self.theme;
+        let tokens = c_lexer::tokens(quote)
+            .into_iter()
+            .map(|(range, kind)| (range, theme.c_kind(kind)));
+        text.with_highlights(highlight::runs(tokens, &(0..quote.len())))
     }
 
     /// A thread's line as a card: its number (a C line's, if it is one)
-    /// and its text in the code font.
-    fn quote_card(&self, quote: &str, line: Option<usize>) -> Div {
+    /// and its text in the code font, coloured as the C pane's if `c`.
+    fn quote_card(&self, quote: &str, line: Option<usize>, c: bool) -> Div {
         let ui = self.ui();
         let theme = self.theme;
         ui.card().child(
@@ -1524,7 +1553,7 @@ impl Workspace {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_color(hsla(theme.editor_foreground))
-                        .child(quote.to_owned()),
+                        .child(self.quoted(quote, c)),
                 ),
         )
     }
@@ -1931,7 +1960,7 @@ impl Workspace {
             .gap(ui.z(GROUP_GAP))
             // An agent's thread may have no quote.
             .when(!thread.quote.trim().is_empty(), |d| {
-                d.child(self.quote_card(&thread.quote, line))
+                d.child(self.quote_card(&thread.quote, line, c_quote(&thread.anchor)))
             })
             .child(about)
             .children(
@@ -2182,32 +2211,17 @@ impl Workspace {
         }
         let post = line.id;
         let mine = line.mine;
-        let marked = mark_mentions(line.text.shown(), &self.mentioned(&line.mentions));
-        let highlights: Vec<_> = marked
-            .mentions
-            .iter()
-            .map(|(range, me)| {
-                (
-                    range.clone(),
-                    HighlightStyle {
-                        color: Some(hsla(theme.text_accent)),
-                        font_weight: Some(FontWeight::SEMIBOLD),
-                        background_color: me.then(|| hsla(with_alpha(theme.accent, MENTION_WASH))),
-                        ..HighlightStyle::default()
-                    },
-                )
+        let shown = post_text(line.text.shown(), &self.mentioned(&line.mentions));
+        // The menu copies the text as written.
+        let whole = line.text.shown().to_owned();
+        // Each block's text wraps, selected as the chat's is.
+        let text = self.markdown(&format!("post-text-{n}"), &shown.doc, &mut |id, inline| {
+            self.markdown_text(id, inline, &mut |m, _, style| {
+                if let Some(&me) = shown.me.get(m) {
+                    mention_style(theme, me, style);
+                }
             })
-            .collect();
-        let whole = marked.text.clone();
-        let shown = SharedString::from(marked.text);
-        // The text wraps, selected as the chat's is.
-        let text = SelectableText::new(
-            ("post-text", n),
-            shown.clone(),
-            StyledText::new(shown).with_highlights(highlights),
-            hsla(theme.selection),
-            |text| text,
-        );
+        });
         div()
             .id(("post", n))
             .flex()
@@ -2220,7 +2234,7 @@ impl Workspace {
                     this.post_menu(post, mine, &whole, e, window, cx);
                 }),
             )
-            .child(div().w_full().child(text))
+            .child(text)
             .when(edited_mark && line.edited, |d| {
                 d.child(
                     div()
@@ -2461,8 +2475,10 @@ impl Workspace {
 
     /// Evidence (a card's, a finding's): each item a hairline card of what
     /// it cites (a click goes there) over its quote in the code font (on
-    /// the quote's own fill, no rule between), stale
-    /// ones marked with what `rechecked` says now; a spinner by its title
+    /// the quote's own fill, no rule between; C coloured as the C pane
+    /// colours it), stale ones marked (the warning's border, tag and
+    /// `now`) with what `rechecked` says now (C coloured too; why it
+    /// cannot be asked in the warning's colour); a spinner by its title
     /// while `asking` it again, `recheck` (a button) at the title's right.
     pub(crate) fn evidence_list(
         &self,
@@ -2532,22 +2548,26 @@ impl Workspace {
                             }),
                     )
                     .children(row.quote.clone().map(|q| {
-                        self.code_quote(&q)
+                        self.code_quote(&q, row.c)
                             .rounded(self.z(0.0))
                             .px(self.z(8.0))
                             .py(self.z(4.0))
                     }))
                     .children(row.stale.map(|now| {
+                        let (now, c) = match now {
+                            Ok(now) => (now, row.c),
+                            Err(why) => (why, false),
+                        };
                         div()
                             .flex()
                             .gap(self.z(4.0))
                             .px(self.z(8.0))
                             .py(self.z(4.0))
-                            .child(self.quiet("now"))
+                            .child(self.quiet("now").text_color(hsla(theme.warning)))
                             .child(
-                                self.code_quote(&now)
+                                self.code_quote(&now, c)
                                     .flex_1()
-                                    .text_color(hsla(theme.warning)),
+                                    .when(!c, |d| d.text_color(hsla(theme.warning))),
                             )
                     }))
             }))

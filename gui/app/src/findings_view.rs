@@ -13,10 +13,12 @@
 //!   its properties in two columns: its status with why, and Confirm,
 //!   Reject… and Close… (each asking why or how, picked from a list, and
 //!   a note if wanted), Reopen; its kind and a vulnerability's severity
-//!   (menus for its author); where it is (a click goes there); who filed
-//!   it and who set its status. Then its body; its evidence as cards with
-//!   Recheck; its activity as a timeline; its comments as cards and the
-//!   reply box (`@` offers the participants).
+//!   (menus for its author); where it is (a click goes there; its line's
+//!   text coloured as C where it is a C line's); who filed it and who set
+//!   its status. Then its body as Markdown (code, lists, code blocks
+//!   coloured as C, as threads' posts show); its evidence as cards with
+//!   Recheck; its activity as a timeline; its comments, Markdown too, as
+//!   cards and the reply box (`@` offers the participants).
 //! - **Marks**: a gutter mark of a finding's thread is the finding's, in
 //!   its status's tone; a click opens it here.
 //!
@@ -27,11 +29,11 @@ use std::rc::Rc;
 
 use binbun_gui_view::collab::{local_full, shown_name};
 use binbun_gui_view::findings::{
-    self, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text, ago,
-    kind_text, moves, severity_text, status_shown,
+    self, KINDS, Mark, Move, SEVERITIES, Shown, Tone, activity_mark, activity_text, ago, kind_text,
+    moves, severity_text, status_shown,
 };
 use binbun_gui_view::session::Session;
-use binbun_gui_view::talk::{PostGroup, group_posts, mentions_in};
+use binbun_gui_view::talk::{PostGroup, c_quote, group_posts, mentions_in};
 use binbun_session::journal::{OpId, PublicKey};
 use binbun_session::talk::{
     Author, Finding, FindingKind, FindingOp, FindingStatus, Say, Severity, Thread,
@@ -1313,7 +1315,8 @@ impl Workspace {
         let theme = self.theme;
         let anchor = self.anchor_of(thread);
         let goes = anchor.goes;
-        let quote = (!thread.quote.trim().is_empty()).then(|| self.code_quote(&thread.quote));
+        let quote = (!thread.quote.trim().is_empty())
+            .then(|| self.code_quote(&thread.quote, c_quote(&thread.anchor)));
         div()
             .flex()
             .flex_col()

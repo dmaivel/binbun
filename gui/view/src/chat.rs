@@ -19,12 +19,14 @@
 //!   name (`free`, `read`) is a link only while Ctrl is held
 //!   ([`ChatLink::word`]: an uncertain link needs the modifier).
 //!   A word after `@` (a mention) or `#`, and anything in a URL, is left.
-//! - What does not resolve stays plain. Text in backticks shows in the
-//!   code font, the backticks dropped.
+//! - What does not resolve stays plain.
+//! - A message shows as Markdown ([`shown`], [`crate::markdown`]): code,
+//!   strong, lists, code blocks; its links carried into it (in code too),
+//!   its mentions (not in code).
 //! - **Insert Location**'s text ([`location_text`]) links whole to the
 //!   place it was inserted for while it stays as inserted.
 //!   It shows as a chip of its own ([`Run::Place`]), never broken across
-//!   lines.
+//!   lines, where nothing else styles it.
 //! - A mention of this person reads `@You`, as Threads write it.
 //! - Someone leaving and joining again within minutes is one line
 //!   ([`Comings::fold`]).
@@ -43,6 +45,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
 use crate::collab::{ChatItem, Role};
+use crate::markdown::{self, Doc, Inline, Style};
 use crate::talk::YOU;
 
 /// The fewest hex digits an address is written with.
@@ -322,112 +325,72 @@ fn token_link(text: &str, token: Range<usize>, places: &impl Places) -> Option<C
     })
 }
 
-/// A message as shown: its text with the backticks of code spans dropped,
-/// and the pieces of it drawn apart.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Shown {
-    /// The text shown.
-    pub text: String,
-    /// The pieces drawn apart, in order, apart from one another.
-    pub pieces: Vec<Piece>,
-}
-
-/// A piece of a message drawn apart: code, (part of) a link, a mention.
+/// A message as shown ([`shown`]): Markdown, its links and mentions
+/// marked.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Piece {
-    /// Its bytes in [`Shown::text`].
-    pub range: Range<usize>,
-    /// In backticks: the code font.
-    pub code: bool,
-    /// Part of a link: its number among the message's links, where it
-    /// goes, and whether it is an ordinary word (Ctrl only).
-    pub link: Option<(usize, u64, bool)>,
-    /// A mention: of this person (`true`) or of another.
-    pub mention: Option<bool>,
+pub struct Shown {
+    /// Its blocks: a [`markdown::Style::Mark`] is one of its links or
+    /// mentions ([`Self::mark`]).
+    pub doc: Doc,
+    /// How many links the marks start with.
+    links: usize,
+    /// The mentions after them: whether each is of this person.
+    mentions: Vec<bool>,
 }
 
-/// `text` as shown, with its `links` and its `mentions` (ranges, and
-/// whether each is of this person); links and mentions that are not
-/// ranges of the text between characters, or meet one before them, are
-/// left out.
-pub fn shown(text: &str, links: &[ChatLink], mentions: &[(Range<usize>, bool)]) -> Shown {
-    let fits = |range: &Range<usize>| range.start < range.end && text.get(range.clone()).is_some();
-    let mut kept: Vec<(usize, &ChatLink)> = links
-        .iter()
-        .enumerate()
-        .filter(|(_, link)| fits(&link.range))
-        .collect();
-    kept.sort_by_key(|(_, link)| link.range.start);
-    let mut end = 0;
-    kept.retain(|(_, link)| {
-        let apart = link.range.start >= end;
-        if apart {
-            end = link.range.end;
-        }
-        apart
-    });
-    let mentions: Vec<&(Range<usize>, bool)> = mentions.iter().filter(|(r, _)| fits(r)).collect();
-    let spans = code_spans(text);
-    let ticks: Vec<usize> = spans.iter().flat_map(|s| [s.start, s.end - 1]).collect();
-    let mut cuts = vec![0, text.len()];
-    cuts.extend(
-        spans
-            .iter()
-            .flat_map(|s| [s.start, s.start + 1, s.end - 1, s.end]),
-    );
-    cuts.extend(kept.iter().flat_map(|(_, l)| [l.range.start, l.range.end]));
-    cuts.extend(mentions.iter().flat_map(|(r, _)| [r.start, r.end]));
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = String::with_capacity(text.len());
-    let mut pieces = Vec::new();
-    for pair in cuts.windows(2) {
-        let &[a, b] = pair else {
-            continue;
-        };
-        if ticks.contains(&a) {
-            continue;
-        }
-        let code = spans.iter().any(|s| s.start < a && b < s.end);
-        let link = kept
-            .iter()
-            .find(|(_, l)| l.range.start <= a && b <= l.range.end)
-            .map(|&(n, l)| (n, l.address, l.word));
-        let mention = mentions
-            .iter()
-            .find(|(r, _)| r.start <= a && b <= r.end)
-            .map(|(r, me)| (r.start, *me));
-        let start = out.len();
-        match mention {
-            // This person's: `@You`, written once for the whole mention.
-            Some((from, true)) => {
-                if a == from {
-                    out.push('@');
-                    out.push_str(YOU);
-                }
-            }
-            _ => out.push_str(text.get(a..b).unwrap_or_default()),
-        }
-        if (code || link.is_some() || mention.is_some()) && out.len() > start {
-            pieces.push(Piece {
-                range: start..out.len(),
-                code,
-                link,
-                mention: mention.map(|(_, me)| me),
-            });
+/// What a mark of a [`Shown`] message is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// The message's link of this number.
+    Link(usize),
+    /// A mention: of this person (`true`) or of another.
+    Mention(bool),
+}
+
+impl Shown {
+    /// What mark `n` is.
+    pub fn mark(&self, n: usize) -> Option<Marked> {
+        match n.checked_sub(self.links) {
+            None => Some(Marked::Link(n)),
+            Some(m) => self.mentions.get(m).copied().map(Marked::Mention),
         }
     }
-    Shown { text: out, pieces }
 }
 
-/// A part of a message as drawn: text, or a place Insert Location wrote
-/// (`checked_add · 11EB`), drawn as a chip.
+/// `text` as shown: Markdown with its `links` (kept in code) and its
+/// `mentions` (ranges, and whether each is of this person, as
+/// `mention::ranges` finds them: never in inline or fenced code, so what
+/// is lit is who was told; this person's `@You`) marked; links and
+/// mentions that are not ranges of the text between characters, or meet
+/// one before them, are left out.
+pub fn shown(text: &str, links: &[ChatLink], mentions: &[(Range<usize>, bool)]) -> Shown {
+    let marks: Vec<markdown::Mark> = links
+        .iter()
+        .map(|link| markdown::Mark {
+            range: link.range.clone(),
+            shown: None,
+            in_code: true,
+        })
+        .chain(mentions.iter().map(|(range, me)| markdown::Mark {
+            range: range.clone(),
+            shown: me.then(|| format!("@{YOU}")),
+            in_code: true,
+        }))
+        .collect();
+    Shown {
+        doc: markdown::parse(text, &marks),
+        links: links.len(),
+        mentions: mentions.iter().map(|(_, me)| *me).collect(),
+    }
+}
+
+/// A part of a message's text as drawn: text, or a place Insert Location
+/// wrote (`checked_add · 11EB`), drawn as a chip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
-    /// Text, its pieces' ranges in its own.
-    Text(Shown),
-    /// A place: its link's number among the message's links, where it
-    /// goes, what it says.
+    /// Text, its spans' ranges in its own.
+    Text(Inline),
+    /// A place.
     Place {
         /// Its number among the message's links.
         link: usize,
@@ -438,82 +401,61 @@ pub enum Run {
     },
 }
 
-/// `shown` cut into runs: each link that reads as Insert Location writes
-/// a named place (`name · ADDRESS`, the address its own) a
+/// `inline` (text of `shown`, whose links are `links`) cut into runs:
+/// each link that reads as Insert Location writes a named place
+/// (`name · ADDRESS`, the address its own) and has no other style a
 /// [`Run::Place`], the text around it [`Run::Text`]s without the spaces
-/// that touch the place; a message without one a single run.
-pub fn runs(shown: &Shown) -> Vec<Run> {
-    // Each link's range, number, address, and whether it is plain text
-    // (no code, no mention in it).
-    let mut links: Vec<(Range<usize>, usize, u64, bool)> = Vec::new();
-    for piece in &shown.pieces {
-        let Some((n, address, false)) = piece.link else {
-            continue;
+/// that touch the place; text without one a single run.
+pub fn runs(shown: &Shown, inline: &Inline, links: &[ChatLink]) -> Vec<Run> {
+    let places = inline.spans.iter().filter_map(|span| {
+        let Style::Mark(n) = span.style else {
+            return None;
         };
-        let plain = !piece.code && piece.mention.is_none();
-        match links.last_mut() {
-            Some((range, last, _, was)) if *last == n && range.end == piece.range.start => {
-                range.end = piece.range.end;
-                *was &= plain;
-            }
-            _ => links.push((piece.range.clone(), n, address, plain)),
-        }
-    }
-    let places = links.into_iter().filter(|(range, _, address, plain)| {
-        *plain
-            && shown
-                .text
-                .get(range.clone())
-                .and_then(|label| label.rsplit_once(" \u{b7} "))
-                .is_some_and(|(name, hex)| !name.trim().is_empty() && hex == format!("{address:X}"))
+        let Some(Marked::Link(link)) = shown.mark(n) else {
+            return None;
+        };
+        let found = links.get(link).filter(|l| !l.word)?;
+        let plain = inline.spans.iter().all(|other| {
+            other == span
+                || other.range.end <= span.range.start
+                || span.range.end <= other.range.start
+        });
+        let label = inline.text.get(span.range.clone())?;
+        let (name, hex) = label.rsplit_once(" \u{b7} ")?;
+        (plain && !name.trim().is_empty() && hex == format!("{:X}", found.address))
+            .then(|| (span.range.clone(), link, found.address, label.to_owned()))
     });
     let mut out = Vec::new();
     let mut at = 0;
-    for (range, link, address, _) in places {
-        push_text(&mut out, shown, at..range.start);
+    let mut cut = false;
+    for (range, link, address, label) in places {
+        push_text(&mut out, inline, at..range.start);
         out.push(Run::Place {
             link,
             address,
-            label: shown.text.get(range.clone()).unwrap_or_default().to_owned(),
+            label,
         });
         at = range.end;
+        cut = true;
     }
-    push_text(&mut out, shown, at..shown.text.len());
+    if !cut {
+        return vec![Run::Text(inline.clone())];
+    }
+    push_text(&mut out, inline, at..inline.text.len());
     out
 }
 
-/// `range` of `shown` as a [`Run::Text`] onto `runs`, the spaces at its
-/// ends dropped where a place is beside it; nothing if that leaves none.
-fn push_text(runs: &mut Vec<Run>, shown: &Shown, range: Range<usize>) {
-    let whole = range == (0..shown.text.len());
-    let Some(part) = shown.text.get(range.clone()) else {
+/// `range` of `inline` as a [`Run::Text`] onto `runs`, without the spaces
+/// at its ends (a place is beside it); nothing if that leaves none.
+fn push_text(runs: &mut Vec<Run>, inline: &Inline, range: Range<usize>) {
+    let Some(part) = inline.text.get(range.clone()) else {
         return;
     };
-    let (start, end) = if whole {
-        (range.start, range.end)
-    } else {
-        let start = range.start + (part.len() - part.trim_start().len());
-        (start, start + part.trim().len())
-    };
-    if start >= end && !whole {
-        return;
+    let start = range.start + (part.len() - part.trim_start().len());
+    let end = start + part.trim().len();
+    if let Some(text) = inline.slice(start..end).filter(|t| !t.text.is_empty()) {
+        runs.push(Run::Text(text));
     }
-    let pieces = shown
-        .pieces
-        .iter()
-        .filter_map(|piece| {
-            let from = piece.range.start.max(start);
-            let to = piece.range.end.min(end);
-            (from < to).then(|| Piece {
-                range: from - start..to - start,
-                ..piece.clone()
-            })
-        })
-        .collect();
-    runs.push(Run::Text(Shown {
-        text: shown.text.get(start..end).unwrap_or_default().to_owned(),
-        pieces,
-    }));
 }
 
 /// How far apart one person's comings and goings may be and fold into
@@ -680,15 +622,17 @@ mod tests {
     use std::collections::HashMap;
 
     use binbun_session::journal::PublicKey;
+    use binbun_session::mention;
     use jiff::civil::date;
     use jiff::tz::TimeZone;
 
     use super::{
-        ChatLink, Coming, Comings, Piece, Places, Run, clock, day_label, day_of, links,
+        ChatLink, Coming, Comings, Marked, Places, Run, Shown, clock, day_label, day_of, links,
         location_text, runs, shown,
     };
     use super::{heard_names, name_of, place_of};
     use crate::collab::{ChatItem, ChatLine, Role};
+    use crate::markdown::{Block, Inline, Style};
 
     fn said(id: u64, from: u8, name: &str, time: u64) -> ChatItem {
         ChatItem::Message(ChatLine {
@@ -909,8 +853,37 @@ mod tests {
         );
     }
 
+    /// The one paragraph of `shown`.
+    fn paragraph(shown: &Shown) -> &Inline {
+        let [Block::Text(inline)] = shown.doc.blocks.as_slice() else {
+            panic!("not one paragraph: {:?}", shown.doc);
+        };
+        inline
+    }
+
+    /// `inline`'s spans as their text, and what each mark of `shown` is
+    /// (code as `None`).
+    fn drawn<'a>(shown: &Shown, inline: &'a Inline) -> Vec<(&'a str, Option<Marked>)> {
+        inline
+            .spans
+            .iter()
+            .filter_map(|span| {
+                let marked = match span.style {
+                    Style::Mark(n) => Some(shown.mark(n)),
+                    Style::Code => None,
+                    Style::Strong
+                    | Style::Emphasis
+                    | Style::Strike
+                    | Style::Link(_)
+                    | Style::C(_) => return None,
+                };
+                Some((inline.text.get(span.range.clone())?, marked.flatten()))
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_message_shows_code_without_its_backticks_links_and_mentions_apart() {
+    fn a_message_shows_as_markdown_its_links_and_mentions_marked() {
         let text = "@Bob see `push_stream+3A` and main, `x`";
         let link = |range, address, word| ChatLink {
             range,
@@ -925,50 +898,32 @@ mod tests {
             link(20..28, 2, false),
         ];
         let got = shown(text, &links, &[(0..4, true)]);
-        assert_eq!(got.text, "@You see push_stream+3A and main, x");
-        let piece = |range, code, link, mention| Piece {
-            range,
-            code,
-            link,
-            mention,
-        };
+        let inline = paragraph(&got);
+        assert_eq!(inline.text, "@You see push_stream+3A and main, x");
         assert_eq!(
-            got.pieces,
+            drawn(&got, inline),
             [
-                piece(0..4, false, None, Some(true)),
-                piece(9..23, true, Some((0, 0x1E73A, false)), None),
-                piece(28..32, false, Some((1, 0x1130, true)), None),
-                piece(34..35, true, None, None),
+                ("@You", Some(Marked::Mention(true))),
+                ("push_stream+3A", None),
+                ("push_stream+3A", Some(Marked::Link(0))),
+                ("main", Some(Marked::Link(1))),
+                ("x", None),
             ]
         );
-        assert_eq!(got.text.get(9..23), Some("push_stream+3A"));
-        let multibyte = shown("é `a`", &[link(1..2, 3, false)], &[]);
-        assert_eq!(multibyte.text, "é a");
-        assert_eq!(multibyte.pieces, [piece(3..4, true, None, None)]);
-    }
-
-    #[test]
-    fn this_persons_mention_reads_at_you_and_what_follows_keeps_its_pieces() {
-        let text = "hi @ketchup_k and @Bob, see `main`";
-        let main = ChatLink {
-            range: 29..33,
-            address: 0x1130,
-            word: false,
-        };
-        let got = shown(text, &[main], &[(3..13, true), (18..22, false)]);
-        assert_eq!(got.text, "hi @You and @Bob, see main");
-        let drawn: Vec<(&str, bool, Option<bool>)> = got
-            .pieces
-            .iter()
-            .map(|p| (got.text.get(p.range.clone()).unwrap(), p.code, p.mention))
+        // A mark not between characters is left out.
+        let multibyte = shown("\u{e9} `a`", &[link(1..2, 3, false)], &[]);
+        assert_eq!(drawn(&multibyte, paragraph(&multibyte)), [("a", None)]);
+        // A mention in code is not one (the rule finds none there, so
+        // none is lit); another after it is.
+        let text = "`@Bob` @Bob";
+        let found: Vec<_> = mention::ranges(text, "Bob")
+            .into_iter()
+            .map(|range| (range, false))
             .collect();
+        let code = shown(text, &[], &found);
         assert_eq!(
-            drawn,
-            [
-                ("@You", false, Some(true)),
-                ("@Bob", false, Some(false)),
-                ("main", true, None),
-            ]
+            drawn(&code, paragraph(&code)),
+            [("@Bob", None), ("@Bob", Some(Marked::Mention(false)))]
         );
     }
 
@@ -991,7 +946,8 @@ mod tests {
             // Its address is not what it says: a link, not a chip.
             link(at("x \u{b7} 12"), 0x13),
         ];
-        let got = runs(&shown(text, &links, &[(0..4, false)]));
+        let message = shown(text, &links, &[(0..4, false)]);
+        let got = runs(&message, paragraph(&message), &links);
         let [Run::Text(before), place, Run::Text(after)] = got.as_slice() else {
             panic!("not text, a place, text: {got:?}");
         };
@@ -1005,21 +961,31 @@ mod tests {
             }
         );
         assert_eq!(after.text, ", then main \u{b7} 1130 or x \u{b7} 12");
-        // The pieces after it count from its own start.
-        let linked: Vec<&str> = after
-            .pieces
-            .iter()
-            .filter(|p| p.link.is_some())
-            .map(|p| after.text.get(p.range.clone()).unwrap())
-            .collect();
-        assert_eq!(linked, ["main", " \u{b7} 1130", "x \u{b7} 12"]);
+        // The spans after it count from its own start.
+        assert_eq!(
+            drawn(&message, after),
+            [
+                ("main \u{b7} 1130", Some(Marked::Link(1))),
+                ("main", None),
+                ("x \u{b7} 12", Some(Marked::Link(2))),
+            ]
+        );
         // Without a place, one run, the text whole.
-        let plain = shown(" see main ", &[link(5..9, 0x1130)], &[]);
-        assert_eq!(runs(&plain), [Run::Text(plain.clone())]);
+        let plain_links = [link(5..9, 0x1130)];
+        let plain = shown(" see main ", &plain_links, &[]);
+        let inline = paragraph(&plain);
+        assert_eq!(
+            runs(&plain, inline, &plain_links),
+            [Run::Text(inline.clone())]
+        );
         // A place alone: no empty text around it.
         // (The middle dot is two bytes.)
-        let alone = shown("main \u{b7} 1130", &[link(0..12, 0x1130)], &[]);
-        assert!(matches!(runs(&alone).as_slice(), [Run::Place { .. }]));
+        let alone_links = [link(0..12, 0x1130)];
+        let alone = shown("main \u{b7} 1130", &alone_links, &[]);
+        assert!(matches!(
+            runs(&alone, paragraph(&alone), &alone_links).as_slice(),
+            [Run::Place { .. }]
+        ));
     }
 
     #[test]

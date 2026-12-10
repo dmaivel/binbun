@@ -72,11 +72,16 @@
 //! - [`agents`]: the coding agents known by name: their marks on their
 //!   avatars and how each harness starts `binbun mcp`.
 //! - [`chat`]: the chat's messages: the places a message names found as
-//!   it is sent (links), how a message shows them, its code and its
+//!   it is sent (links), how a message shows them, as Markdown with its
 //!   mentions, Insert Location's text.
 //! - [`talk`]: conversation as the window shows it: threads' marks and
 //!   anchors, posts grouped, mentions completed and unread, suggestions'
 //!   rows, choices and evidence, the history's lines.
+//! - [`markdown`]: posts', findings' and chat messages' Markdown as
+//!   blocks of styled text, the mentions and links found in the source
+//!   carried into it.
+//! - [`c_lexer`]: C without a document (a quote, a post's code) coloured
+//!   by the C view's token kinds.
 //! - [`review`]: the Review panel's changes: the steps that change the
 //!   program as rows (undos folded, authors' runs), its filters, a
 //!   change's edits by kind, the diff of a function's C before it.
@@ -116,6 +121,7 @@
 
 pub mod agents;
 pub mod banners;
+pub mod c_lexer;
 pub mod calls;
 pub mod cdoc;
 pub mod chat;
@@ -153,6 +159,7 @@ pub mod layout;
 pub mod layout_file;
 pub mod log;
 pub mod map;
+pub mod markdown;
 pub mod peek;
 pub mod placement;
 pub mod projects;

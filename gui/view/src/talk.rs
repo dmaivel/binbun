@@ -21,8 +21,10 @@
 //!   happened in it between them (a post deleted, a suggestion made there:
 //!   waiting, or decided by whom and when; resolved or reopened), each
 //!   said in a line ([`gone_text`], [`decision_text`], [`resolved_text`]).
-//!   Mentions in a post are marked, this person's written as `@You`, as
-//!   its headers name them ([`mark_mentions`]).
+//!   A post's text shows as Markdown ([`post_text`]), its mentions marked
+//!   but in code, this person's written as `@You` as its headers name
+//!   them; a thread's summary marks them in its text as written
+//!   ([`mark_mentions`]).
 //! - **Mentions** ([`mention_at`], [`completions`], [`complete`],
 //!   [`mentions_in`]): `@` and a name's start offer the participants, the
 //!   one taken written in; the post (or a chat message) mentions those it
@@ -36,7 +38,9 @@
 //! - **Suggestions** ([`edit_rows`], [`Chosen`], [`evidence_rows`],
 //!   [`may_decide`]): each proposed edit against what its key holds now,
 //!   which of them are chosen, what the suggestion rests on (stale items
-//!   marked once asked again), and whether this person may accept.
+//!   marked once asked again; which quotes are C, coloured as C), and
+//!   whether this person may accept. A thread's quote is C where its
+//!   anchor is ([`c_quote`]).
 //! - **History** ([`history_line`]): who made a change, and who suggested
 //!   what they accepted.
 
@@ -56,6 +60,7 @@ use binbun_session::{Located, Typed, View};
 use crate::cdoc::CDocument;
 use crate::collab::{Role, value_text};
 use crate::findings::{Tone, status_shown};
+use crate::markdown::{self, Doc};
 
 /// How long apart two posts of one author may be and share a header.
 const GROUPED_MS: u64 = 5 * 60 * 1000;
@@ -819,21 +824,10 @@ pub struct Marked {
 /// longest handle where two start at one `@`), this person's written
 /// `@You` as the headers name them.
 pub fn mark_mentions(body: &str, people: &[MentionOf]) -> Marked {
-    let mut found: Vec<(Range<usize>, bool)> = people
-        .iter()
-        .flat_map(|who| {
-            who.handles
-                .iter()
-                .flat_map(|handle| mention::ranges(body, handle))
-                .map(|range| (range, who.me))
-        })
-        .collect();
-    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
-    found.dedup_by_key(|(range, _)| range.start);
     let mut text = String::with_capacity(body.len());
-    let mut mentions = Vec::with_capacity(found.len());
+    let mut mentions = Vec::new();
     let mut at = 0;
-    for (range, me) in found {
+    for (range, me) in mentions_of(body, people) {
         let (Some(before), Some(written)) = (body.get(at..range.start), body.get(range.clone()))
         else {
             continue;
@@ -851,6 +845,59 @@ pub fn mark_mentions(body: &str, people: &[MentionOf]) -> Marked {
     }
     text.push_str(body.get(at..).unwrap_or_default());
     Marked { text, mentions }
+}
+
+/// The mentions of `people` in `body`, in order, apart: each one's bytes
+/// (the longest handle where two start at one `@`) and whether it is
+/// this person's.
+fn mentions_of(body: &str, people: &[MentionOf]) -> Vec<(Range<usize>, bool)> {
+    let mut found: Vec<(Range<usize>, bool)> = people
+        .iter()
+        .flat_map(|who| {
+            who.handles
+                .iter()
+                .flat_map(|handle| mention::ranges(body, handle))
+                .map(|range| (range, who.me))
+        })
+        .collect();
+    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    found.dedup_by_key(|(range, _)| range.start);
+    let mut end = 0;
+    found.retain(|(range, _)| {
+        let apart = range.start >= end;
+        end = end.max(range.end);
+        apart
+    });
+    found
+}
+
+/// A post's text as shown ([`post_text`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostShown {
+    /// Its blocks: a [`markdown::Style::Mark`]`(i)` is mention `i`.
+    pub doc: Doc,
+    /// Whether each mention is of this person.
+    pub me: Vec<bool>,
+}
+
+/// `body` as a post shows it: Markdown, each mention of `people` marked
+/// (where `mention::ranges` finds one: never in inline or fenced code, so
+/// what is lit is who was told), this person's written `@You` as the
+/// headers name them.
+pub fn post_text(body: &str, people: &[MentionOf]) -> PostShown {
+    let found = mentions_of(body, people);
+    let marks: Vec<markdown::Mark> = found
+        .iter()
+        .map(|(range, me)| markdown::Mark {
+            range: range.clone(),
+            shown: me.then(|| format!("@{YOU}")),
+            in_code: true,
+        })
+        .collect();
+    PostShown {
+        doc: markdown::parse(body, &marks),
+        me: found.into_iter().map(|(_, me)| me).collect(),
+    }
 }
 
 /// What the `@` completion says of someone after their name: an agent,
@@ -1380,9 +1427,13 @@ pub struct EvidenceRow {
     pub quote: Option<String>,
     /// Where a click goes.
     pub goes: Option<Goes>,
-    /// Asked again: what it says now if it no longer says the quote (or
-    /// why it cannot be asked); none: not asked yet, or the same.
-    pub stale: Option<String>,
+    /// Whether the quote, and what it says now, are C (lines of a
+    /// function's C, a call's line).
+    pub c: bool,
+    /// Asked again: what it says now (`Ok`) if it no longer says the
+    /// quote, or why it cannot be asked (`Err`); none: not asked yet, or
+    /// the same.
+    pub stale: Option<Result<String, String>>,
 }
 
 /// `evidence`'s items as rows, marked stale where `rechecked` (asked
@@ -1451,9 +1502,19 @@ pub fn evidence_rows(
                 .and_then(|r| r.get(i))
                 .filter(|r| r.stale)
                 .map(|r| match &r.now {
-                    Ok(now) => now.trim().to_owned(),
-                    Err(why) => why.clone(),
+                    Ok(now) => Ok(now.trim().to_owned()),
+                    Err(why) => Err(why.clone()),
                 });
+            let c = match item.reference {
+                EvidenceRef::Lines { .. } | EvidenceRef::Call { .. } | EvidenceRef::Line { .. } => {
+                    true
+                }
+                EvidenceRef::Verification { .. }
+                | EvidenceRef::Why { .. }
+                | EvidenceRef::Xrefs { .. }
+                | EvidenceRef::String { .. }
+                | EvidenceRef::Text(_) => false,
+            };
             EvidenceRow {
                 what,
                 // A text's quote is the text itself, shown once.
@@ -1463,6 +1524,7 @@ pub fn evidence_rows(
                     .filter(|_| !matches!(item.reference, EvidenceRef::Text(_)))
                     .map(|q| q.trim().to_owned()),
                 goes,
+                c,
                 stale,
             }
         })
@@ -1528,6 +1590,18 @@ pub fn history_line(
     }
 }
 
+/// Whether a thread at `anchor` quotes C: a C line, a variable, a type;
+/// not a listing's line, nor a function's (its listing's or its C's
+/// header, which the anchor does not tell apart).
+pub fn c_quote(anchor: &Anchor) -> bool {
+    match anchor {
+        Anchor::Line { .. } | Anchor::Variable(_) | Anchor::Type(_) => true,
+        Anchor::Function(_) | Anchor::Instruction(_) | Anchor::Data(_) | Anchor::Suggestion(_) => {
+            false
+        }
+    }
+}
+
 /// The text of `line` of a listing or C line kept as a thread's quote:
 /// trimmed, at most the engine's quote length in characters.
 pub fn quote_of(line: &str) -> String {
@@ -1546,6 +1620,7 @@ mod tests {
 
     use super::*;
     use crate::cdoc::tests::made;
+    use crate::markdown::{Block, Inline, Style};
 
     fn key(n: u8) -> PublicKey {
         PublicKey([n; 32])
@@ -2109,6 +2184,55 @@ mod tests {
         let plain = mark_mentions("mail@ketchup and @ketchupish", &people);
         assert_eq!(plain.text, "mail@ketchup and @ketchupish");
         assert_eq!(plain.mentions, Vec::<(Range<usize>, bool)>::new());
+        // As Markdown: marked in its text but not in code, this person's
+        // `@You` wherever it is.
+        let post = post_text(
+            "@Codex see `a @ketchup b`:\n\n- ask @ketchup\n- `x` @Codex/agent\n\n```\n@ketchup\n```",
+            &people,
+        );
+        let [Block::Text(first), Block::List(list), Block::Code(code)] = post.doc.blocks.as_slice()
+        else {
+            panic!("blocks: {:?}", post.doc);
+        };
+        let marked = |inline: &Inline| -> Vec<(String, bool)> {
+            inline
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    let Style::Mark(n) = span.style else {
+                        return None;
+                    };
+                    Some((
+                        inline.text.get(span.range.clone())?.to_owned(),
+                        *post.me.get(n)?,
+                    ))
+                })
+                .collect()
+        };
+        assert_eq!(first.text, "@Codex see a @ketchup b:");
+        assert_eq!(marked(first), [("@Codex".to_owned(), false)]);
+        assert_eq!(code.body.text, "@ketchup");
+        assert_eq!(marked(&code.body), Vec::<(String, bool)>::new());
+        let items: Vec<(String, Vec<(String, bool)>)> = list
+            .items
+            .iter()
+            .filter_map(|item| {
+                let Block::Text(inline) = item.blocks.first()? else {
+                    return None;
+                };
+                Some((inline.text.clone(), marked(inline)))
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("ask @You".to_owned(), vec![("@You".to_owned(), true)]),
+                (
+                    "x @Codex/agent".to_owned(),
+                    vec![("@Codex/agent".to_owned(), false)]
+                ),
+            ]
+        );
         // The completion's meta: an agent, a member's role, online.
         assert_eq!(participant_meta(true, None, true), "agent \u{b7} online");
         assert_eq!(participant_meta(false, Some(Role::Editor), false), "editor");
@@ -2213,9 +2337,11 @@ mod tests {
             })
             .collect();
         let rows = evidence_rows(&s.evidence, Some(&rechecked), &name);
-        assert_eq!(rows[0].stale.as_deref(), Some("s->next = q;"));
+        assert_eq!(rows[0].stale, Some(Ok("s->next = q;".to_owned())));
         assert_eq!(rows[0].quote.as_deref(), Some("s->next = p;"));
         assert_eq!(rows[1].stale, None);
+        // C lines are C; references are not.
+        assert!(rows[0].c && !rows[1].c);
     }
 
     #[test]

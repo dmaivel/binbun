@@ -27,6 +27,7 @@ binbun-typedb.workspace = true
 blake3.workspace = true
 ghostty-vt.workspace = true
 jiff.workspace = true
+markdown.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
 serde_json.workspace = true

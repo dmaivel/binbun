@@ -895,6 +895,7 @@ dependencies = [
  "blake3",
  "ghostty-vt",
  "jiff",
+ "markdown",
  "portable-pty",
  "regex",
  "rustix",

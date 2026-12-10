@@ -52,6 +52,10 @@ gpui-kit = "=0.9.1"
 # Chat times in the user's own time zone (the system's tzdb or TZ; on
 # Windows and macOS their native zone). Unlicense OR MIT.
 jiff = "0.2.43"
+# Posts', findings' and chat messages' Markdown (`binbun_gui_view::markdown`):
+# markdown-rs, its syntax tree with every node's place in the source.
+# Already GPUI's (gpui-base's). MIT.
+markdown = { version = "=1.0.0", default-features = false }
 # The terminal's pseudo-terminal and the program on it (WezTerm's). MIT.
 portable-pty = "=0.9.0"
 # The share dialog's QR code: the encoder alone (no image or SVG output).
