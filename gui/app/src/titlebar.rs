@@ -199,7 +199,17 @@ impl Workspace {
     /// The title bar.
     pub fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let mut menus = div().flex().flex_none().items_center().h_full();
+        // gpui-component's `TitleBar` pads its items by 0.75rem more while
+        // the window is fullscreen: taken back, so the menus stay snug at
+        // the left edge as in a window.
+        let mut menus = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .when(window.is_fullscreen(), |d| {
+                d.ml(-(window.rem_size() * 0.75))
+            });
         // On macOS the menus are the native application menu.
         if !cfg!(target_os = "macos") {
             match self.menu.as_ref().map(|m| (m.menu, m.popup.clone())) {
