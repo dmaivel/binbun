@@ -134,6 +134,8 @@ pre code { font: inherit; }
 .pad { padding-top: 80px; padding-bottom: 56px; }
 .hero { text-align: center; }
 .hero .lead { margin-inline: auto; }
+/* The lead's sentences break between them first, within them only on narrow screens. */
+.hero .lead > span { display: inline-block; }
 .hero .actions, .hero .get-note { justify-content: center; }
 .eyebrow {
   display: inline-flex; align-items: center; gap: 10px; max-width: 100%; margin: 0 0 28px;
