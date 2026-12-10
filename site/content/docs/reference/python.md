@@ -6047,7 +6047,7 @@ A typed value of the program at a stop (drgn's, on binbun's types): a frame's va
 
 `int(v)`, `float(v)` and `v.bytes` read it; `v.len` or `v["len"]` a member of a struct (through a pointer too), `v[i]` an element of an array or through a pointer, `v.deref()` what a pointer points to (each read from live memory: one that does not read raises `binbun.MemoryAccessError` naming its address). `str(v)` is C-like (`{buf = 0x7ffd... -> "GET / HTTP/1.0", len = 14}`, cut at a size), `v.to_dict()` plain data. A value that is not live raises `binbun.NotLiveError` on a read; any read once the program resumed raises `binbun.StaleHandleError`. The engine's (`binbun_session::debug::Value`).
 
-`Value(native: _native._Value, types: Sequence[Type])`
+`Value(native: _Value, types: Sequence[Type])`
 :
 
 `name: str`
