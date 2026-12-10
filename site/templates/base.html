@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#1d1f24">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#fbfaf7" media="(prefers-color-scheme: light)" data-scheme="light">
+<meta name="theme-color" content="#1d1f24" media="(prefers-color-scheme: dark)" data-scheme="dark">
 <title>{% block title %}{{ config.title }}{% endblock title %}</title>
 <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
 {#- What a link to the page shows where it is shared: its title and
@@ -41,15 +42,34 @@
 <link rel="icon" href="{{ get_url(path='favicon-32.png') }}" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ get_url(path='apple-touch-icon.png') }}">
 <link rel="alternate" type="application/atom+xml" title="binbun blog" href="{{ get_url(path='blog/atom.xml', trailing_slash=false) }}">
+<link rel="preload" href="{{ get_url(path='fonts/ibm-plex-sans.woff2') }}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{{ get_url(path='style.css', cachebust=true) }}">
-<link rel="stylesheet" href="{{ get_url(path='giallo.css', cachebust=true) }}">
+<link rel="stylesheet" href="{{ get_url(path='giallo-light.css', cachebust=true) }}" media="(prefers-color-scheme: light)" data-scheme="light">
+<link rel="stylesheet" href="{{ get_url(path='giallo-dark.css', cachebust=true) }}" media="(prefers-color-scheme: dark)" data-scheme="dark">
+<script>
+// The page's theme: the system's, unless the visitor chose the other with
+// the top bar's button ("light" or "dark", kept in localStorage). The choice
+// goes on <html> for style.css, and into the media of every element that
+// names a scheme (the code colours, the browser's bar, the landing page's
+// screenshot), so that each follows it rather than the system.
+function binbunTheme(theme) {
+  var root = document.documentElement;
+  if (theme) root.dataset.theme = theme; else delete root.dataset.theme;
+  document.querySelectorAll("[data-scheme]").forEach(function (element) {
+    var scheme = element.dataset.scheme;
+    element.setAttribute("media", theme ? (scheme === theme ? "all" : "not all") : "(prefers-color-scheme: " + scheme + ")");
+  });
+}
+// Storage is refused where the visitor blocks it: the system's theme then.
+try { binbunTheme(localStorage.getItem("theme")); } catch (refused) {}
+</script>
 </head>
 <body>
 
 <header class="top">
   <div class="frame">
-    <a class="brand" href="{{ get_url(path='/') }}"><img src="{{ get_url(path='assets/binbun.svg') }}" alt="">binbun</a>
-    <nav class="nav">
+    <a class="brand" href="{{ get_url(path='/') }}"><img src="{{ get_url(path='assets/binbun.svg') }}" width="26" height="26" alt="">binbun</a>
+    <nav class="nav" aria-label="Site">
       <a href="{{ get_url(path='docs/') }}">Docs</a>
       <a href="{{ get_url(path='docs/python/') }}">Python</a>
       <a href="{{ get_url(path='docs/c-api/') }}">Libraries</a>
@@ -58,6 +78,10 @@
     </nav>
     <span class="spacer"></span>
     <div class="top-actions">
+      <button type="button" class="icon-button" id="theme" aria-label="Switch between the light and dark themes">
+        <svg class="ico only-light" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 9.6A5.75 5.75 0 0 1 6.4 2.5a5.75 5.75 0 1 0 7.1 7.1Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        <svg class="ico only-dark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.75" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5v1.75M8 12.75v1.75M1.5 8h1.75M12.75 8h1.75M3.4 3.4l1.25 1.25M11.35 11.35l1.25 1.25M3.4 12.6l1.25-1.25M11.35 4.65l1.25-1.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
       <a href="{{ config.extra.sponsor }}" class="button small">{% include "partials/heart.html" %}Sponsor</a>
       <a href="{{ get_url(path='download/') }}" class="button primary small" id="download">Download <span class="kbd">D</span></a>
     </div>
@@ -70,13 +94,28 @@
 
 <footer class="foot">
   <div class="frame">
-    <div><h4>binbun</h4><span class="small">Open source under MIT or Apache-2.0.</span><br><br><a href="{{ config.extra.repository }}/security/policy">Security</a><a href="{{ config.extra.sponsor }}">Sponsor binbun</a></div>
-    <div><h4>Product</h4><a href="{{ get_url(path='download/') }}">Download</a><a href="{{ config.extra.repository }}/releases">Releases</a><a href="{{ config.extra.repository }}/blob/main/CHANGELOG.md">Changelog</a></div>
+    <div class="foot-brand">
+      <a class="brand" href="{{ get_url(path='/') }}"><img src="{{ get_url(path='assets/binbun.svg') }}" width="26" height="26" alt="">binbun</a>
+      <p>Open source under MIT or Apache-2.0.</p>
+    </div>
+    <div><h4>Product</h4><a href="{{ get_url(path='download/') }}">Download</a><a href="{{ config.extra.repository }}/releases">Releases</a><a href="{{ config.extra.repository }}/blob/main/CHANGELOG.md">Changelog</a><a href="{{ get_url(path='blog/') }}">Blog</a></div>
     <div><h4>Docs</h4><a href="{{ get_url(path='docs/getting-started/') }}">Getting started</a><a href="{{ get_url(path='docs/reference/python/') }}">Python API</a><a href="{{ get_url(path='docs/reference/c/') }}">C API</a><a href="https://docs.rs/binbun-disasm">Rust crates</a></div>
-    <div><h4>Community</h4><a href="{{ config.extra.repository }}">GitHub</a><a href="{{ config.extra.repository }}/issues">Issues</a><a href="{{ config.extra.repository }}/blob/main/CONTRIBUTING.md">Contributing</a></div>
+    <div><h4>Community</h4><a href="{{ config.extra.repository }}">GitHub</a><a href="{{ config.extra.repository }}/issues">Issues</a><a href="{{ config.extra.repository }}/blob/main/CONTRIBUTING.md">Contributing</a><a href="{{ config.extra.repository }}/security/policy">Security</a><a href="{{ config.extra.sponsor }}">Sponsor binbun</a></div>
   </div>
 </footer>
 <script>
+// The elements of the body that name a scheme follow the theme too.
+binbunTheme(document.documentElement.dataset.theme);
+// The top bar's button switches to the other theme, and keeps the choice
+// only while it differs from the system's.
+document.getElementById("theme").addEventListener("click", function () {
+  var system = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  var next = (document.documentElement.dataset.theme || system) === "dark" ? "light" : "dark";
+  binbunTheme(next === system ? null : next);
+  try {
+    if (next === system) localStorage.removeItem("theme"); else localStorage.setItem("theme", next);
+  } catch (refused) {}
+});
 // D opens the download page, as the button's key says.
 document.addEventListener("keydown", function (event) {
   var target = event.target;
