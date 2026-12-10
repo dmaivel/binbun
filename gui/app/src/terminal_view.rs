@@ -1905,7 +1905,10 @@ fn blank_cells(runs: &[Run]) -> u16 {
 /// wide where the terminal gives them one) runs on into the blank cells
 /// after it (`after` of them follow the run), as the font means it to;
 /// without the room it is drawn apart, shrunk to its cell on the line's
-/// baseline, a blank in its place: it covered the character after it.
+/// baseline, a blank in its place: it covered the character after it. A
+/// character shrunk once is shrunk everywhere in the run, so a repeated
+/// one (`⏵⏵`) is drawn alike. The block elements are drawn as
+/// rectangles ([`block`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the text, its run and colour, where, the room after, the look and the window"
@@ -1950,8 +1953,6 @@ fn paint_text(
     };
     let cw = px(look.cell.0);
     let span = if run.wide { cw * 2.0 } else { cw };
-    // Each glyph too wide for its cell and the room after it: its byte,
-    // its character, its column and its width. ASCII fits.
     let alone = |c: char| {
         [TextRun {
             len: c.len_utf8(),
@@ -1960,41 +1961,17 @@ fn paint_text(
             ..style.clone()
         }]
     };
-    let mut apart: Vec<(usize, char, u16, Pixels)> = Vec::new();
-    let mut column: u16 = 0;
-    for (at, c) in text.char_indices() {
-        if !c.is_ascii() {
-            let width = window
-                .text_system()
-                .shape_line(c.to_string().into(), look.size, &alone(c), None)
-                .width;
-            // A mark on the glyph before it.
-            if width <= px(0.0) {
-                continue;
-            }
-            let rest = &text[at + c.len_utf8()..];
-            let blanks = rest.chars().take_while(|&c| c == ' ').count();
-            let mut room = u16::try_from(blanks).unwrap_or(u16::MAX);
-            if blanks == rest.chars().count() {
-                room = room.saturating_add(after);
-            }
-            if width > span + cw * f32::from(room) + px(1.0) {
-                apart.push((at, c, column, width));
-            }
-        }
-        column = column.saturating_add(1);
-    }
-    let shown: SharedString = if apart.is_empty() {
+    let apart = Apart::of(text, span, cw, after, |c| {
+        window
+            .text_system()
+            .shape_line(c.to_string().into(), look.size, &alone(c), None)
+            .width
+    });
+    let shown: SharedString = if apart.glyphs.is_empty() && apart.blocks.is_empty() {
         text.to_owned().into()
     } else {
         text.char_indices()
-            .map(|(at, c)| {
-                if apart.iter().any(|&(a, ..)| a == at) {
-                    ' '
-                } else {
-                    c
-                }
-            })
+            .map(|(at, c)| if apart.has(at) { ' ' } else { c })
             .collect::<String>()
             .into()
     };
@@ -2009,7 +1986,7 @@ fn paint_text(
         Some(cw),
     );
     let _ = line.paint(origin, px(look.cell.1), TextAlign::Left, None, window, cx);
-    for (_, c, column, width) in apart {
+    for (_, c, column, width) in apart.glyphs {
         let glyph = window.text_system().shape_line(
             c.to_string().into(),
             look.size * (span / width),
@@ -2021,6 +1998,156 @@ fn paint_text(
         let at = point(origin.x + cw * f32::from(column), origin.y + lower);
         let _ = glyph.paint(at, px(look.cell.1), TextAlign::Left, None, window, cx);
     }
+    for (_, column, parts, shade) in apart.blocks {
+        let at = point(origin.x + cw * f32::from(column), origin.y);
+        paint_block(parts, color.opacity(shade), at, look.cell, window);
+    }
+}
+
+/// What [`paint_text`] draws apart from its line, a blank in each one's
+/// place there.
+struct Apart {
+    /// The glyphs shrunk to their cells: each one's byte, character,
+    /// column and width.
+    glyphs: Vec<(usize, char, u16, Pixels)>,
+    /// The block elements: each one's byte, column, parts and shade
+    /// ([`block`]).
+    blocks: Vec<(usize, u16, &'static [[u8; 4]], f32)>,
+}
+
+impl Apart {
+    /// What of `text` is drawn apart: its block elements, and each
+    /// character `width` (its width alone in the font) draws wider than
+    /// its cell (`span`, a column `cw`) that lacks the room after it (the
+    /// blanks after it, and `after` after the run) somewhere in `text`,
+    /// everywhere in it. ASCII fits; a mark (no width) takes no column.
+    fn of(
+        text: &str,
+        span: Pixels,
+        cw: Pixels,
+        after: u16,
+        mut width: impl FnMut(char) -> Pixels,
+    ) -> Self {
+        // Each character measured: its width, and whether it lacks the
+        // room somewhere.
+        let mut measured: Vec<(char, Pixels, bool)> = Vec::new();
+        // The characters wider than their cells: byte, character, column.
+        let mut wider: Vec<(usize, char, u16)> = Vec::new();
+        let mut blocks = Vec::new();
+        let mut column: u16 = 0;
+        for (at, c) in text.char_indices() {
+            if let Some((parts, shade)) = block(c) {
+                blocks.push((at, column, parts, shade));
+            } else if !c.is_ascii() {
+                let i = measured
+                    .iter()
+                    .position(|&(m, ..)| m == c)
+                    .unwrap_or_else(|| {
+                        measured.push((c, width(c), false));
+                        measured.len() - 1
+                    });
+                let Some((_, w, lacks)) = measured.get_mut(i) else {
+                    continue;
+                };
+                if *w <= px(0.0) {
+                    continue;
+                }
+                if *w > span + px(1.0) {
+                    let rest = text.get(at + c.len_utf8()..).unwrap_or_default();
+                    let blanks = rest.chars().take_while(|&c| c == ' ').count();
+                    let mut room = u16::try_from(blanks).unwrap_or(u16::MAX);
+                    if blanks == rest.chars().count() {
+                        room = room.saturating_add(after);
+                    }
+                    *lacks |= *w > span + cw * f32::from(room) + px(1.0);
+                    wider.push((at, c, column));
+                }
+            }
+            column = column.saturating_add(1);
+        }
+        let glyphs = wider
+            .into_iter()
+            .filter_map(|(at, c, column)| {
+                let &(_, w, lacks) = measured.iter().find(|&&(m, ..)| m == c)?;
+                lacks.then_some((at, c, column, w))
+            })
+            .collect();
+        Self { glyphs, blocks }
+    }
+
+    /// Whether the character at byte `at` is drawn apart.
+    fn has(&self, at: usize) -> bool {
+        self.glyphs.iter().any(|&(a, ..)| a == at) || self.blocks.iter().any(|&(a, ..)| a == at)
+    }
+}
+
+/// A block element's `parts` ([`block`]) in `color`, its cell (width,
+/// height) at `at`: its edges on whole pixels, so neighbouring blocks meet
+/// without seams.
+fn paint_block(
+    parts: &[[u8; 4]],
+    color: Hsla,
+    at: Point<Pixels>,
+    (width, height): (f32, f32),
+    window: &mut Window,
+) {
+    let (left, top) = (f32::from(at.x), f32::from(at.y));
+    let x = |eighths: u8| px((left + f32::from(eighths) / 8.0 * width).round());
+    let y = |eighths: u8| px((top + f32::from(eighths) / 8.0 * height).round());
+    for &[x0, y0, x1, y1] in parts {
+        window.paint_quad(fill(
+            Bounds::from_corners(point(x(x0), y(y0)), point(x(x1), y(y1))),
+            color,
+        ));
+    }
+}
+
+/// A block element's (U+2580–U+259F) rectangles in eighths of its cell
+/// (left, top, right, bottom), and its shade's opacity: drawn to fill the
+/// cell, as terminals draw them, where the font's glyphs leave gaps
+/// between rows taller than the font and seams between columns.
+fn block(c: char) -> Option<(&'static [[u8; 4]], f32)> {
+    const UPPER_LEFT: [u8; 4] = [0, 0, 4, 4];
+    const UPPER_RIGHT: [u8; 4] = [4, 0, 8, 4];
+    const LOWER_LEFT: [u8; 4] = [0, 4, 4, 8];
+    const LOWER_RIGHT: [u8; 4] = [4, 4, 8, 8];
+    const FULL: [u8; 4] = [0, 0, 8, 8];
+    let parts: &'static [[u8; 4]] = match c {
+        '▀' => &[[0, 0, 8, 4]],
+        '▁' => &[[0, 7, 8, 8]],
+        '▂' => &[[0, 6, 8, 8]],
+        '▃' => &[[0, 5, 8, 8]],
+        '▄' => &[[0, 4, 8, 8]],
+        '▅' => &[[0, 3, 8, 8]],
+        '▆' => &[[0, 2, 8, 8]],
+        '▇' => &[[0, 1, 8, 8]],
+        '█' => &[FULL],
+        '▉' => &[[0, 0, 7, 8]],
+        '▊' => &[[0, 0, 6, 8]],
+        '▋' => &[[0, 0, 5, 8]],
+        '▌' => &[[0, 0, 4, 8]],
+        '▍' => &[[0, 0, 3, 8]],
+        '▎' => &[[0, 0, 2, 8]],
+        '▏' => &[[0, 0, 1, 8]],
+        '▐' => &[[4, 0, 8, 8]],
+        '░' => return Some((&[FULL], 0.25)),
+        '▒' => return Some((&[FULL], 0.5)),
+        '▓' => return Some((&[FULL], 0.75)),
+        '▔' => &[[0, 0, 8, 1]],
+        '▕' => &[[7, 0, 8, 8]],
+        '▖' => &[LOWER_LEFT],
+        '▗' => &[LOWER_RIGHT],
+        '▘' => &[UPPER_LEFT],
+        '▙' => &[UPPER_LEFT, LOWER_LEFT, LOWER_RIGHT],
+        '▚' => &[UPPER_LEFT, LOWER_RIGHT],
+        '▛' => &[UPPER_LEFT, UPPER_RIGHT, LOWER_LEFT],
+        '▜' => &[UPPER_LEFT, UPPER_RIGHT, LOWER_RIGHT],
+        '▝' => &[UPPER_RIGHT],
+        '▞' => &[UPPER_RIGHT, LOWER_LEFT],
+        '▟' => &[UPPER_RIGHT, LOWER_LEFT, LOWER_RIGHT],
+        _ => return None,
+    };
+    Some((parts, 1.0))
 }
 
 /// The cursor in its shape (its cell's outline where the terminal has not
@@ -2112,4 +2239,44 @@ fn paint_scroll(frame: &Frame, look: &Look, bounds: Bounds<Pixels>, window: &mut
         ),
         look.scrollbar,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::px;
+
+    use super::Apart;
+
+    /// A font that draws every non-ASCII character two columns of 8 wide.
+    fn of(text: &str, after: u16) -> Apart {
+        Apart::of(text, px(8.0), px(8.0), after, |_| px(16.0))
+    }
+
+    /// The columns of the glyphs of `text` shrunk to their cells.
+    fn shrunk(text: &str, after: u16) -> Vec<u16> {
+        of(text, after)
+            .glyphs
+            .iter()
+            .map(|&(_, _, column, _)| column)
+            .collect()
+    }
+
+    #[test]
+    fn a_repeated_glyph_is_shrunk_alike() {
+        // The first `⏵` has no room after it, the second has a blank:
+        // both are shrunk, as Claude Code's `⏵⏵ auto mode on`.
+        assert_eq!(shrunk("⏵⏵ auto", 0), [0, 1]);
+        // Alone with room after it, it runs on as the font draws it.
+        assert_eq!(shrunk("⏵ auto", 0), Vec::<u16>::new());
+        assert_eq!(shrunk("x ⏵", 1), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn block_elements_are_drawn_apart_in_their_columns() {
+        assert_eq!(shrunk("▐▛█x▜▌", 0), Vec::<u16>::new());
+        let apart = of("▐▛█x▜▌", 0);
+        let columns: Vec<u16> = apart.blocks.iter().map(|&(_, column, ..)| column).collect();
+        assert_eq!(columns, [0, 1, 2, 4, 5]);
+        assert!(!apart.has("▐▛█".len()));
+    }
 }
