@@ -489,18 +489,45 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = self.terminals.fresh();
+        self.launch_agent_in(id, name, command, cx);
+        let pane = self.open_below(TabKind::Terminal(id), false, cx);
+        self.focus_pane(pane, window, cx);
+        cx.notify();
+    }
+
+    /// Terminal `id` made agent `name`'s, started by `command` when it is
+    /// drawn (as [`Self::open_agent_terminal`] starts it).
+    fn launch_agent_in(&mut self, id: u32, name: &str, command: &str, cx: &mut Context<Self>) {
         let launch = Launch {
             command: agent_command(command),
             ..self.terminal_launch()
         };
-        let id = self.terminals.fresh();
         self.terminal_ui(id, cx).launched = Some(Launched {
             name: name.to_owned(),
             launch,
         });
-        let pane = self.open_below(TabKind::Terminal(id), false, cx);
-        self.focus_pane(pane, window, cx);
-        cx.notify();
+    }
+
+    /// Terminal `id`, restored from a saved layout, made agent `name`'s
+    /// again, by the command the settings give it now (an agent the
+    /// settings no longer know leaves it a shell).
+    pub(crate) fn restore_agent_terminal(&mut self, id: u32, name: &str, cx: &mut Context<Self>) {
+        let agent = agents::launchables(&self.settings)
+            .into_iter()
+            .find(|agent| agent.name == name && !agent.command.trim().is_empty());
+        if let Some(agent) = agent {
+            self.launch_agent_in(id, name, &agent.command, cx);
+        }
+    }
+
+    /// The agent the robot started in terminal `id`, if it is one's.
+    pub(crate) fn terminal_agent(&self, id: u32) -> Option<&str> {
+        self.terminals
+            .list
+            .get(&id)
+            .and_then(|ui| ui.launched.as_ref())
+            .map(|launched| launched.name.as_str())
     }
 
     /// A program's terminal, opened where a terminal opens (beside the

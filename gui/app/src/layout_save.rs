@@ -49,7 +49,11 @@ impl Workspace {
             TabKind::Console => Some(SavedTab::Console),
             // A program's terminal goes with its run.
             TabKind::Terminal(id) if self.is_program_terminal(*id) => None,
-            TabKind::Terminal(_) => Some(SavedTab::Terminal),
+            // An agent the robot started comes back as that agent.
+            TabKind::Terminal(id) => Some(
+                self.terminal_agent(*id)
+                    .map_or(SavedTab::Terminal, |name| SavedTab::Agent(name.to_owned())),
+            ),
             // The log is the window's, for as long as it is open.
             TabKind::Settings | TabKind::Struct(_) | TabKind::Found(_) | TabKind::Log => None,
         });
@@ -233,6 +237,9 @@ impl Workspace {
         if self.dock_has_terminal() {
             close_dock_terminals(&mut saved);
         }
+        // The agents to start again: each terminal's id and the agent's
+        // name.
+        let mut agents: Vec<(u32, String)> = Vec::new();
         let mut layout = saved.map_tabs(|tab| match tab {
             SavedTab::Listing => Some(TabKind::Listing),
             SavedTab::C { entry, view } => Some(TabKind::C {
@@ -247,9 +254,18 @@ impl Workspace {
             SavedTab::Folder(key) => Some(TabKind::Folder(key.clone())),
             SavedTab::Console => Some(TabKind::Console),
             SavedTab::Terminal => Some(TabKind::Terminal(self.terminals.fresh())),
+            SavedTab::Agent(name) => {
+                let id = self.terminals.fresh();
+                agents.push((id, name.clone()));
+                Some(TabKind::Terminal(id))
+            }
         });
         if !layout.panes().any(|p| !p.tabs.is_empty()) {
             return false;
+        }
+        for (id, name) in agents {
+            // One the settings no longer know opens as a shell.
+            self.restore_agent_terminal(id, &name, cx);
         }
         // The window's bottom dock stays (one restored takes its tabs).
         if let Some(dock) = self.layout.take_dock() {
@@ -315,8 +331,8 @@ impl Workspace {
     }
 }
 
-/// Closes the terminals of `saved`'s bottom dock, shown or hidden (the dock
-/// goes if nothing else is in it).
+/// Closes the terminals (and agents') of `saved`'s bottom dock, shown or
+/// hidden (the dock goes if nothing else is in it).
 fn close_dock_terminals(saved: &mut Layout<SavedTab>) {
     let Some(dock) = saved.dock() else {
         return;
@@ -324,7 +340,7 @@ fn close_dock_terminals(saved: &mut Layout<SavedTab>) {
     while let Some(index) = saved.pane(dock).and_then(|pane| {
         pane.tabs
             .iter()
-            .position(|tab| tab.content == SavedTab::Terminal)
+            .position(|tab| matches!(tab.content, SavedTab::Terminal | SavedTab::Agent(_)))
     }) {
         saved.close_tab(dock, index);
     }
@@ -335,8 +351,8 @@ mod tests {
     use super::*;
 
     /// A saved layout: a code pane holding `code`'s tab, a dock holding
-    /// `dock`'s, hidden or not (0 the console, 1 the listing, any other
-    /// number a terminal).
+    /// `dock`'s, hidden or not (0 the console, 1 the listing, 5 an agent,
+    /// any other number a terminal).
     fn saved(code: u32, dock: &[u32], hidden: bool) -> Layout<SavedTab> {
         let mut layout = Layout::new(code);
         for &tab in dock {
@@ -349,18 +365,19 @@ mod tests {
             Some(match tab {
                 0 => SavedTab::Console,
                 1 => SavedTab::Listing,
+                5 => SavedTab::Agent("Claude Code".to_owned()),
                 _ => SavedTab::Terminal,
             })
         })
     }
 
-    /// The dock's terminals close, shown or hidden, the rest of it staying
-    /// as it was; a dock of terminals alone goes; a terminal in a pane of
-    /// code is not the dock's and stays.
+    /// The dock's terminals and agents close, shown or hidden, the rest of
+    /// it staying as it was; a dock of terminals alone goes; a terminal in
+    /// a pane of code is not the dock's and stays.
     #[test]
     fn a_saved_docks_terminals_close() {
         for hidden in [false, true] {
-            let mut layout = saved(1, &[2, 0, 3], hidden);
+            let mut layout = saved(1, &[2, 0, 5, 3], hidden);
             close_dock_terminals(&mut layout);
             let dock = layout.dock().and_then(|id| layout.pane(id)).unwrap();
             let tabs: Vec<&SavedTab> = dock.tabs.iter().map(|tab| &tab.content).collect();

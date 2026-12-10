@@ -1,10 +1,13 @@
 //! The window's layout saved per project, in its `layout.toml`
 //! ([`binbun_session::Project::layout`], beside the Pathfinder's question
-//! and the user's overlays): the split tree with its sizes, each pane's tabs that
-//! can be restored (the listing, a function's C by its entry and view,
-//! the strings, the cross-references to an address, the console), the
-//! active tab of each pane and the focused pane, the map's and the right
-//! dock's widths, and each hex pane's side area share under its bytes.
+//! and the user's overlays): the split tree with its sizes, each pane's
+//! tabs that can be restored (the listing, a function's C by its entry
+//! and view, the strings, the cross-references to an address, the
+//! console, a terminal (a fresh shell), a coding agent the robot started
+//! (by its name, `{ kind = "agent", name = "Claude Code" }`: started
+//! again)), the active tab of each pane and the focused pane, the map's
+//! and the right dock's widths, and each hex pane's side area share under
+//! its bytes.
 //! The bottom dock is `[bottom]` (its pane's id and tabs, whether it is
 //! shown, its share of the height), or `bottom = false` without one; a
 //! file written before it (no `bottom`) has the tabs of its panes of lists
@@ -174,6 +177,10 @@ pub enum SavedTab {
     Console,
     /// A terminal (a fresh shell when restored).
     Terminal,
+    /// A coding agent the robot started in a terminal, by its name among
+    /// the agents the settings know (`agents::launchables`): started
+    /// again when restored, by the command the settings give it then.
+    Agent(String),
 }
 
 /// A window tab as saved: its panes, their hex side areas, its tabs'
@@ -544,6 +551,7 @@ fn dock_from_panes(shown: &mut Layout<SavedTab>, others: &mut [SavedSplit], cons
                 | SavedTab::Folder(_)
                 | SavedTab::Console
                 | SavedTab::Terminal
+                | SavedTab::Agent(_)
         )
     };
     let mut moved = Vec::new();
@@ -772,6 +780,10 @@ fn tab_value(tab: &Tab<SavedTab>) -> Value {
         SavedTab::Terminal => {
             table.insert("kind", Value::from("terminal"));
         }
+        SavedTab::Agent(name) => {
+            table.insert("kind", Value::from("agent"));
+            table.insert("name", Value::from(name.as_str()));
+        }
     }
     if tab.preview {
         table.insert("preview", Value::from(true));
@@ -803,6 +815,7 @@ fn read_tab(table: &InlineTable) -> Option<Tab<SavedTab>> {
         "folder" => SavedTab::Folder(table.get("key")?.as_str()?.to_owned()),
         "console" => SavedTab::Console,
         "terminal" => SavedTab::Terminal,
+        "agent" => SavedTab::Agent(table.get("name")?.as_str()?.to_owned()),
         _ => return None,
     };
     let preview = table
@@ -1225,7 +1238,8 @@ mod tests {
             | SavedTab::Xrefs { .. }
             | SavedTab::Folder(_)
             | SavedTab::Console
-            | SavedTab::Terminal) => Some(other.clone()),
+            | SavedTab::Terminal
+            | SavedTab::Agent(_)) => Some(other.clone()),
         });
         let ids: Vec<u32> = restored.panes().map(|p| p.id.0).collect();
         assert_eq!(ids, vec![0, 2]);
@@ -1617,6 +1631,9 @@ tabs = [{ kind = "strings" }]
             .open_in_dock(SavedTab::Folder("f:1".to_owned()), false)
             .unwrap();
         before.layout.open_in_dock(SavedTab::Terminal, false);
+        before
+            .layout
+            .open_in_dock(SavedTab::Agent("Claude Code".to_owned()), false);
         before.layout.activate(dock, 0);
         for hidden in [false, true] {
             if hidden {
