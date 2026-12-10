@@ -42,7 +42,15 @@ fi
 mkdir -p "$work/bin" "$dir"
 case $asset in
     *.tar.gz) tar -xzf "$work/$asset" -C "$work/bin" ;;
-    *.zip) unzip -q "$work/$asset" -d "$work/bin" ;;
+    *.zip)
+        # Windows on ARM's runner has no unzip: Windows' own tar (bsdtar)
+        # reads zips, given native paths, so relative ones.
+        if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$work/$asset" -d "$work/bin"
+        else
+            (cd "$work/bin" && "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe" -xf "../$asset")
+        fi
+        ;;
 esac
 for tool in "$work"/bin/cargo-*; do
     install -m 755 "$tool" "$dir/"
