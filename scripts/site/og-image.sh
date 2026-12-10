@@ -5,7 +5,7 @@
 #
 # - site/static/assets/og.png, the landing page's, the download page's and
 #   the blog's: the icon, the name and what binbun is on the left, the dark
-#   hero screenshot (site/static/assets/preview/one-dark.webp) on the
+#   hero screenshot (site/static/assets/preview/dark.webp) on the
 #   right;
 # - site/static/assets/blog/SLUG.png for each post in site/content/blog/:
 #   the icon and the name, the post's title, its date. The post's page
@@ -29,7 +29,7 @@ background='#1d1f24' text='#e8e9eb' muted='#a3a8b0'
 # The default card.
 magick -background none -density 384 "$assets/binbun-icon.svg" -resize 112x112 "$work/icon.png"
 # The screenshot's top left, its corners rounded.
-magick "$assets/preview/one-dark.webp" -resize 1000x -crop 820x520+0+0 +repage \
+magick "$assets/preview/dark.webp" -resize 1000x -crop 820x520+0+0 +repage \
     \( +clone -alpha extract \
         -draw "fill black polygon 0,0 0,14 14,0 fill white circle 14,14 14,0" \
         \( +clone -flip \) -compose Multiply -composite \

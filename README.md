@@ -18,8 +18,8 @@ A collaborative reverse engineering framework with an interactive decompiler for
 **[Download](https://binbun.org/download)** · [Docs](https://binbun.org/docs/) · [Python API](https://binbun.org/docs/reference/python/) · [Discussions](https://github.com/dmaivel/binbun/discussions)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="site/static/assets/preview/one-dark.webp">
-  <img src="site/static/assets/preview/one-light.webp" width="100%" alt="A shared binbun session on bash's get_directory_stack, seen by its host ana: the function list, the disassembly and the decompiled C, where collaborators kit and sam each have a cursor on a line in their own colour and kit has renamed v6 to words; in the title bar, kit's and sam's avatars; on the right, the session's chat, where the three discuss the function">
+  <source media="(prefers-color-scheme: dark)" srcset="site/static/assets/preview/dark.webp">
+  <img src="site/static/assets/preview/light.webp" width="100%" alt="binbun on glBLAS's sgemm4x4 demo: the function list, main's disassembly beside its decompiled C (each call's arguments labelled with their parameters' names, a loop folded), and below them the cross-references to glblasMalloc beside a Claude Code terminal; on the right, a finding Claude Code filed on glblasMalloc, that is_padded is computed in float and is wrong for sizes from 2^24 bytes, with the lines of C it cites as evidence">
 </picture>
 
 > [!WARNING]
