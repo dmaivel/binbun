@@ -179,15 +179,13 @@ impl Workspace {
             return;
         };
         self.python.setup = Some(Setup::Running);
-        let task = cx
-            .background_executor()
-            .spawn(async move {
-                python::make_env(
-                    &dir,
-                    &[&format!("binbun=={VERSION}")],
-                    &EngineVersion::this().build,
-                )
-            });
+        let task = cx.background_executor().spawn(async move {
+            python::make_env(
+                &dir,
+                &[&format!("binbun=={VERSION}")],
+                &EngineVersion::this().build,
+            )
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {

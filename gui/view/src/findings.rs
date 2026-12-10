@@ -314,18 +314,20 @@ impl Move {
         match self {
             Self::Confirm => Some(FindingStatus::Confirmed),
             Self::Reopen => Some(FindingStatus::Open),
-            Self::Reject => pick
-                .and_then(|pick| REJECTIONS.get(pick))
-                .map(|reason| FindingStatus::Rejected {
-                    reason: Some(*reason),
-                    note,
-                }),
-            Self::Close => pick
-                .and_then(|pick| CLOSINGS.get(pick))
-                .map(|reason| FindingStatus::Closed {
-                    reason: Some(*reason),
-                    note,
-                }),
+            Self::Reject => {
+                pick.and_then(|pick| REJECTIONS.get(pick))
+                    .map(|reason| FindingStatus::Rejected {
+                        reason: Some(*reason),
+                        note,
+                    })
+            }
+            Self::Close => {
+                pick.and_then(|pick| CLOSINGS.get(pick))
+                    .map(|reason| FindingStatus::Closed {
+                        reason: Some(*reason),
+                        note,
+                    })
+            }
         }
     }
 }
@@ -594,12 +596,16 @@ mod tests {
             note: note.to_owned(),
         };
         assert_eq!(
-            status_shown(&closed(Some(Closing::WontFix), " ")).reason.as_deref(),
+            status_shown(&closed(Some(Closing::WontFix), " "))
+                .reason
+                .as_deref(),
             Some("Won\u{2019}t fix"),
             "a blank note: the reason alone"
         );
         assert_eq!(
-            status_shown(&closed(None, "shipped in 2.1")).reason.as_deref(),
+            status_shown(&closed(None, "shipped in 2.1"))
+                .reason
+                .as_deref(),
             Some("shipped in 2.1"),
             "set before reasons: its words alone"
         );
