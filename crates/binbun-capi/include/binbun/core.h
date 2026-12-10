@@ -31,7 +31,7 @@ extern "C" {
  * ---------------------------------------------------------------------- */
 
 #define BINBUN_VERSION_MAJOR 0
-#define BINBUN_VERSION_MINOR 1
+#define BINBUN_VERSION_MINOR 2
 #define BINBUN_VERSION_PATCH 0
 /* The version this header describes, major << 16 | minor << 8 | patch. */
 #define BINBUN_VERSION ((BINBUN_VERSION_MAJOR << 16) | (BINBUN_VERSION_MINOR << 8) | BINBUN_VERSION_PATCH)

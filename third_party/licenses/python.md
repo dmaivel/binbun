@@ -2,7 +2,7 @@
 
 The crates this download is built from, binbun's own among them, by licence: where a crate offers a choice of licences, the one it is used under here.
 
-- MIT License (139)
+- MIT License (141)
 - ISC License (23)
 - Apache License 2.0 (10)
 - BSD 3-Clause "New" or "Revised" License (7)
@@ -61,9 +61,9 @@ PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [binbun-capi 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-x86 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-x86-lift 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-capi 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-x86 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-x86-lift 0.2.0](https://github.com/dmaivel/binbun)
 
 ```
 
@@ -1335,11 +1335,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [curve25519-dalek 5.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+- [curve25519-dalek 5.1.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 
 ```
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -1451,9 +1452,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64-lift 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-capi 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64-lift 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-capi 0.2.0](https://github.com/dmaivel/binbun)
 
 ```
 Copyright (c) <year> <owner>. 
@@ -4001,26 +4002,27 @@ SOFTWARE.
 
 Used by:
 
-- [binbun 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64-lift 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-ast 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-bounded 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-debuginfo 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-decompile 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-demangle 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-disasm 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-isa 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-loader 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-macros 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-paths 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-print 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-semantics 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-session 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-sigpack 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-ssa 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-typedb 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-typeinfer 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64-lift 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-ast 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-bounded 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-debuginfo 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-decompile 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-demangle 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-disasm 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-isa 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-loader 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-macros 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-paths 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-print 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-semantics 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-session 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-sigpack 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-ssa 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-typedb 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-typeinfer 0.2.0](https://github.com/dmaivel/binbun)
+- [gdb-remote 0.3.0](https://github.com/dmaivel/gdb-remote)
 
 ```
 MIT License
@@ -4051,8 +4053,9 @@ SOFTWARE.
 
 Used by:
 
-- [binbun-protocol 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-py 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-debugger 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-protocol 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-py 0.2.0](https://github.com/dmaivel/binbun)
 - [r-efi 6.0.0](https://github.com/r-efi/r-efi)
 - [windows-link 0.2.1](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.52.0](https://github.com/microsoft/windows-rs)
@@ -4258,15 +4261,15 @@ Used by:
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
 - [linux-raw-sys 0.12.1](https://github.com/sunfishcode/linux-raw-sys)
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
-- [serde_json 1.0.154](https://github.com/serde-rs/json)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.9](https://github.com/dtolnay/syn)
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)

@@ -41,14 +41,14 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "binbun-aarch64"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-isa",
 ]
 
 [[package]]
 name = "binbun-aarch64-lift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-aarch64",
  "binbun-isa",
@@ -57,11 +57,11 @@ dependencies = [
 
 [[package]]
 name = "binbun-isa"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-semantics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-macros",
  "rustc_apfloat",

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -15,33 +15,33 @@ homepage = "https://binbun.org"
 # library's) carry the version beside the path: every one is released at
 # the workspace's version, and each requires exactly that of the others
 # (scripts/release/check-release.sh checks the pins against the tag).
-binbun = { path = "crates/binbun", version = "=0.1.0" }
-binbun-aarch64 = { path = "crates/binbun-aarch64", version = "=0.1.0" }
-binbun-aarch64-lift = { path = "crates/binbun-aarch64-lift", version = "=0.1.0" }
-binbun-ast = { path = "crates/binbun-ast", version = "=0.1.0" }
-binbun-bounded = { path = "crates/binbun-bounded", version = "=0.1.0" }
-binbun-capi = { path = "crates/binbun-capi", version = "=0.1.0" }
-binbun-collab = { path = "crates/binbun-collab", version = "=0.1.0" }
-binbun-debugger = { path = "crates/binbun-debugger", version = "=0.1.0" }
-binbun-debuginfo = { path = "crates/binbun-debuginfo", version = "=0.1.0" }
-binbun-decompile = { path = "crates/binbun-decompile", version = "=0.1.0" }
-binbun-demangle = { path = "crates/binbun-demangle", version = "=0.1.0" }
-binbun-disasm = { path = "crates/binbun-disasm", version = "=0.1.0", default-features = false }
-binbun-isa = { path = "crates/binbun-isa", version = "=0.1.0" }
-binbun-loader = { path = "crates/binbun-loader", version = "=0.1.0" }
-binbun-macros = { path = "crates/binbun-macros", version = "=0.1.0" }
-binbun-mcp = { path = "crates/binbun-mcp", version = "=0.1.0" }
-binbun-paths = { path = "crates/binbun-paths", version = "=0.1.0" }
-binbun-print = { path = "crates/binbun-print", version = "=0.1.0" }
-binbun-semantics = { path = "crates/binbun-semantics", version = "=0.1.0" }
-binbun-session = { path = "crates/binbun-session", version = "=0.1.0" }
-binbun-sigpack = { path = "crates/binbun-sigpack", version = "=0.1.0" }
-binbun-ssa = { path = "crates/binbun-ssa", version = "=0.1.0" }
-binbun-sync = { path = "crates/binbun-sync", version = "=0.1.0" }
-binbun-typedb = { path = "crates/binbun-typedb", version = "=0.1.0" }
-binbun-typeinfer = { path = "crates/binbun-typeinfer", version = "=0.1.0" }
-binbun-x86 = { path = "crates/binbun-x86", version = "=0.1.0" }
-binbun-x86-lift = { path = "crates/binbun-x86-lift", version = "=0.1.0" }
+binbun = { path = "crates/binbun", version = "=0.2.0" }
+binbun-aarch64 = { path = "crates/binbun-aarch64", version = "=0.2.0" }
+binbun-aarch64-lift = { path = "crates/binbun-aarch64-lift", version = "=0.2.0" }
+binbun-ast = { path = "crates/binbun-ast", version = "=0.2.0" }
+binbun-bounded = { path = "crates/binbun-bounded", version = "=0.2.0" }
+binbun-capi = { path = "crates/binbun-capi", version = "=0.2.0" }
+binbun-collab = { path = "crates/binbun-collab", version = "=0.2.0" }
+binbun-debugger = { path = "crates/binbun-debugger", version = "=0.2.0" }
+binbun-debuginfo = { path = "crates/binbun-debuginfo", version = "=0.2.0" }
+binbun-decompile = { path = "crates/binbun-decompile", version = "=0.2.0" }
+binbun-demangle = { path = "crates/binbun-demangle", version = "=0.2.0" }
+binbun-disasm = { path = "crates/binbun-disasm", version = "=0.2.0", default-features = false }
+binbun-isa = { path = "crates/binbun-isa", version = "=0.2.0" }
+binbun-loader = { path = "crates/binbun-loader", version = "=0.2.0" }
+binbun-macros = { path = "crates/binbun-macros", version = "=0.2.0" }
+binbun-mcp = { path = "crates/binbun-mcp", version = "=0.2.0" }
+binbun-paths = { path = "crates/binbun-paths", version = "=0.2.0" }
+binbun-print = { path = "crates/binbun-print", version = "=0.2.0" }
+binbun-semantics = { path = "crates/binbun-semantics", version = "=0.2.0" }
+binbun-session = { path = "crates/binbun-session", version = "=0.2.0" }
+binbun-sigpack = { path = "crates/binbun-sigpack", version = "=0.2.0" }
+binbun-ssa = { path = "crates/binbun-ssa", version = "=0.2.0" }
+binbun-sync = { path = "crates/binbun-sync", version = "=0.2.0" }
+binbun-typedb = { path = "crates/binbun-typedb", version = "=0.2.0" }
+binbun-typeinfer = { path = "crates/binbun-typeinfer", version = "=0.2.0" }
+binbun-x86 = { path = "crates/binbun-x86", version = "=0.2.0" }
+binbun-x86-lift = { path = "crates/binbun-x86-lift", version = "=0.2.0" }
 # Not published.
 binbun-protocol = { path = "crates/binbun-protocol" }
 binbun-xed = { path = "crates/binbun-xed" }

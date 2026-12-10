@@ -73,7 +73,7 @@ pub use text::{NO_OPERAND, TextSize, Token, TokenKind, TokenSink};
 /// The library's major version.
 pub const VERSION_MAJOR: u32 = 0;
 /// The library's minor version.
-pub const VERSION_MINOR: u32 = 1;
+pub const VERSION_MINOR: u32 = 2;
 /// The library's patch version.
 pub const VERSION_PATCH: u32 = 0;
 /// The version as one number, `major << 16 | minor << 8 | patch`, as

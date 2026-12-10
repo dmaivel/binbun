@@ -2,7 +2,7 @@
 
 The crates this download is built from, binbun's own among them, by licence: where a crate offers a choice of licences, the one it is used under here.
 
-- MIT License (862)
+- MIT License (866)
 - Apache License 2.0 (52)
 - ISC License (26)
 - Unicode License v3 (23)
@@ -303,8 +303,8 @@ Used by:
 
 Used by:
 
-- [binbun-x86 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-x86-lift 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-x86 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-x86-lift 0.2.0](https://github.com/dmaivel/binbun)
 - [ghostty-vt-sys 0.9.0+ghostty-vt.1.0.1](https://github.com/prabirshrestha/gpui-cn)
 - [ghostty-vt 0.9.0+ghostty-vt.1.0.1](https://github.com/prabirshrestha/gpui-cn)
 
@@ -2853,11 +2853,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [curve25519-dalek 5.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+- [curve25519-dalek 5.1.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 
 ```
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -3042,8 +3043,8 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64-lift 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64-lift 0.2.0](https://github.com/dmaivel/binbun)
 - [exr 1.74.3](https://github.com/johannesvollmer/exrs)
 - [sha1_smol 1.0.1](https://github.com/mitsuhiko/sha1-smol)
 
@@ -5232,7 +5233,7 @@ SOFTWARE.
 
 Used by:
 
-- [form_urlencoded 1.2.2](https://github.com/servo/rust-url)
+- [form_urlencoded 1.2.3](https://github.com/servo/rust-url)
 
 ```
 Copyright (c) 2013-2016 The rust-url developers
@@ -5270,7 +5271,7 @@ Used by:
 - [data-url 0.3.2](https://github.com/servo/rust-url)
 - [idna 1.1.0](https://github.com/servo/rust-url/)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
-- [url 2.5.8](https://github.com/servo/rust-url)
+- [url 2.5.9](https://github.com/servo/rust-url)
 
 ```
 Copyright (c) 2013-2025 The rust-url developers
@@ -13335,28 +13336,31 @@ SOFTWARE.
 
 Used by:
 
-- [binbun 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-aarch64-lift 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-ast 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-bounded 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-cli 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-collab 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-debuginfo 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-decompile 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-demangle 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-isa 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-loader 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-macros 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-paths 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-print 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-semantics 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-session 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-sigpack 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-ssa 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-sync 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-typedb 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-typeinfer 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64-lift 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-ast 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-bounded 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-cli 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-collab 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-debuginfo 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-decompile 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-demangle 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-disasm 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-isa 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-loader 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-macros 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-mcp 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-paths 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-print 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-semantics 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-session 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-sigpack 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-ssa 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-sync 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-typedb 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-typeinfer 0.2.0](https://github.com/dmaivel/binbun)
+- [gdb-remote 0.3.0](https://github.com/dmaivel/gdb-remote)
 
 ```
 MIT License
@@ -13387,9 +13391,10 @@ SOFTWARE.
 
 Used by:
 
-- [binbun-protocol 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-gui 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-gui-view 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-debugger 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-protocol 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-gui 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-gui-view 0.2.0](https://github.com/dmaivel/binbun)
 - [accesskit 0.24.1](https://github.com/AccessKit/accesskit)
 - [accesskit_atspi_common 0.19.1](https://github.com/AccessKit/accesskit)
 - [accesskit_consumer 0.38.0](https://github.com/AccessKit/accesskit)
@@ -14093,7 +14098,7 @@ Used by:
 - [paste 1.0.15](https://github.com/dtolnay/paste)
 - [pastey 0.2.3](https://github.com/as1100k/pastey)
 - [pin-project-internal 1.1.13](https://github.com/taiki-e/pin-project)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [pin-project 1.1.13](https://github.com/taiki-e/pin-project)
 - [piper 0.2.5](https://github.com/smol-rs/piper)
 - [polling 3.11.0](https://github.com/smol-rs/polling)
@@ -14111,12 +14116,12 @@ Used by:
 - [semver 1.0.28](https://github.com/dtolnay/semver)
 - [send_wrapper 0.6.0](https://github.com/thk1/send_wrapper)
 - [serde-saphyr 1.3.0](https://github.com/bourumir-wyngs/serde-saphyr)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
 - [serde_bytes 0.11.19](https://github.com/serde-rs/bytes)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
 - [serde_derive_internals 0.30.0](https://github.com/serde-rs/serde)
-- [serde_json 1.0.154](https://github.com/serde-rs/json)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [serde_repr 0.1.21](https://github.com/dtolnay/serde-repr)
 - [simd_cesu8 1.2.0](https://github.com/seancroach/simd_cesu8)
 - [smol 2.0.2](https://github.com/smol-rs/smol)

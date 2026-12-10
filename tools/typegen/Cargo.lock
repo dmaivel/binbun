@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "binbun-paths"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-typedb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-paths",
  "ruzstd",

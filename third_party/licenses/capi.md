@@ -10,8 +10,8 @@ The crates this download is built from, binbun's own among them, by licence: whe
 
 Used by:
 
-- [binbun-capi 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-x86 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-capi 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-x86 0.2.0](https://github.com/dmaivel/binbun)
 
 ```
 
@@ -223,8 +223,8 @@ Used by:
 
 Used by:
 
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-capi 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-capi 0.2.0](https://github.com/dmaivel/binbun)
 
 ```
 Copyright (c) <year> <owner>. 
@@ -245,9 +245,9 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 
 Used by:
 
-- [binbun-aarch64 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-disasm 0.1.0](https://github.com/dmaivel/binbun)
-- [binbun-isa 0.1.0](https://github.com/dmaivel/binbun)
+- [binbun-aarch64 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-disasm 0.2.0](https://github.com/dmaivel/binbun)
+- [binbun-isa 0.2.0](https://github.com/dmaivel/binbun)
 
 ```
 MIT License

@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "binbun"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-aarch64",
  "binbun-aarch64-lift",
@@ -96,14 +96,14 @@ dependencies = [
 
 [[package]]
 name = "binbun-aarch64"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-isa",
 ]
 
 [[package]]
 name = "binbun-aarch64-lift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-aarch64",
  "binbun-isa",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-ast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-semantics",
  "binbun-ssa",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-debuginfo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-paths",
  "gimli",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-decompile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-ast",
  "binbun-semantics",
@@ -171,15 +171,15 @@ dependencies = [
 
 [[package]]
 name = "binbun-demangle"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-isa"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-semantics",
  "cpp_demangle",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -199,11 +199,11 @@ dependencies = [
 
 [[package]]
 name = "binbun-paths"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-print"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-ast",
  "binbun-semantics",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-semantics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-macros",
  "rustc_apfloat",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "binbun-sigpack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-semantics",
  "binbun-ssa",
@@ -232,14 +232,14 @@ dependencies = [
 
 [[package]]
 name = "binbun-ssa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-semantics",
 ]
 
 [[package]]
 name = "binbun-typedb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-paths",
  "ruzstd",
@@ -251,18 +251,18 @@ dependencies = [
 
 [[package]]
 name = "binbun-typeinfer"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "binbun-x86"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-isa",
 ]
 
 [[package]]
 name = "binbun-x86-lift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binbun-semantics",
  "binbun-x86",
