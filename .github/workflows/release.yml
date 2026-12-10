@@ -125,7 +125,7 @@ jobs:
           flags=()
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "binbun $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
 
   publish:
     name: Publish
