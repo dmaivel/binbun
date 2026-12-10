@@ -48,7 +48,15 @@ if [ ! -x "$dir/$name/$exe" ]; then
         exit 1
     }
     case $asset in
-        *.zip) (cd "$work" && unzip -q "$asset") ;;
+        # unzip where there is one, else Windows' own tar (bsdtar), which
+        # reads zips: Windows on Arm's runners have no unzip.
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                (cd "$work" && unzip -q "$asset")
+            else
+                (cd "$work" && "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe" -xf "$asset")
+            fi
+            ;;
         *) tar -xJf "$work/$asset" -C "$work" ;;
     esac
     # Another fetch may have put it there first: the same Zig. A copy
