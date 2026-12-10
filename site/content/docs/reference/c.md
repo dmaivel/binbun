@@ -22,7 +22,7 @@ Conventions every part keeps (each part's header adds its own):
 
 ```c
 #define BINBUN_VERSION_MAJOR 0
-#define BINBUN_VERSION_MINOR 1
+#define BINBUN_VERSION_MINOR 2
 #define BINBUN_VERSION_PATCH 0
 ```
 

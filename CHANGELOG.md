@@ -42,7 +42,7 @@ always read by later versions.
 - **Unified view**: the whole binary as one document in file order, its headers and tables as typed trees, each function's code under its signature.
 - **Review**: every change to the program, who made it, reverted or marked reviewed; and findings, what you and your agents learn of it, with evidence.
 - **Debugger** (Linux x86-64, through gdbserver), in the app and from Python, reading the C's variables at a stop.
-- **Terminals and agents**: your shell and coding agents (Claude Code, Codex, Pi, …) in the bottom dock, started from the status bar.
+- **Terminals and agents**: your shell and coding agents (Claude Code, Codex, omp, …) in the bottom dock, started from the status bar.
 - **Decompiler output**: floats (`float *` arrays, vector constants as float literals), switches (jump tables, character cases), structs shared across functions and with library declarations, stack frames, pointers moved as C moves them (`p++`), fewer casts, AArch64 bitfield moves.
 - **GUI**: right and bottom docks, one palette for commands and Go Anywhere, Markdown in threads and chat, C folding, parameter hints and layout settings, themes that keep their colours' meanings.
 
