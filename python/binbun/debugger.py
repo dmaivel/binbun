@@ -1109,7 +1109,9 @@ def _entries_of(line: CLine) -> list[int]:
     from outside it, or its function's entry."""
     if not line.addresses:
         raise ValueError(f"line {line.number} has no instructions")
-    entries: list[int] = line._entries()
+    # Linux's alone, as the debugger's natives are.
+    native: Any = line
+    entries: list[int] = native._entries()
     if not entries:
         raise ValueError(f"line {line.number}'s instructions are not reached from outside it")
     return entries
