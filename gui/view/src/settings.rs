@@ -15,7 +15,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use binbun_print::style::{IntSpelling, Naming, Placement, Spacing, Style};
+use binbun_print::style::{
+    BraceStyle, IntSpelling, Naming, Placement, SingleStatementBraces, Spacing, Style,
+};
 use binbun_session::signatures::Options as SignatureOptions;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
@@ -321,6 +323,99 @@ fn spacing_from_name(name: &str) -> Option<Spacing> {
     }
 }
 
+/// `c.braces`' name of `braces`.
+fn braces_name(braces: BraceStyle) -> &'static str {
+    match braces {
+        BraceStyle::Attach => "attach",
+        BraceStyle::KernighanRitchie => "k&r",
+        BraceStyle::Linux => "linux",
+        BraceStyle::Allman => "allman",
+        BraceStyle::Gnu => "gnu",
+    }
+}
+
+/// The brace style `c.braces` names `name`.
+fn braces_from_name(name: &str) -> Option<BraceStyle> {
+    match name {
+        "attach" => Some(BraceStyle::Attach),
+        "k&r" => Some(BraceStyle::KernighanRitchie),
+        "linux" => Some(BraceStyle::Linux),
+        "allman" => Some(BraceStyle::Allman),
+        "gnu" => Some(BraceStyle::Gnu),
+        _ => None,
+    }
+}
+
+/// `c.single_braces`' name of `braces`.
+fn single_braces_name(braces: SingleStatementBraces) -> &'static str {
+    match braces {
+        SingleStatementBraces::WhenNeeded => "when needed",
+        SingleStatementBraces::Always => "always",
+    }
+}
+
+/// The bracing `c.single_braces` names `name`.
+fn single_braces_from_name(name: &str) -> Option<SingleStatementBraces> {
+    match name {
+        "when needed" => Some(SingleStatementBraces::WhenNeeded),
+        "always" => Some(SingleStatementBraces::Always),
+        _ => None,
+    }
+}
+
+/// From what magnitude the C's constants are hexadecimal (`c.hex`).
+/// Masks and the other operands of bitwise operations are from 10
+/// whatever it says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Hex {
+    /// Every constant, 0 too (`0x0`).
+    Always,
+    /// From 10: decimal only where both read the same.
+    From10,
+    /// From 256 (`0x100`).
+    #[default]
+    From256,
+    /// From 4096 (`0x1000`).
+    From4096,
+    /// None (but masks).
+    Never,
+}
+
+impl Hex {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::From10 => "10",
+            Self::From256 => "256",
+            Self::From4096 => "4096",
+            Self::Never => "never",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "always" => Some(Self::Always),
+            "10" => Some(Self::From10),
+            "256" => Some(Self::From256),
+            "4096" => Some(Self::From4096),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// The printer's [`Style::hex_threshold`]: the smallest magnitude in
+    /// hexadecimal.
+    const fn threshold(self) -> u64 {
+        match self {
+            Self::Always => 0,
+            Self::From10 => 10,
+            Self::From256 => 256,
+            Self::From4096 => 4096,
+            Self::Never => u64::MAX,
+        }
+    }
+}
+
 /// Whether debug information is fetched from symbol servers: a request
 /// tells the server which binary is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -520,9 +615,28 @@ pub struct Settings {
     /// How the C names variables with no name of their own (`c.names`,
     /// default numbered: `a1`, `v7`; registers: `arg1`, `rax`, `var_58`).
     pub names: Naming,
+    /// Whether the C pane draws the name of the parameter each argument of
+    /// a call is passed as before it, where the callee's prototype names
+    /// it (`memcpy(dest: p, src: q, 16)`; `c.hints`, default true).
+    pub hints: bool,
     /// Whether empty lines part a block's statements (`c.spacing`,
     /// default paragraphs; compact: none).
     pub spacing: Spacing,
+    /// Where the C's braces go (`c.braces`, default k&r: a function's on
+    /// a line of its own, the others attached).
+    pub braces: BraceStyle,
+    /// Spaces per indentation level of the C (`c.indent`, default 4, 2 to
+    /// 8).
+    pub indent: u32,
+    /// Whether a single simple statement under `if` or a loop keeps its
+    /// braces (`c.single_braces`, default when needed: it does not).
+    pub single_braces: SingleStatementBraces,
+    /// From what magnitude the C's constants are hexadecimal (`c.hex`,
+    /// default 256).
+    pub hex: Hex,
+    /// The column the C's long lines break before, where they may
+    /// (`c.column_limit`, default 80, 60 to 200).
+    pub column_limit: u32,
     /// Whether the shown function is verified once the cursor rests
     /// (`c.auto_verify`, default true).
     pub auto_verify: bool,
@@ -618,7 +732,13 @@ impl Default for Settings {
             c_types: CTypes::Fixed,
             declarations: Placement::Scoped,
             names: Naming::Numbered,
+            hints: true,
             spacing: Spacing::Paragraphs,
+            braces: BraceStyle::KernighanRitchie,
+            indent: 4,
+            single_braces: SingleStatementBraces::WhenNeeded,
+            hex: Hex::From256,
+            column_limit: 80,
             auto_verify: true,
             islands: false,
             drop: Dropped::Replace,
@@ -710,6 +830,9 @@ const C_TYPES: &[&str] = &["fixed", "plain"];
 const DECLARATIONS: &[&str] = &["scoped", "top"];
 const NAMES: &[&str] = &["numbered", "registers"];
 const SPACINGS: &[&str] = &["paragraphs", "compact"];
+const BRACES: &[&str] = &["attach", "k&r", "linux", "allman", "gnu"];
+const SINGLE_BRACES: &[&str] = &["when needed", "always"];
+const HEXES: &[&str] = &["always", "10", "256", "4096", "never"];
 const LISTING_VIEWS: &[&str] = &["last", "text", "graph"];
 const DROPS: &[&str] = &["replace", "new window"];
 const FEATURE_MAPS: &[&str] = &["top", "right", "off"];
@@ -728,6 +851,8 @@ const WHOLE: &[&str] = &[
     "listing.opcode_bytes",
     "listing.xrefs",
     "listing.arrow_lanes",
+    "c.indent",
+    "c.column_limit",
     "scrolling.smooth_ms",
     "peek.delay_ms",
 ];
@@ -965,32 +1090,52 @@ pub const SETTINGS: &[Info] = &[
         kind: Kind::Toggle,
     },
     Info {
-        key: "c.view",
+        key: "c.spacing",
         group: "C",
-        section: "",
-        name: "Default view",
-        tooltip: "The view the C pane opens in: reading or exact.",
-        kind: Kind::Choice(C_VIEWS),
+        section: "Layout",
+        name: "Spacing",
+        tooltip: "Whether empty lines part a block's statements: paragraphs (after declarations, after an if, a loop or a switch that another statement follows, and before a label) or compact (none).",
+        kind: Kind::Choice(SPACINGS),
     },
     Info {
-        key: "c.line_height",
+        key: "c.braces",
         group: "C",
-        section: "Lines",
-        name: "Line height",
-        tooltip: "The height of a C line, in pixels.",
+        section: "Layout",
+        name: "Braces",
+        tooltip: "Where braces go: attach (every opening brace ends its line), k&r (a function's opening brace on a line of its own, the others attached: } else {), linux (the kernel's, as k&r in C), allman (every brace on a line of its own) or gnu (every brace on a line of its own, a statement's braces indented one level and its body another).",
+        kind: Kind::Choice(BRACES),
+    },
+    Info {
+        key: "c.indent",
+        group: "C",
+        section: "Layout",
+        name: "Indent width",
+        tooltip: "How many spaces each level of a block is indented by.",
         kind: Kind::Number {
-            min: 12.0,
-            max: 48.0,
+            min: 2.0,
+            max: 8.0,
             step: 1.0,
         },
     },
     Info {
-        key: "c.spacing",
+        key: "c.single_braces",
         group: "C",
-        section: "Lines",
-        name: "Spacing",
-        tooltip: "Whether empty lines part a block's statements: paragraphs (after declarations, after an if, a loop or a switch that another statement follows, and before a label) or compact (none).",
-        kind: Kind::Choice(SPACINGS),
+        section: "Layout",
+        name: "Single-statement braces",
+        tooltip: "Whether a body of one simple statement under an if, an else or a loop is braced: when needed (it is not) or always. A do loop's body is always braced.",
+        kind: Kind::Choice(SINGLE_BRACES),
+    },
+    Info {
+        key: "c.column_limit",
+        group: "C",
+        section: "Layout",
+        name: "Line width",
+        tooltip: "The column long lines break before, where they may (between a call's arguments, around an operator); a line with no such place runs past it.",
+        kind: Kind::Number {
+            min: 60.0,
+            max: 200.0,
+            step: 10.0,
+        },
     },
     Info {
         key: "c.types",
@@ -1017,9 +1162,45 @@ pub const SETTINGS: &[Info] = &[
         kind: Kind::Choice(NAMES),
     },
     Info {
+        key: "c.hex",
+        group: "C",
+        section: "Names and types",
+        name: "Hexadecimal from",
+        tooltip: "From what magnitude constants are written in hexadecimal (0x100), smaller ones in decimal: always, from 10, 256 or 4096, or never. Masks and the other operands of bitwise operations are hexadecimal from 10 whatever this says.",
+        kind: Kind::Choice(HEXES),
+    },
+    Info {
+        key: "c.view",
+        group: "C",
+        section: "Display",
+        name: "Default view",
+        tooltip: "The view the C pane opens in: reading or exact.",
+        kind: Kind::Choice(C_VIEWS),
+    },
+    Info {
+        key: "c.line_height",
+        group: "C",
+        section: "Display",
+        name: "Line height",
+        tooltip: "The height of a C line, in pixels.",
+        kind: Kind::Number {
+            min: 12.0,
+            max: 48.0,
+            step: 1.0,
+        },
+    },
+    Info {
+        key: "c.hints",
+        group: "C",
+        section: "Display",
+        name: "Parameter hints",
+        tooltip: "Shows the name of the parameter each argument of a call is passed as, muted before the argument (memcpy(dest: p, src: q, 16)), where the callee's prototype names it: yours, the debug information's or a library's. Left out where the argument says it already (size, &size, p->size) and for parameters named in one letter (s) or by binbun (a1). Drawn only: never selected, copied or found.",
+        kind: Kind::Toggle,
+    },
+    Info {
         key: "c.auto_verify",
         group: "C",
-        section: "Checks",
+        section: "Display",
         name: "Verify automatically",
         tooltip: "Checks the shown function against its machine code once the cursor rests.",
         kind: Kind::Toggle,
@@ -1155,6 +1336,9 @@ enum Slot<'a> {
     Placement(&'a mut Placement),
     Naming(&'a mut Naming),
     Spacing(&'a mut Spacing),
+    Braces(&'a mut BraceStyle),
+    SingleBraces(&'a mut SingleStatementBraces),
+    Hex(&'a mut Hex),
     ListingView(&'a mut ListingView),
     Download(&'a mut SymbolDownload),
     Updates(&'a mut UpdateCheck),
@@ -1195,7 +1379,13 @@ impl Settings {
             "c.types" => name(self.c_types.name()),
             "c.declarations" => name(placement_name(self.declarations)),
             "c.names" => name(naming_name(self.names)),
+            "c.hints" => Setting::Bool(self.hints),
             "c.spacing" => name(spacing_name(self.spacing)),
+            "c.braces" => name(braces_name(self.braces)),
+            "c.indent" => whole(self.indent),
+            "c.single_braces" => name(single_braces_name(self.single_braces)),
+            "c.hex" => name(self.hex.name()),
+            "c.column_limit" => whole(self.column_limit),
             "c.auto_verify" => Setting::Bool(self.auto_verify),
             "scrolling.smooth" => Setting::Bool(self.smooth_scroll),
             "scrolling.smooth_ms" => whole(self.smooth_scroll_ms),
@@ -1257,6 +1447,9 @@ impl Settings {
             Slot::Placement(field) => *field = choose(info, value, placement_from_name)?,
             Slot::Naming(field) => *field = choose(info, value, naming_from_name)?,
             Slot::Spacing(field) => *field = choose(info, value, spacing_from_name)?,
+            Slot::Braces(field) => *field = choose(info, value, braces_from_name)?,
+            Slot::SingleBraces(field) => *field = choose(info, value, single_braces_from_name)?,
+            Slot::Hex(field) => *field = choose(info, value, Hex::from_name)?,
             Slot::ListingView(field) => *field = choose(info, value, ListingView::from_name)?,
             Slot::Download(field) => *field = choose(info, value, SymbolDownload::from_name)?,
             Slot::Updates(field) => *field = choose(info, value, UpdateCheck::from_name)?,
@@ -1294,7 +1487,13 @@ impl Settings {
             "c.types" => Slot::CTypes(&mut self.c_types),
             "c.declarations" => Slot::Placement(&mut self.declarations),
             "c.names" => Slot::Naming(&mut self.names),
+            "c.hints" => Slot::Bool(&mut self.hints),
             "c.spacing" => Slot::Spacing(&mut self.spacing),
+            "c.braces" => Slot::Braces(&mut self.braces),
+            "c.indent" => Slot::Whole(&mut self.indent),
+            "c.single_braces" => Slot::SingleBraces(&mut self.single_braces),
+            "c.hex" => Slot::Hex(&mut self.hex),
+            "c.column_limit" => Slot::Whole(&mut self.column_limit),
             "c.auto_verify" => Slot::Bool(&mut self.auto_verify),
             "scrolling.smooth" => Slot::Bool(&mut self.smooth_scroll),
             "scrolling.smooth_ms" => Slot::Whole(&mut self.smooth_scroll_ms),
@@ -1321,18 +1520,25 @@ impl Settings {
         }
     }
 
-    /// `style` with the C options these settings set (`c.types`,
-    /// `c.declarations`, `c.names`, `c.spacing`): what a session's C is
-    /// laid out in ([`crate::session::Session::set_style`]).
+    /// `style` with the C options these settings set (`c.spacing`,
+    /// `c.braces`, `c.indent`, `c.single_braces`, `c.column_limit`,
+    /// `c.types`, `c.declarations`, `c.names`, `c.hex`): what a session's
+    /// C is laid out in ([`crate::session::Session::set_style`]). What
+    /// indentation is made of and the tab width stay `style`'s.
     pub fn c_style(&self, style: Style) -> Style {
         style
+            .with_spacing(self.spacing)
+            .with_braces(self.braces)
+            .with_indent_width(u16::try_from(self.indent).unwrap_or(u16::MAX))
+            .with_single_statement_braces(self.single_braces)
+            .with_column_limit(u16::try_from(self.column_limit).unwrap_or(u16::MAX))
             .with_int_spelling(match self.c_types {
                 CTypes::Fixed => IntSpelling::Fixed,
                 CTypes::Plain => IntSpelling::Plain,
             })
             .with_declarations(self.declarations)
             .with_naming(self.names)
-            .with_spacing(self.spacing)
+            .with_hex_threshold(self.hex.threshold())
     }
 }
 
@@ -2070,10 +2276,10 @@ mod tests {
         settings
             .set("c.types", &Setting::Text("plain".to_owned()))
             .unwrap();
-        // Plain spelling; the rest of the style is the session's.
+        // Plain spelling; the rest of the style as by default.
         assert_eq!(
-            settings.c_style(Style::llvm()),
-            Style::llvm().with_int_spelling(IntSpelling::Plain)
+            settings.c_style(Style::kr()),
+            Style::kr().with_int_spelling(IntSpelling::Plain)
         );
     }
 
@@ -2087,10 +2293,10 @@ mod tests {
         settings
             .set("c.declarations", &Setting::Text("top".to_owned()))
             .unwrap();
-        // At the top; the rest of the style is the session's.
+        // At the top; the rest of the style as by default.
         assert_eq!(
-            settings.c_style(Style::llvm()),
-            Style::llvm().with_declarations(Placement::Top)
+            settings.c_style(Style::kr()),
+            Style::kr().with_declarations(Placement::Top)
         );
     }
 
@@ -2104,16 +2310,105 @@ mod tests {
         settings
             .set("c.names", &Setting::Text("registers".to_owned()))
             .unwrap();
-        // By register; the rest of the style is the session's.
+        // By register; the rest of the style as by default.
         assert_eq!(
-            settings.c_style(Style::llvm()),
-            Style::llvm().with_naming(Naming::Registers)
+            settings.c_style(Style::kr()),
+            Style::kr().with_naming(Naming::Registers)
         );
         assert!(
             settings
                 .set("c.names", &Setting::Text("ida".to_owned()))
                 .is_err()
         );
+    }
+
+    /// The default C settings print as the printer does by default, so
+    /// they change nothing; what indentation is made of and the tab width
+    /// stay the session's.
+    #[test]
+    fn default_c_settings_are_the_printers_default() {
+        assert_eq!(
+            Settings::default().c_style(Style::default()),
+            Style::default()
+        );
+        let linux = Settings::default().c_style(Style::linux());
+        assert_eq!(
+            (linux.indent, linux.tab_width, linux.indent_width),
+            (Style::linux().indent, Style::linux().tab_width, 4)
+        );
+    }
+
+    /// Each C layout setting, written to the file and read back, reaches
+    /// its field of the style and no other.
+    #[test]
+    fn c_layout_settings_reach_their_style_fields() {
+        let text = |name: &str| Setting::Text(name.to_owned());
+        let kr = Style::kr();
+        let cases = [
+            (
+                "c.spacing",
+                text("compact"),
+                kr.with_spacing(Spacing::Compact),
+            ),
+            (
+                "c.braces",
+                text("attach"),
+                kr.with_braces(BraceStyle::Attach),
+            ),
+            ("c.braces", text("linux"), kr.with_braces(BraceStyle::Linux)),
+            (
+                "c.braces",
+                text("allman"),
+                kr.with_braces(BraceStyle::Allman),
+            ),
+            ("c.braces", text("gnu"), kr.with_braces(BraceStyle::Gnu)),
+            ("c.indent", Setting::Number(2.0), kr.with_indent_width(2)),
+            ("c.indent", Setting::Number(8.0), kr.with_indent_width(8)),
+            (
+                "c.single_braces",
+                text("always"),
+                kr.with_single_statement_braces(SingleStatementBraces::Always),
+            ),
+            (
+                "c.column_limit",
+                Setting::Number(120.0),
+                kr.with_column_limit(120),
+            ),
+            ("c.hex", text("always"), kr.with_hex_threshold(0)),
+            ("c.hex", text("10"), kr.with_hex_threshold(10)),
+            ("c.hex", text("4096"), kr.with_hex_threshold(4096)),
+            ("c.hex", text("never"), kr.with_hex_threshold(u64::MAX)),
+        ];
+        for (key, value, style) in cases {
+            let mut file = File::default();
+            file.set(key, &value).unwrap();
+            let (_, read, problems) = File::parse(&file.text()).unwrap();
+            assert!(problems.is_empty(), "{key}: {problems:?}");
+            assert_eq!(read.get(key), Some(value.clone()), "{key}");
+            assert_eq!(read.c_style(Style::kr()), style, "{key} = {value:?}");
+        }
+    }
+
+    /// A C layout setting the file gets wrong keeps its default and is
+    /// reported.
+    #[test]
+    fn c_layout_settings_keep_their_defaults_when_wrong() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("braces", &["\"K&R\"", "\"kr\"", "1"]),
+            ("indent", &["1", "9", "4.5", "\"4\""]),
+            ("single_braces", &["\"never\"", "true"]),
+            ("hex", &["\"255\"", "256", "\"0x100\""]),
+            ("column_limit", &["59", "201", "80.5", "\"80\""]),
+        ];
+        for (name, bad) in cases {
+            for bad in bad {
+                let (_, settings, problems) =
+                    File::parse(&format!("[c]\n{name} = {bad}\n")).unwrap();
+                let keys: Vec<String> = problems.into_iter().map(|p| p.key).collect();
+                assert_eq!(keys, [format!("c.{name}")], "{name} = {bad}");
+                assert_eq!(settings, Settings::default(), "{name} = {bad}");
+            }
+        }
     }
 
     const USER: &str = "\

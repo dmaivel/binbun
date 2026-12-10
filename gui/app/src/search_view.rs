@@ -494,21 +494,14 @@ impl Workspace {
                 self.moved(id);
             }
             Some(FindKind::C(..)) => {
-                let total = self
-                    .layout
-                    .active(id)
-                    .cloned()
-                    .and_then(|k| self.document(&k).map(|d| d.lines.len() as u64))
-                    .unwrap_or(0);
+                let line = usize::try_from(hit.line).unwrap_or(0);
                 if let Some(state) = self.panes.get_mut(&id) {
-                    state.c.scroll.smooth.stop();
-                    state.c.line = usize::try_from(hit.line).unwrap_or(0);
+                    state.c.line = line;
                     state.c.span = None;
-                    state
-                        .c
-                        .scroll
-                        .anchor
-                        .reveal(hit.line, total, rows_c, rows_c / 3);
+                }
+                // A match in a fold opens it.
+                if let Some(document) = self.c_document(id) {
+                    self.c_reveal(id, &document, line, rows_c / 3);
                 }
                 self.moved(id);
             }

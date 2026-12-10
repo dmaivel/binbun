@@ -44,6 +44,7 @@ use gpui_kit::{
     SharedString, StyledText, Subscription, UnderlineStyle, Window, div, px,
 };
 
+use crate::c_view::PAD;
 use crate::highlight::{Highlight as _, runs};
 use crate::listing_view::column;
 use crate::overlays::enum_label;
@@ -58,9 +59,6 @@ const OFFSET: u64 = 7;
 const HOLE: u64 = 5;
 /// The gutter's width in characters while a definition is edited in place.
 pub const GUTTER: u64 = OFFSET + HOLE + 1;
-/// The C text's left margin after the gutter (logical pixels): the C
-/// view's.
-const PAD: f32 = 12.0;
 /// How far right of its box's left edge the editor in place draws its
 /// text (logical pixels): the box's border, the code editor's left
 /// padding at its extra small size, and the margin of its gutter (no

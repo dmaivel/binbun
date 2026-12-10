@@ -3319,19 +3319,25 @@ impl Workspace {
         let Some(row) = new.row else {
             return Some((point(b.origin.x + inset, b.origin.y + inset), 0.0));
         };
-        let (left, row_h, anchor) = match self.layout.active(new.pane)? {
+        let (left, row_h, anchor, row) = match self.layout.active(new.pane)? {
             kind @ TabKind::C { .. } => {
                 let document = self.document(kind)?;
+                // The C pane's anchor counts rows: folded lines take none.
+                let row = self
+                    .c_shown(new.pane, document)
+                    .row(usize::try_from(row).ok()?) as u64;
                 (
                     self.c_text_left(new.pane, document),
                     self.row(self.settings.c_line_height),
                     state.c.scroll.anchor,
+                    row,
                 )
             }
             TabKind::Listing => (
                 self.listing_left(),
                 self.row(self.settings.listing_line_height),
                 state.listing.scroll.anchor,
+                row,
             ),
             TabKind::Settings
             | TabKind::Console

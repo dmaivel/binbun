@@ -10,12 +10,14 @@
 //! new window tab ([`Opening::Tab`]). The other tabs are things that do
 //! not move (cross-references, search results, strings, a struct, the
 //! settings): each keeps the view it was left in ([`View`]).
+//! A C tab keeps its folds ([`Places::folds`]) whichever pane shows it.
 
 use std::collections::HashMap;
 
 use binbun::cfg::FunctionId;
 
 use crate::calls::CallsPane;
+use crate::cdoc::folds::Folds;
 use crate::graph_memory::GraphMemory;
 use crate::layout::{PaneId, TabId};
 use crate::listing::Listing;
@@ -124,6 +126,8 @@ pub struct Places {
     graphs: HashMap<TabId, GraphMemory>,
     /// Each tab's unified listing's layers and folds, as last left.
     unified: HashMap<TabId, UnifiedView>,
+    /// Each C tab's folds ([`Folds`]; none folded, none kept).
+    folds: HashMap<TabId, Folds>,
 }
 
 impl Places {
@@ -179,6 +183,16 @@ impl Places {
         self.unified.get(&tab)
     }
 
+    /// C tab `tab`'s folds, if any.
+    pub fn folds(&self, tab: TabId) -> Option<&Folds> {
+        self.folds.get(&tab)
+    }
+
+    /// C tab `tab`'s folds, to change.
+    pub fn folds_mut(&mut self, tab: TabId) -> &mut Folds {
+        self.folds.entry(tab).or_default()
+    }
+
     /// Tab `tab` is at `address` now.
     pub fn set(&mut self, tab: TabId, address: u64) {
         self.at.insert(tab, address);
@@ -193,6 +207,7 @@ impl Places {
         self.calls.retain(|&tab, _| live(tab));
         self.graphs.retain(|&tab, _| live(tab));
         self.unified.retain(|&tab, _| live(tab));
+        self.folds.retain(|&tab, _| live(tab));
     }
 
     /// Pane `pane` shows tab `tab` now, the tab it showed before left in

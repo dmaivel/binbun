@@ -30,9 +30,6 @@ const COMPLETIONS: usize = 8;
 /// The completions checked at most as a word is typed (each is the C
 /// parsed once).
 const TRIES: usize = 48;
-/// The C text's left margin after the gutter (logical pixels): the C
-/// view's.
-const PAD: f32 = 12.0;
 
 /// Where a Set type field shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,22 +499,24 @@ impl Workspace {
         let cw = self.char_width.unwrap_or(8.0);
         let first = state.c.scroll.anchor.line;
         let rows = self.rows(id, self.settings.c_line_height);
-        let shown = |line: usize| (first..first + rows).contains(&(line as u64));
-        let (line, start) = if shown(field.line) {
+        // A line in view: not folded away, its row on screen.
+        let folds = self.c_shown(id, document);
+        let shown = |line: usize| {
+            !folds.hides(line) && (first..first + rows).contains(&(folds.row(line) as u64))
+        };
+        let (n, start) = if shown(field.line) {
             (field.line, field.range.start)
         } else {
             anchor
         };
-        if !shown(line) {
+        if !shown(n) {
             return None;
         }
-        let line = line as u64;
-        let y = f(line - first) * row_h - state.c.scroll.anchor.offset;
-        let line_start = document.lines.get(usize::try_from(line).ok()?)?.range.start;
+        let y = f(folds.row(n) as u64 - first) * row_h - state.c.scroll.anchor.offset;
+        let line_start = document.lines.get(n)?.range.start;
         let column = document.text.get(line_start..start)?.chars().count();
-        let digits = document.lines.len().max(1).to_string().len().max(3);
-        let gutter = cw * f(digits as u64 + 2);
-        let x = gutter + f32::from(self.z(PAD)) + f(column as u64) * cw;
+        let column = self.c_drawn(document, n, column);
+        let x = self.c_text_left(id, document) + f(column as u64) * cw - state.c.side.x;
         Some((origin + point(px(x), px(y)), row_h))
     }
 }

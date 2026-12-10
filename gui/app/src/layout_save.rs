@@ -7,11 +7,12 @@
 //! when it changes (looked at every
 //! half second), when the binary closes and when the app quits.
 //! Each tab of code is restored at its place, in its view, a graph
-//! following the tab it followed.
+//! following the tab it followed, a C tab with its folds.
 
 use std::collections::HashMap;
 
 use binbun_gui_view::FunctionId;
+use binbun_gui_view::cdoc::folds::Folds;
 use binbun_gui_view::graph_memory::{GraphMemory, Pan};
 use binbun_gui_view::hex::SideSplit;
 use binbun_gui_view::layout::{Layout, PaneId, Tab, TabId};
@@ -96,6 +97,13 @@ impl Workspace {
                     }),
                     unified: listing && view.is_some_and(|v| v.unified),
                     unified_view: unified_view.filter(|_| listing).unwrap_or_default(),
+                    // A C tab's folds.
+                    c_folds: self
+                        .places
+                        .folds(id)
+                        .filter(|_| matches!(tab.content, SavedTab::C { .. }))
+                        .map(|folds| folds.keys().cloned().collect())
+                        .unwrap_or_default(),
                 };
                 if place != SavedPlace::default() {
                     places.insert(id, place);
@@ -266,6 +274,9 @@ impl Workspace {
             };
             self.places.restore(tab, place.at, view);
             self.places.keep_unified(tab, place.unified_view);
+            if !place.c_folds.is_empty() {
+                *self.places.folds_mut(tab) = Folds::new(place.c_folds);
+            }
             if place.zoom.is_some() || place.pan.is_some() {
                 *self.places.graph_memory_mut(tab) = GraphMemory::saved(place.zoom, place.pan);
             }

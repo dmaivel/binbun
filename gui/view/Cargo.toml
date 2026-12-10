@@ -15,6 +15,8 @@ binbun-print.workspace = true
 # The update checks (`binbun_cli::update`).
 binbun-cli.workspace = true
 binbun-debuginfo = { workspace = true, features = ["symbols"] }
+# The prototypes naming callees' parameters (the C's inlay hints).
+binbun-decompile.workspace = true
 binbun-demangle.workspace = true
 binbun-loader.workspace = true
 binbun-mcp.workspace = true
@@ -37,7 +39,6 @@ toml_edit.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-binbun-decompile.workspace = true
 binbun-typeinfer.workspace = true
 
 # The live debugging test is its own exec helper; Linux only, as the

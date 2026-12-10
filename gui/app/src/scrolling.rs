@@ -392,11 +392,7 @@ impl Workspace {
         let l_total = self.listing.as_ref().map_or(0, |l| l.len());
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
-            let c_total = self
-                .layout
-                .active(id)
-                .and_then(|k| self.document(k))
-                .map_or(0, |d| d.lines.len() as u64);
+            let c_total = self.c_rows_total(id);
             let l_rows = self.rows(id, self.settings.listing_line_height);
             let c_rows = self.rows(id, self.settings.c_line_height);
             let list_rows = self.rows(id, self.ui_line() + ROW_PAD).saturating_sub(1);

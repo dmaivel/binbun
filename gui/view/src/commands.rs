@@ -246,6 +246,16 @@ pub enum Command {
     /// Shows the IR viewer's stage as a diff against the stage before
     /// (else as it is).
     ToggleIrDiff,
+    /// Folds the innermost open block of the C around the cursor (again,
+    /// the one around it).
+    Fold,
+    /// Opens the fold on the C cursor's line.
+    Unfold,
+    /// Folds every block of the C but the function's body (its
+    /// statements show, each block folded), and the preamble.
+    FoldAll,
+    /// Opens every fold of the C.
+    UnfoldAll,
     /// Shows or hides the listing's opcode bytes.
     ToggleOpcodeBytes,
     /// Switches the listing's numbers between `88h` and `0x88`.
@@ -551,6 +561,8 @@ pub enum Submenu {
     CallGraphLevels,
     /// View: the IR viewer's stages.
     IrStages,
+    /// Go: the C's folds (View is full).
+    Folding,
     /// Analysis: the processor runs and verifications are on.
     Processor,
     /// Debug: the debugger's panels.
@@ -559,7 +571,7 @@ pub enum Submenu {
 
 impl Submenu {
     /// Every submenu, in its menu's order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Number,
         Self::Functions,
         Self::Structs,
@@ -570,6 +582,7 @@ impl Submenu {
         Self::HexOptions,
         Self::CallGraphLevels,
         Self::IrStages,
+        Self::Folding,
         Self::Processor,
         Self::DebugPanels,
     ];
@@ -587,6 +600,7 @@ impl Submenu {
             Self::HexOptions => "Hex Options",
             Self::CallGraphLevels => "Call Graph Levels",
             Self::IrStages => "IR Stages",
+            Self::Folding => "Folding",
             Self::Processor => "Processor",
             Self::DebugPanels => "Panels",
         }
@@ -602,6 +616,7 @@ impl Submenu {
             | Self::HexOptions
             | Self::CallGraphLevels
             | Self::IrStages => Menu::View,
+            Self::Folding => Menu::Go,
             Self::Processor => Menu::Analysis,
             Self::DebugPanels => Menu::Debug,
         }
@@ -655,6 +670,7 @@ impl Submenu {
                 C::FewerCallees,
             ],
             Self::IrStages => &[C::IrPreviousStage, C::IrNextStage, C::ToggleIrDiff],
+            Self::Folding => &[C::Fold, C::Unfold, C::FoldAll, C::UnfoldAll],
             Self::Processor => &[
                 C::ProcessorArchitecture,
                 C::ProcessorRaptorCove,
@@ -1330,6 +1346,38 @@ pub const COMMANDS: &[Info] = &[
         Some(M::View),
         &[],
         Window,
+    ),
+    info(
+        C::Fold,
+        "view.fold",
+        "Fold",
+        Some(M::Go),
+        &["secondary-shift-["],
+        Code,
+    ),
+    info(
+        C::Unfold,
+        "view.unfold",
+        "Unfold",
+        Some(M::Go),
+        &["secondary-shift-]"],
+        Code,
+    ),
+    info(
+        C::FoldAll,
+        "view.fold_all",
+        "Fold All",
+        Some(M::Go),
+        &["secondary-k secondary-0"],
+        Code,
+    ),
+    info(
+        C::UnfoldAll,
+        "view.unfold_all",
+        "Unfold All",
+        Some(M::Go),
+        &["secondary-k secondary-j"],
+        Code,
     ),
     info(
         C::ToggleOpcodeBytes,
@@ -2347,6 +2395,10 @@ const ICONS: &[(Command, &str)] = &[
     (C::NumberEnum, "list"),
     (C::ToggleGraph, "workflow"),
     (C::ShowInIr, "layers"),
+    (C::Fold, "chevrons-down-up"),
+    (C::Unfold, "chevrons-up-down"),
+    (C::FoldAll, "chevrons-down-up"),
+    (C::UnfoldAll, "chevrons-up-down"),
     (C::SplitRight, "columns-2"),
     (C::ToggleLeftSidebar, "panel-left"),
     (C::FilterSidebar, "search"),
@@ -2699,6 +2751,10 @@ pub struct Facts {
     pub listing: bool,
     /// The focused pane shows C: F7 and F8 step a statement.
     pub c: bool,
+    /// The focused C's cursor is in a block not folded yet.
+    pub foldable: bool,
+    /// The focused C's cursor is on a folded block's header.
+    pub folded: bool,
     /// Why each correction of recovery cannot apply at the cursor.
     pub refusals: Refusals,
     /// The project is shared or joined (a live session).
@@ -3011,6 +3067,9 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::ShowInIr => checked(analysed && (facts.function || facts.ir), facts.ir),
         C::IrPreviousStage | C::IrNextStage => on(facts.ir),
         C::ToggleIrDiff => checked(facts.ir, facts.ir_diff),
+        C::Fold => on(facts.c && facts.foldable),
+        C::Unfold => on(facts.c && facts.folded),
+        C::FoldAll | C::UnfoldAll => on(facts.c),
         C::ToggleOpcodeBytes => toggle(facts.opcode_bytes),
         C::ToggleNumbers => toggle(facts.c_numbers),
         C::ToggleSymbolic => toggle(facts.symbolic),

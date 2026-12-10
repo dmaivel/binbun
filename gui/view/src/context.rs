@@ -123,7 +123,7 @@ pub fn menu(surface: Surface, target: Target, selected: bool) -> Vec<Entry> {
             line,
             graph_toggle,
         ],
-        (Surface::C, Target::Line) => vec![&[C::Origin], line],
+        (Surface::C, Target::Line) => vec![&[C::Origin], line, &[C::Fold, C::Unfold]],
         (_, Target::Line) => vec![&[C::Origin, C::Xrefs], line, graph_toggle, corrections],
     };
     let selected = selected && matches!(surface, Surface::C | Surface::Listing | Surface::Graph);

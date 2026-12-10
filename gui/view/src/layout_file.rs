@@ -18,9 +18,10 @@
 //! while the dock had tabs reads the same: a half's front tab is the
 //! panel it shows, its other tabs are homed in it.
 //! A tab of code also keeps its place (its cursor's address) and whether
-//! it was a graph. A file of another format (written before panes were
-//! views, [`FORMAT`]) is not read: the window opens as it does the first
-//! time.
+//! it was a graph; a C tab its folds (`folds`, their keys:
+//! `folds = ["preamble", "block:0x401020"]`). A file of another format
+//! (written before panes were views, [`FORMAT`]) is not read: the window
+//! opens as it does the first time.
 //! The functions whose frame layout is open in the listing are `frames`,
 //! their entries (`frames = ["0x14CD"]`; none open, no key).
 //!
@@ -41,6 +42,7 @@ use std::path::Path;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::View;
+use crate::cdoc::folds::FoldKey;
 use crate::crash_safe;
 use crate::graph_memory::Pan;
 use crate::hex::Anchor;
@@ -230,6 +232,8 @@ pub struct SavedPlace {
     pub unified: bool,
     /// Its unified listing's layers and folds.
     pub unified_view: UnifiedView,
+    /// Its C's folds, by key, in order.
+    pub c_folds: Vec<FoldKey>,
 }
 
 impl SavedLayout {
@@ -838,8 +842,15 @@ fn place_value(table: &mut InlineTable, place: &SavedPlace) {
         layers.insert("structure", Value::from(view.layers.structure));
         table.insert("layers", Value::InlineTable(layers));
     }
-    if !view.folds.is_empty() {
-        let folds: Array = view.folds.iter().map(|&f| fold_text(f)).collect();
+    // A listing's tab has the unified listing's folds, a C tab its C's:
+    // one list, each fold's text telling which.
+    if !view.folds.is_empty() || !place.c_folds.is_empty() {
+        let folds: Array = view
+            .folds
+            .iter()
+            .map(|&f| fold_text(f))
+            .chain(place.c_folds.iter().map(FoldKey::text))
+            .collect();
         table.insert("folds", Value::Array(folds));
     }
     if !view.expanded.is_empty() {
@@ -967,12 +978,18 @@ fn read_place(table: &InlineTable) -> Option<SavedPlace> {
                 structure: on("structure", all.structure),
             }
         });
-    let folds = table
+    let written: Vec<&str> = table
         .get("folds")
         .and_then(Value::as_array)
         .into_iter()
         .flat_map(Array::iter)
-        .filter_map(|f| read_fold(f.as_str()?))
+        .filter_map(Value::as_str)
+        .collect();
+    let folds = written.iter().filter_map(|f| read_fold(f)).collect();
+    let c_folds = written
+        .iter()
+        .filter(|f| read_fold(f).is_none())
+        .filter_map(|f| FoldKey::read(f))
         .collect();
     let expanded = table
         .get("expanded")
@@ -992,6 +1009,7 @@ fn read_place(table: &InlineTable) -> Option<SavedPlace> {
             folds,
             expanded,
         },
+        c_folds,
     };
     (place != SavedPlace::default()).then_some(place)
 }
@@ -1335,8 +1353,16 @@ tabs = [{ kind = "xrefs", of = "0x10" }, { kind = "strings", preview = true }]
             }),
             ..SavedPlace::default()
         };
+        // A C tab's folds of each kind.
         let in_c = SavedPlace {
             at: Some(0x40_1004),
+            c_folds: vec![
+                FoldKey::Preamble,
+                FoldKey::Definition("struct pair".to_owned()),
+                FoldKey::Declaration("enum color {".to_owned()),
+                FoldKey::Block(0x40_1010, 0),
+                FoldKey::Block(0x40_1010, 1),
+            ],
             ..SavedPlace::default()
         };
         before.places.insert(source, listing.clone());

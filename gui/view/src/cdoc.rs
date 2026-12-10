@@ -36,6 +36,18 @@
 //!   hold one ([`CDocument::operand_variable`]) are lit while it is
 //!   selected or hovered in the C, and one selected in the listing lights
 //!   its uses here.
+//! - **Hints**: the name of the parameter each argument of a call is
+//!   passed as, where the callee's prototype names it, found once when
+//!   the document comes ([`hints`]: [`CDocument::hints`]); drawn before
+//!   the argument (`memcpy(dest: p, src: q, 16)`), never part of the
+//!   text, so no column, copy, find or field counts them.
+//! - **Folding**: the regions the C folds (the preamble, the blocks
+//!   between braces, a `switch`'s arms, the struct definitions), found
+//!   once when the document comes ([`folds`]: [`CDocument::regions`]),
+//!   each keyed so a fold outlives a reprint.
+
+pub mod folds;
+pub mod hints;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -211,6 +223,11 @@ pub struct CDocument {
     /// Where its variables are at its instructions (the session's
     /// document's [`Document::variables`]; none made from parts).
     pub variables: Option<Arc<Variables>>,
+    /// The names of the parameters its calls' arguments are passed as,
+    /// in order ([`Self::hint`]; none until found).
+    pub hints: Vec<hints::Hint>,
+    /// The regions it folds, by header ([`folds::regions`]).
+    pub regions: Vec<folds::Region>,
     /// Which instructions each line and token came from: the session's
     /// document's, or made from the parts given.
     provenance: Arc<Provenance>,
@@ -468,6 +485,7 @@ impl CDocument {
             .iter()
             .map(|(&span, &(address, _))| (span, address))
             .collect();
+        this.regions = folds::regions(&this);
         this
     }
 
@@ -488,9 +506,11 @@ impl CDocument {
     ) -> Self {
         let made = spans.iter().map(|s| (s.range.clone(), s.node));
         let provenance = Arc::new(Provenance::new(&text, made, l2, l1, None));
-        Self::over(
+        let mut this = Self::over(
             function, entry, view, text, spans, defaults, provenance, l2, l1,
-        )
+        );
+        this.regions = folds::regions(&this);
+        this
     }
 
     /// The document of `text` and its `spans` (as their `provenance` has
@@ -563,6 +583,8 @@ impl CDocument {
             undefined_values: Vec::new(),
             operands: BTreeMap::new(),
             variables: None,
+            hints: Vec::new(),
+            regions: Vec::new(),
             members: BTreeMap::new(),
             others: BTreeMap::new(),
             comments: BTreeMap::new(),

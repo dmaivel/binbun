@@ -19,12 +19,32 @@
 //! click a line; Shift with a click or the keys extends from the cursor.
 //! The selection is washed in the selection's colour over the others'
 //! selections in their colours.
+//! A call's arguments are labelled with the names of the parameters they
+//! are passed as (`memcpy(dest: p, src: q, 16)`, muted on a wash;
+//! setting `c.hints`), drawn but no part of the text: every column a
+//! click, a drag, a caret, a wash or a card is placed at is mapped past
+//! them ([`binbun_gui_view::cdoc::hints`]), so a click on one puts the
+//! cursor before its argument, a selection's wash leaves them out, and
+//! copying, finding and the rename field never see them.
+//! Blocks fold ([`folds`]): a chevron between the numbers and the text
+//! on each foldable line, as editors place it (its tooltip names Fold's
+//! and Unfold's keys; the context menu has both) folds or opens it; a
+//! folded header reads its own text then a muted `… 12 lines` that opens
+//! it, the marks of its hidden lines on it (threads and findings,
+//! bookmarks, reveals, the pc and breakpoints, weak evidence under the
+//! summary). The rows are the lines shown, their numbers their own (the
+//! gutter jumps over a fold); a selection over a fold copies its lines
+//! too.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use binbun_gui_view::cdoc::{CDocument, CardLine, Field, Named, Reveal, UndefinedValue};
+use binbun_gui_view::cdoc::folds::headed;
+use binbun_gui_view::cdoc::hints::{Inlay, drawn, drawn_ranges, text_column};
+use binbun_gui_view::cdoc::{CDocument, CardLine, Field, Named, Reveal, ShownLine, UndefinedValue};
+use binbun_gui_view::commands::Command;
 use binbun_gui_view::context::Surface;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::Role;
@@ -33,6 +53,7 @@ use binbun_gui_view::selection::{Text, TextPos, byte_at, c_line, c_token, column
 use binbun_gui_view::tabs::{CSubject, c_subject};
 use binbun_gui_view::talk::c_marks;
 use binbun_gui_view::{CTokenKind, FunctionId, MemberEdit, Node, View};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::Input as FieldInput;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -47,6 +68,7 @@ use crate::collab::{c_column, caret_bar, caret_wash, selection_wash};
 use crate::debug_column::Elsewhere;
 use crate::facts_view::FoundReveals;
 use crate::highlight::Highlight;
+use crate::icons::icon;
 use crate::listing_view::{SCROLLBAR, column, tones};
 use crate::panes::measured;
 use crate::scrolling::scrolled;
@@ -55,10 +77,16 @@ use crate::struct_editor::GUTTER;
 use crate::tabs::name_click;
 use crate::theme::{dim, hsla, over, solid};
 use crate::ui::breakpoint::COLUMN as DEBUG_COLUMN;
-use crate::workspace::{CHighlight, FieldEdit, Link, Renamed, TabKind, Workspace, f};
+use crate::workspace::{CHighlight, FieldEdit, ICON, Link, Renamed, TabKind, Workspace, f};
 
-/// The C text's left margin after the gutter (logical pixels).
-const PAD: f32 = 12.0;
+mod folds;
+
+/// The C text's left margin after the gutter (logical pixels): the fold
+/// chevrons' column before it parts them already.
+pub(crate) const PAD: f32 = 6.0;
+/// The characters the fold chevrons take, between the line numbers and
+/// the text.
+const FOLD: u64 = 2;
 /// The width of a reveal mark at the gutter's left edge (pixels); the
 /// bookmark bars start a pixel past it.
 const REVEAL: f32 = 3.0;
@@ -78,23 +106,179 @@ pub struct AlsoNamed {
 
 impl Workspace {
     /// The C gutter's width for `document` in pane `id`, zoomed: the debug
-    /// column (where the lines' threads and findings show too), then the
-    /// line numbers' (or the struct editor's while a definition is edited
-    /// in place there).
+    /// column (where the lines' threads and findings show too), the line
+    /// numbers' ([`Self::c_numbers`]; the struct editor's while a
+    /// definition is edited in place there), then the fold chevrons.
     pub(crate) fn c_gutter(&self, id: PaneId, document: &CDocument) -> f32 {
+        f32::from(self.z(DEBUG_COLUMN)) + self.c_numbers(id, document) + self.c_fold_width()
+    }
+
+    /// The width of the line numbers' cells for `document` in pane `id`:
+    /// the widest number's digits (three at least, so the gutter keeps
+    /// still from function to function) and half a character on each
+    /// side; the struct editor's gutter while a definition is edited in
+    /// place.
+    fn c_numbers(&self, id: PaneId, document: &CDocument) -> f32 {
         let digits = document.lines.len().max(1).to_string().len().max(3);
         let chars = if self.inline_struct.as_ref().is_some_and(|s| s.pane == id) {
-            GUTTER.max(digits as u64 + 2)
+            GUTTER.max(digits as u64 + 1)
         } else {
-            digits as u64 + 2
+            digits as u64 + 1
         };
-        f32::from(self.z(DEBUG_COLUMN)) + self.char_width.unwrap_or(8.0) * f(chars)
+        self.char_width.unwrap_or(8.0) * f(chars)
+    }
+
+    /// The fold chevrons' column's width.
+    fn c_fold_width(&self) -> f32 {
+        self.char_width.unwrap_or(8.0) * f(FOLD)
+    }
+
+    /// The chevron of the fold line `n` of pane `id` heads, in the fold
+    /// column at `left`: down while open, right while folded (as the
+    /// unified listing's); a click opens or folds it, its tooltip names
+    /// the key that does.
+    fn fold_chevron(
+        &self,
+        id: PaneId,
+        n: usize,
+        folded: bool,
+        (left, row_h): (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (glyph, title, command) = if folded {
+            (IconName::ChevronRight, "Unfold", Command::Unfold)
+        } else {
+            (IconName::ChevronDown, "Fold", Command::Fold)
+        };
+        let width = self.c_fold_width();
+        div()
+            .id(("c-fold", n))
+            .absolute()
+            .top_0()
+            .left(px(left))
+            .w(px(width))
+            .h(px(row_h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tooltip(self.key_tooltip(title, command))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.c_toggle_fold(id, n);
+                    cx.notify();
+                }),
+            )
+            .child(icon(glyph, self.z(ICON - 2.0), hsla(self.theme.text_muted)))
+            .into_any_element()
+    }
+
+    /// A folded header's summary after its text: `…` and how many lines
+    /// the fold hides, muted on a wash (weak evidence in them underlined
+    /// dashed, `weak`); a click opens it.
+    fn fold_summary(
+        &self,
+        id: PaneId,
+        n: usize,
+        hidden: usize,
+        weak: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let lines = if hidden == 1 { "line" } else { "lines" };
+        div()
+            .id(("c-folded", n))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(self.z(6.0))
+            .ml(self.z(8.0))
+            .px(self.z(4.0))
+            .rounded(self.z(3.0))
+            .bg(hsla(theme.element_hover))
+            .text_color(hsla(theme.text_muted))
+            .cursor_pointer()
+            .when(weak, |d| {
+                d.border_b_1()
+                    .border_dashed()
+                    .border_color(hsla(theme.text_muted))
+            })
+            .tooltip(self.key_tooltip("Unfold", Command::Unfold))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.c_toggle_fold(id, n);
+                    cx.notify();
+                }),
+            )
+            .child("…")
+            .child(format!("{hidden} {lines}"))
+            .into_any_element()
     }
 
     /// The C text's left edge in pane `id` showing `document`, before any
     /// sideways scroll: past the gutter and the margin after it.
     pub(crate) fn c_text_left(&self, id: PaneId, document: &CDocument) -> f32 {
         self.c_gutter(id, document) + f32::from(self.z(PAD))
+    }
+
+    /// The hints line `n` of `document` draws ([`CDocument::inlays`]), in
+    /// `shown` (the line as shown while a field is typed into), else at
+    /// its own columns; none with `c.hints` off.
+    pub(crate) fn c_inlays<'a>(
+        &self,
+        document: &'a CDocument,
+        n: usize,
+        shown: Option<&ShownLine>,
+    ) -> Vec<Inlay<'a>> {
+        if self.settings.hints {
+            document.inlays(n, shown)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The column character `column` of line `n` of `document` is drawn
+    /// at: past the hints before it, and those at it.
+    pub(crate) fn c_drawn(&self, document: &CDocument, n: usize, column: usize) -> usize {
+        drawn(&self.c_inlays(document, n, None), column)
+    }
+
+    /// The bytes `range` of `text` (a line as shown, `runs` covering it)
+    /// with the hints of `inlays` (the line's) there drawn, each `name:`
+    /// muted on a wash and a space before its byte; and their runs.
+    fn with_inlays(
+        &self,
+        text: &str,
+        runs: &[TextRun],
+        inlays: &[Inlay<'_>],
+        range: Range<usize>,
+    ) -> (String, Vec<TextRun>) {
+        let theme = self.theme;
+        let mut out = String::with_capacity(range.len());
+        let mut out_runs = Vec::with_capacity(runs.len());
+        let mut at = range.start;
+        for inlay in inlays
+            .iter()
+            .filter(|i| range.contains(&i.byte) || i.byte == range.end)
+        {
+            out.push_str(text.get(at..inlay.byte).unwrap_or(""));
+            out_runs.extend(runs_covering(runs, at, inlay.byte));
+            let label = format!("{}:", inlay.label);
+            out_runs.push(self.text_run(label.len(), theme.text_muted, Some(theme.element_hover)));
+            out_runs.push(self.text_run(1, theme.text_muted, None));
+            out.push_str(&label);
+            out.push(' ');
+            at = inlay.byte;
+        }
+        out.push_str(text.get(at..range.end).unwrap_or(""));
+        out_runs.extend(runs_covering(runs, at, range.end));
+        (out, out_runs)
     }
 
     /// The reveal mark of line `n` of pane `id`'s reading view: a faint
@@ -231,6 +415,27 @@ impl Workspace {
             .as_ref()
             .and_then(|k| self.document(k).cloned())
             .and_then(|document| self.inline_block(id, &document));
+        // What is edited in place shows: a definition's lines, a comment's
+        // (the folds hiding them opened).
+        if let Some(document) = kind.as_ref().and_then(|k| self.document(k)).cloned() {
+            let shown = self.c_shown(id, &document);
+            let commented = self
+                .comment
+                .as_ref()
+                .filter(|c| c.pane == id)
+                .and_then(|c| c.line)
+                .map(|n| document.comment_lines(n));
+            let hidden: Vec<usize> = block
+                .iter()
+                .map(|(lines, _)| lines.clone())
+                .chain(commented)
+                .flatten()
+                .filter(|&n| shown.hides(n))
+                .collect();
+            for n in hidden {
+                self.c_unfold_to(id, &document, n);
+            }
+        }
         let editing = self.field.as_ref().is_some_and(|e| e.pane == id)
             || self.comment.as_ref().is_some_and(|c| c.pane == id)
             || block.is_some();
@@ -241,7 +446,8 @@ impl Workspace {
             Some(document) => {
                 let gutter = self.c_gutter(id, &document);
                 let cursor = self.panes.get(&id).map(|s| {
-                    let caret = pad + f(s.c.column as u64) * char_w;
+                    let column = self.c_drawn(&document, s.c.line, s.c.column);
+                    let caret = pad + f(column as u64) * char_w;
                     (
                         (s.c.line as u64, s.c.column as u64),
                         (caret - 4.0 * char_w, caret + 4.0 * char_w),
@@ -379,6 +585,8 @@ impl Workspace {
             return pane.into_any_element();
         };
         let gutter = self.c_gutter(id, &document);
+        // The rows: the lines not folded away.
+        let visible = self.c_shown(id, &document);
         // A committed rename is shown until its document is replaced.
         if self
             .renamed
@@ -414,19 +622,44 @@ impl Workspace {
             .filter(|_| !document.assumed().is_empty())
             .cloned();
         let reveals = self.reveals_of(&document, exact.as_deref());
+        // A folded line's marks on its fold's header.
+        let reveals = if visible.hides_any() {
+            Arc::new(visible.onto((*reveals).clone(), |into, more| {
+                into.sites.extend(more.sites);
+                into.sites.sort_unstable();
+                into.sites.dedup();
+                into.exact.extend(more.exact);
+                into.exact.sort_unstable();
+                into.exact.dedup();
+            }))
+        } else {
+            reveals
+        };
         let inside = |address: u64| {
             self.listing
                 .as_ref()
                 .and_then(|l| l.function_of(address))
                 .is_some_and(|(f, _)| f == document.function)
         };
-        let bookmarked = bookmarked_lines(&document, &self.bookmark_colors(), inside);
-        let talked = c_marks(&self.threads.all, &document, inside);
+        let bookmarked = visible.onto(
+            bookmarked_lines(&document, &self.bookmark_colors(), inside),
+            Extend::extend,
+        );
+        let talked = visible.onto(
+            c_marks(&self.threads.all, &document, inside),
+            |into, more| into.threads.extend(more.threads),
+        );
         // The debug column's width; a thread being started on a line
         // keeps it lit.
         let column = f32::from(self.z(DEBUG_COLUMN));
+        // The line numbers' cells, past the debug column, and the fold
+        // chevrons' column after them; each number half a character in.
+        let numbers_left = column;
+        let numbers_w = self.c_numbers(id, &document);
+        let chevrons_left = numbers_left + numbers_w;
+        let number_in = char_w / 2.0;
         // The stop's and a caller's lines, the breakpoints.
-        let debug = self.c_debug(&document);
+        let debug = self.c_debug(&document).onto(&visible);
         let pc_underline = UnderlineStyle {
             color: Some(hsla(theme.accent)),
             thickness: px(1.0),
@@ -437,7 +670,9 @@ impl Workspace {
         let remote = self.c_carets(&document);
         // The stop of the one followed, in their colour.
         let followed = self.followed_stop();
-        let followed_line = self.followed_c_line(followed.as_ref(), &document);
+        let followed_line = self
+            .followed_c_line(followed.as_ref(), &document)
+            .map(|n| visible.shown(n));
         // The others' selections, then this one's.
         let selections: Vec<((TextPos, TextPos), Hsla)> = self
             .c_selections(&document)
@@ -474,19 +709,32 @@ impl Workspace {
         // The widest line drawn, from the text's left edge.
         let mut widest: f32 = 0.0;
         let scale = window.scale_factor();
-        if let (Ok(from), Ok(to)) = (
-            usize::try_from(first),
-            usize::try_from(first.saturating_add(rows + extra + freed + 1)),
-        ) {
+        // The lines in view, those folded among them too.
+        let line_of = |row: u64| {
+            usize::try_from(row)
+                .ok()
+                .and_then(|row| visible.line(row))
+                .unwrap_or(document.lines.len())
+        };
+        let (from, to) = (
+            line_of(first),
+            line_of(first.saturating_add(rows + extra + freed + 1)),
+        );
+        if from < to {
             self.drawn_c(&document, from..to);
         }
         for k in 0..=rows + extra + freed {
-            let Some(n) = usize::try_from(first + k).ok() else {
+            let Some(n) = usize::try_from(first + k)
+                .ok()
+                .and_then(|row| visible.line(row))
+            else {
                 break;
             };
             let Some(line) = document.lines.get(n) else {
                 break;
             };
+            // A folded header: the lines it hides.
+            let folded = visible.folded(n);
             if block.as_ref().is_some_and(|(lines, _)| lines.contains(&n)) {
                 continue;
             }
@@ -530,6 +778,15 @@ impl Workspace {
             };
             let ground = background.map_or(theme.editor, |b| over(b, solid(theme.editor)));
             let shown = document.shown_line(n, field);
+            // The hints: as drawn in the text shown, and at the line's own
+            // columns (where the cursor, the selections and the marks are;
+            // the same unless a field is typed into).
+            let inlays = self.c_inlays(&document, n, Some(&shown));
+            let printed = if field.is_some() {
+                self.c_inlays(&document, n, None)
+            } else {
+                inlays.clone()
+            };
             let runs: Vec<TextRun> = shown
                 .pieces
                 .iter()
@@ -591,7 +848,7 @@ impl Workspace {
                 runs
             };
             let number: SharedString = format!(
-                "{:>w$} ",
+                "{:>w$}",
                 n + 1,
                 w = document.lines.len().to_string().len().max(3)
             )
@@ -606,10 +863,14 @@ impl Workspace {
             let left = gutter + f32::from(self.z(PAD));
             let washes: Vec<(f32, f32, Hsla)> = selections
                 .iter()
-                .filter_map(|&(range, color)| {
-                    let (start, end) = columns_on(range, n, len)?;
-                    let x = left + f(start as u64) * char_w;
-                    Some((x, f((end - start) as u64) * char_w, color))
+                .flat_map(|&(range, color)| {
+                    let (start, end) = columns_on(range, n, len).unwrap_or_default();
+                    drawn_ranges(&printed, start, end)
+                        .into_iter()
+                        .map(move |r| {
+                            let x = left + f(r.start as u64) * char_w;
+                            (x, f(r.len() as u64) * char_w, color)
+                        })
                 })
                 .collect();
             let reveal = reveals.get(&n).map(|reveal| {
@@ -618,7 +879,7 @@ impl Workspace {
                         .as_ref()
                         .map(|exact| (Arc::clone(exact), reveal.exact.clone(), y));
                 }
-                self.reveal_mark(id, n, row_h, gutter - column, cx)
+                self.reveal_mark(id, n, row_h, numbers_w, cx)
             });
             let mut row = div()
                 .absolute()
@@ -637,8 +898,9 @@ impl Workspace {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(column))
-                    .w(px(gutter - column))
+                    .left(px(numbers_left))
+                    .w(px(numbers_w))
+                    .pl(px(number_in))
                     .h_full()
                     .text_color(hsla(number_color))
                     .when_some(line.tint, |d, t| d.bg(hsla(theme.tint(t))))
@@ -663,9 +925,8 @@ impl Workspace {
                             let span = document.spans.get(s)?;
                             let before = document.text.get(line.range.start..span.range.start)?;
                             let chars = document.text.get(span.range.clone())?.chars().count();
-                            let x = gutter
-                                + f32::from(self.z(PAD))
-                                + f(before.chars().count() as u64) * char_w;
+                            let column = drawn(&printed, before.chars().count());
+                            let x = gutter + f32::from(self.z(PAD)) + f(column as u64) * char_w;
                             Some(
                                 div()
                                     .absolute()
@@ -744,7 +1005,14 @@ impl Workspace {
             } else {
                 0.0
             };
-            widest = widest.max(pad + f(shown.text.chars().count() as u64 + 2) * char_w + tail);
+            // A folded header's summary (`… 12 lines`, its padding).
+            let tail = tail
+                + folded.as_ref().map_or(0.0, |hidden| {
+                    f(hidden.len().to_string().len() as u64 + 10) * char_w
+                });
+            let hint_columns = inlays.iter().map(Inlay::width).sum::<usize>();
+            let columns = shown.text.chars().count() + hint_columns;
+            widest = widest.max(pad + f(columns as u64 + 2) * char_w + tail);
             let owner = commenting
                 .as_ref()
                 .filter(|(_, at, _)| *at == n)
@@ -756,6 +1024,7 @@ impl Workspace {
             // A row of only its text, its number and selections is painted,
             // not laid out; one with more keeps its elements.
             let plain = owner.is_none()
+                && folded.is_none()
                 && !field_edit
                 && marks.is_empty()
                 && pills.is_empty()
@@ -767,13 +1036,13 @@ impl Workspace {
             let number_pieces = if marked_number {
                 Vec::new()
             } else {
-                let at = snap(column, scale);
+                let at = snap(numbers_left, scale);
                 let tint = line
                     .tint
-                    .map(|t| Piece::Quad(at, snap(gutter - column, scale), hsla(theme.tint(t))));
+                    .map(|t| Piece::Quad(at, snap(numbers_w, scale), hsla(theme.tint(t))));
                 tint.into_iter()
                     .chain([Piece::Text {
-                        left: at,
+                        left: snap(numbers_left + number_in, scale),
                         runs: vec![self.text_run(number.len(), number_color, None)],
                         text: number,
                         clip: None,
@@ -797,9 +1066,14 @@ impl Workspace {
                         (right > left).then_some(Piece::Quad(left, right - left, color))
                     })
                     .collect();
+                let (text, runs) = if inlays.is_empty() {
+                    (shown.text, runs)
+                } else {
+                    self.with_inlays(&shown.text, &runs, &inlays, 0..shown.text.len())
+                };
                 pieces.push(Piece::Text {
                     left: content + clip + snap(f32::from(self.z(PAD)), scale),
-                    text: SharedString::from(shown.text),
+                    text: SharedString::from(text),
                     runs,
                     clip: Some((clip, f32::INFINITY)),
                     centered: false,
@@ -824,8 +1098,8 @@ impl Workspace {
                     // The line's code, then `// ` where the field goes.
                     (_, _, Some(edit)) => {
                         let end = document.code_end(n).min(shown.text.len());
-                        let code = shown.text.get(..end).unwrap_or("");
-                        let mut code_runs = runs_covering(&runs, 0, end);
+                        let (code, mut code_runs) =
+                            self.with_inlays(&shown.text, &runs, &inlays, 0..end);
                         code_runs.push(self.text_run(4, theme.role(Role::Comment), None));
                         let x = gutter
                             + f32::from(self.z(PAD))
@@ -834,10 +1108,14 @@ impl Workspace {
                         text.child(StyledText::new(format!("{code} // ")).with_runs(code_runs))
                     }
                     (Some(piece), Some(edit), None) => {
-                        let before = shown.text[..piece.range.start].to_owned();
-                        let after = shown.text[piece.range.end..].to_owned();
-                        let before_runs = runs_covering(&runs, 0, piece.range.start);
-                        let after_runs = runs_covering(&runs, piece.range.end, shown.text.len());
+                        let (before, before_runs) =
+                            self.with_inlays(&shown.text, &runs, &inlays, 0..piece.range.start);
+                        let (after, after_runs) = self.with_inlays(
+                            &shown.text,
+                            &runs,
+                            &inlays,
+                            piece.range.end..shown.text.len(),
+                        );
                         let columns_of = |text: &str| -> usize {
                             text.chars()
                                 .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
@@ -886,9 +1164,24 @@ impl Workspace {
                                 d.child(StyledText::new(after).with_runs(after_runs))
                             })
                     }
-                    _ => text.child(StyledText::new(shown.text).with_runs(runs)),
+                    _ => {
+                        let (hinted, runs) =
+                            self.with_inlays(&shown.text, &runs, &inlays, 0..shown.text.len());
+                        text.child(StyledText::new(hinted).with_runs(runs))
+                    }
                 };
                 body = body.child(text);
+                if let Some(hidden) = folded.clone() {
+                    // Weak evidence in the lines it hides.
+                    let weak = why.as_ref().is_some_and(|why| {
+                        hidden.clone().any(|m| {
+                            document.lines.get(m).is_some_and(|l| {
+                                l.spans.clone().any(|s| why.marks.contains_key(&s))
+                            })
+                        })
+                    });
+                    body = body.child(self.fold_summary(id, n, hidden.len(), weak, cx));
+                }
                 body = body.when(!pills.is_empty() || stub.is_some(), |d| {
                     d.child(
                         div()
@@ -917,6 +1210,15 @@ impl Workspace {
                 }
             }
             row = row.children(numbers);
+            if headed(&document.regions, n).next().is_some() {
+                row = row.child(self.fold_chevron(
+                    id,
+                    n,
+                    folded.is_some(),
+                    (chevrons_left, row_h),
+                    cx,
+                ));
+            }
             // The pc's arrow and the breakpoint, in the debug column; a
             // line made from instructions can take one.
             let settable = !line.addresses.is_empty();
@@ -942,14 +1244,15 @@ impl Workspace {
             for caret in &here {
                 row = row.child(caret_wash(caret, row_h));
                 let column = caret.column.unwrap_or_else(|| c_column(&document, n, None));
-                if let Some(x) = caret_at(f(u64::from(column))) {
+                let column = drawn(&printed, usize::try_from(column).unwrap_or(usize::MAX));
+                if let Some(x) = caret_at(f(column as u64)) {
                     carets.push(caret_bar(caret.color, (x, y, row_h)));
                 }
             }
             // One's own caret, as the others' are drawn (not while a field
             // or a struct in the pane takes the typing: it has its own).
             if n == state.c.line && !editing {
-                let column = state.c.column.min(len);
+                let column = drawn(&printed, state.c.column.min(len));
                 own = caret_at(f(column as u64))
                     .map(|x| caret_bar(self.own_caret(focused), (x, y, row_h)));
             }
@@ -962,16 +1265,22 @@ impl Workspace {
         }
         pane = pane.children(field_box);
         if let Some((lines, _)) = &block {
-            let top = (f(lines.start as u64) - f(first)) * row_h - offset;
+            let top = (f(visible.row(lines.start) as u64) - f(first)) * row_h - offset;
             pane = pane.children(self.render_inline_struct(id, top, gutter, row_h));
         }
-        let total = document.lines.len() as u64;
-        let bar = self.scrollbar(id, total, state.c.line as u64, state.c.scroll.anchor, rows);
+        let total = visible.rows() as u64;
+        let cursor_row = visible.row(state.c.line) as u64;
+        let bar = self.scrollbar(id, total, cursor_row, state.c.scroll.anchor, rows);
+        // The pc and the breakpoints by row (on a folded line, its fold's).
         let pc_line = self.c_pc_line(&document);
-        let overview = Self::c_overview(&debug, pc_line);
+        let row_of = |n: u64| usize::try_from(n).map_or(n, |n| visible.row(n) as u64);
+        let overview: Vec<_> = Self::c_overview(&debug, pc_line)
+            .into_iter()
+            .map(|(n, mark)| (row_of(n), mark))
+            .collect();
         let elsewhere = self.pc_elsewhere(
             id,
-            pc_line.map(|n| n as u64),
+            pc_line.map(|n| visible.row(n) as u64),
             first,
             self.settings.c_line_height,
         );
@@ -1004,12 +1313,14 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The line and the byte column under `position` in pane `id`'s C.
+    /// The line and the byte column under `position` in pane `id`'s C,
+    /// whether it is on the scrollbar, and whether on a hint (the byte
+    /// then its argument's first, no token under it).
     fn c_hit(
         &self,
         id: PaneId,
         position: Point<Pixels>,
-    ) -> Option<(Arc<CDocument>, usize, usize, bool)> {
+    ) -> Option<(Arc<CDocument>, usize, usize, bool, bool)> {
         let document = Arc::clone(self.document(self.layout.active(id)?)?);
         let state = self.panes.get(&id)?;
         let b = state.bounds.get();
@@ -1017,18 +1328,23 @@ impl Workspace {
         let y = f32::from(position.y - b.origin.y);
         let on_bar = x > f32::from(b.size.width) - f32::from(self.z(SCROLLBAR));
         let row = self.row(self.settings.c_line_height);
-        let line = state.c.scroll.anchor.line
+        let row = state.c.scroll.anchor.line
             + crate::workspace::rows_in(y + state.c.scroll.anchor.offset + 1.0, row)
             - 1;
-        let line = usize::try_from(line).ok()?;
+        // The line on the row (past the last: one past the end).
+        let line = self
+            .c_shown(id, &document)
+            .line(usize::try_from(row).ok()?)
+            .unwrap_or(document.lines.len());
         let text_x = (x - self.c_gutter(id, &document)).max(0.0) + state.c.side.x;
-        let col = column(
+        let at = column(
             text_x - f32::from(self.z(PAD)),
             self.char_width.unwrap_or(8.0),
         );
+        let (col, on_hint) = text_column(&self.c_inlays(&document, line, None), at);
         let text = document.line_text(line);
         let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
-        Some((document, line, byte, on_bar))
+        Some((document, line, byte, on_bar, on_hint))
     }
 
     fn c_down(
@@ -1057,7 +1373,7 @@ impl Workspace {
         if self.layout.focused() != id {
             self.focus_pane(id, window, cx);
         }
-        let Some((document, line, byte, on_bar)) = self.c_hit(id, e.position) else {
+        let Some((document, line, byte, on_bar, on_hint)) = self.c_hit(id, e.position) else {
             return;
         };
         if on_bar {
@@ -1071,7 +1387,7 @@ impl Workspace {
         if line >= document.lines.len() {
             return;
         }
-        let span = document.span_at(line, byte);
+        let span = (!on_hint).then(|| document.span_at(line, byte)).flatten();
         // Ctrl+click or a middle click on a name (a function's, a
         // global's): what it names in a new tab.
         let named = span
@@ -1191,11 +1507,7 @@ impl Workspace {
         state.c.column = at.column;
         state.c.span = Some(label);
         state.c.highlight = Some(CHighlight::Text(document.span_text(label).to_owned()));
-        state
-            .c
-            .scroll
-            .anchor
-            .reveal(line as u64, document.lines.len() as u64, rows, rows / 3);
+        self.c_reveal(id, document, line, rows / 3);
         self.moved(id);
         cx.notify();
         true
@@ -1211,7 +1523,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((document, line, byte, on_bar)) = self.c_hit(id, e.position) else {
+        let Some((document, line, byte, on_bar, _)) = self.c_hit(id, e.position) else {
             return;
         };
         if on_bar {
@@ -1253,7 +1565,7 @@ impl Workspace {
         }
         let hit = self.c_hit(id, e.position);
         if e.dragging()
-            && let Some((document, line, byte, _)) = &hit
+            && let Some((document, line, byte, ..)) = &hit
             && self.c_drag(id, document, *line, *byte)
         {
             cx.notify();
@@ -1261,8 +1573,8 @@ impl Workspace {
         }
         let span = hit
             .as_ref()
-            .filter(|(_, _, _, on_bar)| !on_bar)
-            .and_then(|(d, line, byte, _)| d.span_at(*line, *byte).map(|s| (Arc::clone(d), s)));
+            .filter(|(_, _, _, on_bar, on_hint)| !on_bar && !on_hint)
+            .and_then(|(d, line, byte, ..)| d.span_at(*line, *byte).map(|s| (Arc::clone(d), s)));
         let link = span.as_ref().map(|(d, s)| Link::C {
             function: d.function,
             view: d.view,
@@ -1664,10 +1976,12 @@ impl Workspace {
             .get(start..document.spans.get(span)?.range.start)?;
         let row = self.row(self.settings.c_line_height);
         let b = state.bounds.get();
+        let column = self.c_drawn(document, line, before.chars().count());
         let x = self.c_gutter(id, document)
             + f32::from(self.z(PAD))
-            + f(before.chars().count() as u64) * self.char_width.unwrap_or(8.0);
-        let rows = (line as u64).checked_sub(state.c.scroll.anchor.line)?;
+            + f(column as u64) * self.char_width.unwrap_or(8.0);
+        let rows = (self.c_shown(id, document).row(line) as u64)
+            .checked_sub(state.c.scroll.anchor.line)?;
         let y = f(rows + 1) * row - state.c.scroll.anchor.offset;
         Some(Point {
             x: b.origin.x + px(x),

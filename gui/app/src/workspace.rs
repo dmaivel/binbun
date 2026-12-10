@@ -1591,15 +1591,15 @@ impl Workspace {
         let Some(state) = self.panes.get_mut(&id) else {
             return;
         };
-        let total = document.lines.len() as u64;
         // Printed again: its characters are not those selected.
         state.c.selection = Text::default();
+        let mut reveal = None;
         if let Some((anchor, ordinal)) = state.c.restore.take() {
             state.c.span = document.nth_anchor(&anchor, ordinal);
             if let Some(line) = state.c.span.and_then(|s| document.line_of_span(s)) {
                 state.c.line = line;
                 state.c.column = indentation(document, line);
-                state.c.scroll.anchor.reveal(line as u64, total, rows, 3);
+                reveal = Some((line, 3));
             }
             state.c.target = None;
         } else if let Some(address) = state.c.target.take() {
@@ -1607,13 +1607,12 @@ impl Workspace {
             state.c.line = line;
             state.c.column = indentation(document, line);
             state.c.span = None;
-            state
-                .c
-                .scroll
-                .anchor
-                .reveal(line as u64, total, rows, rows / 3);
+            reveal = Some((line, rows / 3));
         }
         state.c.line = state.c.line.min(document.lines.len().saturating_sub(1));
+        if let Some((line, margin)) = reveal {
+            self.c_reveal(id, document, line, margin);
+        }
     }
 
     /// Asks for the C every visible C tab, the peek card and the shown
@@ -1890,12 +1889,7 @@ impl Workspace {
                     if target != function {
                         state.c.scroll.anchor = ScrollAnchor::default();
                     }
-                    state.c.scroll.anchor.reveal(
-                        line as u64,
-                        document.lines.len() as u64,
-                        rows_c,
-                        rows_c / 3,
-                    );
+                    self.c_reveal(id, &document, line, rows_c / 3);
                 } else {
                     state.c.target = Some(address);
                     state.c.scroll.anchor = ScrollAnchor::default();
@@ -1971,6 +1965,8 @@ impl Workspace {
     /// following it); the sync group follows (but a tab following
     /// another's cursor, which follows only that).
     pub fn moved(&mut self, id: PaneId) {
+        // A C cursor landing in a fold opens it.
+        self.c_cursor_landed(id);
         let address = self.cursor_address(id);
         if let Some(address) = address
             && matches!(
@@ -2298,8 +2294,8 @@ impl Workspace {
         {
             session.relist(options);
         }
-        // The C options (`c.types`, `c.declarations`, `c.names`,
-        // `c.spacing`): the C panes print again at once.
+        // The C options (`Settings::c_style`'s: braces, indentation, names,
+        // types…): the C panes print again at once.
         if let Some(session) = &self.session {
             session.set_style(self.settings.c_style(session.style()));
         }
@@ -2415,6 +2411,7 @@ impl Workspace {
         let named = matches!(target, Target::Function | Target::Name);
         let number = self.number_under_cursor();
         let symbols = self.session.as_ref().and_then(Session::symbols_bar);
+        let (foldable, folded) = self.c_fold_facts();
         Facts {
             open: self.session.is_some(),
             processor: Processor::of(self.processor_setting().as_deref()),
@@ -2491,6 +2488,8 @@ impl Workspace {
             downloading: matches!(symbols, Some(Bar::Downloading { .. })),
             listing: self.shows_listing(),
             c: matches!(kind, Some(TabKind::C { .. })),
+            foldable,
+            folded,
             refusals: self.refusals(),
             live: self.collab.live(),
             session_panel: self.panel_shown(Panel::Session(Tab::Chat)),
@@ -2555,6 +2554,7 @@ impl Workspace {
             || self.collab_command(command, window, cx)
             || self.talk_command(command, window, cx)
             || self.debug_command(command, window, cx)
+            || self.c_fold_command(command, window, cx)
         {
             cx.notify();
             return;
@@ -2672,7 +2672,12 @@ impl Workspace {
             | Command::Registers
             | Command::Stack
             | Command::Breakpoints
-            | Command::Modules => {}
+            | Command::Modules
+            // Taken by `c_fold_command`.
+            | Command::Fold
+            | Command::Unfold
+            | Command::FoldAll
+            | Command::UnfoldAll => {}
             Command::SaveProject => {
                 self.apply_struct_tab(id, window, cx);
                 if let Some(Err(error)) = self.session.as_ref().map(Session::save) {
@@ -3105,9 +3110,12 @@ impl Workspace {
         };
         let height = self.line_height(id);
         let rows = self.rows(id, height);
+        // The C's rows: its lines not folded away (the cursor steps over a
+        // fold).
+        let shown = self.document(&kind).map(|d| self.c_shown(id, d));
         let total = match &kind {
             TabKind::Listing => self.listing.as_ref().map_or(0, |l| l.len()),
-            TabKind::C { .. } => self.document(&kind).map_or(0, |d| d.lines.len() as u64),
+            TabKind::C { .. } => shown.as_ref().map_or(0, |s| s.rows() as u64),
             TabKind::Strings | TabKind::Xrefs { .. } | TabKind::Folder(_) => {
                 self.panes.get(&id).map_or(0, |s| s.list.rows.len() as u64)
             }
@@ -3144,10 +3152,14 @@ impl Workspace {
             TabKind::C { .. } => {
                 let at = TextPos::new(state.c.line, state.c.column);
                 state.c.selection.leave(at, extend);
-                let line = step(state.c.line as u64);
-                state.c.line = usize::try_from(line).unwrap_or(0);
+                let shown = shown.unwrap_or_default();
+                let row = step(shown.row(state.c.line) as u64);
+                state.c.line = usize::try_from(row)
+                    .ok()
+                    .and_then(|row| shown.line(row))
+                    .unwrap_or(state.c.line);
                 state.c.span = None;
-                state.c.scroll.reveal(line, total, rows, 2);
+                state.c.scroll.reveal(row, total, rows, 2);
             }
             TabKind::Strings | TabKind::Xrefs { .. } | TabKind::Folder(_) => {
                 let to = step(state.list.selected as u64);

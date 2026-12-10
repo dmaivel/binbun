@@ -1333,10 +1333,12 @@ impl Workspace {
                 .and_then(|s| document.spans.get(s))
                 .map_or(line_start, |span| span.range.start);
             let column = document.text.get(line_start..start)?.chars().count();
+            let column = self.c_drawn(document, line, column);
             let row_h = self.row(self.settings.c_line_height);
             let anchor = state.c.scroll.anchor;
             let x = self.c_text_left(id, document) + f(column as u64) * cw - state.c.side.x;
-            let y = f((line as u64).checked_sub(anchor.line)?) * row_h - anchor.offset;
+            let row = self.c_shown(id, document).row(line) as u64;
+            let y = f(row.checked_sub(anchor.line)?) * row_h - anchor.offset;
             (x, y, row_h)
         } else {
             return None;
@@ -1898,7 +1900,13 @@ impl Workspace {
         let b = state.bounds.get();
         let height = self.line_height(id);
         let (line, top) = match self.layout.active(id) {
-            Some(TabKind::C { .. }) => (state.c.line as u64, state.c.scroll.anchor.line),
+            // The cursor's row: the lines folded above it take none.
+            Some(TabKind::C { .. }) => (
+                self.c_document(id)
+                    .map_or(state.c.line, |d| self.c_shown(id, &d).row(state.c.line))
+                    as u64,
+                state.c.scroll.anchor.line,
+            ),
             _ => (state.listing.cursor, state.listing.scroll.anchor.line),
         };
         let y = f(line.saturating_sub(top) + 1) * self.row(height);

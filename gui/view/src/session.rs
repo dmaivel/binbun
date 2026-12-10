@@ -1929,7 +1929,7 @@ fn pump(
                 Event::Document {
                     function,
                     view,
-                    result: result.map(|document| Arc::new(CDocument::new(&document))),
+                    result: result.map(|document| Arc::new(c_document(session, &document))),
                 }
             }
             SessionEvent::Unresolved(unresolved) => Event::Unresolved(
@@ -1957,6 +1957,19 @@ fn pump(
         }
         wake();
     }
+}
+
+/// `document` as the view shows it, its calls' hints found with the
+/// prototypes of the session in use ([`CDocument::hint`]; none before its
+/// functions are recovered).
+fn c_document(session: &Weak<Lineage>, document: &Arc<binbun_session::Document>) -> CDocument {
+    let mut out = CDocument::new(document);
+    if let Some(session) = session.upgrade().map(|lineage| lineage.session())
+        && let Some(database) = session.database()
+    {
+        out.hint(&document.decompiled.l2, &database.prototypes());
+    }
+    out
 }
 
 /// Has the session build the listing under `options` on a thread of its

@@ -709,10 +709,7 @@ impl Workspace {
                 .and_then(|s| s.unified.flat.as_ref())
                 .map_or(0, |f| f.len() as u64)
         } else if c {
-            self.layout
-                .active(id)
-                .and_then(|k| self.document(k))
-                .map_or(0, |d| d.lines.len() as u64)
+            self.c_rows_total(id)
         } else {
             self.listing.as_ref().map_or(0, |l| l.len())
         };
@@ -1075,10 +1072,7 @@ impl Workspace {
         } else if ir {
             self.ir_total(id)
         } else if c {
-            self.layout
-                .active(id)
-                .and_then(|k| self.document(k))
-                .map_or(0, |d| d.lines.len() as u64)
+            self.c_rows_total(id)
         } else {
             self.listing.as_ref().map_or(0, |l| l.len())
         };

@@ -11,7 +11,8 @@
 //!   `U`, `D`, `A`, `*`, `P`, Edit and Delete Function make them at the
 //!   cursor, or why they cannot apply there.
 //! - [`cdoc`]: one function's C as lines of tokens with provenance, the
-//!   statement tints linking it to the listing, and the rename field.
+//!   statement tints linking it to the listing, the rename field, and
+//!   its calls' parameter hints.
 //! - [`comment`]: the comment field, typed in place in the listing and
 //!   the C.
 //! - [`graph`]: the graph view of a function: blocks laid out once, the

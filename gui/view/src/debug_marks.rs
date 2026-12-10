@@ -8,7 +8,8 @@
 //! instruction, else the nearest statement after it), underlining only
 //! the stop line's tokens that came from the pc. A C line's breakpoint is
 //! drawn on the line it was set on where its entry instructions are
-//! there, else on their lines; an instruction's on its line.
+//! there, else on their lines; an instruction's on its line. A line
+//! folded away has its marks on its fold's header ([`CMarks::onto`]).
 //!
 //! The unified listing marks an instruction's own row, else the header
 //! of the folded card or block hiding it (the arrow alone), and opens
@@ -19,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::cdoc::CDocument;
+use crate::cdoc::folds::Shown;
 use crate::debug::{BreakpointView, DebugView, Glyph};
 use crate::graph::Graph;
 use crate::hex::{HexImage, Overlay};
@@ -214,6 +216,24 @@ pub struct CMarks {
 }
 
 impl CMarks {
+    /// The marks as `shown` shows the lines: a folded line's on its
+    /// fold's header (the stop's and the caller's arrows; its breakpoint,
+    /// the most telling of those there). The pc's tokens stay on their
+    /// line.
+    #[must_use]
+    pub fn onto(self, shown: &Shown) -> Self {
+        Self {
+            stop: self.stop.map(|n| shown.shown(n)),
+            caller: self.caller.map(|n| shown.shown(n)),
+            pc_spans: self.pc_spans,
+            breakpoints: shown.onto(self.breakpoints, |at, more| {
+                if telling(more.glyph) > telling(at.glyph) {
+                    *at = more;
+                }
+            }),
+        }
+    }
+
     /// The arrow on line `n`, if any (the stop's wins).
     pub fn arrow(&self, n: usize) -> Option<Arrow> {
         if self.stop == Some(n) {

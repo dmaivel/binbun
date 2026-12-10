@@ -157,6 +157,12 @@ impl Workspace {
         debug_marks::c_marks(&self.debug, document, |a| self.of_document(document, a))
     }
 
+    /// The debugger's marks in `document` as pane `id` shows its lines: a
+    /// folded line's on its fold's header.
+    pub(crate) fn c_debug_in(&self, id: PaneId, document: &CDocument) -> CMarks {
+        self.c_debug(document).onto(&self.c_shown(id, document))
+    }
+
     /// The line of `document` the pc is on, if it is in its function.
     pub(crate) fn c_pc_line(&self, document: &CDocument) -> Option<usize> {
         self.debug
@@ -173,8 +179,9 @@ impl Workspace {
             .is_some_and(|(f, _)| f == document.function)
     }
 
-    /// The rows of pane `id` (the listing's or the C's) under `position`
-    /// (the window's), counted as its clicks count them.
+    /// The row of pane `id` (the listing's; the C's line, its folds
+    /// skipped) under `position` (the window's), counted as its clicks
+    /// count them.
     fn debug_row_at(&self, id: PaneId, position: Point<Pixels>) -> Option<u64> {
         let c = matches!(self.layout.active(id), Some(TabKind::C { .. }));
         let state = self.panes.get(&id)?;
@@ -187,7 +194,15 @@ impl Workspace {
             )
         };
         let y = f32::from(position.y - state.bounds.get().origin.y);
-        Some(anchor.line + rows_in(y + anchor.offset + 1.0, self.row(height)) - 1)
+        let row = anchor.line + rows_in(y + anchor.offset + 1.0, self.row(height)) - 1;
+        if !c {
+            return Some(row);
+        }
+        let document = self.c_document(id)?;
+        let line = self
+            .c_shown(id, &document)
+            .line(usize::try_from(row).ok()?)?;
+        Some(line as u64)
     }
 
     /// Pane `id`'s debug column, over its rows' cells: the pointer there
@@ -255,7 +270,7 @@ impl Workspace {
             let document = self.document(kind)?;
             let n = usize::try_from(row).ok()?;
             let line = document.lines.get(n)?;
-            match self.c_debug(document).breakpoints.get(&n) {
+            match self.c_debug_in(id, document).breakpoints.get(&n) {
                 Some(drawn) => self.debug.breakpoints.iter().find(|b| b.id == drawn.id),
                 None if line.addresses.is_empty() => return None,
                 None => None,
@@ -284,7 +299,7 @@ impl Workspace {
                 let Ok(n) = usize::try_from(row) else {
                     return;
                 };
-                let drawn = self.c_debug(&document).breakpoints.get(&n).copied();
+                let drawn = self.c_debug_in(id, &document).breakpoints.get(&n).copied();
                 match drawn {
                     Some(drawn) => Some(Request::RemoveBreakpoint(drawn.id)),
                     None => document

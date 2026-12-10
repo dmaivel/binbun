@@ -366,7 +366,8 @@ impl Workspace {
     }
 
     /// Shift+Left or Shift+Right in pane `id`'s C: the selection extended
-    /// by a character, across line breaks.
+    /// by a character, across line breaks (and the folds between lines:
+    /// the selection takes their lines).
     fn c_step(&mut self, id: PaneId, right: bool) {
         let Some(document) = self
             .layout
@@ -376,6 +377,7 @@ impl Workspace {
         else {
             return;
         };
+        let shown = self.c_shown(id, &document);
         let Some(state) = self.panes.get_mut(&id) else {
             return;
         };
@@ -385,17 +387,18 @@ impl Workspace {
             .c
             .selection
             .leave(TextPos::new(state.c.line, state.c.column), true);
+        let row = shown.row(line);
         let (line, column) = if right {
             if column < len(line) {
                 (line, column + 1)
-            } else if line + 1 < document.lines.len() {
-                (line + 1, 0)
+            } else if let Some(after) = shown.line(row + 1) {
+                (after, 0)
             } else {
                 (line, column)
             }
         } else if column > 0 {
             (line, column - 1)
-        } else if let Some(before) = line.checked_sub(1) {
+        } else if let Some(before) = row.checked_sub(1).and_then(|row| shown.line(row)) {
             (before, len(before))
         } else {
             (line, column)
@@ -406,16 +409,16 @@ impl Workspace {
     }
 
     /// Pane `id`'s C cursor moved within `document` by a selection's key:
-    /// its token under it, its line shown, the sync group told.
+    /// its token under it, its line shown (the folds hiding it opened),
+    /// the sync group told.
     fn c_moved(&mut self, id: PaneId, document: &CDocument) {
-        let rows = self.rows(id, self.settings.c_line_height);
         let Some(state) = self.panes.get_mut(&id) else {
             return;
         };
-        let text = document.line_text(state.c.line);
-        state.c.span = document.span_at(state.c.line, byte_at(text, state.c.column));
-        let total = document.lines.len() as u64;
-        state.c.scroll.reveal(state.c.line as u64, total, rows, 2);
+        let line = state.c.line;
+        let text = document.line_text(line);
+        state.c.span = document.span_at(line, byte_at(text, state.c.column));
+        self.c_reveal(id, document, line, 2);
         self.moved(id);
     }
 
