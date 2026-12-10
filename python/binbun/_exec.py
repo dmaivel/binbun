@@ -22,6 +22,9 @@ def main() -> int:
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, signal.SIG_DFL)
+    if sys.platform != "linux":
+        print("binbun._exec: the debugger's helper runs on Linux only", file=sys.stderr)
+        return 127
     error = _native._exec(sys.argv[1:])
     print(f"binbun._exec: {error}", file=sys.stderr)
     return 127

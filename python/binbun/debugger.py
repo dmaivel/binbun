@@ -164,8 +164,22 @@ from binbun._helpers import (
 from binbun.ir import Type
 
 if TYPE_CHECKING:
-    from binbun._native import CDocument, Database, Function, _Target
+    from binbun._native import CDocument, Database, Function
     from binbun.ir import L2
+
+    # The debugger's natives are Linux's alone (`_native.pyi`): elsewhere
+    # they are typed loosely, so that the package type-checks everywhere.
+    if sys.platform == "linux":
+        from binbun._native import _Symbols, _Target, _Value
+    else:
+        _Symbols = Any
+        _Target = Any
+        _Value = Any
+
+if sys.platform == "linux":
+    _debug = _native
+else:
+    _debug: Any = _native
 
 __all__ = [
     "ALLOCATORS",
@@ -557,7 +571,7 @@ class Frame:
             raise DebuggerError(f"frame {self.index} is in none of the database's functions")
         # The engine's values are of the exact view's L2: their types too.
         types = target._l2(self.function).types
-        found = _native._frame_variables(
+        found = _debug._frame_variables(
             target._native, target.db, self.live_address, self.cfa, self.how, list(self.registers.items())
         )
         return [Value(native, types) for _kind, _where, native in found]
@@ -592,11 +606,11 @@ class Value:
 
     __slots__ = ("_native", "_types")
 
-    def __init__(self, native: _native._Value, types: Sequence[Type]) -> None:
+    def __init__(self, native: _Value, types: Sequence[Type]) -> None:
         self._native = native
         self._types = types
 
-    def _made(self, native: _native._Value) -> Value:
+    def _made(self, native: _Value) -> Value:
         return Value(native, self._types)
 
     @property
@@ -1252,7 +1266,7 @@ class Target:
         self._output: Output | None = None
         self._l2s: dict[tuple[int, int, int], L2] = {}
         self._tracker: _helpers._Tracker | None = None
-        self._symbol_tables: dict[str, _native._Symbols | None] = {}
+        self._symbol_tables: dict[str, _Symbols | None] = {}
         self._entry_address: int | None = None
         self._told: _PresenceStop | None = None
         self.breakpoints = Breakpoints(self)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import os
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -25,8 +26,20 @@ from binbun._allocators import (
 from binbun._errors import BinbunError, DebuggerError, StateError, UnsupportedError
 
 if TYPE_CHECKING:
-    from binbun._native import CDocument, CLine, Database, Function, _Symbols
+    from binbun._native import CDocument, CLine, Database, Function
+
+    if sys.platform == "linux":
+        from binbun._native import _Symbols
+    else:
+        _Symbols = Any
     from binbun.debugger import Frame, SignalStop, Target
+
+# The debugger's natives are Linux's alone (`_native.pyi`): elsewhere they
+# are typed loosely, so that the package type-checks on every platform.
+if sys.platform == "linux":
+    _debug = _native
+else:
+    _debug: Any = _native
 
 PAGE = 4096
 """The page size on x86-64 Linux."""
@@ -191,7 +204,7 @@ class _Look:
         target._stopped()
         self.target = target
         self._frames: list[Frame] | None = None
-        self._describer = _native._describer(target._native, target.db)
+        self._describer = _debug._describer(target._native, target.db)
         self._infos: dict[int, AddressInfo] = {}
         self.decompiled: dict[int, CDocument | None] = {}
 
@@ -277,7 +290,7 @@ def _symbols(target: Target, path: str) -> _Symbols | None:
     tables = target._symbol_tables
     if path not in tables:
         try:
-            tables[path] = _native._symbols(path)
+            tables[path] = _debug._symbols(path)
         except (OSError, ValueError):
             tables[path] = None
     return tables[path]
@@ -1317,7 +1330,7 @@ def triage(target: Target) -> Triage:
     stop = target._stopped()
     if not isinstance(stop, SignalStop):
         raise StateError(f"the stop is not a fault: {stop!r} (triage reads a signal's stop)")
-    found = _native._triage(target._native, target.db)
+    found = _debug._triage(target._native, target.db)
     if found is None:
         raise StateError(f"the stop is not a fault: {stop!r} (triage reads a signal's stop)")
     facts = found.facts()
