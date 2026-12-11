@@ -86,7 +86,7 @@ pub struct GlobalField {
     pub offset: u64,
     /// Its size in bytes.
     pub bytes: u64,
-    /// Its name as the C prints it (`field_4`, `unknown_8`; an array's
+    /// Its name as the C prints it (`dword_4`, `unknown_8`; an array's
     /// element `[i]`; empty for a value's whole).
     pub name: String,
     /// How many references start in its bytes.
@@ -663,6 +663,20 @@ impl<'a> Database<'a> {
         }
     }
 
+    /// The name the C gives the global starting at `start` where nothing
+    /// names it: IDA's word for its type over the whole program (found
+    /// with `callers`: [`Types::vocabulary`], a pointer's `off`; `unk`
+    /// where none is known) and its address in hex (`qword_136450`).
+    pub fn automatic_global_name(&self, callers: &Callers, start: u64) -> String {
+        let word = callers
+            .schemes
+            .globals()
+            .get(start)
+            .and_then(|ty| self.global_table(callers, ty))
+            .map_or("unk", |(types, id)| types.vocabulary(id, "off"));
+        format!("{word}_{start:x}")
+    }
+
     /// The fields of a global of type `ty` (found with `callers`) as a
     /// hex view overlays them: a struct's members (named as the C names
     /// them; the bytes no access reaches too), an array's elements (`[i]`),
@@ -681,10 +695,9 @@ impl<'a> Database<'a> {
             Some((types, AstType::Struct(aggregate) | AstType::Union(aggregate))) => {
                 for member in &aggregate.fields {
                     let bytes = types.width(member.ty).map_or(0, |bits| bits / 8);
-                    let name = member
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("field_{:x}", member.offset));
+                    let name = member.name.clone().unwrap_or_else(|| {
+                        format!("{}_{:x}", types.vocabulary(member.ty, "ptr"), member.offset)
+                    });
                     fields.push((member.offset, bytes, name));
                 }
             }

@@ -1109,12 +1109,15 @@ fn synthesised_struct(name: &str) -> bool {
 }
 
 /// Whether `name` is the name type synthesis gives the field at `offset`
-/// of a struct it lays out (`field_<offset>`, hexadecimal) or the bytes
-/// between two fields (`unknown_<offset>`).
+/// of a struct it lays out (IDA's word for its type and its offset in
+/// hexadecimal: `qword_10`, `ptr_20`, `stru_30`) or the bytes between
+/// two fields (`unknown_<offset>`).
 fn synthesised_field(name: &str, offset: u64) -> bool {
+    const WORDS: [&str; 9] = [
+        "byte", "word", "dword", "qword", "xmmword", "ymmword", "ptr", "stru", "unk",
+    ];
     name.starts_with("unknown_")
-        || name
-            .strip_prefix("field_")
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-            == Some(offset)
+        || name.rsplit_once('_').is_some_and(|(word, hex)| {
+            WORDS.contains(&word) && u64::from_str_radix(hex, 16).ok() == Some(offset)
+        })
 }
