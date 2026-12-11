@@ -11,6 +11,7 @@
 //! [`threads`]).
 
 mod callers;
+mod pool;
 mod stream;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,7 +68,10 @@ use crate::summary::Summaries;
 use crate::target::{convention, setup};
 
 pub use binbun_decompile::typing::Outcome;
+pub(crate) use callers::{Lowerer, callers_on};
 pub use callers::{Callers, callers, callers_for};
+pub(crate) use pool::Pool;
+pub(crate) use stream::{Lifted, stream_kept, stream_on};
 pub use stream::{Interfaces, stream, stream_parallel};
 
 /// The threads whole-program decompilation works on
@@ -76,6 +80,15 @@ pub use stream::{Interfaces, stream, stream_parallel};
 /// as many as the process may run at once
 /// ([`std::thread::available_parallelism`], which honours the CPU
 /// affinity `taskset` sets), else one.
+/// TEMP phase timing.
+pub fn phase(what: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if std::env::var_os("BINBUN_PHASES").is_some() {
+        let start = START.get_or_init(std::time::Instant::now);
+        eprintln!("phase {:8.3} {what}", start.elapsed().as_secs_f64());
+    }
+}
+
 pub fn threads() -> usize {
     std::env::var("BINBUN_THREADS")
         .ok()

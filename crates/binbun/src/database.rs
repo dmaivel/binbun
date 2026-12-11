@@ -33,8 +33,8 @@ use crate::corrections::{self, Bounds, Corrections, Item};
 use crate::data::ImageData;
 use crate::debug::DebugInfo;
 use crate::decompile::{
-    self, Callers, ImageFacts, Interfaces, Options, Output, Prepared, View, callers_for,
-    decompile_l1, exceptions, stream_parallel,
+    self, Callers, ImageFacts, Interfaces, Lifted, Lowerer, Options, Output, Pool, Prepared, View,
+    callers_for, callers_on, decompile_l1, exceptions, stream_kept, stream_on,
 };
 use crate::funclets;
 use crate::lift::ImageEnvironment;
@@ -484,6 +484,7 @@ impl<'a> Database<'a> {
                 &prototypes,
                 disabled,
                 &[View::Exact, View::Reading],
+                None,
             )
             .into_iter();
         [
@@ -519,19 +520,22 @@ impl<'a> Database<'a> {
         disabled: &[String],
         view: View,
     ) -> Arc<Callers> {
-        self.callers_of(version, prototypes, disabled, &[view])
+        self.callers_of(version, prototypes, disabled, &[view], None)
             .pop()
             .unwrap_or_default()
     }
 
     /// [`Self::callers_with`] of each of `views`, in its order: those not
-    /// kept are found together, in one pass ([`callers_for`]), and kept.
-    fn callers_of(
-        &self,
+    /// kept are found together, in one pass ([`callers_for`]), and kept;
+    /// `on` a pool, keeping each function's L1 where given
+    /// ([`callers_on`]).
+    fn callers_of<'s>(
+        &'s self,
         version: u64,
-        prototypes: &UserPrototypes<'_>,
-        disabled: &[String],
+        prototypes: &'s UserPrototypes<'_>,
+        disabled: &'s [String],
         views: &[View],
+        on: Option<(&Pool<'s>, &'s Lifted)>,
     ) -> Vec<Arc<Callers>> {
         let keys: Vec<CacheKey> = views
             .iter()
@@ -564,19 +568,37 @@ impl<'a> Database<'a> {
             missing.dedup();
             missing
         };
+        decompile::phase("references");
         let references = self.references();
-        let found = callers_for(
-            self.image,
-            &self.program,
-            self.summaries(),
-            references,
-            prototypes,
-            &self.data,
-            disabled,
-            decompile::threads(),
-            &missing,
-            &self.progress,
-        );
+        decompile::phase("callers_for");
+        let found = match on {
+            Some((pool, lifted)) => {
+                let lowerer = Lowerer {
+                    image: self.image,
+                    program: &self.program,
+                    summaries: self.summaries(),
+                    prototypes,
+                    data: &self.data,
+                    disabled,
+                    threads: decompile::threads(),
+                    progress: &self.progress,
+                    lifted,
+                };
+                callers_on(pool, lowerer, references, &missing)
+            }
+            None => callers_for(
+                self.image,
+                &self.program,
+                self.summaries(),
+                references,
+                prototypes,
+                &self.data,
+                disabled,
+                decompile::threads(),
+                &missing,
+                &self.progress,
+            ),
+        };
         let mut cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
         // What older user types found is never asked for again.
         cache.retain(|(other, ..), _| *other >= version);
@@ -814,28 +836,60 @@ impl<'a> Database<'a> {
         ready: impl FnMut(T),
     ) {
         let (version, prototypes) = self.versioned();
-        let callers = self.callers_with(version, &prototypes, &options.disabled, options.view);
-        let summaries = self.summaries();
         let built_in = funclets::built_in(self.image, &self.program);
+        let lifted = Lifted::default();
+        let work = |id: FunctionId, prepared: Result<Prepared, String>, interfaces: &Interfaces| {
+            let entry = self.function(id).map_or(0, |function| function.entry);
+            (!built_in.contains(&entry))
+                .then(|| work(self.output(id, prepared, interfaces, &prototypes, options)))
+        };
         let mut ready = ready;
-        stream_parallel(
-            self.image,
-            &self.program,
-            summaries,
-            &callers,
-            &options.disabled,
-            threads,
-            |id, prepared, interfaces| {
-                let entry = self.function(id).map_or(0, |function| function.entry);
-                (!built_in.contains(&entry))
-                    .then(|| work(self.output(id, prepared, interfaces, &prototypes, options)))
-            },
-            |done| {
-                if let Some(done) = done {
-                    ready(done);
-                }
-            },
-        );
+        let ready = |done: Option<T>| {
+            if let Some(done) = done {
+                ready(done);
+            }
+        };
+        let disabled = options.disabled.as_slice();
+        Pool::scope(threads, |pool| {
+            decompile::phase("callers");
+            let callers = self
+                .callers_of(
+                    version,
+                    &prototypes,
+                    disabled,
+                    &[options.view],
+                    Some((pool, &lifted)),
+                )
+                .pop()
+                .unwrap_or_default();
+            decompile::phase("final");
+            let known = Interfaces::of(&self.program, &callers);
+            let summaries = self.summaries();
+            if threads <= 1 {
+                let mut ready = ready;
+                stream_kept(
+                    self.image,
+                    &self.program,
+                    summaries,
+                    &known,
+                    disabled,
+                    &lifted,
+                    |id, prepared, known| ready(work(id, prepared, known)),
+                );
+            } else {
+                stream_on(
+                    pool,
+                    self.image,
+                    &self.program,
+                    summaries,
+                    Arc::new(known),
+                    disabled,
+                    &lifted,
+                    &work,
+                    ready,
+                );
+            }
+        });
     }
 
     /// Function `id`, `prepared` in L1 with its callees' `interfaces`,

@@ -227,10 +227,8 @@
 //! not at stake.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun_decompile::data::Data;
 use binbun_decompile::lower::{
@@ -242,7 +240,8 @@ use binbun_decompile::typing::{Argument, Class, FunctionTypes, Schemes, Summary}
 use binbun_loader::{Image, SymbolSource};
 use binbun_semantics::ir::RegisterId;
 
-use super::stream::{Moved, interface, lower_ahead, round_ahead};
+use super::pool::Pool;
+use super::stream::{Lifted, Moved, interface, lower_ahead, round_ahead};
 use super::{Interfaces, Prepared, decompile_l1, with_context_reading};
 use crate::analysis::names;
 use crate::cfg::{Destination, Exit, FunctionId, Program};
@@ -363,10 +362,10 @@ pub fn callers(
 
 /// [`callers`] under each of `assume` (the reading view's assumption or
 /// not), in its order, found together: the sweeps, which no assumption
-/// changes, run once, and [`settle`] lifts a function once a round for
+/// changes, run once, and [`settle`] lowers a function once a round for
 /// every view that finds it again. Each is the same as found alone; both
 /// views together cost little more than one. Each sweep and round is a
-/// pass of `progress`, each function lifted a step.
+/// pass of `progress`, each function lowered a step.
 #[expect(
     clippy::too_many_arguments,
     reason = "what the sweep reads of the program, and how to share the lifting"
@@ -383,8 +382,7 @@ pub fn callers_for(
     assume: &[bool],
     progress: &Progress,
 ) -> Vec<Callers> {
-    let names = names(image);
-    let order = targets_first(program);
+    let lifted = Lifted::default();
     let lowerer = Lowerer {
         image,
         program,
@@ -394,19 +392,44 @@ pub fn callers_for(
         disabled,
         threads,
         progress,
+        lifted: &lifted,
     };
+    Pool::scope(threads, |pool| callers_on(pool, lowerer, references, assume))
+}
+
+/// [`callers_for`] on `pool`, with what `lowerer` reads (its threads the
+/// pool's), keeping each function's L1 in its `lifted` for what
+/// decompiles them next.
+pub(crate) fn callers_on<'s>(
+    pool: &Pool<'s>,
+    lowerer: Lowerer<'s>,
+    references: &References,
+    assume: &[bool],
+) -> Vec<Callers> {
+    let Lowerer {
+        image,
+        program,
+        prototypes,
+        data,
+        ..
+    } = lowerer;
+    let names = names(image);
+    let order = targets_first(program);
     let sweep = |preferred: &BTreeMap<u64, RegisterId>| {
-        lowerer.sweep(&order, &names, references, preferred)
+        lowerer.sweep(pool, &order, &names, references, preferred)
     };
     // A function its callers show to return in the vector register
     // ([`preferred`]) is one from the start of a second sweep: its scheme
     // and its callers' interfaces and schemes are then found with the
     // return value it has. Once: what that sweep shows of others is left.
+    super::phase("sweep");
     let (mut known, mut whole, mut found) = sweep(&BTreeMap::new());
     let preferred = preferred(program, &found);
     if !preferred.is_empty() {
+        super::phase("sweep again");
         (known, whole, found) = sweep(&preferred);
     }
+    super::phase("drops");
     unkept_in_swift(&mut found, &names);
     let convention = setup(image, image.entry.unwrap_or_default())
         .map(|setup| convention(image, setup.declarations));
@@ -439,7 +462,9 @@ pub fn callers_for(
             }
         })
         .collect();
-    settle(&lowerer, &order, &found, &mut views);
+    super::phase("settle");
+    settle(lowerer, pool, &order, &found, &mut views);
+    super::phase("typed");
     let pointer = u16::from(data_model(image).pointer) * 8;
     views
         .into_iter()
@@ -568,30 +593,36 @@ fn typed(
 /// is bounded rather than proved.
 const ROUNDS: usize = 64;
 
+/// When a function's lowering read the interfaces of its callees, or an
+/// interface changed, as lowering the functions one after another in
+/// the order, round after round, would have it: the round, the place in
+/// the order, and whether it is a change (made after the read at the
+/// same place).
+type Time = (usize, usize, bool);
+
 /// Every function's interface ([`Callers::interfaces`]) with the drops
 /// each of `views` has, into it: found by lowering each function of
 /// `order` (callees first) with the interfaces known then, which start as
 /// each function's from the sweep less its drops; then again each whose
 /// lowering read an interface (of a function it calls or jumps to) that
 /// changed after, until none did or [`ROUNDS`] rounds, each a pass of
-/// the lowerer's `progress`. Each round lifts only the functions some
-/// view finds again, once for all of them; a view lowers only its own.
-/// A function that does not lower, or leaves for code it does not know,
-/// has none.
+/// the lowerer's `progress`. Each round lowers only the functions some
+/// view finds again, each once for all of them ([`Lowerer::round`]); a
+/// view lowers only its own. A function that does not lower, or leaves
+/// for code it does not know, has none.
 ///
-/// A round lowers its functions a level at a time ([`levels`]), each
-/// level's together ([`Lowerer::level`]), and takes their interfaces in
-/// `order`: a function then reads the interfaces of its callees before it
-/// in `order` as found this round and those after it (a cycle's, and its
-/// own) as before, as lowering them one after another in `order` would;
-/// and the clock a level starts at is when each of its functions read
-/// them, so the same functions are found again the next round. `found`
-/// is the sweep's (its lowerings' callees).
-fn settle(
-    lowerer: &Lowerer<'_>,
+/// A round is as lowering its functions one after another in `order`
+/// would have it: a function reads the interfaces of its callees before
+/// it in `order` as found this round, and those after it (a cycle's,
+/// and its own) as before the round; it is found again the next round
+/// where one it read changed after it read it ([`Time`]). `found` is the
+/// sweep's (its lowerings' callees).
+fn settle<'s>(
+    lowerer: Lowerer<'s>,
+    pool: &Pool<'s>,
     order: &[FunctionId],
     found: &BTreeMap<u64, Found>,
-    views: &mut [Interfaces],
+    views: &mut Vec<Interfaces>,
 ) {
     let place: BTreeMap<FunctionId, usize> =
         order.iter().enumerate().map(|(at, &id)| (id, at)).collect();
@@ -602,7 +633,7 @@ fn settle(
             ..Settling::default()
         })
         .collect();
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let work: Vec<FunctionId> = order
             .iter()
             .copied()
@@ -612,28 +643,29 @@ fn settle(
             break;
         }
         lowerer.progress.start(work.len());
-        for level in levels(lowerer.program, &work, &place, found, &settling) {
-            let findings = lowerer.level(&level, views, &settling);
-            let at: Vec<usize> = settling.iter().map(|view| view.clock).collect();
-            for (&id, finding) in level.iter().zip(findings) {
-                let Some(entry) = lowerer.program.functions.get(id).map(|f| f.entry) else {
+        super::phase(&format!("round: {} functions", work.len()));
+        let shared = Arc::new(core::mem::take(views));
+        let findings = lowerer.round(pool, &work, &place, found, &shared, &settling);
+        *views = Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+        for (&id, finding) in work.iter().zip(findings) {
+            let (Some(entry), Some(&at)) = (
+                lowerer.program.functions.get(id).map(|f| f.entry),
+                place.get(&id),
+            ) else {
+                continue;
+            };
+            for ((known, view), finding) in views.iter_mut().zip(&mut settling).zip(finding) {
+                let Some((interface, callees)) = finding else {
                     continue;
                 };
-                let each = views.iter_mut().zip(&mut settling).zip(finding).zip(&at);
-                for (((known, view), finding), &before) in each {
-                    let Some((interface, callees)) = finding else {
-                        continue;
+                if known.interfaces.get(&entry) != interface.as_ref() {
+                    view.changed.insert(entry, (round, at, true));
+                    match interface {
+                        Some(interface) => known.interfaces.insert(entry, interface),
+                        None => known.interfaces.remove(&entry),
                     };
-                    if known.interfaces.get(&entry) != interface.as_ref() {
-                        view.clock += 1;
-                        view.changed.insert(entry, view.clock);
-                        match interface {
-                            Some(interface) => known.interfaces.insert(entry, interface),
-                            None => known.interfaces.remove(&entry),
-                        };
-                    }
-                    view.read.insert(id, (before, callees));
                 }
+                view.read.insert(id, ((round, at, false), callees));
             }
         }
         for view in &mut settling {
@@ -644,7 +676,7 @@ fn settle(
                     view.read.get(id).is_some_and(|(at, callees)| {
                         callees
                             .iter()
-                            .any(|callee| view.changed.get(callee).is_some_and(|&when| when > *at))
+                            .any(|callee| view.changed.get(callee).is_some_and(|when| when > at))
                     })
                 })
                 .collect();
@@ -652,64 +684,28 @@ fn settle(
     }
 }
 
-/// The functions of `work` (in `order`, at their `place`s there) in
-/// levels, each above every callee of `work` before it in `order`, and no
-/// lower than any function of `work` before it that it is a callee of:
-/// so a function reads the interfaces of its callees before it as found
-/// in the levels below, and of those after it (a cycle's) before the
-/// level that finds them, as in `order`. Its callees are those whose
-/// interfaces its lowering reads: what it calls or jumps to, as recovery
-/// found it, and as the sweep's lowering of it, `found`, and each view's
-/// last, `settling`, read.
-fn levels(
+/// The entries whose interfaces the lowering of function `id` of
+/// `program` may read: what it calls or jumps to, as recovery found it,
+/// and as the sweep's lowering of it, `found`, and each view's last,
+/// `settling`, read.
+fn reads(
     program: &Program,
-    work: &[FunctionId],
-    place: &BTreeMap<FunctionId, usize>,
+    id: FunctionId,
     found: &BTreeMap<u64, Found>,
     settling: &[Settling],
-) -> Vec<Vec<FunctionId>> {
-    let in_work: BTreeSet<FunctionId> = work.iter().copied().collect();
-    let mut level: BTreeMap<FunctionId, usize> = BTreeMap::new();
-    // Each function's least level: its callers' before it in `order`.
-    let mut floor: BTreeMap<FunctionId, usize> = BTreeMap::new();
-    let mut levels: Vec<Vec<FunctionId>> = Vec::new();
-    for &id in work {
-        let entry = program.functions.get(id).map(|f| f.entry);
-        let swept = entry.and_then(|entry| found.get(&entry));
-        let read: BTreeSet<FunctionId> = targets(program, id)
-            .into_iter()
-            .chain(swept.into_iter().flat_map(|f| f.callees.iter().copied()))
-            .chain(
-                settling
-                    .iter()
-                    .filter_map(|view| view.read.get(&id))
-                    .flat_map(|(_, callees)| callees.iter().copied()),
-            )
-            .filter_map(|target| program.function_at(target))
-            .filter(|callee| in_work.contains(callee))
-            .collect();
-        let below = read
-            .iter()
-            .filter(|&callee| place.get(callee) < place.get(&id))
-            .filter_map(|callee| level.get(callee).copied())
-            .max();
-        let at = below
-            .map_or(0, |below| below + 1)
-            .max(floor.get(&id).copied().unwrap_or(0));
-        level.insert(id, at);
-        for &callee in read
-            .iter()
-            .filter(|&callee| place.get(callee) > place.get(&id))
-        {
-            let least = floor.entry(callee).or_insert(at);
-            *least = (*least).max(at);
-        }
-        match levels.get_mut(at) {
-            Some(functions) => functions.push(id),
-            None => levels.push(vec![id]),
-        }
-    }
-    levels
+) -> BTreeSet<u64> {
+    let entry = program.functions.get(id).map(|f| f.entry);
+    let swept = entry.and_then(|entry| found.get(&entry));
+    targets(program, id)
+        .into_iter()
+        .chain(swept.into_iter().flat_map(|f| f.callees.iter().copied()))
+        .chain(
+            settling
+                .iter()
+                .filter_map(|view| view.read.get(&id))
+                .flat_map(|(_, callees)| callees.iter().copied()),
+        )
+        .collect()
 }
 
 /// What a function's lowering finds for each view ([`Lowerer::find`]):
@@ -717,34 +713,139 @@ fn levels(
 /// view that does not find it again.
 type Finding = Vec<Option<(Option<Interface>, BTreeSet<u64>)>>;
 
-/// What [`settle`] lowers with: the program (recovered from `image`, with
-/// its `summaries`), what lowering reads, the passes `disabled`, how many
-/// threads lift and lower, and the progress, shared by those threads.
-struct Lowerer<'a> {
-    image: &'a Image<'a>,
-    program: &'a Program,
-    summaries: &'a Summaries,
-    prototypes: &'a (dyn Prototypes + Sync),
-    data: &'a (dyn Data + Sync),
-    disabled: &'a [String],
-    threads: usize,
-    progress: &'a Progress,
+/// What a round of [`settle`] knows of its functions, by their index in
+/// the round ([`Lowerer::round`]), shared by its tasks.
+struct Round {
+    /// Each function.
+    ids: Vec<FunctionId>,
+    /// Each function's entry.
+    entries: Vec<u64>,
+    /// Each function's place in the order.
+    places: Vec<usize>,
+    /// The index of each function of the round.
+    index: BTreeMap<u64, usize>,
+    /// The entries whose interfaces each function's lowering may read
+    /// ([`reads`]).
+    reads: Vec<BTreeSet<u64>>,
+    /// Whether each view finds each function again.
+    finds: Vec<Vec<bool>>,
+    /// How many of its callees before it each function waits for.
+    unmet: Vec<usize>,
+    /// The functions waiting for each.
+    waiting: Vec<Vec<usize>>,
+    /// What each function found, once found.
+    found: Vec<Option<Finding>>,
 }
 
-impl Lowerer<'_> {
+impl Round {
+    /// The functions of the round among `reads` before function `at` in
+    /// the order and not found yet.
+    fn unfound(&self, at: usize, reads: &BTreeSet<u64>) -> Vec<usize> {
+        let place = self.places.get(at).copied().unwrap_or_default();
+        reads
+            .iter()
+            .filter_map(|entry| self.index.get(entry).copied())
+            .filter(|&callee| {
+                self.places.get(callee).is_some_and(|&p| p < place)
+                    && self.found.get(callee).is_some_and(Option::is_none)
+            })
+            .collect()
+    }
+
+    /// The interfaces function `at` reads in each view of `views` that
+    /// finds it again (the others' empty): of its callees before it in
+    /// the order as found this round, the others' (its own too) as
+    /// `views` has them.
+    fn reading(&self, at: usize, views: &[Interfaces]) -> Vec<Reading> {
+        let place = self.places.get(at).copied().unwrap_or_default();
+        let own = self.entries.get(at).copied();
+        let finds = self.finds.get(at).map_or(&[][..], Vec::as_slice);
+        views
+            .iter()
+            .enumerate()
+            .map(|(view, known)| {
+                if !finds.get(view).copied().unwrap_or(false) {
+                    return Reading::new();
+                }
+                let reads = self.reads.get(at).into_iter().flatten().copied();
+                reads
+                    .chain(own)
+                    .filter_map(|entry| {
+                        let this_round = self
+                            .index
+                            .get(&entry)
+                            .copied()
+                            .filter(|&callee| {
+                                self.places.get(callee).is_some_and(|&p| p < place)
+                                    && self
+                                        .finds
+                                        .get(callee)
+                                        .and_then(|finds| finds.get(view))
+                                        .copied()
+                                        .unwrap_or(false)
+                            })
+                            .and_then(|callee| self.found.get(callee)?.as_ref()?.get(view)?.as_ref());
+                        let interface = match this_round {
+                            Some((interface, _)) => interface.clone(),
+                            None => known.interfaces.get(&entry).cloned(),
+                        };
+                        Some((entry, interface?))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// What a task of a round of [`settle`] holds ([`Lowerer::round`]): the
+/// round, the views as they were when it started, and where to say a
+/// function is found.
+#[derive(Clone)]
+struct RoundTasks {
+    round: Arc<Mutex<Round>>,
+    views: Arc<Vec<Interfaces>>,
+    done: Sender<usize>,
+}
+
+/// What [`callers_on`] lowers with: the program (recovered from `image`,
+/// with its `summaries`), what lowering reads, the passes `disabled`, how
+/// many threads lift and lower, the progress, shared by those threads,
+/// and where each function's L1 is kept from one pass to the next.
+#[derive(Clone, Copy)]
+pub(crate) struct Lowerer<'a> {
+    pub(crate) image: &'a Image<'a>,
+    pub(crate) program: &'a Program,
+    pub(crate) summaries: &'a Summaries,
+    pub(crate) prototypes: &'a (dyn Prototypes + Sync),
+    pub(crate) data: &'a (dyn Data + Sync),
+    pub(crate) disabled: &'a [String],
+    pub(crate) threads: usize,
+    pub(crate) progress: &'a Progress,
+    pub(crate) lifted: &'a Lifted,
+}
+
+impl<'s> Lowerer<'s> {
+    /// Function `id` in L1: kept, else lifted.
+    fn prepared(self, id: FunctionId) -> Result<Prepared, String> {
+        self.lifted
+            .lift(self.image, self.program, id, self.summaries, self.disabled)
+    }
+
     /// The sweep of `order` (the functions named `names`, those
     /// `references` shows called from where we cannot see visible), with
     /// the functions `preferred` returning in the vector result register:
     /// what is known after it, the functions whose body's interface stays
     /// (callers we do not see, or whose calls lowering does not see), and
     /// what each function's body gave. Each function is lifted, lowered
-    /// and its types solved ahead of the sweep on the threads
+    /// and its types solved ahead of the sweep on `pool`
     /// ([`Self::solved_ahead`]), and its types rounded in the sweep, on
     /// this thread, under the structs known then; lowered and solved again
     /// here where its callees' interfaces or schemes they read are not
-    /// those the sweep knows ([`Self::summarised`]).
+    /// those the sweep knows ([`Self::summarised`]). Each function's L1 is
+    /// kept.
     fn sweep(
-        &self,
+        self,
+        pool: &Pool<'s>,
         order: &[FunctionId],
         names: &BTreeMap<u64, String>,
         references: &References,
@@ -760,17 +861,17 @@ impl Lowerer<'_> {
         // What a function is lowered ahead with but its callees'
         // interfaces (which lowering ahead reads alone of what the sweep
         // finds).
-        let base = known.clone();
+        let base = Arc::new(known.clone());
         let mut whole = visible(image, program, references);
         let mut found: BTreeMap<u64, Found> = BTreeMap::new();
         self.progress.start(order.len());
-        self.solved_ahead(order, &base, |id, arrived| {
+        self.solved_ahead(pool, order, base, |id, arrived| {
             self.progress.step();
             let Some(entry) = program.functions.get(id).map(|f| f.entry) else {
                 return;
             };
             Arc::make_mut(&mut known.callers.schemes).visit(entry);
-            let Some((mut function, summary)) = self.summarised(entry, arrived, &known) else {
+            let Some((mut function, summary)) = self.summarised(id, entry, arrived, &known) else {
                 whole.extend(targets(program, id));
                 return;
             };
@@ -793,77 +894,89 @@ impl Lowerer<'_> {
         (known, whole, found)
     }
 
-    /// Each of `order` lifted, lowered ([`lower_ahead`]) and its types
-    /// solved ([`Self::solve`]) ahead on the threads, at most
-    /// [`SOLVE_AHEAD`] a thread beyond the last visited: lifted at once,
-    /// lowered once its callees before it in `order` are, with their
-    /// interfaces so found, and solved once they are, with their schemes
-    /// so found (the rest of `base`); then handed to `visit` in `order`,
-    /// on this thread, as it [`Arrived`].
+    /// Each of `order` lifted (or taken where kept), lowered
+    /// ([`lower_ahead`]) and its types solved ([`Self::solve`]) ahead on
+    /// `pool`, at most [`SOLVE_AHEAD`] a thread beyond the last visited:
+    /// lifted at once, lowered once its callees before it in `order` are,
+    /// with their interfaces so found, and solved once they are, with
+    /// their schemes so found (the rest of `base`); then handed to `visit`
+    /// in `order`, on this thread, as it [`Arrived`].
     fn solved_ahead(
-        &self,
+        self,
+        pool: &Pool<'s>,
         order: &[FunctionId],
-        base: &Interfaces,
+        base: Arc<Interfaces>,
         mut visit: impl FnMut(FunctionId, Arrived),
     ) {
-        let board = Board::new(Schedule::new(self.program, order));
-        let mut arrived: BTreeMap<usize, Arrived> = BTreeMap::new();
         let (arrivals, results) = mpsc::channel::<(usize, Arrived)>();
-        let window = self.threads.max(1).saturating_mul(SOLVE_AHEAD);
-        thread::scope(|scope| {
-            let _closing = Closing(&board);
-            for _ in 0..self.threads.max(1) {
-                let (board, arrivals) = (&board, arrivals.clone());
-                scope.spawn(move || self.work(base, board, &arrivals));
+        let ahead = Sweeping {
+            schedule: Arc::new(Mutex::new(Schedule::new(self.program, order))),
+            base,
+            arrivals,
+        };
+        let mut arrived: BTreeMap<usize, Arrived> = BTreeMap::new();
+        let window = self.threads.max(1).saturating_mul(std::env::var("SOLVE_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(SOLVE_AHEAD));
+        let mut admitted = 0;
+        let (mut waited, mut visiting) = (0.0, 0.0);
+        for (at, &id) in order.iter().enumerate() {
+            while let Some(&next) = order.get(admitted)
+                && admitted < at.saturating_add(window)
+            {
+                lock(&ahead.schedule).admit(admitted);
+                self.queue(pool, &ahead, Work::Lift(admitted, next));
+                admitted += 1;
             }
-            drop(arrivals);
-            let mut admitted = 0;
-            for (at, &id) in order.iter().enumerate() {
-                while let Some(&next) = order.get(admitted)
-                    && admitted < at.saturating_add(window)
-                {
-                    board.admit(admitted, next);
-                    admitted += 1;
+            let t0 = std::time::Instant::now();
+            let arrival = loop {
+                if let Some(arrival) = arrived.remove(&at) {
+                    break arrival;
                 }
-                let arrival = loop {
-                    if let Some(arrival) = arrived.remove(&at) {
-                        break arrival;
-                    }
-                    // Every thread stopped before solving it: one
-                    // panicked, which the scope's end reports.
-                    let Ok((place, arrival)) = results.recv() else {
-                        return;
-                    };
-                    arrived.insert(place, arrival);
+                // The pool stopped (a task panicked): its scope reports it.
+                let Some((place, arrival)) = pool.receive(&results) else {
+                    return;
                 };
-                visit(id, arrival);
+                arrived.insert(place, arrival);
+            };
+            let t1 = std::time::Instant::now();
+            visit(id, arrival);
+            waited += (t1 - t0).as_secs_f64();
+            visiting += t1.elapsed().as_secs_f64();
+        }
+        super::phase(&format!("sweep waited {waited:.3} visited {visiting:.3}"));
+    }
+
+    /// Queues `work` on `pool` ([`Self::run`]), its function's place its
+    /// place: once done, the work it lets the threads do is queued, and
+    /// the function it sees through sent to the sweep.
+    fn queue(self, pool: &Pool<'s>, ahead: &Sweeping, work: Work) {
+        let ahead = ahead.clone();
+        pool.spawn(work.place(), move |pool| {
+            let done = self.run(work, &ahead.base);
+            let (works, arrival) = lock(&ahead.schedule).done(done);
+            for work in works {
+                self.queue(pool, &ahead, work);
+            }
+            if let Some(arrival) = arrival {
+                pool.post(&ahead.arrivals, arrival);
             }
         });
     }
 
-    /// Does each [`Work`] from `board` (the earliest first, [`Self::run`])
-    /// until it closes, reporting each to `board`, and the functions it
-    /// sees through to `arrivals`; a panic here closes `board`.
-    fn work(&self, base: &Interfaces, board: &Board, arrivals: &Sender<(usize, Arrived)>) {
-        let _closing = Closing(board);
-        while let Some(work) = board.pop() {
-            if let Some(arrival) = board.report(self.run(work, base))
-                && arrivals.send(arrival).is_err()
-            {
-                break;
-            }
-        }
-    }
-
-    /// Does `work`: lifts a function ([`decompile_l1`]), lowers one ahead
-    /// ([`lower_ahead`]) or solves its types ([`Self::solve`]), with what
-    /// the work gives of its callees and the rest of `base`.
-    fn run(&self, work: Work, base: &Interfaces) -> Done {
+    /// Does `work`: lifts a function ([`decompile_l1`], or takes it where
+    /// kept), lowers one ahead ([`lower_ahead`]) or solves its types
+    /// ([`Self::solve`]), with what the work gives of its callees and the
+    /// rest of `base`.
+    fn run(self, work: Work, base: &Interfaces) -> Done {
         match work {
             Work::Lift(at, id) => Done::Lifted(
                 at,
-                decompile_l1(self.image, self.program, id, self.summaries, self.disabled)
-                    .map(|prepared| Box::new(Moved::new(prepared))),
+                self.lifted
+                    .take(id)
+                    .unwrap_or_else(|| {
+                        decompile_l1(self.image, self.program, id, self.summaries, self.disabled)
+                            .map(Moved::new)
+                    })
+                    .map(Box::new),
             ),
             Work::Lower(at, moved, read) => {
                 let prepared = moved.prepared();
@@ -904,7 +1017,7 @@ impl Lowerer<'_> {
     ///
     /// The image's code is not lifted.
     fn solve(
-        &self,
+        self,
         prepared: &Prepared,
         read: &Reading,
         known: &Interfaces,
@@ -928,20 +1041,27 @@ impl Lowerer<'_> {
         )
     }
 
-    /// What the sweep finds of the function at `entry` as it `arrived`
+    /// What the sweep finds of function `id` at `entry` as it `arrived`
     /// from the threads: its types solved there, rounded under `known`
     /// ([`round_ahead`]); lowered and solved again on this thread where
     /// they failed there, or an interface or scheme of its callees they
     /// read is not `known`'s ([`read_alike`], [`schemes_alike`]). `None`
-    /// where it has no L1 or lowering fails.
+    /// where it has no L1 or lowering fails. Its L1 is kept.
     fn summarised(
-        &self,
+        self,
+        id: FunctionId,
         entry: u64,
         arrived: Arrived,
         known: &Interfaces,
     ) -> Option<(Found, Option<Summary>)> {
         let Arrived { read, schemes, l1 } = arrived;
-        let (moved, solved) = l1.ok()?;
+        let (moved, solved) = match l1 {
+            Ok(l1) => l1,
+            Err(error) => {
+                self.lifted.keep_moved(id, Err(error));
+                return None;
+            }
+        };
         let prepared = moved.prepared();
         let solved = match solved {
             Ok(solved)
@@ -950,7 +1070,7 @@ impl Lowerer<'_> {
             {
                 Ok(*solved)
             }
-            Ok(_) | Err(_) => lower_ahead(
+            Ok(_) | Err(_) => { super::phase("again"); lower_ahead(
                 self.image,
                 &prepared,
                 self.prototypes,
@@ -966,9 +1086,9 @@ impl Lowerer<'_> {
                     &known.callers.schemes,
                     ahead,
                 )
-            }),
+            })},
         };
-        solved
+        let summarised = solved
             .and_then(|solved| {
                 round_ahead(
                     self.image,
@@ -979,81 +1099,194 @@ impl Lowerer<'_> {
                     solved,
                 )
             })
-            .ok()
+            .ok();
+        self.lifted.keep(id, Ok(prepared));
+        summarised
     }
 
-    /// What function `id`, its L1 `prepared`, finds for each of `views`
-    /// that finds it again (`settling`).
-    fn find(
-        &self,
-        id: FunctionId,
-        prepared: &Result<Prepared, String>,
-        views: &[Interfaces],
-        settling: &[Settling],
-    ) -> Finding {
-        let prepared = prepared.as_ref().ok();
-        views
-            .iter()
-            .zip(settling)
-            .map(|(known, view)| {
-                view.work.contains(&id).then(|| {
-                    prepared
-                        .and_then(|prepared| {
-                            interface(self.image, prepared, self.prototypes, self.data, known).ok()
-                        })
-                        .map_or((None, BTreeSet::new()), |found| {
-                            (found.interface, found.callees)
-                        })
-                })
-            })
-            .collect()
-    }
-
-    /// What each of `level`'s functions finds ([`Self::find`]) with
-    /// `views` as they are, in its order, each lifted and lowered on the
-    /// threads and a step of the progress.
-    fn level(
-        &self,
-        level: &[FunctionId],
-        views: &[Interfaces],
+    /// What each function of `work` (in `order`, at their `place`s
+    /// there) finds ([`Self::find`]) for each of `views` that finds it
+    /// again (`settling`), in its order, each a step of the progress: as
+    /// lowering them one after another in `order` would, each queued on
+    /// `pool` once its callees before it in `order` are found. `found`
+    /// is the sweep's.
+    fn round(
+        self,
+        pool: &Pool<'s>,
+        work: &[FunctionId],
+        place: &BTreeMap<FunctionId, usize>,
+        found: &BTreeMap<u64, Found>,
+        views: &Arc<Vec<Interfaces>>,
         settling: &[Settling],
     ) -> Vec<Finding> {
-        let mut findings: Vec<Finding> = vec![Finding::new(); level.len()];
-        let next = AtomicUsize::new(0);
-        let (done, results) = mpsc::channel();
-        thread::scope(|scope| {
-            for _ in 0..self.threads.max(1).min(level.len()) {
-                let (next, done) = (&next, done.clone());
-                scope.spawn(move || {
-                    loop {
-                        let slot = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&id) = level.get(slot) else {
-                            break;
-                        };
-                        let prepared = decompile_l1(
-                            self.image,
-                            self.program,
-                            id,
-                            self.summaries,
-                            self.disabled,
-                        );
-                        let finding = self.find(id, &prepared, views, settling);
-                        if done.send((slot, finding)).is_err() {
-                            break;
+        let entries: Vec<u64> = work
+            .iter()
+            .map(|&id| self.program.functions.get(id).map_or(0, |f| f.entry))
+            .collect();
+        let places: Vec<usize> = work
+            .iter()
+            .map(|id| place.get(id).copied().unwrap_or_default())
+            .collect();
+        let mut round = Round {
+            ids: work.to_vec(),
+            index: entries.iter().enumerate().map(|(at, &e)| (e, at)).collect(),
+            entries,
+            places,
+            reads: work
+                .iter()
+                .map(|&id| reads(self.program, id, found, settling))
+                .collect(),
+            finds: work
+                .iter()
+                .map(|id| settling.iter().map(|view| view.work.contains(id)).collect())
+                .collect(),
+            unmet: vec![0; work.len()],
+            waiting: vec![Vec::new(); work.len()],
+            found: vec![None; work.len()],
+        };
+        let mut ready = Vec::new();
+        for at in 0..work.len() {
+            let reads = round.reads.get(at).cloned().unwrap_or_default();
+            let callees = round.unfound(at, &reads);
+            if let Some(unmet) = round.unmet.get_mut(at) {
+                *unmet = callees.len();
+            }
+            for callee in &callees {
+                if let Some(waiting) = round.waiting.get_mut(*callee) {
+                    waiting.push(at);
+                }
+            }
+            if callees.is_empty() {
+                ready.push(at);
+            }
+        }
+        let (done, finished) = mpsc::channel();
+        let tasks = RoundTasks {
+            round: Arc::new(Mutex::new(round)),
+            views: Arc::clone(views),
+            done,
+        };
+        for at in ready {
+            self.find(pool, &tasks, at);
+        }
+        let round = Arc::clone(&tasks.round);
+        drop(tasks);
+        for _ in 0..work.len() {
+            // The pool stopped (a task panicked): its scope reports it.
+            if pool.receive(&finished).is_none() {
+                return Vec::new();
+            }
+            self.progress.step();
+        }
+        let found = core::mem::take(&mut lock(&round).found);
+        found.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// Queues on `pool` finding function `at` of the round `tasks` share:
+    /// its interface in each view that finds it again, with what it reads
+    /// ([`Round::reading`]); then the functions waiting for it queued.
+    /// Where it read an interface that was not among those it may read
+    /// ([`Round::reads`]), it reads that one too: found again at once, or
+    /// once its function is (one of the round before it).
+    fn find(self, pool: &Pool<'s>, tasks: &RoundTasks, at: usize) {
+        let place = lock(&tasks.round).places.get(at).copied().unwrap_or_default();
+        let tasks = tasks.clone();
+        pool.spawn(place, move |pool| {
+            loop {
+                let (id, reading, finds) = {
+                    let round = lock(&tasks.round);
+                    let id = round.ids.get(at).copied();
+                    let finds = round.finds.get(at).cloned().unwrap_or_default();
+                    (id, round.reading(at, &tasks.views), finds)
+                };
+                let Some(id) = id else {
+                    return;
+                };
+                let prepared = self.prepared(id);
+                let finding: Finding = tasks
+                    .views
+                    .iter()
+                    .zip(&reading)
+                    .zip(&finds)
+                    .map(|((known, read), &finds)| {
+                        finds.then(|| {
+                            prepared
+                                .as_ref()
+                                .ok()
+                                .and_then(|prepared| {
+                                    interface(
+                                        self.image,
+                                        prepared,
+                                        self.prototypes,
+                                        self.data,
+                                        read,
+                                        known,
+                                    )
+                                    .ok()
+                                })
+                                .map_or((None, BTreeSet::new()), |found| {
+                                    (found.interface, found.callees)
+                                })
+                        })
+                    })
+                    .collect();
+                self.lifted.keep(id, prepared);
+                let mut round = lock(&tasks.round);
+                let unread: BTreeSet<u64> = finding
+                    .iter()
+                    .flatten()
+                    .flat_map(|(_, callees)| callees.iter().copied())
+                    .filter(|callee| round.reads.get(at).is_some_and(|reads| !reads.contains(callee)))
+                    .collect();
+                if !unread.is_empty() {
+                    let callees = round.unfound(at, &unread);
+                    if let Some(reads) = round.reads.get_mut(at) {
+                        reads.extend(unread);
+                    }
+                    if callees.is_empty() {
+                        continue;
+                    }
+                    if let Some(unmet) = round.unmet.get_mut(at) {
+                        *unmet = callees.len();
+                    }
+                    for callee in callees {
+                        if let Some(waiting) = round.waiting.get_mut(callee) {
+                            waiting.push(at);
                         }
                     }
-                });
-            }
-            drop(done);
-            for (slot, found) in results {
-                if let Some(finding) = findings.get_mut(slot) {
-                    *finding = found;
+                    return;
                 }
-                self.progress.step();
+                if let Some(slot) = round.found.get_mut(at) {
+                    *slot = Some(finding);
+                }
+                let waiting = round.waiting.get_mut(at).map(core::mem::take).unwrap_or_default();
+                let mut ready = Vec::new();
+                for waiter in waiting {
+                    if let Some(unmet) = round.unmet.get_mut(waiter) {
+                        *unmet = unmet.saturating_sub(1);
+                        if *unmet == 0 {
+                            ready.push(waiter);
+                        }
+                    }
+                }
+                drop(round);
+                for waiter in ready {
+                    self.find(pool, &tasks, waiter);
+                }
+                // The round's views are its caller's again once every
+                // task is through with them.
+                let RoundTasks { round, views, done } = tasks;
+                drop((round, views));
+                pool.post(&done, at);
+                return;
             }
         });
-        findings
     }
+}
+
+/// `mutex`'s value, whatever thread panicked holding it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The interfaces of its callees a function's lowering ahead read, by
@@ -1067,6 +1300,16 @@ type Reading = BTreeMap<u64, Interface>;
 /// more functions it holds: on perf, 16 a thread waited 2.5 s of a 6.4 s
 /// sweep, 64 2.0 s of 6.3 s (1.6 GB more at the peak).
 const SOLVE_AHEAD: usize = 16;
+
+/// What the tasks of [`Lowerer::solved_ahead`] share: the [`Schedule`],
+/// what a function is lowered ahead with but its callees' interfaces, and
+/// where the functions seen through go.
+#[derive(Clone)]
+struct Sweeping {
+    schedule: Arc<Mutex<Schedule>>,
+    base: Arc<Interfaces>,
+    arrivals: Sender<(usize, Arrived)>,
+}
 
 /// What a thread does for [`Lowerer::solved_ahead`] ([`Lowerer::run`]):
 /// lift the function at a place in the order; lower it ahead, lifted (its
@@ -1109,91 +1352,6 @@ struct Arrived {
     read: Reading,
     schemes: Box<Schemes>,
     l1: Result<(Box<Moved>, SolvedTypes), String>,
-}
-
-/// What the sweep's threads share ([`Lowerer::solved_ahead`]): its
-/// state, and the signal that work is queued or the board closed.
-struct Board {
-    shared: Mutex<Shared>,
-    ready: Condvar,
-}
-
-/// A [`Board`]'s state: the [`Schedule`], the [`Work`] waiting for the
-/// threads by its function's place in the order (a thread takes the
-/// earliest, which the sweep needs first), and whether the sweep is over.
-struct Shared {
-    schedule: Schedule,
-    queue: BTreeMap<usize, Work>,
-    closed: bool,
-}
-
-impl Board {
-    /// The board of `schedule`, no work queued.
-    const fn new(schedule: Schedule) -> Self {
-        Self {
-            shared: Mutex::new(Shared {
-                schedule,
-                queue: BTreeMap::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    /// Its state, whatever thread panicked holding it.
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The function at `at` (`id`) to lift, and to lower and solve once
-    /// its callees are.
-    fn admit(&self, at: usize, id: FunctionId) {
-        let mut shared = self.lock();
-        shared.schedule.admit(at);
-        shared.queue.insert(at, Work::Lift(at, id));
-        self.ready.notify_one();
-    }
-
-    /// The earliest work, once there is some; none once the board is
-    /// closed.
-    fn pop(&self) -> Option<Work> {
-        let mut shared = self.lock();
-        loop {
-            if shared.closed {
-                return None;
-            }
-            if let Some((_, work)) = shared.queue.pop_first() {
-                return Some(work);
-            }
-            shared = self
-                .ready
-                .wait(shared)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// `done` reported ([`Schedule::done`]): the work it lets the threads
-    /// do queued; the function it is of, where it is through.
-    fn report(&self, done: Done) -> Option<(usize, Arrived)> {
-        let mut shared = self.lock();
-        let (works, arrival) = shared.schedule.done(done);
-        for work in works {
-            shared.queue.insert(work.place(), work);
-            self.ready.notify_one();
-        }
-        arrival
-    }
-}
-
-/// Closes its [`Board`] when dropped (the sweep over, or stopped by a
-/// panic on this thread or another): the threads stop.
-struct Closing<'a>(&'a Board);
-
-impl Drop for Closing<'_> {
-    fn drop(&mut self) {
-        self.0.lock().closed = true;
-        self.0.ready.notify_all();
-    }
 }
 
 /// The functions waiting, by place, for their callees before them to
@@ -1476,14 +1634,11 @@ fn read_alike(found: &Found, read: &Reading, known: &BTreeMap<u64, Interface>) -
 struct Settling {
     /// The functions it finds again this round.
     work: BTreeSet<FunctionId>,
-    /// When each function's interface last changed, by entry, on a clock
-    /// counting the changes.
-    changed: BTreeMap<u64, usize>,
-    /// For each function found, the clock before it was, and the entries
-    /// whose interfaces its lowering read.
-    read: BTreeMap<FunctionId, (usize, BTreeSet<u64>)>,
-    /// The clock.
-    clock: usize,
+    /// When each function's interface last changed, by entry.
+    changed: BTreeMap<u64, Time>,
+    /// For each function found, when it was, and the entries whose
+    /// interfaces its lowering read.
+    read: BTreeMap<FunctionId, (Time, BTreeSet<u64>)>,
 }
 
 /// The functions of those `found` (each function's [`Found`], by entry)

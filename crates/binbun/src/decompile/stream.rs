@@ -1,13 +1,12 @@
 //! Every function of a program in L1, handed over callees first with the
 //! interfaces of the program's functions ([`stream`]), and what is done
-//! with each then on worker threads ([`stream_parallel`]).
+//! with each then on worker threads ([`stream_parallel`]); each function's
+//! L1 kept from finding the interfaces to decompiling it ([`Lifted`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun_decompile::data::Data;
 use binbun_decompile::lower::{self as lowering, Context, Facts, Found, Interface};
@@ -22,6 +21,7 @@ use binbun_ssa::jump::Switches;
 use binbun_ssa::stack::Stack;
 
 use super::callers::Callers;
+use super::pool::Pool;
 use super::{Prepared, decompile_l1, with_context, with_context_reading};
 use crate::cfg::{FunctionId, Program};
 use crate::summary::{Summaries, callees_first};
@@ -64,32 +64,36 @@ pub fn stream(
     summaries: &Summaries,
     read: &Callers,
     disabled: &[String],
-    mut ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
+    ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
 ) {
     let known = Interfaces::of(program, read);
-    let order = callees_first(program);
-    lifted(
-        image,
-        program,
-        &order,
-        summaries,
-        disabled,
-        1,
-        |id, prepared| {
-            ready(id, prepared, &known);
-        },
-    );
+    let lifted = Lifted::default();
+    stream_kept(image, program, summaries, &known, disabled, &lifted, ready);
+}
+
+/// [`stream`] with the interfaces `known`, each function's L1 taken from
+/// `lifted` where it is kept there.
+pub(crate) fn stream_kept(
+    image: &Image<'_>,
+    program: &Program,
+    summaries: &Summaries,
+    known: &Interfaces,
+    disabled: &[String],
+    lifted: &Lifted,
+    mut ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
+) {
+    for id in callees_first(program) {
+        let prepared = lifted.lift(image, program, id, summaries, disabled);
+        ready(id, prepared, known);
+    }
 }
 
 /// [`stream`], with `work` done on each function handed over on `threads`
-/// worker threads while the stream goes on, and its results handed to
-/// `ready` in the order [`stream`] hands the functions over; with one
-/// thread (or none), `work` is done as each is handed over, on this
-/// thread, as [`stream`] does. Every worker reads the one set of
-/// interfaces, so each function's work sees exactly what [`stream`] would
-/// give it. The stream's L1 is lifted ahead of it on `threads` more
-/// threads (it reads only the finished `summaries`), handed over in its
-/// order.
+/// worker threads, and its results handed to `ready` in the order
+/// [`stream`] hands the functions over; with one thread (or none), `work`
+/// is done as each is handed over, on this thread, as [`stream`] does.
+/// Every worker reads the one set of interfaces, so each function's work
+/// sees exactly what [`stream`] would give it.
 #[expect(
     clippy::too_many_arguments,
     reason = "what decompilation reads of the program, and how to share the work"
@@ -117,67 +121,108 @@ pub fn stream_parallel<T: Send>(
         );
         return;
     }
-    let known = Interfaces::of(program, read);
-    let order = callees_first(program);
-    // A few functions queued per worker, so the stream runs ahead of the
-    // work but holds little.
-    let (jobs, queue) = mpsc::sync_channel::<Job>(threads.saturating_mul(2));
-    let queue = Arc::new(Mutex::new(queue));
-    let (done, results) = mpsc::channel();
-    thread::scope(|scope| {
-        for _ in 0..threads {
-            let (queue, done, known, work) = (Arc::clone(&queue), done.clone(), &known, &work);
-            scope.spawn(move || {
-                while let Some(job) = next(&queue) {
-                    let prepared = job.prepared.map(Moved::prepared);
-                    if done.send((job.at, work(job.id, prepared, known))).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        // The workers hold the queue and the results' senders: if they all
-        // stop, the stream's sends and the wait for results end.
-        drop((queue, done));
-        let mut in_order = InOrder::default();
-        let mut at = 0;
-        lifted(
+    let lifted = Lifted::default();
+    Pool::scope(threads, |pool| {
+        stream_on(
+            pool,
             image,
             program,
-            &order,
             summaries,
+            Arc::new(Interfaces::of(program, read)),
             disabled,
-            threads,
-            |id, prepared| {
-                let job = Job {
-                    at,
-                    id,
-                    prepared: prepared.map(Moved::new),
-                };
-                at += 1;
-                // A send fails only once every worker has stopped (one
-                // panicked): the scope's end reports it.
-                let _ = jobs.send(job);
-                for (at, result) in results.try_iter() {
-                    in_order.add(at, result, &mut ready);
-                }
-            },
+            &lifted,
+            &work,
+            ready,
         );
-        drop(jobs);
-        for (at, result) in results {
-            in_order.add(at, result, &mut ready);
-        }
     });
 }
 
-/// A function handed over to [`stream_parallel`]'s workers.
-struct Job {
-    /// Its place in the order of handing over.
-    at: usize,
-    /// The function.
-    id: FunctionId,
-    /// Its L1, or why there is none.
-    prepared: Result<Moved, String>,
+/// [`stream_parallel`] on `pool`, with the interfaces `known`, each
+/// function's L1 taken from `lifted` where it is kept there (else lifted
+/// by the worker doing its `work`): every function queued at its place
+/// in the order, so the earliest are done first and few results wait for
+/// those before them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what decompilation reads of the program, and how to share the work"
+)]
+pub(crate) fn stream_on<'s, T: Send + 's>(
+    pool: &Pool<'s>,
+    image: &'s Image<'s>,
+    program: &'s Program,
+    summaries: &'s Summaries,
+    known: Arc<Interfaces>,
+    disabled: &'s [String],
+    lifted: &'s Lifted,
+    work: &'s (impl Fn(FunctionId, Result<Prepared, String>, &Interfaces) -> T + Sync),
+    mut ready: impl FnMut(T),
+) {
+    let order = callees_first(program);
+    let (done, results) = mpsc::channel();
+    for (at, &id) in order.iter().enumerate() {
+        let (done, known) = (done.clone(), Arc::clone(&known));
+        pool.spawn(at, move |pool| {
+            let prepared = lifted.lift(image, program, id, summaries, disabled);
+            pool.post(&done, (at, work(id, prepared, &known)));
+        });
+    }
+    drop(done);
+    let mut in_order = InOrder::default();
+    for _ in 0..order.len() {
+        // The pool stopped (a task panicked): its scope reports it.
+        let Some((at, result)) = pool.receive(&results) else {
+            return;
+        };
+        in_order.add(at, result, &mut ready);
+    }
+}
+
+/// The functions' L1 ([`Prepared`]) one whole-program pass keeps for the
+/// next ([`Self::lift`]), by function: each function is lifted once,
+/// whatever finds its interface and then decompiles it. Taken from any
+/// thread.
+#[derive(Default)]
+pub(crate) struct Lifted {
+    kept: Mutex<BTreeMap<FunctionId, Result<Moved, String>>>,
+}
+
+impl Lifted {
+    /// The kept L1s, whatever thread panicked holding them.
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<FunctionId, Result<Moved, String>>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps function `id`'s L1 `prepared` (or why it has none).
+    pub(super) fn keep(&self, id: FunctionId, prepared: Result<Prepared, String>) {
+        self.keep_moved(id, prepared.map(Moved::new));
+    }
+
+    /// Keeps function `id`'s L1 as it moves (or why it has none).
+    pub(super) fn keep_moved(&self, id: FunctionId, moved: Result<Moved, String>) {
+        self.lock().insert(id, moved);
+    }
+
+    /// Function `id`'s L1 as it moves, taken out, if kept.
+    pub(super) fn take(&self, id: FunctionId) -> Option<Result<Moved, String>> {
+        self.lock().remove(&id)
+    }
+
+    /// Function `id` of `program` (recovered from `image`, with
+    /// `summaries`) in L1, the passes `disabled`: taken out if kept, else
+    /// lifted ([`decompile_l1`]).
+    pub(super) fn lift(
+        &self,
+        image: &Image<'_>,
+        program: &Program,
+        id: FunctionId,
+        summaries: &Summaries,
+        disabled: &[String],
+    ) -> Result<Prepared, String> {
+        match self.take(id) {
+            Some(moved) => moved.map(Moved::prepared),
+            None => decompile_l1(image, program, id, summaries, disabled),
+        }
+    }
 }
 
 /// A function's [`Prepared`] L1 as it moves to a worker thread: its
@@ -243,133 +288,6 @@ impl Moved {
     }
 }
 
-/// The next function in `queue`, if the stream has not ended.
-fn next(queue: &Mutex<Receiver<Job>>) -> Option<Job> {
-    queue
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .recv()
-        .ok()
-}
-
-/// Each of the functions `order` of `program` (recovered from `image`,
-/// with `summaries`) in L1 ([`decompile_l1`], the passes `disabled`),
-/// handed to `visit` in that order, on this thread. With more than one
-/// thread, `threads` workers lift them ahead of `visit` (a function's L1
-/// reads only the finished summaries, never what `visit` does), at most
-/// [`AHEAD`] per thread beyond the last visited, so only those are held;
-/// `visit` sees the same functions in the same order either way.
-pub(super) fn lifted(
-    image: &Image<'_>,
-    program: &Program,
-    order: &[FunctionId],
-    summaries: &Summaries,
-    disabled: &[String],
-    threads: usize,
-    mut visit: impl FnMut(FunctionId, Result<Prepared, String>),
-) {
-    if threads <= 1 {
-        for &id in order {
-            visit(id, decompile_l1(image, program, id, summaries, disabled));
-        }
-        return;
-    }
-    let ahead = threads.saturating_mul(AHEAD);
-    let taken = AtomicUsize::new(0);
-    let window = Window::default();
-    let (done, results) = mpsc::channel();
-    thread::scope(|scope| {
-        for _ in 0..threads {
-            let (taken, window, done) = (&taken, &window, done.clone());
-            scope.spawn(move || {
-                let _stop = Stop(window);
-                loop {
-                    let at = taken.fetch_add(1, Ordering::Relaxed);
-                    let Some(&id) = order.get(at) else {
-                        break;
-                    };
-                    if !window.wait(at.saturating_sub(ahead)) {
-                        break;
-                    }
-                    let prepared = decompile_l1(image, program, id, summaries, disabled);
-                    if done.send((at, prepared.map(Moved::new))).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(done);
-        let _stop = Stop(&window);
-        let mut waiting = BTreeMap::new();
-        for (at, &id) in order.iter().enumerate() {
-            let prepared = loop {
-                if let Some(prepared) = waiting.remove(&at) {
-                    break prepared;
-                }
-                // Every worker stopped before lifting it: one panicked,
-                // which the scope's end reports.
-                let Ok((place, prepared)) = results.recv() else {
-                    return;
-                };
-                waiting.insert(place, prepared);
-            };
-            visit(id, prepared.map(Moved::prepared));
-            window.advance(at + 1);
-        }
-    });
-}
-
-/// How many functions per thread [`lifted`] lifts ahead of those visited.
-const AHEAD: usize = 4;
-
-/// How many functions [`lifted`] has visited, for its workers to wait on;
-/// or that it stopped (a thread panicked).
-#[derive(Default)]
-struct Window {
-    /// The functions visited, and whether lifting stopped.
-    state: Mutex<(usize, bool)>,
-    /// Signalled when either changes.
-    changed: Condvar,
-}
-
-impl Window {
-    /// Waits until at least `visited` functions are visited: true, or
-    /// lifting stopped: false.
-    fn wait(&self, visited: usize) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while state.0 < visited && !state.1 {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        !state.1
-    }
-
-    /// `visited` functions are visited.
-    fn advance(&self, visited: usize) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = visited;
-        self.changed.notify_all();
-    }
-}
-
-/// Stops [`lifted`]'s workers if the thread holding it panics, so none
-/// waits on a [`Window`] that no longer moves.
-struct Stop<'w>(&'w Window);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.0
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .1 = true;
-            self.0.changed.notify_all();
-        }
-    }
-}
-
 /// Results put back in order: each handed on once those before it are.
 struct InOrder<T> {
     /// The place of the next result to hand on.
@@ -400,7 +318,8 @@ impl<T> InOrder<T> {
 }
 
 /// The interface and callees of a function `prepared` in L1
-/// ([`lowering::interface`]), with the interfaces `known`.
+/// ([`lowering::interface`]), with the interfaces of its callees `read`
+/// (the rest of `known`).
 ///
 /// # Errors
 ///
@@ -410,11 +329,13 @@ pub(super) fn interface(
     prepared: &Prepared,
     prototypes: &dyn Prototypes,
     data: &dyn Data,
+    read: &BTreeMap<u64, Interface>,
     known: &Interfaces,
 ) -> Result<Found, String> {
-    with_context(
+    with_context_reading(
         image,
         prepared.l1.entry,
+        read,
         known,
         prototypes,
         data,
