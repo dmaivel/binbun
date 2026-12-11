@@ -902,6 +902,14 @@ static inline uint32_t binbun_read_fpcr(void) {
 #endif
 }
 
+/* ---- The return address --------------------------------------------------------- */
+
+/* AArch64's link register x30 holds the return address at a function's
+ * entry, which no caller passes as an argument: a function reading it
+ * (pointer authentication signs and checks it) reads it once into a local
+ * first thing. A macro, so the address is the function's own. */
+#define binbun_return_address() ((uint64_t)(uintptr_t)__builtin_return_address(0))
+
 /* ---- Floating point under the program's rounding, and its exceptions ----------- */
 
 /* An instruction of the machine's, run for its result under a rounding

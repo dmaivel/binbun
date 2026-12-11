@@ -161,7 +161,10 @@
 //!    floating-point control register ([`Convention::float_control`])
 //!    where the function keeps its controls (it holds its entry value at
 //!    every call and exit but for status flags raised, or what a call
-//!    left, which keeps them too). Callee-saved registers
+//!    left, which keeps them too). Nor is the link register (AArch64's
+//!    `x30`): its entry value is the return address, an environment
+//!    variable whatever the function does with it (pointer
+//!    authentication signs and checks it). Callee-saved registers
 //!    and the stack pointer are no variables: their saves and restores are
 //!    not needed, so they disappear.
 //! 5. **Expressions.** A value used once, in its own block, by a later

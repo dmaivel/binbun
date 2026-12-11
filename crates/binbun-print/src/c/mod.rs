@@ -328,11 +328,14 @@ pub trait Image {
 /// status flags the caller left), which a function that keeps its
 /// controls reads as an environment variable; C reads it once, first
 /// thing, into a local.
+/// AArch64's link register `x30` holds the return address at entry,
+/// which C reads as `__builtin_return_address(0)`.
 fn entry_reader(name: &str) -> Option<&'static str> {
     match name {
         "mxcsr" => Some("binbun_read_mxcsr"),
         "fcw" => Some("binbun_read_fcw"),
         "fpcr" => Some("binbun_read_fpcr"),
+        "x30" => Some("binbun_return_address"),
         _ => None,
     }
 }
