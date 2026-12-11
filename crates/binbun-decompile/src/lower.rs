@@ -819,7 +819,11 @@ pub struct Context<'a> {
     /// only bytes at or above it, so where the function's own code does
     /// not step back either and nothing else makes the stack escape, the
     /// slots below every such address are variables of their own, not
-    /// memory ([`Found::steps_back`]; step 3 of the [module](self)).
+    /// memory ([`Found::steps_back`]; step 3 of the [module](self)); nor
+    /// past the object there (the bytes up to the next the function
+    /// accesses itself, unless a declared parameter's type says more), so
+    /// that the memory above it is variables of its own too, not one frame
+    /// struct.
     pub assume_forward_reach: bool,
     /// The reading view's assumption that a call passes its arguments in
     /// order, each one set (C evaluates and passes every argument, by

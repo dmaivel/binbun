@@ -93,6 +93,13 @@ pub(super) struct Region {
     /// Whether it is memory an address used as a value may reach (else
     /// one slot's own variable, as in a frame no address escapes).
     pub(super) memory: bool,
+    /// Whether it is one object as the reading view assumes them
+    /// ([`Frame::objects`]): a slot accessed at its first byte only, and
+    /// bytes past it, are a buffer, no frame struct.
+    pub(super) object: bool,
+    /// The size of its elements where it is such an object that is an
+    /// array of scalars the function indexes ([`Frame::objects`]).
+    pub(super) element: Option<u64>,
 }
 
 impl Region {
@@ -203,6 +210,31 @@ enum Candidate {
 /// value stored.
 type StackStore = (i64, i64, Value);
 
+/// Where the objects at the stack addresses used as values end, as the
+/// reading view assumes them
+/// ([`Context::assume_forward_reach`](crate::lower::Context::assume_forward_reach)):
+/// an address the function passes or stores reaches only its own object
+/// ([`Frame::objects`]).
+#[derive(Clone, Debug, Default)]
+struct Objects {
+    /// The offsets of the addresses used as values below the entry stack
+    /// pointer: each the first byte of an object.
+    anchors: BTreeSet<i64>,
+    /// Bytes known to be one object (first, past the last): what a
+    /// declared parameter points to, an array as far as its index is
+    /// bounded, a debug information's variable, what a bounded address
+    /// reaches (a variadic definition's save area and `va_list`).
+    known: Vec<(i64, i64)>,
+    /// The anchors whose object is a buffer of a length nothing states:
+    /// passed where a declared parameter points to bytes (`char *`,
+    /// `void *`: `read`, `fgets`, `memset`), or indexed with no bound.
+    buffers: BTreeSet<i64>,
+    /// The size of the elements of the arrays of scalars the function
+    /// indexes, by the offset an index of 0 reaches
+    /// ([`Lowering::indexed`]).
+    elements: BTreeMap<i64, u64>,
+}
+
 impl Frame {
     /// Records the reads `unwritten` as reading what the caller left.
     fn read_at_entry(&mut self, unwritten: Vec<At>) {
@@ -227,7 +259,11 @@ impl Frame {
 
     /// Whether region `index` is a frame struct: memory below the entry
     /// stack pointer, not one value, not a promoted object, not the
-    /// `va_list` at `list`.
+    /// `va_list` at `list`, holding a slot in memory and more than its
+    /// bytes: more than one slot, one above its first byte, or (but in
+    /// an [`object`](Region::object), a buffer) one at its first byte
+    /// and bytes past it. One that is exactly a slot is that slot's
+    /// variable; one holding none, bytes.
     pub(super) fn is_struct(&self, index: usize, list: Option<i64>) -> bool {
         self.regions.get(index).is_some_and(|region| {
             region.memory
@@ -235,6 +271,22 @@ impl Frame {
                 && !region.whole
                 && region.promoted.is_none()
                 && list != Some(region.offset)
+                && region.element.is_none()
+                && {
+                    let mut inside = self.slots.iter().filter(|slot| {
+                        slot.home == Home::Frame
+                            && slot.offset >= region.offset
+                            && slot.end <= region.end()
+                    });
+                    match (inside.next(), inside.next()) {
+                        (Some(slot), None) => {
+                            slot.offset != region.offset
+                                || (!region.object && slot.end != region.end())
+                        }
+                        (Some(_), Some(_)) => true,
+                        (None, _) => false,
+                    }
+                }
         })
     }
 
@@ -263,7 +315,13 @@ impl Frame {
             let mut at = region.offset;
             for bound in bounds {
                 if at < hole.0 || bound > hole.1 {
-                    regions.push(self.span(at, bound, region.memory));
+                    regions.push(Region {
+                        object: region.object,
+                        element: region
+                            .element
+                            .filter(|_| at == region.offset && bound == end),
+                        ..self.span(at, bound, region.memory)
+                    });
                 }
                 at = bound;
             }
@@ -339,6 +397,8 @@ impl Frame {
             whole,
             promoted: None,
             memory,
+            object: false,
+            element: None,
         }
     }
 
@@ -520,7 +580,7 @@ impl Lowering<'_, '_> {
         let pushes = self.pushes();
         let tricks = self.stack_tricks();
         let accesses = self.accesses(&pushes);
-        let (others, passed) = self.uses(&tricks);
+        let (others, passed, buffers) = self.uses(&tricks);
         let offsets: Vec<i64> = others
             .iter()
             .copied()
@@ -575,9 +635,71 @@ impl Lowering<'_, '_> {
             frame.promoted = self.promotions(&frame.slots, &others, &passed, bounded);
         }
         frame.reach = reach;
-        frame.regions();
+        let objects = (self.cx.assume_forward_reach && !escaped)
+            .then(|| self.objects(&frame.reach, &passed, buffers));
+        frame.regions(objects.as_ref());
         frame.taken = offsets;
         self.frame = frame;
+    }
+
+    /// The objects at the stack addresses used as values below the entry
+    /// stack pointer (`reach`'s; `passed`: those passed at a call's
+    /// register argument, with the type a declared parameter points to;
+    /// `buffers`: those passed where one points to bytes), as the reading
+    /// view assumes them ([`Objects`]).
+    fn objects(
+        &self,
+        reach: &BTreeMap<i64, i64>,
+        passed: &[(i64, Option<TypeId>)],
+        buffers: BTreeSet<i64>,
+    ) -> Objects {
+        let mut objects = Objects {
+            buffers,
+            ..Objects::default()
+        };
+        objects
+            .anchors
+            .extend(reach.keys().copied().filter(|&offset| offset < 0));
+        // An object of its own (the save area, the `va_list`).
+        objects.known.extend(
+            reach
+                .iter()
+                .filter(|&(&offset, &far)| offset < 0 && far != i64::MAX)
+                .map(|(&offset, &far)| (offset, far)),
+        );
+        for &(offset, target) in passed {
+            if let Some(bytes) = target
+                .and_then(|target| self.types.width(target))
+                .and_then(|width| i64::try_from(width / 8).ok())
+            {
+                objects.known.push((offset, offset.saturating_add(bytes)));
+            }
+        }
+        for (&(start, size), &most) in &self.indexed() {
+            if start >= 0 {
+                continue;
+            }
+            objects.anchors.insert(start);
+            objects.elements.insert(start, size);
+            let size = i64::try_from(size).unwrap_or(i64::MAX);
+            match most.and_then(|most| i64::try_from(most).ok()) {
+                Some(most) => objects
+                    .known
+                    .push((start, start.saturating_add(size.saturating_mul(most)))),
+                None => {
+                    objects.buffers.insert(start);
+                }
+            }
+        }
+        if let Some(debug) = &self.debug {
+            objects.known.extend(debug.locals.iter().map(|local| {
+                (
+                    local.offset,
+                    local.offset.saturating_add_unsigned(local.bytes),
+                )
+            }));
+        }
+        objects
     }
 
     /// The slot of the accesses `members` (`own`: in the function's own
@@ -901,14 +1023,26 @@ impl Lowering<'_, '_> {
                     return Through::Nothing;
                 };
                 let (left, right) = (self.canonical(*a), self.canonical(*b));
+                let other = if left == v { right } else { left };
                 let added = if *op == Binary::Add {
-                    self.signed_constant(if left == v { right } else { left })
+                    self.signed_constant(other)
                 } else if left == v {
                     self.signed_constant(right).and_then(i64::checked_neg)
                 } else {
                     None
                 };
-                Through::Value(result, back || added.is_none_or(|added| added < 0))
+                let forward = match added {
+                    Some(added) => added >= 0,
+                    None => *op == Binary::Add && self.moves_up(other),
+                };
+                Through::Value(result, back || !forward)
+            }
+            // A copy (AArch64's `mov` is `orr` with the zero register).
+            Op::Binary(Binary::Or | Binary::Xor, a, b)
+                if self.signed_constant(if self.canonical(*a) == v { *b } else { *a })
+                    == Some(0) =>
+            {
+                derived.map_or(Through::Nothing, |result| Through::Value(result, back))
             }
             Op::Select {
                 condition,
@@ -932,6 +1066,9 @@ impl Lowering<'_, '_> {
                     Through::Nothing
                 }
             }
+            // A keyed hash (pointer authentication's, of the stack
+            // pointer) gives nothing back its inputs reach.
+            Op::Intrinsic { .. } if self.keyed_hash(inst) => Through::Nothing,
             Op::Intrinsic { .. } => Through::Reaches,
             // Anywhere (an alignment, a scaled index), which only an
             // access, a call, a store or a jump through it makes a reach.
@@ -1117,39 +1254,70 @@ impl Lowering<'_, '_> {
     /// the arguments its parsed format string gives (`scanf`'s `%d`: an
     /// `int *`).
     pub(super) fn declared_target(&self, site: Site, index: usize) -> Option<TypeId> {
+        let ty = self.declared_parameter(site, index)?;
+        let Some(&Type::Pointer(Some(target))) = self.types.get(ty) else {
+            return None;
+        };
+        let width = self.types.width(target)?;
+        (!self.bytes_type(target) && width > 0 && width.is_multiple_of(8)).then_some(target)
+    }
+
+    /// Whether the parameter of argument `index` of the call at `site` is
+    /// declared a pointer to bytes whose extent its type does not say: a
+    /// character type, `void` (`read`'s, `fgets`'s, `memset`'s buffer).
+    fn declared_buffer(&self, site: Site, index: usize) -> bool {
+        let Some(ty) = self.declared_parameter(site, index) else {
+            return false;
+        };
+        match self.types.get(ty) {
+            Some(&Type::Pointer(None)) => true,
+            Some(&Type::Pointer(Some(target))) => self.bytes_type(target),
+            Some(_) | None => false,
+        }
+    }
+
+    /// The declared type of the parameter of argument `index` of the call
+    /// at `site`: the callee's declared prototype's, or the argument its
+    /// parsed format string gives.
+    fn declared_parameter(&self, site: Site, index: usize) -> Option<TypeId> {
         let callee = self.callees.get(&site)?;
         if callee.interfaced {
             return None;
         }
         let signature = self.types.signature(callee.signature)?;
-        let ty = match signature.parameters.get(index) {
-            Some(&ty) => ty,
-            None => *callee
+        match signature.parameters.get(index) {
+            Some(&ty) => Some(ty),
+            None => callee
                 .variadic
-                .get(index.checked_sub(signature.parameters.len())?)?,
-        };
-        let Some(&Type::Pointer(Some(target))) = self.types.get(ty) else {
-            return None;
-        };
-        let character = match self.types.get(target)? {
-            Type::Char { .. } => true,
-            Type::Array { element, .. } => {
+                .get(index.checked_sub(signature.parameters.len())?)
+                .copied(),
+        }
+    }
+
+    /// Whether `target`, what a pointer points to, says nothing of the
+    /// extent of what it points to: a character type or an array of one
+    /// (a string or a buffer), or no type known.
+    fn bytes_type(&self, target: TypeId) -> bool {
+        match self.types.get(target) {
+            Some(Type::Char { .. }) => true,
+            Some(Type::Array { element, .. }) => {
                 matches!(self.types.get(*element), Some(Type::Char { .. }))
             }
-            Type::Bits(_)
-            | Type::Int(_)
-            | Type::UInt(_)
-            | Type::Bool(_)
-            | Type::Float(_)
-            | Type::Pointer(_)
-            | Type::Code(_)
-            | Type::Struct(_)
-            | Type::Union(_)
-            | Type::Vector { .. }
-            | Type::Enum(_) => false,
-        };
-        let width = self.types.width(target)?;
-        (!character && width > 0 && width.is_multiple_of(8)).then_some(target)
+            Some(
+                Type::Bits(_)
+                | Type::Int(_)
+                | Type::UInt(_)
+                | Type::Bool(_)
+                | Type::Float(_)
+                | Type::Pointer(_)
+                | Type::Code(_)
+                | Type::Struct(_)
+                | Type::Union(_)
+                | Type::Vector { .. }
+                | Type::Enum(_),
+            ) => false,
+            None => true,
+        }
     }
 
     /// The highest stack pointer at a call (not a tail call), from the
@@ -1837,6 +2005,30 @@ impl Lowering<'_, '_> {
         None
     }
 
+    /// Whether `value`, added to an address, can only move it up: an
+    /// index whose own definition bounds it ([`Self::index_bound`]),
+    /// maybe scaled by a constant (a product, a left shift), far below
+    /// the sign bit (`buf[i & 31]`).
+    fn moves_up(&self, value: Value) -> bool {
+        const FAR: u64 = 1 << 48;
+        let bounded = |v: Value| self.index_bound(v, 0).is_some_and(|bound| bound < FAR);
+        if bounded(value) {
+            return true;
+        }
+        let constant = |v: Value| self.signed_constant(v).and_then(|c| u64::try_from(c).ok());
+        let Kind::Pure(inst) = self.kind(value) else {
+            return false;
+        };
+        let Some(&Op::Binary(op, a, b)) = self.l1.inst(inst).map(|i| &i.op) else {
+            return false;
+        };
+        let scaled = |index: Value, by: Value, most: u64| {
+            bounded(index) && constant(by).is_some_and(|by| by <= most)
+        };
+        (op == Binary::Mul && (scaled(a, b, 1 << 12) || scaled(b, a, 1 << 12)))
+            || (op == Binary::Shl && scaled(a, b, 12))
+    }
+
     /// The stack offset `address` reaches with its index 0, the index's
     /// scale and the index, where it is a sum of one stack address,
     /// constants and one index scaled by a constant (a product, or a left
@@ -1923,10 +2115,16 @@ impl Lowering<'_, '_> {
     /// The offsets [`taken`](Self::taken) finds, in two: those used
     /// otherwise than as a call's register argument, and those passed as
     /// one, each with the type its parameter is declared to point to
-    /// ([`declared_target`](Self::declared_target)), if it states one.
-    fn uses(&self, tricks: &BTreeSet<Site>) -> (Vec<i64>, Vec<(i64, Option<TypeId>)>) {
+    /// ([`declared_target`](Self::declared_target)), if it states one;
+    /// and of those, the ones passed where a parameter is declared to
+    /// point to bytes ([`declared_buffer`](Self::declared_buffer)).
+    fn uses(
+        &self,
+        tricks: &BTreeSet<Site>,
+    ) -> (Vec<i64>, Vec<(i64, Option<TypeId>)>, BTreeSet<i64>) {
         let mut values = Vec::new();
         let mut passed = Vec::new();
+        let mut buffers = BTreeSet::new();
         for (id, block) in self.blocks() {
             for &inst in &block.insts {
                 if let Some(Op::Call { registers, .. }) = self.l1.inst(inst).map(|i| &i.op) {
@@ -1941,6 +2139,9 @@ impl Lowering<'_, '_> {
                             && let Some(offset) = self.address(value)
                         {
                             passed.push((offset, self.declared_target(site, index)));
+                            if self.declared_buffer(site, index) {
+                                buffers.insert(offset);
+                            }
                         }
                     }
                 } else {
@@ -1954,7 +2155,7 @@ impl Lowering<'_, '_> {
             values.extend(self.site_registers(site).get(sp));
         }
         let others = values.into_iter().filter_map(|v| self.address(v)).collect();
-        (others, passed)
+        (others, passed, buffers)
     }
 
     /// The values `inst` uses as values (some may be stack addresses).
@@ -2078,10 +2279,12 @@ impl Frame {
     /// object at the highest of those may end ([`Self::taken_end`]); one
     /// for each other reach of an address used as a value with the slots
     /// it overlaps; each cut around the slots that are locals and the
-    /// promoted objects. Every other slot in a `Frame` variable is one of
-    /// its own.
-    fn regions(&mut self) {
-        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
+    /// promoted objects, and where the reading view knows the `objects`,
+    /// into them ([`Self::objects`]). Every other slot in a `Frame`
+    /// variable is one of its own.
+    fn regions(&mut self, objects: Option<&Objects>) {
+        // First, past the last, memory, an object, its elements' size.
+        let mut spans: Vec<(i64, i64, bool, bool, Option<u64>)> = Vec::new();
         let mut pieces: Vec<(i64, i64)> = Vec::new();
         for slot in &self.slots {
             if slot.home != Home::Frame {
@@ -2090,7 +2293,7 @@ impl Frame {
             if slot.reached && slot.offset < 0 {
                 pieces.push((slot.offset, slot.end));
             } else {
-                spans.push((slot.offset, slot.end, slot.reached));
+                spans.push((slot.offset, slot.end, slot.reached, false, None));
             }
         }
         for (&offset, &far) in &self.reach {
@@ -2131,6 +2334,7 @@ impl Frame {
             .chain(self.promoted.iter().map(|&(start, end, _)| (start, end)))
             .collect();
         holes.sort_unstable();
+        let mut cut = Vec::new();
         for (start, end) in own {
             let mut at = start;
             for &(hole_start, hole_end) in &holes {
@@ -2138,18 +2342,31 @@ impl Frame {
                     continue;
                 }
                 if hole_start > at {
-                    spans.push((at, hole_start, true));
+                    cut.push((at, hole_start));
                 }
                 at = at.max(hole_end);
             }
             if at < end {
-                spans.push((at, end, true));
+                cut.push((at, end));
+            }
+        }
+        for (start, end) in cut {
+            match objects {
+                Some(objects) if end <= 0 => spans.extend(
+                    self.objects(start, end, objects)
+                        .into_iter()
+                        .map(|(start, end, element)| (start, end, true, true, element)),
+                ),
+                Some(_) | None => spans.push((start, end, true, false, None)),
             }
         }
         spans.sort_unstable();
-        for (start, end, memory) in spans {
-            let region = self.span(start, end, memory);
-            self.regions.push(region);
+        for (start, end, memory, object, element) in spans {
+            self.regions.push(Region {
+                object,
+                element,
+                ..self.span(start, end, memory)
+            });
         }
         for &(start, end, ty) in &self.promoted {
             self.regions.push(Region {
@@ -2158,9 +2375,77 @@ impl Frame {
                 whole: false,
                 promoted: Some(ty),
                 memory: true,
+                object: false,
+                element: None,
             });
         }
         self.regions.sort_by_key(|region| region.offset);
         self.finish(None);
+    }
+
+    /// The objects in the memory `start..end` below the entry stack
+    /// pointer as the reading view assumes them (`objects`), each a
+    /// `Frame` variable of its own: every slot in memory, and the object
+    /// at each address used as a value, which reaches as far as its slot
+    /// there and what is `known` of it, and where no slot starts there
+    /// and nothing is known of it, or it is a buffer, up to the next slot
+    /// or address (or `end`); those that overlap one object, by first
+    /// byte. With each, the size of its elements where it is an array of
+    /// scalars the function indexes from its first byte, a whole number
+    /// of them, every slot in it one ([`Region::element`]). The bytes of
+    /// none are no variable's.
+    fn objects(&self, start: i64, end: i64, objects: &Objects) -> Vec<(i64, i64, Option<u64>)> {
+        let slots: Vec<&Slot> = self
+            .slots
+            .iter()
+            .filter(|slot| slot.home == Home::Frame && slot.offset >= start && slot.end <= end)
+            .collect();
+        let next = |at: i64| {
+            slots
+                .iter()
+                .map(|slot| slot.offset)
+                .chain(objects.anchors.range(at + 1..end).copied())
+                .filter(|&offset| offset > at)
+                .min()
+                .unwrap_or(end)
+        };
+        let known: Vec<(i64, i64)> = objects
+            .known
+            .iter()
+            .copied()
+            .filter(|&(first, past)| first >= start && first < past && past <= end)
+            .collect();
+        let mut items: Vec<(i64, i64)> = slots.iter().map(|slot| (slot.offset, slot.end)).collect();
+        for &anchor in objects.anchors.range(start..end) {
+            let slot = slots.iter().find(|slot| slot.offset == anchor);
+            let mut far = slot.map_or(anchor + 1, |slot| slot.end);
+            let stated = known.iter().any(|&(first, _)| first == anchor);
+            if (slot.is_none() && !stated) || objects.buffers.contains(&anchor) {
+                far = far.max(next(anchor));
+            }
+            items.push((anchor, far));
+        }
+        items.extend(known);
+        items.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (first, past) in items {
+            match merged.last_mut() {
+                Some(last) if first < last.1 => last.1 = last.1.max(past),
+                Some(_) | None => merged.push((first, past)),
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(first, past)| {
+                let element = objects.elements.get(&first).copied().filter(|&size| {
+                    first.abs_diff(past).is_multiple_of(size)
+                        && slots
+                            .iter()
+                            .filter(|slot| slot.offset >= first && slot.end <= past)
+                            .all(|slot| slot.shape && slot.bytes() == size)
+                });
+                (first, past, element)
+            })
+            .collect()
     }
 }

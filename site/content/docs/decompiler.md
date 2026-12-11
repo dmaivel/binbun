@@ -25,13 +25,15 @@ a1 (Parameter(0)): int64_t: default (width only) [Default]; name from the printe
 
 A width-based type is not a recovered source declaration. User declarations, debug information, library prototypes and inference can each contribute; Why shows which did. [Value origin](@/docs/command-line.md) follows dataflow rather than explaining a type.
 
+Names binbun makes up follow IDA's vocabulary where nothing (a symbol, debug information, a library declaration, an edit) names the thing. A global is named by its type and address: `byte_`, `word_`, `dword_`, `qword_`, `xmmword_`, `ymmword_` by width, `off_` for a pointer, `stru_` for a struct, an array by its elements, `unk_` where nothing is known (`qword_136450`). A struct field binbun lays out is named the same way by its offset, with `ptr_` for a pointer (`dword_18`, `ptr_20`). A stack local is named by its offset below the stack pointer at entry: `var_69`, or `buf_418` for an array.
+
 ## Exact C and Reading View
 
 The command line and the Python package default to the reading view; `--view exact` (in Python, `view="exact"`) gives exact C. [Verify](@/docs/verify.md) checks exact C unless asked for the reading view. The GUI offers **Exact C** and **Reading View** beside the C. The reading view is restructured under explicit assumptions, not merely a different colour scheme.
 
 It assumes that addresses used by loads, stores, calls and jumps are canonical, and that the stack pointer is aligned at entry as the ABI requires (on x86-64, 16-byte aligned at the call, before the return address is pushed), so an instruction needing an aligned stack address, such as `movaps`, finds it aligned. On AArch64 it also assumes that a signed return address authenticates. Checks settled by these assumptions, and their traps, are hidden. Integer wrapping and unknown values are not discarded.
 
-It also assumes that no code steps back from an address of a function's stack frame that the function passes to a call or stores, as `container_of` does. The locals below every such address are then variables of their own; in exact C, any of them could be reached through the address, so they stay fields of the function's frame struct.
+It also assumes that no code steps back from an address of a function's stack frame that the function passes to a call or stores, as `container_of` does, nor past the object it points to: the bytes up to the next one the function accesses itself, unless a declared parameter's type says more. The locals around every such address are then variables of their own (`uint8_t var_69; zreadc(fd, &var_69);`, `uint8_t buf_418[1024]`), and only locals the function's own code reaches across stay fields of a frame struct; in exact C, any of them could be reached through the address, so they stay fields of the function's frame struct.
 
 ```sh
 binbun decompile tests/fixtures/program-x86_64.elf classify --view reading

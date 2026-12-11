@@ -599,10 +599,18 @@ fn assuming_no_step_back_keeps_the_slots_below_an_address_passed_out_of_memory()
     // The callee may step back from its address (`container_of`) to the
     // slot below: both are the frame struct's.
     assert_eq!(frame_slots(&lowered(&l1)), ["at_m30", "at_m20"]);
-    // Assumed not to: the slot below is a local, the frame struct holds
-    // only the bytes from the address passed up.
+    // Assumed not to (nor to reach past the slot there): the slot below
+    // is a local, the slot passed a `Frame` variable of its own, no
+    // frame struct.
     let l2 = lowered_assuming(&l1, true);
-    assert_eq!(frame_slots(&l2), ["at_m20"]);
+    assert_eq!(l2.frames, []);
+    assert!(
+        l2.variables
+            .iter()
+            .any(|variable| variable.kind == VarKind::Frame(-0x20)
+                && l2.types.value_width(variable.ty) == Some(64)),
+        "no variable of the slot passed"
+    );
     assert!(
         l2.variables
             .iter()

@@ -518,6 +518,12 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             solved.unwrap_or_else(|| self.bits(width))
         } else if let Some(index) = self.only_slot(region) {
             self.field_type(index, region)
+        } else if let Some(size) = region.element {
+            let element = self.bits(u16::try_from(size * 8).unwrap_or(u16::MAX));
+            self.ast.types.intern(Type::Array {
+                element,
+                length: Some(region.bytes / size),
+            })
         } else {
             let element = self.bits(8);
             self.ast.types.intern(Type::Array {
@@ -1330,6 +1336,8 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                     whole: true,
                     promoted: None,
                     memory: true,
+                    object: false,
+                    element: None,
                 },
                 false,
             )
