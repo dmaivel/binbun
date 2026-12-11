@@ -49,7 +49,15 @@ use crate::pass::{Feeds, L2Env, size};
 /// [`Prune`] gives them). A call directly in a
 /// `Try`'s body stays a statement: it unwinds to the `Try`'s handlers
 /// from where it is, and its block's decision (return or unwind) is its
-/// own. Preserves nothing.
+/// own. A value that neither loads, calls nor has an undefined part, of
+/// variables that hold one value from before the assignment on (a
+/// parameter never assigned, a local assigned once at the top of the body
+/// before any label: [`Facts::settled`]), is available to every reader
+/// whatever lies between (a parameter's copy kept in a register across
+/// calls reads as the parameter). An assignment (or a call of one result)
+/// right before a `return` reading its local moves into the return
+/// (`x = -1; return x;` is `return -1;`), the assignment removed: nothing
+/// else reads what it assigned. Preserves nothing.
 ///
 /// Runs out of fuel after substituting some values: it keeps those (each
 /// is correct on its own, its assignment removed if its load or call
@@ -69,6 +77,7 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
     ) -> Result<Changed, Refusal> {
         let mut info = Info::new(function);
         let facts = Facts::new(function, &info, cx.fuel)?;
+        let settled = facts.settled(function);
         let guarded = guarded(function);
         // Variables whose reads changed in this run: their counts are stale.
         let mut touched: BTreeSet<VarId> = BTreeSet::new();
@@ -111,10 +120,26 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
                 continue;
             }
             let value = typed_constant(function, &mut info, var, value);
+            // A value that neither loads, calls nor has an undefined part,
+            // of variables that keep one value from before `def` on, is the
+            // same wherever it is read: no path need be checked.
+            let invariant = !info.faults(value)
+                && !info.calls(value)
+                && !info.undefined(value)
+                && facts.top(def).is_some_and(|top| {
+                    read.iter().all(|&source| {
+                        !in_memory(function, source)
+                            && settled
+                                .get(source.0 as usize)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|from| from <= top)
+                    })
+                });
             let mut moved = false;
             for &at in facts.readers.get(index).map_or(&[][..], Vec::as_slice) {
                 if at == def
-                    || !facts.available(function, &info, def, value, at)
+                    || !(invariant || facts.available(function, &info, def, value, at))
                     || (info.faults(value)
                         && read_conditionally(function, at, var, info.calls(value)))
                     || (info.calls(value) && effectful(function, at))
@@ -149,6 +174,19 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
                 break;
             }
         }
+        if !out_of_fuel {
+            // `x = e; return x;`: the return reads `e`, the assignment goes.
+            let mut pairs = Vec::new();
+            returning(function, &function.body, &mut pairs);
+            for (def, at) in pairs {
+                if !moved_out.contains(&def)
+                    && returned(function, &mut info, &guarded, &touched, def, at)
+                {
+                    changed = true;
+                    moved_out.push(def);
+                }
+            }
+        }
         if !moved_out.is_empty() {
             if let Some(feeds) = cx.env.feeds {
                 // In the body's order, as `forward` passes them on.
@@ -172,6 +210,102 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
         }
         Ok(changed.into())
     }
+}
+
+/// Each assignment (or call of one result) directly followed in its block
+/// by a `return` (`def`, `at`), into `out`.
+fn returning(function: &Function, block: &Block, out: &mut Vec<(StmtId, StmtId)>) {
+    for pair in block.windows(2) {
+        if let &[def, at] = pair
+            && matches!(function.stmt(at), Some(Stmt::Return(Some(_))))
+            && matches!(
+                function.stmt(def),
+                Some(Stmt::Assign {
+                    place: Place::Var(_),
+                    ..
+                } | Stmt::Call { .. })
+            )
+        {
+            out.push((def, at));
+        }
+    }
+    for stmt in block.iter().filter_map(|&id| function.stmt(id)) {
+        for nested in stmt.blocks() {
+            returning(function, nested, out);
+        }
+    }
+}
+
+/// Whether `return` statement `at`, right after statement `def` giving a
+/// local not in memory its value, now reads that value in its place
+/// (`x = e; return x + 1;` is `return e + 1;`): nothing else reads what
+/// `def` assigned, so it may go. A value that loads or calls moves only
+/// into the one read, where C keeps its order ([`in_order`]) and always
+/// evaluates it; a call in a `Try`'s body stays (`guarded`); a variable
+/// whose reads this run already changed (`touched`) waits.
+fn returned(
+    function: &mut Function,
+    info: &mut Info,
+    guarded: &BTreeSet<StmtId>,
+    touched: &BTreeSet<VarId>,
+    def: StmtId,
+    at: StmtId,
+) -> bool {
+    let var = match function.stmt(def) {
+        Some(&Stmt::Assign {
+            place: Place::Var(var),
+            ..
+        }) => var,
+        Some(Stmt::Call { results, .. }) if !guarded.contains(&def) => match results.as_slice() {
+            &[Place::Var(var)] => var,
+            _ => return false,
+        },
+        Some(_) | None => return false,
+    };
+    let local = function
+        .var(var)
+        .is_some_and(|variable| variable.kind == VarKind::Local);
+    if !local || touched.contains(&var) {
+        return false;
+    }
+    let Some(&Stmt::Return(Some(returned))) = function.stmt(at) else {
+        return false;
+    };
+    let count = var_reads(function, returned, var);
+    if count == 0 {
+        return false;
+    }
+    let Some(value) = assigned(function, info, def, var, 1) else {
+        return false;
+    };
+    let effects = info.faults(value) || info.calls(value);
+    if effects
+        && (count != 1
+            || read_conditionally(function, at, var, info.calls(value))
+            || !in_order(function, info, at, var, value))
+    {
+        return false;
+    }
+    if !effects && count != 1 && !copied(function, info, value) {
+        return false;
+    }
+    let value = typed_constant(function, info, var, value);
+    substitute(function, info, at, var, value);
+    true
+}
+
+/// How many times `root` reads `var` (each use of a shared node counted).
+fn var_reads(function: &Function, root: ExprId, var: VarId) -> usize {
+    let mut count = 0;
+    let mut work = vec![root];
+    while let Some(id) = work.pop() {
+        match function.expr(id) {
+            Some(&Expr::Var(read)) => count += usize::from(read == var),
+            Some(expr) => work.extend(expr.operands(function)),
+            None => {}
+        }
+    }
+    count
 }
 
 /// Whether `value` moves into every reader ([`Propagate`]): a constant

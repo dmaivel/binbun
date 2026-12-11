@@ -347,6 +347,41 @@ impl Facts {
         self.position.get(id.0 as usize).copied().flatten()
     }
 
+    /// The index in the body of the statement that is or holds statement
+    /// `id`, if it is in the body.
+    pub(super) fn top(&self, id: StmtId) -> Option<usize> {
+        let mut position = self.position(id)?;
+        while let Some(parent) = position.parent {
+            position = self.position(parent)?;
+        }
+        Some(position.index)
+    }
+
+    /// For each variable (by id), from where in the body its value no
+    /// longer changes, if it does not: 0 for one never written (a
+    /// parameter read as it came), `i + 1` for one written only by the
+    /// body's statement `i`, which runs once, before any label a `goto`
+    /// names (nothing runs it again). A variable read after that point
+    /// holds the one value wherever it is read.
+    pub(super) fn settled(&self, function: &Function) -> Vec<Option<usize>> {
+        let first_label = function
+            .body
+            .iter()
+            .position(|&id| self.summary(id).label)
+            .unwrap_or(function.body.len());
+        self.defs
+            .iter()
+            .map(|defs| match defs.as_slice() {
+                [] => Some(0),
+                &[def] => self
+                    .position(def)
+                    .filter(|position| position.parent.is_none() && position.index < first_label)
+                    .map(|position| position.index + 1),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the statement `def`, assigning `value`, may be skipped and
     /// `value` evaluated where statement `at` evaluates its roots instead,
     /// with the same result (see the module documentation of
