@@ -10,11 +10,17 @@ rule mul-1-left: mul(1, x:W) => x
 rule mul-0: mul(x:W, 0) => 0
 rule and-ones: and(x:W, -1) => x
 rule and-0: and(x:W, 0) => 0
+  widths W in 1 8 16 32 64 128
 rule or-0: or(x:W, 0) => x
+  widths W in 1 8 16 32 64 128
 rule or-0-left: or(0, x:W) => x
+  widths W in 1 8 16 32 64 128
 rule xor-0: xor(x:W, 0) => x
+  widths W in 1 8 16 32 64 128
 rule shl-0: shl(x:W, 0) => x
+  widths W in 8 16 32 64 128
 rule lshr-0: lshr(x:W, 0) => x
+  widths W in 8 16 32 64 128
 rule ashr-0: ashr(x:W, 0) => x
 
 # A value with itself.

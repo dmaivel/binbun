@@ -23,6 +23,12 @@ rule part-of-zext: extract(zext(x:N, W), 0, K) => zext(x, K) if N < K, K < W
 rule part-of-sext: extract(sext(x:N, W), 0, K) => sext(x, K) if N < K, K < W
   widths K in 8 16 32 64; N in 1 8 16 32; W in 16 32 64 128
 
+# Bits above an extended value: a zero extension's are 0, as what packs
+# two 32-bit values into a 128-bit one and keeps its low 64 bits leaves
+# (`(uint32_t)((unsigned __int128)v >> 32)` of a 32-bit `v`).
+rule high-of-zext: extract(zext(x:N, W), O, K) => 0 if N <= O, O + K <= W
+  widths N in 1 8 16 32 64; W in 16 32 64 128; O in 8 16 32 64 96; K in 1 8 16 32 64
+
 # Bits of bits, up to a ZMM register's (the low lane of an XMM register
 # read from a ZMM one: `extract(extract(x:512, 0, 128), 0, 64)`).
 rule extract-whole: extract(x:W, 0, W) => x
@@ -75,5 +81,10 @@ rule low-of-xor: extract(xor(x:W, y), 0, N) => xor(extract(x, 0, N), extract(y, 
   widths N in 1 8 16 32 64; W in 16 32 64 128
 rule low-of-not: extract(not(x:W), 0, N) => not(extract(x, 0, N)) if N < W
   widths N in 1 8 16 32 64; W in 16 32 64 128
+rule low-of-shl: extract(shl(x:W, #c), 0, N) => shl(extract(x, 0, N), extract(#c, 0, N))
+  if N < W, ult(#c, {N})
+  widths N in 8 16 32 64; W in 16 32 64 128
+rule low-of-shl-past: extract(shl(x:W, #c), 0, N) => 0 if N < W, ule({N}, #c), ult(#c, {W})
+  widths N in 8 16 32 64; W in 16 32 64 128
 rule low-of-neg: extract(neg(x:W), 0, N) => neg(extract(x, 0, N)) if N < W
   widths N in 8 16 32 64; W in 16 32 64 128

@@ -5,10 +5,10 @@
 //! rule as data ([`RULES`]), its matcher, and the rules filed by the kind
 //! of their left side's root.
 //!
-//! 124 rules:
+//! 127 rules:
 //! - `algebra`: 45
 //! - `compare`: 43
-//! - `extend`: 25
+//! - `extend`: 28
 //! - `select`: 11
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 use binbun_ast::ir::{Expr, ExprId};
 use binbun_semantics::ir::{Binary, Flag, Unary};
 /// The rules, in the order they are tried.
-pub static RULES: [Rule; 124] = [
+pub static RULES: [Rule; 127] = [
     Rule {
         name: "add-0",
         group: "algebra",
@@ -252,10 +252,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "and-0",
         group: "algebra",
-        text: "rule and-0: and(x:W, 0) => 0",
+        text: "rule and-0: and(x:W, 0) => 0 widths W in 1 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[1, 8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -290,10 +290,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "or-0",
         group: "algebra",
-        text: "rule or-0: or(x:W, 0) => x",
+        text: "rule or-0: or(x:W, 0) => x widths W in 1 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[1, 8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -322,10 +322,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "or-0-left",
         group: "algebra",
-        text: "rule or-0-left: or(0, x:W) => x",
+        text: "rule or-0-left: or(0, x:W) => x widths W in 1 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[1, 8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -354,10 +354,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "xor-0",
         group: "algebra",
-        text: "rule xor-0: xor(x:W, 0) => x",
+        text: "rule xor-0: xor(x:W, 0) => x widths W in 1 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[1, 8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -386,10 +386,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "shl-0",
         group: "algebra",
-        text: "rule shl-0: shl(x:W, 0) => x",
+        text: "rule shl-0: shl(x:W, 0) => x widths W in 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -418,10 +418,10 @@ pub static RULES: [Rule; 124] = [
     Rule {
         name: "lshr-0",
         group: "algebra",
-        text: "rule lshr-0: lshr(x:W, 0) => x",
+        text: "rule lshr-0: lshr(x:W, 0) => x widths W in 8 16 32 64 128",
         widths: &[WidthVar {
             name: "W",
-            claimed: &[8, 16, 32, 64],
+            claimed: &[8, 16, 32, 64, 128],
         }],
         vars: &[(
             "x",
@@ -4039,6 +4039,92 @@ pub static RULES: [Rule; 124] = [
         holds: &[],
     },
     Rule {
+        name: "high-of-zext",
+        group: "extend",
+        text: "rule high-of-zext: extract(zext(x:N, W), O, K) => 0 if N <= O, O + K <= W widths N in 1 8 16 32 64; W in 16 32 64 128; O in 8 16 32 64 96; K in 1 8 16 32 64",
+        widths: &[
+            WidthVar {
+                name: "K",
+                claimed: &[1, 8, 16, 32, 64],
+            },
+            WidthVar {
+                name: "N",
+                claimed: &[1, 8, 16, 32, 64],
+            },
+            WidthVar {
+                name: "O",
+                claimed: &[8, 16, 32, 64, 96],
+            },
+            WidthVar {
+                name: "W",
+                claimed: &[16, 32, 64, 128],
+            },
+        ],
+        vars: &[(
+            "x",
+            Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        )],
+        constants: &[],
+        lhs: &[
+            Node::Var(0),
+            Node::Extend {
+                signed: false,
+                value: 0,
+                width: Width {
+                    constant: 0,
+                    terms: &[(3, 1)],
+                },
+            },
+            Node::Extract {
+                value: 1,
+                offset: Width {
+                    constant: 0,
+                    terms: &[(2, 1)],
+                },
+                width: Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                },
+            },
+        ],
+        rhs: &[Node::Literal {
+            value: Literal::Int(0),
+            width: Width {
+                constant: 0,
+                terms: &[(0, 1)],
+            },
+        }],
+        constraints: &[
+            Constraint {
+                left: Width {
+                    constant: 0,
+                    terms: &[(1, 1)],
+                },
+                relation: Relation::Le,
+                right: Width {
+                    constant: 0,
+                    terms: &[(2, 1)],
+                },
+            },
+            Constraint {
+                left: Width {
+                    constant: 0,
+                    terms: &[(0, 1), (2, 1)],
+                },
+                relation: Relation::Le,
+                right: Width {
+                    constant: 0,
+                    terms: &[(3, 1)],
+                },
+            },
+        ],
+        conditions: &[],
+        holds: &[],
+    },
+    Rule {
         name: "extract-whole",
         group: "extend",
         text: "rule extract-whole: extract(x:W, 0, W) => x widths W in 1 8 16 32 64 128",
@@ -5256,6 +5342,194 @@ pub static RULES: [Rule; 124] = [
         holds: &[],
     },
     Rule {
+        name: "low-of-shl",
+        group: "extend",
+        text: "rule low-of-shl: extract(shl(x:W, #c), 0, N) => shl(extract(x, 0, N), extract(#c, 0, N)) if N < W, ult(#c, {N}) widths N in 8 16 32 64; W in 16 32 64 128",
+        widths: &[
+            WidthVar {
+                name: "N",
+                claimed: &[8, 16, 32, 64],
+            },
+            WidthVar {
+                name: "W",
+                claimed: &[16, 32, 64, 128],
+            },
+        ],
+        vars: &[(
+            "x",
+            Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        )],
+        constants: &[(
+            "c",
+            Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        )],
+        lhs: &[
+            Node::Var(0),
+            Node::Const(0),
+            Node::Binary(Binary::Shl, 0, 1),
+            Node::Extract {
+                value: 2,
+                offset: Width {
+                    constant: 0,
+                    terms: &[],
+                },
+                width: Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                },
+            },
+        ],
+        rhs: &[
+            Node::Var(0),
+            Node::Extract {
+                value: 0,
+                offset: Width {
+                    constant: 0,
+                    terms: &[],
+                },
+                width: Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                },
+            },
+            Node::Const(0),
+            Node::Extract {
+                value: 2,
+                offset: Width {
+                    constant: 0,
+                    terms: &[],
+                },
+                width: Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                },
+            },
+            Node::Binary(Binary::Shl, 1, 3),
+        ],
+        constraints: &[Constraint {
+            left: Width {
+                constant: 0,
+                terms: &[(0, 1)],
+            },
+            relation: Relation::Lt,
+            right: Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        }],
+        conditions: &[
+            Node::Const(0),
+            Node::Literal {
+                value: Literal::Width(Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                }),
+                width: Width {
+                    constant: 0,
+                    terms: &[(1, 1)],
+                },
+            },
+            Node::Binary(Binary::ULt, 0, 1),
+        ],
+        holds: &[2],
+    },
+    Rule {
+        name: "low-of-shl-past",
+        group: "extend",
+        text: "rule low-of-shl-past: extract(shl(x:W, #c), 0, N) => 0 if N < W, ule({N}, #c), ult(#c, {W}) widths N in 8 16 32 64; W in 16 32 64 128",
+        widths: &[
+            WidthVar {
+                name: "N",
+                claimed: &[8, 16, 32, 64],
+            },
+            WidthVar {
+                name: "W",
+                claimed: &[16, 32, 64, 128],
+            },
+        ],
+        vars: &[(
+            "x",
+            Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        )],
+        constants: &[(
+            "c",
+            Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        )],
+        lhs: &[
+            Node::Var(0),
+            Node::Const(0),
+            Node::Binary(Binary::Shl, 0, 1),
+            Node::Extract {
+                value: 2,
+                offset: Width {
+                    constant: 0,
+                    terms: &[],
+                },
+                width: Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                },
+            },
+        ],
+        rhs: &[Node::Literal {
+            value: Literal::Int(0),
+            width: Width {
+                constant: 0,
+                terms: &[(0, 1)],
+            },
+        }],
+        constraints: &[Constraint {
+            left: Width {
+                constant: 0,
+                terms: &[(0, 1)],
+            },
+            relation: Relation::Lt,
+            right: Width {
+                constant: 0,
+                terms: &[(1, 1)],
+            },
+        }],
+        conditions: &[
+            Node::Literal {
+                value: Literal::Width(Width {
+                    constant: 0,
+                    terms: &[(0, 1)],
+                }),
+                width: Width {
+                    constant: 0,
+                    terms: &[(1, 1)],
+                },
+            },
+            Node::Const(0),
+            Node::Binary(Binary::ULe, 0, 1),
+            Node::Const(0),
+            Node::Literal {
+                value: Literal::Width(Width {
+                    constant: 0,
+                    terms: &[(1, 1)],
+                }),
+                width: Width {
+                    constant: 0,
+                    terms: &[(1, 1)],
+                },
+            },
+            Node::Binary(Binary::ULt, 3, 4),
+        ],
+        holds: &[2, 5],
+    },
+    Rule {
         name: "low-of-neg",
         group: "extend",
         text: "rule low-of-neg: extract(neg(x:W), 0, N) => neg(extract(x, 0, N)) if N < W widths N in 8 16 32 64; W in 16 32 64 128",
@@ -5845,7 +6119,7 @@ pub static RULES: [Rule; 124] = [
     },
 ];
 /// Each rule's matcher, by index into [`RULES`].
-pub(super) static MATCHERS: [Apply; 124] = [
+pub(super) static MATCHERS: [Apply; 127] = [
     rule_0, rule_1, rule_2, rule_3, rule_4, rule_5, rule_6, rule_7, rule_8, rule_9, rule_10,
     rule_11, rule_12, rule_13, rule_14, rule_15, rule_16, rule_17, rule_18, rule_19, rule_20,
     rule_21, rule_22, rule_23, rule_24, rule_25, rule_26, rule_27, rule_28, rule_29, rule_30,
@@ -5858,7 +6132,7 @@ pub(super) static MATCHERS: [Apply; 124] = [
     rule_91, rule_92, rule_93, rule_94, rule_95, rule_96, rule_97, rule_98, rule_99, rule_100,
     rule_101, rule_102, rule_103, rule_104, rule_105, rule_106, rule_107, rule_108, rule_109,
     rule_110, rule_111, rule_112, rule_113, rule_114, rule_115, rule_116, rule_117, rule_118,
-    rule_119, rule_120, rule_121, rule_122, rule_123,
+    rule_119, rule_120, rule_121, rule_122, rule_123, rule_124, rule_125, rule_126,
 ];
 /// The rules by the kind of their left side's root.
 pub(super) static DISPATCH: [(Shape, &[usize]); 23] = [
@@ -5871,14 +6145,14 @@ pub(super) static DISPATCH: [(Shape, &[usize]); 23] = [
         &[2, 15, 21, 24, 27, 35, 36, 40, 44],
     ),
     (Shape::Binary(Binary::Mul), &[3, 4, 5, 29, 37]),
-    (Shape::Binary(Binary::And), &[6, 7, 16, 30, 123]),
+    (Shape::Binary(Binary::And), &[6, 7, 16, 30, 126]),
     (Shape::Binary(Binary::Or), &[8, 9, 17, 31, 54, 55, 56, 57]),
     (Shape::Binary(Binary::Xor), &[10, 14, 25, 32]),
     (Shape::Binary(Binary::Shl), &[11]),
     (Shape::Binary(Binary::LShr), &[12]),
     (Shape::Binary(Binary::AShr), &[13]),
     (Shape::Unary(Unary::Not), &[22, 62, 63, 64, 65, 66, 67]),
-    (Shape::Unary(Unary::Neg), &[23, 122]),
+    (Shape::Unary(Unary::Neg), &[23, 125]),
     (
         Shape::Binary(Binary::Ne),
         &[45, 48, 50, 52, 58, 69, 81, 83, 84, 87],
@@ -5890,8 +6164,8 @@ pub(super) static DISPATCH: [(Shape, &[usize]); 23] = [
     (
         Shape::Extract,
         &[
-            49, 91, 92, 93, 94, 95, 96, 97, 98, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-            110, 111, 112,
+            49, 91, 92, 93, 94, 95, 96, 97, 98, 99, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115,
         ],
     ),
     (Shape::Flag(Flag::SubBorrow), &[60]),
@@ -5901,10 +6175,10 @@ pub(super) static DISPATCH: [(Shape, &[usize]); 23] = [
     (Shape::Binary(Binary::SLt), &[72]),
     (Shape::Binary(Binary::SLe), &[73]),
     (Shape::Extend, &[88, 89, 90]),
-    (Shape::Concat, &[99]),
+    (Shape::Concat, &[100]),
     (
         Shape::Select,
-        &[113, 114, 115, 116, 117, 118, 119, 120, 121],
+        &[116, 117, 118, 119, 120, 121, 122, 123, 124],
     ),
 ];
 /// `add-0` (algebra).
@@ -6050,7 +6324,7 @@ fn rule_7(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e0;
     let w_w = m.width(v0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[1, 8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(e1)? != w_w {
@@ -6072,7 +6346,7 @@ fn rule_8(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e0;
     let w_w = m.width(v0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[1, 8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(e1)? != w_w {
@@ -6091,7 +6365,7 @@ fn rule_9(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e1;
     let w_w = m.width(e0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[1, 8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(v0)? != w_w {
@@ -6110,7 +6384,7 @@ fn rule_10(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e0;
     let w_w = m.width(v0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[1, 8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(e1)? != w_w {
@@ -6129,7 +6403,7 @@ fn rule_11(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e0;
     let w_w = m.width(v0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(e1)? != w_w {
@@ -6148,7 +6422,7 @@ fn rule_12(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     };
     let v0 = e0;
     let w_w = m.width(v0)?;
-    if !claimed(w_w, &[8, 16, 32, 64]) {
+    if !claimed(w_w, &[8, 16, 32, 64, 128]) {
         return None;
     }
     if m.width(e1)? != w_w {
@@ -8380,8 +8654,55 @@ fn rule_96(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let r1 = m.extend(true, r0, w_k)?;
     Some(r1)
 }
-/// `extract-whole` (extend).
+/// `high-of-zext` (extend).
 fn rule_97(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+    let Expr::Extract {
+        value: e1,
+        offset: o2,
+        width: n2,
+    } = m.expr(root)?
+    else {
+        return None;
+    };
+    let Expr::Extend {
+        signed: false,
+        value: e0,
+        width: n1,
+    } = m.expr(e1)?
+    else {
+        return None;
+    };
+    let v0 = e0;
+    let w_o = i64::from(o2);
+    let w_k = i64::from(n2);
+    let w_w = i64::from(n1);
+    let w_n = m.width(v0)?;
+    if !claimed(w_k, &[1, 8, 16, 32, 64]) {
+        return None;
+    }
+    if !claimed(w_n, &[1, 8, 16, 32, 64]) {
+        return None;
+    }
+    if !claimed(w_o, &[8, 16, 32, 64, 96]) {
+        return None;
+    }
+    if !claimed(w_w, &[16, 32, 64, 128]) {
+        return None;
+    }
+    if w_n > w_o {
+        return None;
+    }
+    if w_k + w_o > w_w {
+        return None;
+    }
+    if !m.harmless(v0) {
+        return None;
+    }
+    let r0 = m.int(w_k, 0i64)?;
+    Some(r0)
+}
+/// `extract-whole` (extend).
+fn rule_98(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e0,
         offset: o1,
@@ -8405,7 +8726,7 @@ fn rule_97(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `extract-extract` (extend).
-fn rule_98(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_99(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e1,
         offset: o2,
@@ -8448,7 +8769,7 @@ fn rule_98(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `concat-zero` (extend).
-fn rule_99(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_100(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Concat { high: e0, low: e1 } = m.expr(root)? else {
         return None;
     };
@@ -8469,7 +8790,7 @@ fn rule_99(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `low-of-concat` (extend).
-fn rule_100(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_101(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8517,7 +8838,7 @@ fn rule_100(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `high-of-concat` (extend).
-fn rule_101(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_102(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8565,7 +8886,7 @@ fn rule_101(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `within-low-of-concat` (extend).
-fn rule_102(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_103(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8627,7 +8948,7 @@ fn rule_102(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `within-high-of-concat` (extend).
-fn rule_103(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_104(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8692,7 +9013,7 @@ fn rule_103(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `over-concat` (extend).
-fn rule_104(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_105(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8734,7 +9055,7 @@ fn rule_104(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r3)
 }
 /// `low-of-add` (extend).
-fn rule_105(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_106(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8773,7 +9094,7 @@ fn rule_105(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-sub` (extend).
-fn rule_106(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_107(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8812,7 +9133,7 @@ fn rule_106(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-mul` (extend).
-fn rule_107(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_108(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8851,7 +9172,7 @@ fn rule_107(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-and` (extend).
-fn rule_108(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_109(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8890,7 +9211,7 @@ fn rule_108(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-or` (extend).
-fn rule_109(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_110(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8929,7 +9250,7 @@ fn rule_109(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-xor` (extend).
-fn rule_110(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_111(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e2,
         offset: o3,
@@ -8968,7 +9289,7 @@ fn rule_110(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r4)
 }
 /// `low-of-not` (extend).
-fn rule_111(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_112(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e1,
         offset: o2,
@@ -9000,8 +9321,105 @@ fn rule_111(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let r2 = m.unary(Unary::Not, r1)?;
     Some(r2)
 }
+/// `low-of-shl` (extend).
+fn rule_113(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+    let Expr::Extract {
+        value: e2,
+        offset: o3,
+        width: n3,
+    } = m.expr(root)?
+    else {
+        return None;
+    };
+    let Expr::Binary(Binary::Shl, e0, e1) = m.expr(e2)? else {
+        return None;
+    };
+    let v0 = e0;
+    let ce0 = e1;
+    let c0 = m.constant(ce0)?;
+    let w_n = i64::from(n3);
+    let w_w = m.width(v0)?;
+    if !claimed(w_n, &[8, 16, 32, 64]) {
+        return None;
+    }
+    if !claimed(w_w, &[16, 32, 64, 128]) {
+        return None;
+    }
+    if i64::from(o3) != 0i64 {
+        return None;
+    }
+    if i64::from(c0.width()) != w_w {
+        return None;
+    }
+    if w_n >= w_w {
+        return None;
+    }
+    let k0 = c0;
+    let k1 = int(w_w, w_n)?;
+    let k2 = bin(Binary::ULt, k0, k1)?;
+    if !holds(k2) {
+        return None;
+    }
+    let r0 = v0;
+    let r1 = m.extract(r0, 0i64, w_n)?;
+    let r2 = ce0;
+    let r3 = m.extract(r2, 0i64, w_n)?;
+    let r4 = m.binary(Binary::Shl, r1, r3)?;
+    Some(r4)
+}
+/// `low-of-shl-past` (extend).
+fn rule_114(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+    let Expr::Extract {
+        value: e2,
+        offset: o3,
+        width: n3,
+    } = m.expr(root)?
+    else {
+        return None;
+    };
+    let Expr::Binary(Binary::Shl, e0, e1) = m.expr(e2)? else {
+        return None;
+    };
+    let v0 = e0;
+    let ce0 = e1;
+    let c0 = m.constant(ce0)?;
+    let w_n = i64::from(n3);
+    let w_w = m.width(v0)?;
+    if !claimed(w_n, &[8, 16, 32, 64]) {
+        return None;
+    }
+    if !claimed(w_w, &[16, 32, 64, 128]) {
+        return None;
+    }
+    if i64::from(o3) != 0i64 {
+        return None;
+    }
+    if i64::from(c0.width()) != w_w {
+        return None;
+    }
+    if w_n >= w_w {
+        return None;
+    }
+    if !m.harmless(v0) {
+        return None;
+    }
+    let k0 = int(w_w, w_n)?;
+    let k1 = c0;
+    let k2 = bin(Binary::ULe, k0, k1)?;
+    let k3 = c0;
+    let k4 = int(w_w, w_w)?;
+    let k5 = bin(Binary::ULt, k3, k4)?;
+    if !holds(k2) {
+        return None;
+    }
+    if !holds(k5) {
+        return None;
+    }
+    let r0 = m.int(w_n, 0i64)?;
+    Some(r0)
+}
 /// `low-of-neg` (extend).
-fn rule_112(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_115(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Extract {
         value: e1,
         offset: o2,
@@ -9034,7 +9452,7 @@ fn rule_112(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r2)
 }
 /// `select-bit` (select).
-fn rule_113(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_116(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9057,7 +9475,7 @@ fn rule_113(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `select-not-bit` (select).
-fn rule_114(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_117(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9081,7 +9499,7 @@ fn rule_114(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `select-same` (select).
-fn rule_115(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_118(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9109,7 +9527,7 @@ fn rule_115(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `select-one` (select).
-fn rule_116(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_119(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9140,7 +9558,7 @@ fn rule_116(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `select-zero` (select).
-fn rule_117(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_120(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9172,7 +9590,7 @@ fn rule_117(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r2)
 }
 /// `select-ones` (select).
-fn rule_118(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_121(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9203,7 +9621,7 @@ fn rule_118(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `select-not` (select).
-fn rule_119(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_122(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e1,
         then: e2,
@@ -9238,7 +9656,7 @@ fn rule_119(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r3)
 }
 /// `select-true` (select).
-fn rule_120(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_123(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9266,7 +9684,7 @@ fn rule_120(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `select-false` (select).
-fn rule_121(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_124(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Select {
         condition: e0,
         then: e1,
@@ -9294,7 +9712,7 @@ fn rule_121(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r0)
 }
 /// `neg-of-bit` (select).
-fn rule_122(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_125(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Unary(Unary::Neg, e1) = m.expr(root)? else {
         return None;
     };
@@ -9319,7 +9737,7 @@ fn rule_122(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     Some(r1)
 }
 /// `and-1-of-bit` (select).
-fn rule_123(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
+fn rule_126(m: &mut Matcher<'_>, root: ExprId) -> Option<ExprId> {
     let Expr::Binary(Binary::And, e1, e2) = m.expr(root)? else {
         return None;
     };
