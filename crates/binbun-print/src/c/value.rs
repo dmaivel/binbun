@@ -140,14 +140,13 @@ fn end_token(docs: &mut [Doc], last: bool) -> Option<&mut Token> {
     };
     match doc {
         Doc::Token(token) => Some(token),
-        Doc::Group(items) => end_token(items, last),
+        Doc::Group(items) | Doc::Fill(items) => end_token(items, last),
         Doc::Space
         | Doc::Line
         | Doc::SoftLine
         | Doc::HardLine
         | Doc::BlankLine
         | Doc::Gap
-        | Doc::Fill(_)
         | Doc::Nest(_)
         | Doc::Outdent(_)
         | Doc::Block { .. }
@@ -161,7 +160,7 @@ fn end_number(docs: &[Doc], last: bool) -> bool {
     let doc = if last { docs.last() } else { docs.first() };
     match doc {
         Some(Doc::Token(token)) => token.kind == TokenKind::Number,
-        Some(Doc::Group(items)) => end_number(items, last),
+        Some(Doc::Group(items) | Doc::Fill(items)) => end_number(items, last),
         Some(
             Doc::Space
             | Doc::Line
@@ -169,7 +168,6 @@ fn end_number(docs: &[Doc], last: bool) -> bool {
             | Doc::HardLine
             | Doc::BlankLine
             | Doc::Gap
-            | Doc::Fill(_)
             | Doc::Nest(_)
             | Doc::Outdent(_)
             | Doc::Block { .. }
@@ -261,18 +259,29 @@ impl Printer<'_> {
         self.copied.set(self.copied.get().saturating_add(pieces));
     }
 
-    /// `a op b` as tokens, grouped for layout while groups stay shallow.
+    /// `a op b` as tokens, grouped for layout while groups stay shallow: a
+    /// chain of operators of one precedence (`a + b + c`) one
+    /// [`Doc::Fill`], its operands packed onto as few lines as they fit.
     pub(super) fn binary_doc(&self, a: Value, op: &str, kind: Op, b: Value) -> (Vec<Doc>, u8) {
         let depth = a.depth.max(b.depth);
-        let mut docs = self.operand(a, kind, false);
-        docs.push(Doc::Space);
-        docs.push(Doc::op(op, self.node));
         if depth < GROUP_DEPTH {
+            let chained = a.op == kind;
+            let mut left = self.operand(a, kind, false);
+            let (mut docs, depth) = if chained && let [Doc::Fill(items)] = left.as_mut_slice() {
+                (core::mem::take(items), depth.max(b.depth + 1))
+            } else {
+                (fill_item(left), depth + 1)
+            };
+            docs.push(Doc::Space);
+            docs.push(Doc::op(op, self.node));
             docs.push(Doc::Line);
             let right = self.operand(b, kind, true);
-            self.append(&mut docs, right);
-            (vec![Doc::Group(docs)], depth + 1)
+            self.append(&mut docs, fill_item(right));
+            (vec![Doc::Fill(docs)], depth)
         } else {
+            let mut docs = self.operand(a, kind, false);
+            docs.push(Doc::Space);
+            docs.push(Doc::op(op, self.node));
             docs.push(Doc::Space);
             let right = self.operand(b, kind, true);
             self.append(&mut docs, right);
