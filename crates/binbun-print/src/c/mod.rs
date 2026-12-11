@@ -1513,7 +1513,8 @@ impl<'a> Printer<'a> {
     fn signature(&mut self) -> Result<Vec<Doc>, PrintError> {
         let f = self.f;
         // The parameters nest, so a list too long for one line continues
-        // indented under the name rather than at the left margin.
+        // indented under the name rather than at the left margin, packed
+        // onto as few lines as it fits.
         let mut parameters = Vec::new();
         for (position, &parameter) in f.parameters.iter().enumerate() {
             if position > 0 {
@@ -1540,7 +1541,7 @@ impl<'a> Printer<'a> {
                 None,
             ),
             Doc::punct("(", None),
-            Doc::Nest(parameters),
+            Doc::Nest(vec![Doc::Fill(parameters)]),
             Doc::punct(")", None),
         ];
         match f.returns {

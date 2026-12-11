@@ -113,7 +113,7 @@ fn first_token(docs: &[Doc]) -> Option<&str> {
     for doc in docs {
         match doc {
             Doc::Token(token) => return Some(&token.text),
-            Doc::Group(items) | Doc::Nest(items) | Doc::Outdent(items) => {
+            Doc::Group(items) | Doc::Fill(items) | Doc::Nest(items) | Doc::Outdent(items) => {
                 if let Some(text) = first_token(items) {
                     return Some(text);
                 }
@@ -147,6 +147,7 @@ fn end_token(docs: &mut [Doc], last: bool) -> Option<&mut Token> {
         | Doc::HardLine
         | Doc::BlankLine
         | Doc::Gap
+        | Doc::Fill(_)
         | Doc::Nest(_)
         | Doc::Outdent(_)
         | Doc::Block { .. }
@@ -168,6 +169,7 @@ fn end_number(docs: &[Doc], last: bool) -> bool {
             | Doc::HardLine
             | Doc::BlankLine
             | Doc::Gap
+            | Doc::Fill(_)
             | Doc::Nest(_)
             | Doc::Outdent(_)
             | Doc::Block { .. }
@@ -197,6 +199,19 @@ fn needs_parens(parent: Op, child: Op, right: bool) -> bool {
             arithmetic || matches!(child, Op::BitAnd | Op::BitXor | Op::BitOr | Op::Conditional)
         }
         Op::LogicalAnd | Op::Additive | Op::Multiplicative | Op::Unary | Op::Postfix => false,
+    }
+}
+
+/// `docs` as one item of a [`Doc::Fill`], whose lines are only those
+/// between its items: grouped if it has a line of its own.
+pub(super) fn fill_item(docs: Vec<Doc>) -> Vec<Doc> {
+    if docs
+        .iter()
+        .any(|doc| matches!(doc, Doc::Line | Doc::SoftLine))
+    {
+        vec![Doc::Group(docs)]
+    } else {
+        docs
     }
 }
 
@@ -267,6 +282,8 @@ impl Printer<'_> {
 
     /// A call of `name` (a helper or function) with `arguments`; one with
     /// none is never broken (`f()`, not `f(` and `)` on lines of their own).
+    /// Arguments that do not fit on the line are packed onto as few lines
+    /// as they fit, the closing parenthesis after the last.
     pub(super) fn call_doc(
         &self,
         name: Vec<Doc>,
@@ -281,18 +298,18 @@ impl Printer<'_> {
         }
         let mut inner = Vec::new();
         let count = arguments.len();
+        if depth < GROUP_DEPTH {
+            inner.push(Doc::SoftLine);
+        }
         for (position, argument) in arguments.into_iter().enumerate() {
-            self.append(&mut inner, argument);
+            self.append(&mut inner, fill_item(argument));
             if position + 1 < count {
                 inner.push(Doc::punct(",", self.node));
                 inner.push(Doc::Line);
             }
         }
         if depth < GROUP_DEPTH {
-            let mut nested = vec![Doc::SoftLine];
-            nested.extend(inner);
-            docs.push(Doc::Nest(nested));
-            docs.push(Doc::SoftLine);
+            docs.push(Doc::Nest(vec![Doc::Fill(inner)]));
             docs.push(Doc::punct(")", self.node));
             (vec![Doc::Group(docs)], depth + 1)
         } else {

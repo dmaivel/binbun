@@ -2,8 +2,9 @@
 //!
 //! - **Layout** options change only whitespace and line breaks: the
 //!   indentation ([`Indent`], width, tab width), the [`BraceStyle`], the
-//!   column limit and the empty lines between a block's statements
-//!   ([`Spacing`]). Rendering one document under any two layouts and
+//!   column limit, the empty lines between a block's statements
+//!   ([`Spacing`]) and whether a short body shares its header's line
+//!   ([`ShortBodies`]). Rendering one document under any two layouts and
 //!   dropping the whitespace gives the same text (tested).
 //! - **Presentation** options change tokens but never meaning: how
 //!   integer types are spelled ([`IntSpelling`]), from what magnitude
@@ -70,6 +71,19 @@ pub enum Spacing {
     Compact,
 }
 
+/// Where the single simple statement of an `if`, `else` or loop without
+/// braces goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShortBodies {
+    /// On a line of its own, indented.
+    NextLine,
+    /// On its header's line where it fits there (`if (c) return 0;`),
+    /// else on a line of its own: `clang-format`'s short `if` and loop
+    /// statements on a single line. The [`kr`](Style::kr) preset's.
+    #[default]
+    SameLine,
+}
+
 /// How integer types are spelled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IntSpelling {
@@ -132,6 +146,8 @@ pub struct Style {
     pub column_limit: u16,
     /// Whether empty lines part a block's statements.
     pub spacing: Spacing,
+    /// Where a body of one statement without braces goes.
+    pub short_bodies: ShortBodies,
     /// Whether single simple statements keep their braces (presentation).
     pub single_statement_braces: SingleStatementBraces,
     /// How integer types are spelled (presentation).
@@ -154,7 +170,7 @@ impl Default for Style {
 
 impl Style {
     /// Kernighan and Ritchie: four spaces, function braces on their own
-    /// line, braces only where needed.
+    /// line, braces only where needed, a short body on its header's line.
     pub const fn kr() -> Self {
         Self {
             indent: Indent::Spaces,
@@ -163,6 +179,7 @@ impl Style {
             braces: BraceStyle::KernighanRitchie,
             column_limit: 80,
             spacing: Spacing::Paragraphs,
+            short_bodies: ShortBodies::SameLine,
             single_statement_braces: SingleStatementBraces::WhenNeeded,
             int_spelling: IntSpelling::Fixed,
             declarations: Placement::Scoped,
@@ -180,6 +197,7 @@ impl Style {
             braces: BraceStyle::Attach,
             column_limit: 80,
             spacing: Spacing::Paragraphs,
+            short_bodies: ShortBodies::NextLine,
             single_statement_braces: SingleStatementBraces::WhenNeeded,
             int_spelling: IntSpelling::Fixed,
             declarations: Placement::Scoped,
@@ -198,6 +216,7 @@ impl Style {
             braces: BraceStyle::Linux,
             column_limit: 80,
             spacing: Spacing::Paragraphs,
+            short_bodies: ShortBodies::NextLine,
             single_statement_braces: SingleStatementBraces::WhenNeeded,
             int_spelling: IntSpelling::Fixed,
             declarations: Placement::Scoped,
@@ -215,6 +234,7 @@ impl Style {
             braces: BraceStyle::Allman,
             column_limit: 100,
             spacing: Spacing::Paragraphs,
+            short_bodies: ShortBodies::NextLine,
             single_statement_braces: SingleStatementBraces::Always,
             int_spelling: IntSpelling::Fixed,
             declarations: Placement::Scoped,
@@ -273,6 +293,14 @@ impl Style {
     #[must_use]
     pub const fn with_spacing(mut self, spacing: Spacing) -> Self {
         self.spacing = spacing;
+        self
+    }
+
+    /// With a body of one statement without braces placed as `bodies`
+    /// says.
+    #[must_use]
+    pub const fn with_short_bodies(mut self, bodies: ShortBodies) -> Self {
+        self.short_bodies = bodies;
         self
     }
 

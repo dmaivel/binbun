@@ -126,7 +126,7 @@ fn canonical_checks_are_one_statement_and_trap_as_the_machine_does() {
         "    binbun_check_canonical(a1);\n",
         "    binbun_check_canonical_stack(a2);\n",
         "    binbun_check_canonical(a3);\n",
-        "        binbun_check_canonical_stack(a3 + 8);\n",
+        "    else binbun_check_canonical_stack(a3 + 8);\n",
     ] {
         assert!(text.contains(line), "{line}missing:\n{text}");
     }

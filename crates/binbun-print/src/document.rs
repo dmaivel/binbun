@@ -166,6 +166,11 @@ pub enum Doc {
     Gap,
     /// Laid out on one line if it fits, else with its lines broken.
     Group(Vec<Self>),
+    /// Laid out as a paragraph: on one line if it fits, else each of its
+    /// own [`Doc::Line`]s and [`Doc::SoftLine`]s broken only where what
+    /// follows it, up to the next, does not fit on the line (a call's
+    /// arguments packed onto as few lines as they fit).
+    Fill(Vec<Self>),
     /// Lines broken inside are indented one more level.
     Nest(Vec<Self>),
     /// A braced block: each item of `body` on its own line, indented, the
@@ -261,6 +266,7 @@ impl Doc {
         match self {
             Self::Token(token) => token.cast = true,
             Self::Group(items)
+            | Self::Fill(items)
             | Self::Nest(items)
             | Self::Outdent(items)
             | Self::Block { body: items, .. } => {
@@ -303,6 +309,7 @@ fn collect<'a>(doc: &'a Doc, out: &mut Vec<&'a Token>) {
     match doc {
         Doc::Token(token) => out.push(token),
         Doc::Group(items)
+        | Doc::Fill(items)
         | Doc::Nest(items)
         | Doc::Outdent(items)
         | Doc::Block { body: items, .. } => {

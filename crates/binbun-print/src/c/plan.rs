@@ -317,6 +317,7 @@ fn casts(docs: &[Doc]) -> usize {
                 usize::from(token.kind == TokenKind::Operator && token.text == "(")
             }
             Doc::Group(items)
+            | Doc::Fill(items)
             | Doc::Nest(items)
             | Doc::Outdent(items)
             | Doc::Block { body: items, .. } => casts(items),
@@ -340,6 +341,7 @@ fn spelling(docs: &[Doc], out: &mut String) {
                 out.push(' ');
             }
             Doc::Group(items)
+            | Doc::Fill(items)
             | Doc::Nest(items)
             | Doc::Outdent(items)
             | Doc::Block { body: items, .. } => spelling(items, out),

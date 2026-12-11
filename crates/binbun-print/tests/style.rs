@@ -210,7 +210,7 @@ fn presets_look_like_their_namesakes() {
         "{kr}"
     );
     assert!(kr.contains("    if (a1 < a2) {\n"), "{kr}");
-    assert!(kr.contains("    } else if (a1 == a2)\n"), "{kr}");
+    assert!(kr.contains("    } else if (a1 == a2) v2 -= a1;\n"), "{kr}");
     assert!(kr.contains("    do {\n"), "{kr}");
     assert!(kr.contains("    } while (v2 < 10);\n"), "{kr}");
     let allman = render(&printed(&f, &Style::allman()).document, &Style::allman());
@@ -281,11 +281,19 @@ fn a_wrapped_parameter_list_is_indented() {
     let f = b.done(vec![ret]);
     for style in [Style::kr(), Style::llvm(), Style::linux()] {
         let text = render(&printed(&f, &style).document, &style);
-        let head: Vec<&str> = text
+        // The signature's lines: up to the body's brace, on a line of its
+        // own or attached.
+        let mut head: Vec<&str> = Vec::new();
+        for line in text
             .lines()
             .skip_while(|line| !line.contains("many("))
-            .take_while(|line| !line.starts_with('{') && !line.ends_with('{'))
-            .collect();
+            .take_while(|line| !line.starts_with('{'))
+        {
+            head.push(line);
+            if line.ends_with('{') {
+                break;
+            }
+        }
         assert!(head.len() > 1, "not wrapped:\n{text}");
         let indent = style.indent_width as usize;
         for line in &head[1..] {

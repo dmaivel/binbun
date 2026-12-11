@@ -689,7 +689,7 @@ fn segments(document: &Document) -> Vec<Vec<&Token>> {
                 current.push((*place, token));
                 *place += 1;
             }
-            Doc::Group(items) | Doc::Nest(items) | Doc::Outdent(items) => {
+            Doc::Group(items) | Doc::Fill(items) | Doc::Nest(items) | Doc::Outdent(items) => {
                 for item in items {
                     walk(item, place, current, out);
                 }
@@ -817,6 +817,7 @@ fn flatten<'d>(doc: &'d Doc, out: &mut Vec<&'d Token>) {
     match doc {
         Doc::Token(token) => out.push(token),
         Doc::Group(items)
+        | Doc::Fill(items)
         | Doc::Nest(items)
         | Doc::Outdent(items)
         | Doc::Block { body: items, .. } => {

@@ -33,7 +33,7 @@ use super::chars::Spelling;
 use super::convert::Class;
 use super::float::float_literal;
 use super::types::{CTy, LaneKind, VectorTy};
-use super::value::{Op, Value, parenthesized};
+use super::value::{Op, Value, fill_item, parenthesized};
 use super::{PrintError, Printer, error};
 use crate::document::{Doc, TokenKind};
 
@@ -98,7 +98,7 @@ fn bare_comma(docs: &[Doc]) -> bool {
                     "," if *depth == 0 => return true,
                     _ => {}
                 },
-                Doc::Group(items) | Doc::Nest(items) | Doc::Outdent(items) => {
+                Doc::Group(items) | Doc::Fill(items) | Doc::Nest(items) | Doc::Outdent(items) => {
                     if walk(items, depth) {
                         return true;
                     }
@@ -280,7 +280,7 @@ impl Printer<'_> {
                 }
                 items.extend(lane);
             }
-            doc.push(Doc::Nest(items));
+            doc.push(Doc::Nest(vec![Doc::Fill(items)]));
         }
         doc.push(Doc::punct("}", node));
         let mut value = vector_value(
@@ -1262,9 +1262,9 @@ impl Printer<'_> {
             };
             depth = depth.max(int.depth);
             loads |= int.loads;
-            self.append(&mut items, int.doc);
+            self.append(&mut items, fill_item(int.doc));
         }
-        doc.push(Doc::Nest(items));
+        doc.push(Doc::Nest(vec![Doc::Fill(items)]));
         doc.push(Doc::punct("}", node));
         Ok(vector_value(
             vec![Doc::Group(doc)],

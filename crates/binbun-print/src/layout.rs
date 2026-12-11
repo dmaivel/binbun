@@ -6,8 +6,11 @@
 //! The engine is Wadler's: a stack of pieces still to lay out, each with
 //! its indentation and mode (flat or broken); a [`Doc::Group`] is flat if
 //! it and what follows it up to the next possible break fit before the
-//! column limit. [`Doc::Block`]s are always broken, their braces placed as
-//! the [`BraceStyle`] says. Lines never end in whitespace.
+//! column limit; a broken [`Doc::Fill`] breaks each of its lines only
+//! where what follows it, up to the next, does not fit. [`Doc::Block`]s
+//! are always broken, their braces placed as the [`BraceStyle`] says (a
+//! body without braces on its header's line where it fits, under
+//! [`ShortBodies::SameLine`]). Lines never end in whitespace.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,7 +19,7 @@ use core::ops::Range;
 use binbun_ast::ir::Node;
 
 use crate::document::{BlockKind, Braces, Doc, Document, Token, TokenKind};
-use crate::style::{BraceStyle, Indent, SingleStatementBraces, Spacing, Style};
+use crate::style::{BraceStyle, Indent, ShortBodies, SingleStatementBraces, Spacing, Style};
 
 /// Where a token was rendered.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +100,11 @@ enum Cmd<'a> {
     Newline {
         indent: usize,
     },
+    /// What is left of a broken [`Doc::Fill`]'s items.
+    Fill {
+        indent: usize,
+        items: &'a [Doc],
+    },
     /// The end of a block: its closing brace at `column`, or nothing if
     /// its braces were left out.
     Close {
@@ -127,6 +135,7 @@ impl<'a> Engine<'a> {
         match cmd {
             Cmd::Doc { indent, mode, doc } => self.doc(indent, mode, doc, stack),
             Cmd::Newline { indent } => self.newline(indent),
+            Cmd::Fill { indent, items } => self.fill(indent, items, stack),
             Cmd::Close {
                 column,
                 omitted,
@@ -168,6 +177,13 @@ impl<'a> Engine<'a> {
                 let flat = mode == Mode::Flat || self.fits(doc, stack);
                 let mode = if flat { Mode::Flat } else { Mode::Break };
                 children(stack, items, indent, mode);
+            }
+            Doc::Fill(items) => {
+                if mode == Mode::Flat || self.fits(doc, stack) {
+                    children(stack, items, indent, Mode::Flat);
+                } else {
+                    stack.push(Cmd::Fill { indent, items });
+                }
             }
             Doc::Nest(items) => children(stack, items, indent + self.width(), mode),
             Doc::Outdent(items) => {
@@ -219,9 +235,17 @@ impl<'a> Engine<'a> {
                 mode: Mode::Break,
                 doc: only,
             });
-            stack.push(Cmd::Newline {
-                indent: indent + width,
-            });
+            let same_line = self.style.short_bodies == ShortBodies::SameLine
+                && kind == BlockKind::Statement
+                && self.pending.is_none()
+                && self.fits_from(1, alloc::vec![(true, Mode::Flat, only)], &[]);
+            if same_line {
+                self.space();
+            } else {
+                stack.push(Cmd::Newline {
+                    indent: indent + width,
+                });
+            }
             return;
         }
         let (column, own_line) = match (self.style.braces, kind) {
@@ -267,22 +291,81 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The rest of a broken [`Doc::Fill`]: a line among its items broken
+    /// only if what follows it up to the next line (and what follows the
+    /// fill, after its last) does not fit.
+    fn fill(&mut self, indent: usize, items: &'a [Doc], stack: &mut Vec<Cmd<'a>>) {
+        let Some((first, rest)) = items.split_first() else {
+            return;
+        };
+        stack.push(Cmd::Fill {
+            indent,
+            items: rest,
+        });
+        let space = match first {
+            Doc::Line => 1,
+            Doc::SoftLine => 0,
+            _ => {
+                stack.push(Cmd::Doc {
+                    indent,
+                    mode: Mode::Break,
+                    doc: first,
+                });
+                return;
+            }
+        };
+        let end = rest
+            .iter()
+            .position(|doc| matches!(doc, Doc::Line | Doc::SoftLine))
+            .unwrap_or(rest.len());
+        let run = rest.get(..end).unwrap_or_default();
+        let pieces = run.iter().rev().map(|doc| (true, Mode::Flat, doc)).collect();
+        // After the last run, what follows the fill.
+        let after: &[Cmd<'a>] = if end == rest.len() {
+            stack.get(..stack.len() - 1).unwrap_or_default()
+        } else {
+            &[]
+        };
+        if self.fits_from(space, pieces, after) {
+            if space == 1 {
+                self.space();
+            }
+        } else {
+            self.newline(indent);
+        }
+    }
+
     /// Whether `group`, flat, and what follows it up to the next break fit
     /// before the column limit.
-    fn fits(&self, group: &Doc, rest: &[Cmd<'_>]) -> bool {
+    fn fits<'d>(&self, group: &'d Doc, rest: &[Cmd<'d>]) -> bool {
+        self.fits_from(0, alloc::vec![(true, Mode::Flat, group)], rest)
+    }
+
+    /// Whether `used` columns, then `local` (pieces taken from its end:
+    /// whether each is inside what is measured, its mode, the piece), then
+    /// `rest` up to its next break, fit before the column limit.
+    fn fits_from<'d>(
+        &self,
+        used: usize,
+        mut local: Vec<(bool, Mode, &'d Doc)>,
+        rest: &[Cmd<'d>],
+    ) -> bool {
         let limit = usize::from(self.style.column_limit);
-        let start = self.pending.unwrap_or(self.column);
+        let start = self.pending.unwrap_or(self.column) + used;
         let Some(mut room) = limit.checked_sub(start) else {
             return false;
         };
-        // Pieces of the group itself (true) or of what follows (false).
-        let mut local: Vec<(bool, Mode, &Doc)> = alloc::vec![(true, Mode::Flat, group)];
         let mut rest = rest.iter().rev();
         loop {
             let (inside, mode, doc) = match local.pop() {
                 Some(piece) => piece,
                 None => match rest.next() {
                     Some(&Cmd::Doc { mode, doc, .. }) => (false, mode, doc),
+                    // A fill's next line may break.
+                    Some(&Cmd::Fill { items, .. }) => {
+                        local.extend(items.iter().rev().map(|doc| (false, Mode::Break, doc)));
+                        continue;
+                    }
                     Some(Cmd::Newline { .. } | Cmd::Close { .. }) | None => return true,
                 },
             };
@@ -300,7 +383,7 @@ impl<'a> Engine<'a> {
                 Doc::HardLine | Doc::BlankLine | Doc::Gap | Doc::Block { .. } | Doc::AfterBlock => {
                     return !inside;
                 }
-                Doc::Group(items) | Doc::Nest(items) | Doc::Outdent(items) => {
+                Doc::Group(items) | Doc::Fill(items) | Doc::Nest(items) | Doc::Outdent(items) => {
                     let mode = if inside { Mode::Flat } else { mode };
                     local.extend(items.iter().rev().map(|doc| (inside, mode, doc)));
                     0

@@ -325,7 +325,9 @@ fn the_reading_view_leaves_a_merged_local_unassigned_where_nothing_reaches() {
         "{text}"
     );
     assert!(
-        lines.contains(&"if (a1 != 0) {") || lines.contains(&"if (a1 != 0)"),
+        lines
+            .iter()
+            .any(|line| line.starts_with("if (a1 != 0) ") || *line == "if (a1 != 0)"),
         "{text}"
     );
     assert!(!lines.iter().any(|line| line.contains("= 0;")), "{text}");
