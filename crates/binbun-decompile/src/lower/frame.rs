@@ -210,6 +210,12 @@ enum Candidate {
 /// value stored.
 type StackStore = (i64, i64, Value);
 
+/// The offsets of the stack addresses used as values ([`Lowering::uses`]):
+/// those used otherwise than as a call's register argument; those passed
+/// as one, with the type a declared parameter points to; and of those,
+/// the ones passed where one points to bytes.
+type Uses = (Vec<i64>, Vec<(i64, Option<TypeId>)>, BTreeSet<i64>);
+
 /// Where the objects at the stack addresses used as values end, as the
 /// reading view assumes them
 /// ([`Context::assume_forward_reach`](crate::lower::Context::assume_forward_reach)):
@@ -1299,7 +1305,7 @@ impl Lowering<'_, '_> {
     /// (a string or a buffer), or no type known.
     fn bytes_type(&self, target: TypeId) -> bool {
         match self.types.get(target) {
-            Some(Type::Char { .. }) => true,
+            Some(Type::Char { .. }) | None => true,
             Some(Type::Array { element, .. }) => {
                 matches!(self.types.get(*element), Some(Type::Char { .. }))
             }
@@ -1316,7 +1322,6 @@ impl Lowering<'_, '_> {
                 | Type::Vector { .. }
                 | Type::Enum(_),
             ) => false,
-            None => true,
         }
     }
 
@@ -2118,10 +2123,7 @@ impl Lowering<'_, '_> {
     /// ([`declared_target`](Self::declared_target)), if it states one;
     /// and of those, the ones passed where a parameter is declared to
     /// point to bytes ([`declared_buffer`](Self::declared_buffer)).
-    fn uses(
-        &self,
-        tricks: &BTreeSet<Site>,
-    ) -> (Vec<i64>, Vec<(i64, Option<TypeId>)>, BTreeSet<i64>) {
+    fn uses(&self, tricks: &BTreeSet<Site>) -> Uses {
         let mut values = Vec::new();
         let mut passed = Vec::new();
         let mut buffers = BTreeSet::new();
