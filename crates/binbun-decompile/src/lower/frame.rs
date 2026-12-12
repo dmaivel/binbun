@@ -835,16 +835,34 @@ impl Lowering<'_, '_> {
     /// in no block lowered, a jump goes where nothing is known, or the walk
     /// passes [`REUSE_STEPS`].
     fn webs(&self, members: &[&Access], places: &[Option<(u32, u32)>]) -> Option<Vec<Vec<usize>>> {
-        let (offset, end) = extent(members);
-        let bytes = usize::try_from(end - offset).ok()?;
         let order = self.order(members, places)?;
-        // The stores that may have written each byte last, where each
-        // block starts: per byte, a set of members as bits (`words` words).
+        // The slot's bytes in runs no access starts or ends within: a
+        // run's bytes are written and read together, so one set of stores
+        // stands for each of them. Each member's runs.
+        let mut cuts: Vec<i64> = members
+            .iter()
+            .flat_map(|access| [access.offset, access.offset + i64::from(access.bytes)])
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let runs = cuts.len().saturating_sub(1);
+        let spans = members
+            .iter()
+            .map(|access| {
+                let first = cuts.binary_search(&access.offset).ok()?;
+                let last = cuts
+                    .binary_search(&(access.offset + i64::from(access.bytes)))
+                    .ok()?;
+                Some((first, last))
+            })
+            .collect::<Option<Vec<(usize, usize)>>>()?;
+        // The stores that may have written each run last, where each
+        // block starts: per run, a set of members as bits (`words` words).
         let words = members.len().div_ceil(64);
         let mut start: Vec<Option<Vec<u64>>> = vec![None; self.l1.blocks.len()];
-        *start.first_mut()? = Some(vec![0; bytes * words]);
+        *start.first_mut()? = Some(vec![0; runs * words]);
         let mut reaching: Vec<u64> = vec![0; members.len() * words];
-        let mut state: Vec<u64> = Vec::with_capacity(bytes * words);
+        let mut state: Vec<u64> = Vec::with_capacity(runs * words);
         let mut work = vec![BlockId(0)];
         let mut steps = 0;
         while let Some(id) = work.pop() {
@@ -859,9 +877,8 @@ impl Lowering<'_, '_> {
             state.extend_from_slice(known);
             for &index in order.get(id.0 as usize) {
                 let access = members.get(index)?;
-                let from = usize::try_from(access.offset - offset).ok()?;
-                let touched =
-                    state.get_mut(from * words..(from + usize::from(access.bytes)) * words)?;
+                let &(first, last) = spans.get(index)?;
+                let touched = state.get_mut(first * words..last * words)?;
                 if access.write {
                     touched.fill(0);
                     for byte in touched.chunks_exact_mut(words) {
