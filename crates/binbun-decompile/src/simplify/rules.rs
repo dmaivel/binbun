@@ -656,7 +656,7 @@ impl<'e> Pass<Function, L2Env<'e>> for Rewrite {
     ) -> Result<Changed, Refusal> {
         let budget = size(function);
         cx.fuel.spend(budget)?;
-        let mut info = Info::new(function);
+        let mut info = Info::of(function, cx);
         let mut list = Vec::new();
         statements(function, &function.body, &mut list);
         let mut run = Run {

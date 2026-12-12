@@ -74,8 +74,8 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
         function: &mut Function,
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
-        let mut info = Info::new(function);
-        let facts = Facts::new(function, &info, cx.fuel)?;
+        let mut info = Info::of(function, cx);
+        let facts = Facts::of(function, cx)?;
         let settled = facts.settled(function);
         let guarded = guarded(function);
         // Variables whose reads changed in this run: their counts are stale.
@@ -739,8 +739,8 @@ impl<'e> Pass<Function, L2Env<'e>> for Narrow {
         function: &mut Function,
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
-        let mut info = Info::new(function);
-        let facts = Facts::new(function, &info, cx.fuel)?;
+        let mut info = Info::of(function, cx);
+        let facts = Facts::of(function, cx)?;
         let widths = narrow_widths(function, &facts);
         let extended = extended_widths(function, &facts, &widths);
         if widths.is_empty() && extended.is_empty() {
@@ -1127,8 +1127,8 @@ impl<'e> Pass<Function, L2Env<'e>> for Prune {
         function: &mut Function,
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
-        let info = Info::new(function);
-        let facts = Facts::new(function, &info, cx.fuel)?;
+        let info = Info::of(function, cx);
+        let facts = Facts::of(function, cx)?;
         let dead = |var: VarId| {
             let index = var.0 as usize;
             !in_memory(function, var)

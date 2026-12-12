@@ -4,13 +4,15 @@
 //! ([`Facts::available`]).
 
 use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use binbun_ast::ir::{Block, Expr, ExprId, Function, LabelId, Place, Stmt, StmtId, VarId};
-use binbun_semantics::core::pass::{Fuel, Refusal};
+use binbun_semantics::core::pass::{Analyses, Analysis, Cx, Refusal};
 
 use super::expr::{Info, in_memory, reads, roots};
+use crate::pass::L2Env;
 
 /// Where a statement is: the statement holding its block (`None`: the
 /// body), which of that statement's blocks ([`Stmt::blocks`] order), and
@@ -54,7 +56,8 @@ enum Noise {
 
 /// The facts of one function, as it was when they were computed; a pass
 /// that changes only expressions (not what a statement writes, nor where
-/// it is) may go on using them.
+/// it is) may go on using them. Shared by the passes while the function
+/// does not change ([`Analysis`], [`Facts::of`]).
 #[derive(Debug)]
 pub(super) struct Facts {
     position: Vec<Option<Position>>,
@@ -69,6 +72,9 @@ pub(super) struct Facts {
     pub(super) own: Vec<u32>,
     /// The statements reading each variable, by id.
     pub(super) readers: Vec<Vec<StmtId>>,
+    /// The statements and expressions visited computing them: the fuel
+    /// each pass using them spends.
+    visited: u64,
 }
 
 /// The labels `goto`s in `block` (and the blocks it holds) name.
@@ -312,13 +318,25 @@ impl Value {
 }
 
 impl Facts {
-    /// The facts of `function` (whose expressions `info` describes),
-    /// spending a unit of `fuel` per statement and expression visited.
+    /// The facts of `function` as the passes share them (computed if no
+    /// change since dropped them), spending a unit of `cx`'s fuel per
+    /// statement and expression visited computing them, as if computed
+    /// now.
     ///
     /// # Errors
     ///
     /// Out of fuel.
-    pub(super) fn new(function: &Function, info: &Info, fuel: &mut Fuel) -> Result<Self, Refusal> {
+    pub(super) fn of(
+        function: &Function,
+        cx: &mut Cx<'_, Function, L2Env<'_>>,
+    ) -> Result<Rc<Self>, Refusal> {
+        let facts = cx.analysis::<Self>(function);
+        cx.fuel.spend(facts.visited)?;
+        Ok(facts)
+    }
+
+    /// The facts of `function`, whose expressions `info` describes.
+    fn new(function: &Function, info: &Info) -> Self {
         let mut targeted = BTreeSet::new();
         targets(function, &function.body, &mut targeted);
         let vars = function.variables.len();
@@ -334,13 +352,28 @@ impl Facts {
                 reads: vec![0; vars],
                 own: vec![0; vars],
                 readers: vec![Vec::new(); vars],
+                visited: 0,
             },
             visited: 0,
         };
         builder.block(&function.body, None, 0);
-        fuel.spend(builder.visited)?;
-        Ok(builder.facts)
+        builder.facts.visited = builder.visited;
+        builder.facts
     }
+}
+
+impl<'e> Analysis<Function, L2Env<'e>> for Facts {
+    fn compute(
+        function: &Function,
+        env: &L2Env<'e>,
+        analyses: &mut Analyses<Function, L2Env<'e>>,
+    ) -> Self {
+        let info = analyses.get::<Info>(function, env);
+        Self::new(function, &info)
+    }
+}
+
+impl Facts {
 
     /// Where statement `id` is, if it is in the body.
     pub(super) fn position(&self, id: StmtId) -> Option<Position> {
