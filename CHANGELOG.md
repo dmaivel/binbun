@@ -65,8 +65,10 @@ always read by later versions.
   same C: each function is lifted once, and the interface pass keeps
   every CPU busy instead of waiting on call chains. Whole-file runs use
   a few hundred MB more memory.
-- Decompiling (`binbun decompile`, the app) takes about 40% fewer
-  instructions, with the same C. Release builds check the IR once per
+- Decompiling (`binbun decompile`, the app) takes about 60% fewer
+  instructions, with the same C but in a few functions, where SSA
+  construction now removes every parameter that gets one value (more
+  constants are known). Release builds check the IR once per
   stage rather than after every pass; `BINBUN_VERIFY_PASSES=1` checks
   after every pass again.
 
