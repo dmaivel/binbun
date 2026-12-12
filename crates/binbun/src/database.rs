@@ -527,15 +527,15 @@ impl<'a> Database<'a> {
 
     /// [`Self::callers_with`] of each of `views`, in its order: those not
     /// kept are found together, in one pass ([`callers_for`]), and kept;
-    /// `on` a pool, keeping each function's L1 where given, as the view
-    /// given decompiles it ([`callers_on`]).
+    /// `on` a pool, keeping each function's L1 where given
+    /// ([`callers_on`]).
     fn callers_of<'s>(
         &'s self,
         version: u64,
         prototypes: &'s UserPrototypes<'_>,
         disabled: &'s [String],
         views: &[View],
-        on: Option<(&Pool<'s>, &'s Lifted, View)>,
+        on: Option<(&Pool<'s>, &'s Lifted)>,
     ) -> Vec<Arc<Callers>> {
         let keys: Vec<CacheKey> = views
             .iter()
@@ -570,7 +570,7 @@ impl<'a> Database<'a> {
         };
         let references = self.references();
         let found = match on {
-            Some((pool, lifted, view)) => {
+            Some((pool, lifted)) => {
                 let lowerer = Lowerer {
                     image: self.image,
                     program: &self.program,
@@ -581,7 +581,6 @@ impl<'a> Database<'a> {
                     threads: decompile::threads(),
                     progress: &self.progress,
                     lifted,
-                    reading: (view == View::Reading).then(|| self.data.protector()),
                 };
                 callers_on(pool, lowerer, references, &missing)
             }
@@ -753,7 +752,7 @@ impl<'a> Database<'a> {
             self.prepare_with(version, &prototypes, id, &options.disabled, options.view);
         self.output(
             id,
-            prepared.map(L1::Exact),
+            prepared.map(L1::Prepared),
             &interfaces,
             &prototypes,
             options,
@@ -864,7 +863,7 @@ impl<'a> Database<'a> {
                     &prototypes,
                     disabled,
                     &[options.view],
-                    Some((pool, &lifted, options.view)),
+                    Some((pool, &lifted)),
                 )
                 .pop()
                 .unwrap_or_default();

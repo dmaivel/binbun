@@ -22,7 +22,7 @@ use binbun_ast::ir::{
 };
 use binbun_decompile::data::Data;
 use binbun_decompile::itanium::{Action, CatchDispatch, Exceptions, Floor, TryRegions, Unknown};
-use binbun_decompile::lower::{self as lowering, Context, Facts, Interface};
+use binbun_decompile::lower::{self as lowering, Context, Facts, Interface, Started};
 use binbun_decompile::mapping::Mapping;
 use binbun_decompile::msvc::ExceptionCodes;
 use binbun_decompile::names;
@@ -806,24 +806,84 @@ impl std::fmt::Debug for ImageFacts<'_> {
     }
 }
 
-/// A function's L1 as decompilation starts from it: as [`decompile_l1`]
-/// gives it, or already the reading view's ([`reading_l1`]) with the
-/// checks it assumed.
+/// A function's L1 as decompilation starts from it ([`decompile_l1`]):
+/// with its analyses, or without them, as a whole-program pass keeps it
+/// ([`Bare`]).
 #[derive(Clone, Debug)]
 pub enum L1 {
-    /// As [`decompile_l1`] gives it.
-    Exact(Prepared),
-    /// The reading view's of it.
-    Reading(Prepared, Assumed),
+    /// With the analyses lowering reads.
+    Prepared(Prepared),
+    /// Without them.
+    Bare(Bare),
 }
 
 impl L1 {
-    /// Its [`Prepared`] L1, whichever it is (where a whole-program pass
-    /// keeps no view's, as [`decompile_l1`] gives it).
-    pub(crate) fn into_prepared(self) -> Prepared {
+    /// Its [`Prepared`] L1 (of `image`): its analyses computed again if
+    /// it is bare.
+    ///
+    /// # Errors
+    ///
+    /// The image's code is not lifted.
+    pub(crate) fn prepared(self, image: &Image<'_>) -> Result<Prepared, String> {
         match self {
-            Self::Exact(prepared) | Self::Reading(prepared, _) => prepared,
+            Self::Prepared(prepared) => Ok(prepared),
+            Self::Bare(bare) => bare.prepared(image),
         }
+    }
+}
+
+/// A function's L1 after the L1 passes ([`decompile_l1`]) without the
+/// analyses lowering reads, which are computed again from it when needed
+/// ([`Bare::prepared`]): what a whole-program pass keeps of each function
+/// from one pass to the next, a fraction of their memory.
+#[derive(Clone, Debug)]
+pub struct Bare {
+    /// The L1 function after the L1 passes.
+    pub l1: Function,
+    /// The counts of the L1 passes, by name.
+    pub passes: Vec<(&'static str, PassStats)>,
+    /// How many times each L1 analysis was computed, by type name.
+    pub analyses: Vec<(&'static str, usize)>,
+    /// What lowering found of it before reading its context, if it did.
+    pub started: Started,
+}
+
+impl Bare {
+    /// `prepared` without its analyses.
+    pub fn of(prepared: Prepared) -> Self {
+        let Prepared {
+            l1,
+            facts,
+            passes,
+            analyses,
+        } = prepared;
+        Self {
+            l1,
+            passes,
+            analyses,
+            started: facts.into_started(),
+        }
+    }
+
+    /// The function (of `image`) as it was [`Prepared`]: its analyses
+    /// computed again on its L1, as the L1 passes leave them
+    /// ([`Facts::of`]), with what lowering found of it before; the counts
+    /// stay those of the passes.
+    ///
+    /// # Errors
+    ///
+    /// The image's code is not lifted.
+    pub fn prepared(self, image: &Image<'_>) -> Result<Prepared, String> {
+        let setting = L1Setting::new(image, self.l1.entry)?;
+        let env = setting.env();
+        let mut manager = l1_manager(&self.l1, &[], false);
+        let facts = Facts::of(&mut manager, &self.l1, &env).with_started(self.started);
+        Ok(Prepared {
+            l1: self.l1,
+            facts,
+            passes: self.passes,
+            analyses: self.analyses,
+        })
     }
 }
 
@@ -834,8 +894,7 @@ impl L1 {
 /// then the check against L1's CFG, both knowing the image's exceptions;
 /// then, under `options`, the C. In the reading view
 /// ([`View::Reading`]) all of it starts from the reading view's L1
-/// ([`reading_l1`], unless `l1` is it already), and the C says how many
-/// checks it assumed.
+/// ([`reading_l1`]), and the C says how many checks it assumed.
 ///
 /// # Errors
 ///
@@ -858,11 +917,21 @@ pub fn decompile(
     let environment = ImageEnvironment::new(image, &[]).map_err(|e| e.0)?;
     let declarations = environment.declarations();
     let (prepared, assumed) = match (options.view, l1) {
-        (View::Exact, L1::Exact(prepared)) => (prepared, Assumed::default()),
-        (View::Reading, L1::Exact(prepared)) => {
+        (View::Exact, l1) => (l1.prepared(image)?, Assumed::default()),
+        (View::Reading, L1::Prepared(prepared)) => {
             reading_l1(image, data.protector(), &prepared, &options.disabled)?
         }
-        (_, L1::Reading(prepared, assumed)) => (prepared, assumed),
+        (View::Reading, L1::Bare(bare)) => {
+            let (reading, assumed, _) = reading_of(
+                image,
+                data.protector(),
+                bare.l1,
+                (bare.passes, bare.analyses),
+                &options.disabled,
+                false,
+            )?;
+            (reading, assumed)
+        }
     };
     let (mut l2, mapping, lowered) =
         lower_function(image, &prepared, interfaces, prototypes, data)?;
@@ -1432,7 +1501,32 @@ pub(crate) fn reading_l1_recorded(
     disabled: &[String],
     record: bool,
 ) -> Result<(Prepared, Assumed, Recorded<Function>), String> {
-    let mut l1 = prepared.l1.clone();
+    reading_of(
+        image,
+        protector,
+        prepared.l1.clone(),
+        (prepared.passes.clone(), prepared.analyses.clone()),
+        disabled,
+        record,
+    )
+}
+
+/// A function's L1 after the L1 passes, `l1`, with the counts of those
+/// passes and of the analyses they computed (`counts`), in the reading
+/// view ([`reading_l1_recorded`]).
+///
+/// # Errors
+///
+/// As for [`reading_l1`].
+fn reading_of(
+    image: &Image<'_>,
+    protector: &Protector,
+    mut l1: Function,
+    counts: Counted,
+    disabled: &[String],
+    record: bool,
+) -> Result<(Prepared, Assumed, Recorded<Function>), String> {
+    let (passes, analyses) = counts;
     let setting = L1Setting::new(image, l1.entry)?;
     let env = setting.env();
     let mut manager = l1_manager(&l1, disabled, record);
@@ -1476,18 +1570,8 @@ pub(crate) fn reading_l1_recorded(
     let reading = Prepared {
         l1,
         facts,
-        passes: prepared
-            .passes
-            .iter()
-            .copied()
-            .chain(manager.stats())
-            .collect(),
-        analyses: prepared
-            .analyses
-            .iter()
-            .copied()
-            .chain(manager.computed())
-            .collect(),
+        passes: passes.into_iter().chain(manager.stats()).collect(),
+        analyses: analyses.into_iter().chain(manager.computed()).collect(),
     };
     let groups = [
         assume.folded(),
@@ -1504,6 +1588,10 @@ pub(crate) fn reading_l1_recorded(
     };
     Ok((reading, assumed, recorded))
 }
+
+/// The counts of a function's L1 passes and of the analyses they
+/// computed, by name ([`Prepared::passes`], [`Prepared::analyses`]).
+type Counted = (Vec<(&'static str, PassStats)>, Vec<(&'static str, usize)>);
 
 /// What the L1 passes of a function read of its image ([`L1Env`]).
 struct L1Setting<'a> {

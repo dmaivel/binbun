@@ -1040,6 +1040,37 @@ impl SendFacts {
     }
 }
 
+/// What lowering found of a function before reading its context
+/// ([`Facts::prepare`]), apart from its analyses ([`Facts::into_started`]):
+/// a fraction of their memory, for facts computed again on the same L1.
+#[derive(Clone, Debug)]
+pub struct Started {
+    well_formed: OnceCell<Result<(), String>>,
+    start: OnceCell<facts::Start>,
+}
+
+impl Facts {
+    /// What lowering found of the function before reading its context,
+    /// the analyses dropped.
+    pub fn into_started(self) -> Started {
+        Started {
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
+
+    /// These facts, with what lowering found before reading its context
+    /// `started` from facts of the same L1 whose analyses are these.
+    #[must_use]
+    pub fn with_started(self, started: Started) -> Self {
+        Self {
+            well_formed: started.well_formed,
+            start: started.start,
+            ..self
+        }
+    }
+}
+
 /// `function` lowered to goto-only L2 under `context`, with its
 /// [`Mapping`] (the [module](self) describes how); `facts` are its
 /// analyses.
