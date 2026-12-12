@@ -1021,7 +1021,7 @@ fn a_call_passes_nothing_after_an_argument_register_it_left_unset() {
 fn an_object_known_by_its_address_reaches_the_next_thing_in_the_frame() {
     let data = fixture("interfaces-x86_64.elf");
     let c = bare_c(&data, "escaped");
-    assert!(c.contains("uint8_tunknown_m18[24];"), "{c}");
+    assert!(c.contains("uint8_tbuf_18[24];"), "{c}");
 }
 
 /// `as_double` (`tests/fixtures/interfaces-x86_64.s`) leaves the bits of
