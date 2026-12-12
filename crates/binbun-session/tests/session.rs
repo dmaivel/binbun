@@ -1799,7 +1799,10 @@ fn call_sites_print_their_callers_lines_with_the_users_names() {
     let callers = sites(classify, Question::Callers);
     assert_eq!(callers.len(), 1);
     assert_eq!(callers[0].call.caller, checked);
-    assert_eq!(callers[0].line.as_deref(), Some("return classify(a1) * 2;"));
+    assert_eq!(
+        callers[0].line.as_deref(),
+        Some("if (!((a1 >> 31) & 1UL)) return classify(a1) * 2;")
+    );
     // `checked`'s calls: `fail` with the string's address.
     let calls = sites(checked, Question::Callees);
     let fail = calls
@@ -1817,7 +1820,10 @@ fn call_sites_print_their_callers_lines_with_the_users_names() {
         .entry;
     session.rename_function(entry, Some("kind")).unwrap();
     let callers = sites(classify, Question::Callers);
-    assert_eq!(callers[0].line.as_deref(), Some("return kind(a1) * 2;"));
+    assert_eq!(
+        callers[0].line.as_deref(),
+        Some("if (!((a1 >> 31) & 1UL)) return kind(a1) * 2;")
+    );
 
     // Paths, by calls and by data, and kept.
     let main = function(&session, "main");

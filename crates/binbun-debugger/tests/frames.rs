@@ -32,7 +32,7 @@ use std::time::Duration;
 use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Options as DecompileOptions, View};
+use binbun::decompile::{Assumptions, Options as DecompileOptions};
 use binbun::locations::{Base as Located, SpTable};
 use binbun_debugger::breakpoints::BreakpointKind;
 use binbun_debugger::frames::{Base, Frame, How, StackOffsets, dwarf_number};
@@ -239,7 +239,7 @@ impl<'a> Engine<'a> {
                 .result
                 .ok()?;
             self.database
-                .stack_pointer(id, View::Exact, &[], &decompiled)
+                .stack_pointer(id, Assumptions::NONE, &[], &decompiled)
         });
         table.as_ref().map(f)
     }

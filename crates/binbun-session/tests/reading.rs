@@ -339,11 +339,12 @@ fn a_line_comes_from_every_instruction_folded_into_it() {
         "checked",
         &[
             ("int32_t checked(int64_t a1)", &[0x11d0]),
-            ("if ((a1 >> 31) & 1UL) {", &[0x11d4, 0x11d6]),
+            (
+                "if (!((a1 >> 31) & 1UL)) return classify(a1) * 2;",
+                &[0x11d4, 0x11d6, 0x11d8, 0x11e1, 0x11e3],
+            ),
             ("fail(\"negative\");", &[0x11e4, 0x11eb]),
             ("binbun_unreachable();", &[0x11eb]),
-            ("}", &[0x11d6]),
-            ("return classify(a1) * 2;", &[0x11d8, 0x11e1, 0x11e3]),
             ("}", &[0x11dd]),
         ],
     );
