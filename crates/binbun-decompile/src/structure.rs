@@ -891,7 +891,14 @@ fn rewritten(
         if again.irreducible.len() > irreducible {
             continue;
         }
-        let Ok(placing) = plan::Plan::new(&placed, &again, budget, options.choices) else {
+        // Joins copied into a loop's exits leave stubs: placed by count
+        // ([`Choices`]), the loop then has no follow.
+        let choices = if matches!(trial, Trial::Blockers(_) | Trial::Between(_)) {
+            Choices::default()
+        } else {
+            options.choices
+        };
+        let Ok(placing) = plan::Plan::new(&placed, &again, budget, choices) else {
             break;
         };
         let mut laid = lay(&mut with, (&placed, &again), &placing, options);
