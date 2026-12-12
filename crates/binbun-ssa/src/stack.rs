@@ -214,7 +214,11 @@ impl Stack {
                         (Some(Type::Bits(width)), Some(Type::Bits(address))) => width >= address,
                         (Some(Type::Bits(_) | Type::Memory) | None, _) => false,
                     };
-                    if wide { op.operands() } else { Vec::new() }
+                    if wide {
+                        op.operands().to_vec()
+                    } else {
+                        Vec::new()
+                    }
                 }
             };
             escaping.extend(candidates.into_iter().filter_map(|v| self.offset(v)));

@@ -1039,7 +1039,7 @@ impl<'a, S: Surroundings> Canon<'a, S> {
                         | Op::Extend { .. }
                         | Op::Select { .. }),
                     ..
-                }) => op.operands(),
+                }) => op.operands().to_vec(),
                 _ => Vec::new(),
             },
             Some(Definition::Parameter { block, index }) => self
@@ -1097,7 +1097,7 @@ impl<'a, S: Surroundings> Canon<'a, S> {
                     | Op::Concat { .. }
                     | Op::Extend { .. }
                     | Op::Select { .. }),
-                ) => op.operands(),
+                ) => op.operands().to_vec(),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
