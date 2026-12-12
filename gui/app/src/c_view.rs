@@ -52,7 +52,7 @@ use binbun_gui_view::peek::{RunValue, undefined_note};
 use binbun_gui_view::selection::{Text, TextPos, byte_at, c_line, c_token, column_at, columns_on};
 use binbun_gui_view::tabs::{CSubject, c_subject};
 use binbun_gui_view::talk::c_marks;
-use binbun_gui_view::{CTokenKind, FunctionId, MemberEdit, Node, View};
+use binbun_gui_view::{Assumptions, CTokenKind, FunctionId, MemberEdit, Node};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Input as FieldInput;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -97,7 +97,7 @@ const REVEAL: f32 = 3.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlsoNamed {
     /// The variable: its function, view and number.
-    variable: (FunctionId, View, u32),
+    variable: (FunctionId, Assumptions, u32),
     /// Its other names, best first.
     names: Vec<String>,
     /// Where the pointer came onto it, in the window.
@@ -281,9 +281,9 @@ impl Workspace {
         (out, out_runs)
     }
 
-    /// The reveal mark of line `n` of pane `id`'s reading view: a faint
+    /// The reveal mark of line `n` of pane `id`'s C under assumptions: a faint
     /// bar at the gutter's edge, the gutter's row its hover area (the
-    /// pointer on it shows the exact C there).
+    /// pointer on it shows the C under none there).
     fn reveal_mark(
         &self,
         id: PaneId,
@@ -320,8 +320,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The card of a reveal: `exact`'s `lines` (the exact C where the
-    /// reading view hid checks, each check in its short form), their
+    /// The card of a reveal: `exact`'s `lines` (the C under none where the
+    /// assumptions hid checks, each check in its short form), their
     /// shared indentation dropped, in a card as the peek and why cards,
     /// over the text past the `gutter`:
     /// below the marked line (its top at `marked`), or above it where a
@@ -613,12 +613,12 @@ impl Workspace {
         let focused = self.layout.focused() == id;
         let why = self.why_marks(&document);
         let values = self.run_values(&document);
-        // The reading view's hidden checks: a mark on each line hiding
-        // one, its card the exact C there.
+        // The checks the assumptions hid: a mark on each line hiding one,
+        // its card the C under none there.
         let exact = self
             .session
             .as_ref()
-            .and_then(|s| s.document(document.function, View::Exact))
+            .and_then(|s| s.document(document.function, Assumptions::NONE))
             .filter(|_| !document.assumed().is_empty())
             .cloned();
         let reveals = self.reveals_of(&document, exact.as_deref());
@@ -1681,23 +1681,29 @@ impl Workspace {
         true
     }
 
-    /// Finds the hidden checks of function `function`'s reading view by
-    /// line, once its reading or exact document came (both are read), for
-    /// [`Self::reveals_of`]; forgets them where the reading view hides
-    /// none.
-    pub fn find_reveals(&mut self, function: FunctionId) {
+    /// Finds the hidden checks of function `function`'s C under the
+    /// assumptions `view` by line, once that document or the one under
+    /// none came (both are read; under none, those of the C whose checks
+    /// were found last), for [`Self::reveals_of`]; forgets them where the
+    /// assumptions hide none.
+    pub fn find_reveals(&mut self, function: FunctionId, view: Assumptions) {
+        let view = match self.facts.reveals.get(&function) {
+            _ if !view.is_empty() => view,
+            Some(found) => found.on.view,
+            None => return,
+        };
         let Some(session) = &self.session else {
             return;
         };
         let Some(reading) = session
-            .document(function, View::Reading)
+            .document(function, view)
             .filter(|d| !d.assumed().is_empty())
             .cloned()
         else {
             self.facts.reveals.remove(&function);
             return;
         };
-        let exact = session.document(function, View::Exact);
+        let exact = session.document(function, Assumptions::NONE);
         let found = reading.reveals(reading.assumed(), exact.map(AsRef::as_ref));
         let found = FoundReveals {
             on: reading,
@@ -1948,7 +1954,7 @@ impl Workspace {
     }
 
     /// The view pane `id`'s C is in.
-    pub fn c_view_of(&self, id: PaneId) -> Option<View> {
+    pub fn c_view_of(&self, id: PaneId) -> Option<Assumptions> {
         match self.layout.active(id)? {
             TabKind::C { view, .. } => Some(*view),
             TabKind::Listing

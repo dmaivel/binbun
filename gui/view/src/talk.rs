@@ -55,7 +55,7 @@ use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceRef, Finding, Mention, Mentioned, Post, Suggestion,
     SuggestionState, Thread,
 };
-use binbun_session::{Located, Typed, View};
+use binbun_session::{Assumptions, Located, Typed};
 
 use crate::cdoc::CDocument;
 use crate::collab::{Role, value_text};
@@ -367,7 +367,7 @@ pub enum Goes {
         /// The function's entry.
         function: u64,
         /// The view.
-        view: View,
+        view: Assumptions,
         /// The line, from 0.
         line: usize,
     },
@@ -403,7 +403,9 @@ pub fn anchor_shown(
             let entry = at.unwrap_or_default();
             shown(name(entry), Some(Goes::Address(entry)))
         }
-        Located::Line { view, line, .. } => {
+        Located::Line {
+            assume: view, line, ..
+        } => {
             let (entry, address) = match &thread.anchor {
                 Anchor::Line {
                     function, address, ..
@@ -1443,7 +1445,6 @@ pub fn evidence_rows(
     rechecked: Option<&[Rechecked]>,
     name: &dyn Fn(u64) -> String,
 ) -> Vec<EvidenceRow> {
-    let view = |reading: bool| if reading { View::Reading } else { View::Exact };
     evidence
         .items
         .iter()
@@ -1452,7 +1453,7 @@ pub fn evidence_rows(
             let (what, goes) = match &item.reference {
                 EvidenceRef::Lines {
                     function,
-                    reading,
+                    assume,
                     lines,
                 } => {
                     let first = lines.iter().min().copied().unwrap_or_default();
@@ -1466,7 +1467,7 @@ pub fn evidence_rows(
                         format!("{which} of {}", name(*function)),
                         Some(Goes::Line {
                             function: *function,
-                            view: view(*reading),
+                            view: assume.0,
                             line: usize::try_from(first).unwrap_or_default(),
                         }),
                     )
@@ -1680,7 +1681,7 @@ mod tests {
     #[test]
     fn c_marks_fall_to_the_next_statement_for_folded_instructions() {
         let doc = made(
-            View::Exact,
+            Assumptions::NONE,
             &[
                 ("int f(void)", &[]),
                 ("{", &[]),
@@ -1985,7 +1986,7 @@ mod tests {
                     EvidenceItem {
                         reference: EvidenceRef::Lines {
                             function: 0x1e720,
-                            reading: true,
+                            assume: binbun_session::journal::talk::AssumeSet(Assumptions::ALL),
                             lines: vec![5, 3, 4],
                         },
                         quote: Some("s->next = p;\n".to_owned()),
@@ -2314,7 +2315,7 @@ mod tests {
             fresh[0].goes,
             Some(Goes::Line {
                 function: 0x1e720,
-                view: View::Reading,
+                view: Assumptions::ALL,
                 line: 3
             })
         );
@@ -2350,14 +2351,14 @@ mod tests {
         let line = thread(
             Anchor::Line {
                 function: 0x100,
-                reading: true,
+                assume: binbun_session::journal::talk::AssumeSet(Assumptions::ALL),
                 address: 0x108,
             },
             false,
         );
         let here = Located::Line {
             function: FunctionId::from_raw(3),
-            view: View::Reading,
+            assume: Assumptions::ALL,
             line: Some(4),
         };
         let shown = anchor_shown(&line, &here, &name);
@@ -2367,7 +2368,7 @@ mod tests {
             shown.goes,
             Some(Goes::Line {
                 function: 0x100,
-                view: View::Reading,
+                view: Assumptions::ALL,
                 line: 4
             })
         );

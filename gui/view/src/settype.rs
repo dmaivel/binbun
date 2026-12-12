@@ -376,7 +376,7 @@ mod tests {
     use binbun_decompile::typing::{GlobalShape, GlobalSource, GlobalType};
     use binbun_print::document::TokenKind;
     use binbun_semantics::core::Id as _;
-    use binbun_session::{CError, GlobalTyped, Typed, Variable, View};
+    use binbun_session::{Assumptions, CError, GlobalTyped, Typed, Variable};
     use binbun_ssa::ir::Function as L1;
     use binbun_typeinfer::Strength;
 
@@ -430,7 +430,7 @@ mod tests {
         CDocument::from_parts(
             FunctionId::from_raw(0),
             0x11f0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),
@@ -586,7 +586,7 @@ mod tests {
         let mut doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),

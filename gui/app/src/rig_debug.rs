@@ -35,8 +35,7 @@ use std::time::Duration;
 
 use binbun_gui_view::commands::Command;
 use binbun_gui_view::debug::DebugState;
-use binbun_gui_view::settings::CView;
-use binbun_gui_view::{FunctionId, Stage, View};
+use binbun_gui_view::{Assumptions, FunctionId, Stage};
 use binbun_session::debugger::{Input, Reason, Request, RunConfig};
 use gpui_kit::{Context, Window};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -104,7 +103,7 @@ enum Placed {
     Line {
         function: FunctionId,
         entry: u64,
-        view: View,
+        view: Assumptions,
         line: usize,
     },
 }
@@ -191,7 +190,7 @@ impl Workspace {
                     ..
                 } => Request::AddLineBreakpoint {
                     function,
-                    view,
+                    assume: view,
                     line,
                 },
             };
@@ -243,10 +242,7 @@ impl Workspace {
         let Spot::Line(_, line) = spot else {
             return Ok(Some(Placed::Address(entry)));
         };
-        let view = match self.settings.c_view {
-            CView::Reading => View::Reading,
-            CView::Exact => View::Exact,
-        };
+        let view = self.settings.c_assume;
         session.ensure(id, view);
         let Some(document) = session.document(id, view) else {
             return Ok(None);

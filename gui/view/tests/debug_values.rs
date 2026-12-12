@@ -32,7 +32,7 @@ mod linux {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
-    use binbun::decompile::View;
+    use binbun::decompile::Assumptions;
     use binbun_gui_view::debug::{DebugState, DebugView, Fold};
     use binbun_gui_view::debug_values::{
         Note, RegistersBody, Shown, StackBody, ValueState, VariableRow, VariablesBody,
@@ -127,12 +127,12 @@ mod linux {
         Arc::new(session)
     }
 
-    /// The first line of function `name`'s C in the exact view holding
+    /// The first line of function `name`'s C under no assumption holding
     /// `text`.
     fn line(session: &Session, name: &str, text: &str) -> (binbun::cfg::FunctionId, usize) {
         let database = session.database().unwrap();
         let id = database.find_function(name).unwrap();
-        let document = session.document_view(id, View::Exact).unwrap();
+        let document = session.document_under(id, Assumptions::NONE).unwrap();
         let number = (0..document.lines().len())
             .find(|&n| document.line_text(n).contains(text))
             .unwrap();
@@ -217,7 +217,7 @@ mod linux {
         let (function, number) = line(session, "count_request", "+= weigh(");
         window.send(Request::AddLineBreakpoint {
             function,
-            view: View::Exact,
+            assume: Assumptions::NONE,
             line: number,
         });
         let mut config = RunConfig::new("values", binary);
@@ -329,7 +329,7 @@ mod linux {
         // request is still open.
         window.stop_after(Request::StepStatement {
             over: true,
-            view: View::Exact,
+            assume: Assumptions::NONE,
             thread: None,
         });
         window.until("the variables after the statement", |view| {

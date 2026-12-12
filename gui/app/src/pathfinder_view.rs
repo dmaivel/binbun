@@ -15,7 +15,7 @@ use binbun_gui_view::calls::{Pathfinder, Shown};
 use binbun_gui_view::fuzzy::{Query, filter};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::session::{Project, Session};
-use binbun_gui_view::{Answer, Asked, PathRequest, Question, View};
+use binbun_gui_view::{Answer, Asked, Assumptions, PathRequest, Question};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -180,7 +180,7 @@ impl Workspace {
             query,
             data: question.data(),
         };
-        let asked = session.ask(start, View::Exact, Question::Paths(Arc::new(request)));
+        let asked = session.ask(start, Assumptions::NONE, Question::Paths(Arc::new(request)));
         self.calls.pathfinder.asked = Some(asked);
     }
 

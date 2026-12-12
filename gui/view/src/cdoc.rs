@@ -26,11 +26,11 @@
 //!   of the lines made from their instructions (`/* text */`), are shown
 //!   as `// text` ([`CDocument::comments`]); a comment typed on a line
 //!   goes to the address [`CDocument::comment_address`] says.
-//! - **Reveals**: the reading view hides the checks it assumed away, never
+//! - **Reveals**: C under assumptions hides the checks they rule out, never
 //!   lies; each line hiding one is marked, and the mark shows the exact
 //!   C's lines there ([`CDocument::reveals`]), found through provenance,
 //!   each check in its short form (`binbun_check_canonical(p);`) where
-//!   the exact C spells its test out ([`CDocument::card_lines`]).
+//!   the C under none spells its test out ([`CDocument::card_lines`]).
 //! - **Variables in the listing**: where its variables are at its
 //!   instructions ([`CDocument::variables`]); the listing's operands that
 //!   hold one ([`CDocument::operand_variable`]) are lit while it is
@@ -62,20 +62,20 @@ use binbun_semantics::ir::{RegisterId, SiteId, Trap};
 use binbun_session::listing::{Role, Token};
 use binbun_session::number::{Written, parse};
 use binbun_session::variables::Variables;
-use binbun_session::{Document, Provenance, View};
+use binbun_session::{Assumptions, Document, Provenance};
 use binbun_ssa::ir::{BlockId, Definition, Function as L1, Terminator, Unknown};
 
 /// How many tints link C lines to instructions.
 pub const TINTS: u8 = 4;
 
-/// The most exact C lines a check's reveal spans from its first line to
+/// The most lines of the C under none a check's reveal spans from its first line to
 /// its last (a check is a few lines; past this, only its own lines).
 pub const REVEAL_SPAN: usize = 12;
 
 /// A line of a reveal card ([`CDocument::card_lines`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardLine {
-    /// A line of the exact C, as it is.
+    /// A line of the C under none, as it is.
     Line(usize),
     /// A check's line, in its short form (indented as it).
     Check {
@@ -125,13 +125,13 @@ fn short_check(text: &str, trap: Trap) -> Option<String> {
     Some(format!("{}{name}({p});", text.get(..indent)?))
 }
 
-/// A line of the reading view that hides checks the exact C makes: what
-/// the exact C has there.
+/// A line of C under assumptions that hides checks the C under none
+/// makes: what that C has there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reveal {
     /// The instructions whose checks the line hides, sorted.
     pub sites: Vec<u64>,
-    /// The exact C's lines there (of its document), in order: each
+    /// The lines of the C under none there (of its document), in order: each
     /// check's lines from its first to its last.
     pub exact: Vec<usize>,
 }
@@ -184,7 +184,7 @@ pub struct CDocument {
     /// Its entry.
     pub entry: u64,
     /// The view it is in.
-    pub view: View,
+    pub view: Assumptions,
     /// The text.
     pub text: String,
     /// The tokens, in order.
@@ -310,13 +310,11 @@ impl CDocument {
             .collect()
     }
 
-    /// The checks the reading view assumed in this document, by the
-    /// instruction each guards (none in the exact view, or without the
-    /// decompiled function).
+    /// The checks this document's assumptions hid, by the instruction
+    /// each guards (none under none, or without the decompiled function).
     pub fn assumed(&self) -> &[u64] {
         self.decompiled
             .as_ref()
-            .filter(|_| self.view == View::Reading)
             .map_or(&[], |d| d.stats.assumed.sites.as_slice())
     }
 
@@ -355,11 +353,11 @@ impl CDocument {
 
     /// The lines of this (reading) document that hide the checks at
     /// `sites` (the instructions each guards, [`Self::assumed`]), each with
-    /// what `exact` (the exact C of the same function, if here) has there:
+    /// what `exact` (the C under none of the same function, if here) has there:
     /// for each, its checks' lines ([`Self::check_lines`]) and the access
     /// after them (the first line below them made from the instruction),
     /// from the first to the last when they are close ([`REVEAL_SPAN`]).
-    /// Where the exact C has no check statement for it, the lines made
+    /// Where the C under none has no check statement for it, the lines made
     /// from the instruction.
     pub fn reveals(&self, sites: &[u64], exact: Option<&Self>) -> BTreeMap<usize, Reveal> {
         let mut out: BTreeMap<usize, (BTreeSet<u64>, BTreeSet<usize>)> = BTreeMap::new();
@@ -400,7 +398,7 @@ impl CDocument {
             .collect()
     }
 
-    /// What a reveal card shows of `lines` (of this exact C), in order:
+    /// What a reveal card shows of `lines` (of this C under none), in order:
     /// each line, but a check whose test the C spells out (`if (sext_n(p,
     /// 48) != p) break;`, its trap elsewhere) in `binbun_defs.h`'s short form,
     /// as the C writes a check whose trap is alone in its arm
@@ -460,7 +458,7 @@ impl CDocument {
         let mut this = Self::over(
             document.function,
             document.entry,
-            document.view,
+            document.assume,
             text,
             spans,
             document.defaults.clone(),
@@ -497,7 +495,7 @@ impl CDocument {
     pub fn from_parts(
         function: FunctionId,
         entry: u64,
-        view: View,
+        view: Assumptions,
         text: String,
         spans: Vec<CSpan>,
         defaults: BTreeMap<VarId, String>,
@@ -520,7 +518,7 @@ impl CDocument {
     fn over(
         function: FunctionId,
         entry: u64,
-        view: View,
+        view: Assumptions,
         text: String,
         spans: Vec<CSpan>,
         defaults: BTreeMap<VarId, String>,
@@ -1485,7 +1483,7 @@ pub(crate) mod tests {
     use binbun_ast::types::Types;
     use binbun_print::document::TokenKind;
     use binbun_semantics::core::Id as _;
-    use binbun_session::View;
+    use binbun_session::Assumptions;
     use binbun_ssa::ir::Function as L1;
 
     use crate::session::without_signatures;
@@ -1536,7 +1534,7 @@ pub(crate) mod tests {
                     scope.spawn(move || {
                         let mut lines = 0;
                         for &(id, function) in functions.iter().skip(t).step_by(threads) {
-                            let Ok(document) = session.document_here(id, View::Exact) else {
+                            let Ok(document) = session.document_here(id, Assumptions::NONE) else {
                                 continue;
                             };
                             let within = |a: u64| {
@@ -1601,7 +1599,7 @@ pub(crate) mod tests {
         CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Reading,
+            Assumptions::ALL,
             text,
             spans,
             BTreeMap::from([(VarId(0), "v1".to_owned())]),
@@ -1716,7 +1714,7 @@ pub(crate) mod tests {
         let mut doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),
@@ -1826,7 +1824,7 @@ pub(crate) mod tests {
         let doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),
@@ -1887,7 +1885,7 @@ pub(crate) mod tests {
         let doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text.to_owned(),
             spans,
             BTreeMap::new(),
@@ -1940,7 +1938,7 @@ pub(crate) mod tests {
         let doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0x1000,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),
@@ -1977,7 +1975,7 @@ pub(crate) mod tests {
 
     /// A document of `lines`, each one statement token over the line made
     /// from the instructions given (provenance set as a session's would).
-    pub(crate) fn made(view: View, lines: &[(&str, &[u64])]) -> CDocument {
+    pub(crate) fn made(view: Assumptions, lines: &[(&str, &[u64])]) -> CDocument {
         use binbun_ast::ir::{Origin, StmtId};
         let text = lines.iter().map(|(t, _)| *t).collect::<Vec<_>>().join("\n");
         let mut at = 0;
@@ -2021,7 +2019,7 @@ pub(crate) mod tests {
     #[test]
     fn marks_go_to_their_lines_or_the_next_statement_inside_the_function() {
         let mut doc = made(
-            View::Exact,
+            Assumptions::NONE,
             &[
                 ("struct s { int x; };", &[]),
                 ("int f(void)", &[]),
@@ -2071,7 +2069,7 @@ pub(crate) mod tests {
         // engine makes them: each check's statement names its block's first
         // instruction (0x0c, 0x2c), not the access.
         let mut exact = made(
-            View::Exact,
+            Assumptions::NONE,
             &[
                 ("{", &[]),
                 ("    binbun_check_canonical(a1);", &[0x0c]),
@@ -2091,7 +2089,7 @@ pub(crate) mod tests {
         exact.checks.insert(0x10, vec![stmt(1)]);
         exact.checks.insert(0x30, vec![stmt(6), stmt(7)]);
         let mut reading = made(
-            View::Reading,
+            Assumptions::ALL,
             &[
                 ("{", &[]),
                 ("    if (*a1 == 0)", &[0x10, 0x14]),
@@ -2113,7 +2111,7 @@ pub(crate) mod tests {
         assert_eq!(reveals[&4].exact, vec![6, 7, 8]);
         assert_eq!(exact.indent(&reveals[&4].exact), 8);
         assert_eq!(exact.indent(&[0, 1]), 0);
-        // Without the exact C yet: the marks alone.
+        // Without the C under none yet: the marks alone.
         let marks = reading.reveals(&[0x30, 0x10, 0x30], None);
         assert_eq!(marks[&4].sites, vec![0x30]);
         assert!(marks.values().all(|r| r.exact.is_empty()));
@@ -2131,11 +2129,11 @@ pub(crate) mod tests {
         use super::CardLine;
         use binbun_ast::ir::StmtId;
         use binbun_semantics::ir::Trap;
-        // strvec_len's exact C: the check spelled out (its trap after the
+        // strvec_len's C under none: the check spelled out (its trap after the
         // loop), then one on a single line, then one the C already writes
         // short.
         let mut exact = made(
-            View::Exact,
+            Assumptions::NONE,
             &[
                 (
                     "        if ((uint64_t)sext_n((uint64_t)v3, 48) != (uint64_t)v3)",
@@ -2289,15 +2287,15 @@ pub(crate) mod tests {
         let mut lines: Vec<(&str, &[u64])> = vec![("    a = *p;", &[0x10])];
         lines.extend(std::iter::repeat_n(("    b++;", &[0x20][..]), REVEAL_SPAN));
         lines.push(("    c = *p;", &[0x10]));
-        let exact = made(View::Exact, &lines);
-        let reading = made(View::Reading, &[("    a = *p;", &[0x10])]);
+        let exact = made(Assumptions::NONE, &lines);
+        let reading = made(Assumptions::ALL, &[("    a = *p;", &[0x10])]);
         let reveals = reading.reveals(&[0x10], Some(&exact));
         assert_eq!(reveals[&0].exact, vec![0, REVEAL_SPAN + 1]);
     }
 
     /// The fixture's `shrd rdx, rdx, 0x1d; jo`: in each view every token
-    /// of the overflow flag SHRD leaves undefined (the reading view's
-    /// `_OF_undefined`, declared and read; the exact view's helper) leads
+    /// of the overflow flag SHRD leaves undefined (under every assumption
+    /// `_OF_undefined`, declared and read; under none the helper) leads
     /// to that instruction and OF, which the peek card shows; the other
     /// values (the parameter, the returned constants) do not; and the
     /// document counts it as processor-dependent.
@@ -2348,8 +2346,8 @@ pub(crate) mod tests {
             site: Some(site),
         };
         for (view, token, count) in [
-            (View::Reading, "_OF_undefined", 2),
-            (View::Exact, "binbun_undefined_bool", 1),
+            (Assumptions::ALL, "_OF_undefined", 2),
+            (Assumptions::NONE, "binbun_undefined_bool", 1),
         ] {
             let document = Arc::new(session.document_here(id, view).unwrap());
             let c = CDocument::new(&document);

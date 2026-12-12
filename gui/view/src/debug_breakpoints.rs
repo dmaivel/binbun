@@ -6,7 +6,7 @@
 //! place; removing it is among the row's actions. With none, how to set
 //! one.
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_session::debugger::Request;
 
 use crate::debug::{BreakpointView, DebugView, Glyph};
@@ -20,7 +20,7 @@ pub enum Kind {
         /// The function's entry.
         entry: u64,
         /// The view of the C it was set in.
-        view: View,
+        view: Assumptions,
         /// The line, from 0.
         line: usize,
         /// How many entry instructions it binds.
@@ -170,7 +170,7 @@ fn row(
 mod tests {
     use std::sync::Arc;
 
-    use binbun::decompile::View;
+    use binbun::decompile::Assumptions;
     use binbun_session::debugger::{Binding, Breakpoint, Debug, LineRef, ModuleId, Request};
 
     use super::{BreakpointsBody, Kind, body};
@@ -186,7 +186,7 @@ mod tests {
             addresses: addresses.to_vec(),
             line: line.map(|(function, line)| LineRef {
                 function,
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 line,
             }),
             enabled: true,
@@ -244,7 +244,7 @@ mod tests {
             first.kind,
             Kind::Line {
                 entry: 0x14cd,
-                view: View::Exact,
+                view: Assumptions::NONE,
                 line: 12,
                 instructions: 2
             }

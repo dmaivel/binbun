@@ -234,8 +234,8 @@ pub enum Command {
     CallerArguments,
     /// Keeps the active tab (a preview tab is pinned).
     KeepTab,
-    /// Switches the C pane between the reading view and the exact C.
-    ToggleReadingView,
+    /// Switches the C pane between every assumption and none.
+    ToggleAssumptions,
     /// Shows the function at the cursor through every stage of its
     /// decompilation (the IR viewer), or the C pane showing it its C again.
     ShowInIr,
@@ -1174,9 +1174,9 @@ pub const COMMANDS: &[Info] = &[
     ),
     info(C::OpenC, "view.c", "C", Some(M::View), &["f5"], Window),
     info(
-        C::ToggleReadingView,
-        "view.reading",
-        "Reading View",
+        C::ToggleAssumptions,
+        "view.assumptions",
+        "Every Assumption",
         Some(M::View),
         &["secondary-k r"],
         Window,
@@ -2659,8 +2659,8 @@ pub struct Facts {
     pub back: bool,
     /// The history goes forward.
     pub forward: bool,
-    /// The focused pane shows C in the reading view.
-    pub reading: bool,
+    /// The focused pane shows C under assumptions.
+    pub assumed: bool,
     /// The focused pane shows the settings.
     pub settings: bool,
     /// The focused pane shows the IR viewer.
@@ -3063,7 +3063,7 @@ fn state_of(command: Command, facts: &Facts) -> State {
         C::MoveFeatureMap => on(facts.open && facts.feature_map),
         C::OpenAsTab => on(facts.open && facts.folder),
         C::ToggleTheme => toggle(facts.dark),
-        C::ToggleReadingView => pane_toggle(facts.reading),
+        C::ToggleAssumptions => pane_toggle(facts.assumed),
         C::ShowInIr => checked(analysed && (facts.function || facts.ir), facts.ir),
         C::IrPreviousStage | C::IrNextStage => on(facts.ir),
         C::ToggleIrDiff => checked(facts.ir, facts.ir_diff),
@@ -3975,7 +3975,7 @@ mod tests {
             Command::MoveDown,
             Command::ToggleLeftSidebar,
             Command::FilterSidebar,
-            Command::ToggleReadingView,
+            Command::ToggleAssumptions,
             Command::ToggleSync,
         ] {
             assert!(!state(command, &closed).enabled, "{command:?}");

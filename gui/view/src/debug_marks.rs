@@ -348,7 +348,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use binbun_session::View;
+    use binbun_session::Assumptions;
     use binbun_session::debugger::{
         Binding, Breakpoint, Debug, How, LineRef, ModuleId, Reason, State, Stopped,
     };
@@ -425,12 +425,12 @@ mod tests {
             .unwrap()
             .find_function("count_request")
             .unwrap();
-        session.ensure(function, View::Reading);
+        session.ensure(function, Assumptions::ALL);
         poll_until(
             &mut session,
             |e| matches!(e, Event::Document { function: f, result: Ok(_), .. } if *f == function),
         );
-        let document = Arc::clone(session.document(function, View::Reading).unwrap());
+        let document = Arc::clone(session.document(function, Assumptions::ALL).unwrap());
         (session, listing, document)
     }
 
@@ -453,7 +453,7 @@ mod tests {
     fn breakpoint(
         id: u64,
         addresses: Vec<u64>,
-        line: Option<(u64, View, usize)>,
+        line: Option<(u64, Assumptions, usize)>,
         enabled: bool,
     ) -> Breakpoint {
         Breakpoint {
@@ -465,7 +465,7 @@ mod tests {
             addresses,
             line: line.map(|(function, view, line)| LineRef {
                 function,
-                view,
+                assume: view,
                 line,
             }),
             enabled,
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(
             placed(vec![
                 breakpoint(1, vec![STOP], None, true),
-                breakpoint(2, vec![], Some((entry, View::Reading, 0)), true),
+                breakpoint(2, vec![], Some((entry, Assumptions::ALL, 0)), true),
                 breakpoint(3, vec![0x10], None, true),
             ]),
             vec![(0, 2, Glyph::Enabled), (n, 1, Glyph::Enabled)],
@@ -599,7 +599,7 @@ mod tests {
             placed(vec![breakpoint(
                 2,
                 vec![],
-                Some((entry, View::Exact, 0)),
+                Some((entry, Assumptions::NONE, 0)),
                 true
             )]),
             vec![],
@@ -610,7 +610,7 @@ mod tests {
             placed(vec![breakpoint(
                 4,
                 vec![STOP],
-                Some((entry, View::Reading, 0)),
+                Some((entry, Assumptions::ALL, 0)),
                 false
             )]),
             vec![(n, 4, Glyph::Disabled)],

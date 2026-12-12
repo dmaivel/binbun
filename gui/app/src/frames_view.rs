@@ -17,15 +17,14 @@
 //! the dock's top half with the debugger's other panels; a stop never
 //! takes a half from a panel the person is using.
 
+use binbun_gui_view::Assumptions;
 use binbun_gui_view::FunctionId;
-use binbun_gui_view::View;
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::debug::Fold;
 use binbun_gui_view::debug_frames::{
     Entry, FrameIcon, FrameRow, FramesBody, ThreadSection, state_why, state_word,
 };
 use binbun_gui_view::debug_marks::Arrow;
-use binbun_gui_view::settings::CView;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -84,11 +83,8 @@ impl Workspace {
     }
 
     /// The view the C tabs open in.
-    pub const fn c_view_setting(&self) -> View {
-        match self.settings.c_view {
-            CView::Reading => View::Reading,
-            CView::Exact => View::Exact,
-        }
+    pub const fn c_view_setting(&self) -> Assumptions {
+        self.settings.c_assume
     }
 
     /// The Frames panel.
@@ -375,11 +371,12 @@ impl Workspace {
             .and_then(|listing| listing.function_of(address))
             .map(|(function, _)| function);
         let preferred = self.c_view_setting();
-        let other = match preferred {
-            View::Reading => View::Exact,
-            View::Exact => View::Reading,
+        let other = if preferred.is_empty() {
+            Assumptions::ALL
+        } else {
+            Assumptions::NONE
         };
-        let has = |view: View| {
+        let has = |view: Assumptions| {
             function
                 .and_then(|f| self.session.as_ref()?.document(f, view))
                 .is_some()

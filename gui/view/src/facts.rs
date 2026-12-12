@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun::profile::{self, Agreement, Profile};
 use binbun::queries::compare::{self, Comparison, Output};
 use binbun::queries::evidence::{Clue, Explanation, Item, NameSource, Source, Subject, shape_c};
@@ -66,7 +66,7 @@ impl Chip {
 
     /// What its card says, line by line: the verdict, then what it rests
     /// on ([`Verification`] if one is shown: the states not compared, how
-    /// a run differs, the reading view's assumption).
+    /// a run differs, the assumptions it was checked under).
     pub fn card(&self, verification: Option<&Verification>) -> Vec<String> {
         let mut lines = vec![match self {
             Self::Checking => "Checking the C against L1…".to_owned(),
@@ -97,11 +97,10 @@ impl Chip {
             }
             Verdict::Agreed(_) | Verdict::NotCheckable(_) => {}
         }
-        if verification.view == View::Reading {
-            lines.push(
-                "Under the reading view's assumption: dereferenced addresses are canonical."
-                    .to_owned(),
-            );
+        match verification.assume {
+            Assumptions::NONE => {}
+            Assumptions::ALL => lines.push("Under every assumption (binbun --help).".to_owned()),
+            some => lines.push(format!("Under the assumptions {some}.")),
         }
         lines
     }
@@ -1348,7 +1347,7 @@ mod tests {
     use binbun_decompile::typing::BoundShape;
     use binbun_print::document::TokenKind;
     use binbun_semantics::core::Id as _;
-    use binbun_session::View;
+    use binbun_session::Assumptions;
     use binbun_ssa::ir::{Function as L1, Value};
 
     use super::{
@@ -1650,13 +1649,13 @@ mod tests {
     fn the_marks_card_says_what_the_check_rests_on() {
         use std::time::Duration;
 
-        use binbun::decompile::View as Decompiled;
+        use binbun::decompile::Assumptions;
         use binbun::queries::verify::{Agreement, Verdict, Verification};
         use binbun_decompile::validate::Skip;
 
-        let checked = |view, verdict| Verification {
+        let checked = |assume, verdict| Verification {
             entry: 0x1000,
-            view,
+            assume,
             verdict,
             fuel: 1000,
             lowering: Duration::ZERO,
@@ -1667,26 +1666,26 @@ mod tests {
             agreed: 24,
             skips: BTreeMap::new(),
         };
-        let exact = checked(Decompiled::Exact, Verdict::Agreed(all));
+        let exact = checked(Assumptions::NONE, Verdict::Agreed(all));
         let chip = Chip::of(&exact);
         assert_eq!(chip, Chip::Agreed(24));
         assert_eq!(
             chip.card(Some(&exact)),
             ["Agreed: the C and L1 agree on 24 sampled states."]
         );
-        // The states not compared, and the reading view's assumption.
+        // The states not compared, and the assumptions.
         let some = Agreement {
             states: 24,
             agreed: 21,
             skips: BTreeMap::from([(Skip::L2Fuel, 2), (Skip::Undetermined, 1)]),
         };
-        let reading = checked(Decompiled::Reading, Verdict::Agreed(some));
+        let reading = checked(Assumptions::ALL, Verdict::Agreed(some));
         assert_eq!(
             Chip::of(&reading).card(Some(&reading)),
             [
                 "Agreed: the C and L1 agree on 21 sampled states.",
                 "Not compared: L2 out of fuel (2), L1 depends on undefined bits (1).",
-                "Under the reading view's assumption: dereferenced addresses are canonical.",
+                "Under every assumption (binbun --help).",
             ]
         );
         // A check under way says only that, whatever was found before.
@@ -1695,7 +1694,7 @@ mod tests {
             ["Checking the C against L1…"]
         );
         let not = checked(
-            Decompiled::Exact,
+            Assumptions::NONE,
             Verdict::NotCheckable("the function is not lifted".to_owned()),
         );
         assert_eq!(
@@ -1875,7 +1874,7 @@ mod tests {
         let document = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),
@@ -1900,7 +1899,7 @@ mod tests {
         let marks = |v1: Item, returns: Item| {
             let explanation = Explanation {
                 entry: 0,
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 items: vec![
                     item(
                         Some(VarId(0)),
@@ -1938,7 +1937,7 @@ mod tests {
         // The card opens on anything with a source, never on a default.
         let explanation = Explanation {
             entry: 0,
-            view: View::Exact,
+            assume: Assumptions::NONE,
             items: vec![
                 item(
                     Some(VarId(0)),

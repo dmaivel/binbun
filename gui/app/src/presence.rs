@@ -64,7 +64,7 @@ use binbun_gui_view::sharing::{
     more_title, people_list, person_meta, sends_summary,
 };
 use binbun_gui_view::talk::{Dot, Participant, YOU};
-use binbun_gui_view::{Node, View};
+use binbun_gui_view::{Assumptions, Node};
 use binbun_session::journal::{EngineVersion, Key, PublicKey};
 use binbun_session::mention;
 use gpui_kit::assets::IconName;
@@ -549,17 +549,19 @@ impl Workspace {
                 // token there.
                 let (function, _) = self.listing.as_ref()?.function_of(variable.function)?;
                 let core = session.core();
-                [View::Reading, View::Exact].into_iter().find_map(|view| {
-                    let document = session.document(function, view)?;
-                    document.spans.iter().find_map(|span| {
-                        let Some(Node::Var(var)) = span.node else {
-                            return None;
-                        };
-                        (core.variable(function, view, var).ok().as_ref() == Some(variable))
-                            .then(|| document.text.get(span.range.clone()).map(str::to_owned))
-                            .flatten()
+                [Assumptions::ALL, Assumptions::NONE]
+                    .into_iter()
+                    .find_map(|view| {
+                        let document = session.document(function, view)?;
+                        document.spans.iter().find_map(|span| {
+                            let Some(Node::Var(var)) = span.node else {
+                                return None;
+                            };
+                            (core.variable(function, view, var).ok().as_ref() == Some(variable))
+                                .then(|| document.text.get(span.range.clone()).map(str::to_owned))
+                                .flatten()
+                        })
                     })
-                })
             }
             Key::Slot(..)
             | Key::Comment(_)
@@ -2006,9 +2008,9 @@ impl Workspace {
             let (line, column) = match cursor.place {
                 Place::C {
                     function,
-                    reading,
+                    assume,
                     line,
-                } if function == document.entry && reading == (document.view == View::Reading) => {
+                } if function == document.entry && assume == document.view => {
                     (usize::try_from(line).ok(), Some(cursor.column))
                 }
                 Place::Listing
@@ -2059,7 +2061,7 @@ impl Workspace {
     /// its function in its view): where each starts and ends, with its
     /// wash.
     pub fn c_selections(&self, document: &CDocument) -> Vec<((TextPos, TextPos), Hsla)> {
-        let reading = document.view == View::Reading;
+        let assume = document.view;
         self.collab
             .people
             .iter()
@@ -2067,7 +2069,7 @@ impl Workspace {
                 let cursor = person.cursor?;
                 let Place::C {
                     function,
-                    reading: theirs,
+                    assume: theirs,
                     ..
                 } = cursor.place
                 else {
@@ -2076,7 +2078,7 @@ impl Workspace {
                 let Some(Selection::Text { from, to }) = cursor.selection else {
                     return None;
                 };
-                if function != document.entry || theirs != reading {
+                if function != document.entry || theirs != assume {
                     return None;
                 }
                 let pos = |(line, column): (u32, u32)| {

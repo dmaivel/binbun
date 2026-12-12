@@ -193,6 +193,7 @@ pub use binbun::cfg::FunctionId;
 pub use binbun_ast::ir::{Node, VarId, VarKind};
 pub use binbun_print::document::TokenKind as CTokenKind;
 pub use binbun_session::{
-    Answer, Asked, CError, EnumLayout, MemberEdit, NumberForm, PathRequest, Question, Stage,
-    StructLayout, StructMember, Synthesised, TypeLayout, Typed, View, listing, number,
+    Answer, Asked, Assumption, Assumptions, CError, EnumLayout, MemberEdit, NumberForm,
+    PathRequest, Question, Stage, StructLayout, StructMember, Synthesised, TypeLayout, Typed,
+    listing, number,
 };

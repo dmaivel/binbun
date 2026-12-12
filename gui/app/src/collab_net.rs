@@ -76,6 +76,7 @@ use binbun_gui_view::sharing::{Listed, reopen_as};
 use binbun_session::Session;
 use binbun_session::debugger::{self, ModuleId};
 use binbun_session::identity::{self, Identity};
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{ChainId, EngineVersion, PublicKey, Refused};
 use binbun_session::project;
 use tokio::runtime::Runtime;
@@ -335,11 +336,11 @@ fn shown_cursor(cursor: LiveCursor) -> Cursor {
             LivePlace::Listing => Place::Listing,
             LivePlace::C {
                 function,
-                reading,
+                assume,
                 line,
             } => Place::C {
                 function,
-                reading,
+                assume: assume.0,
                 line,
             },
             LivePlace::Hex => Place::Hex,
@@ -362,11 +363,11 @@ fn live_cursor(cursor: Cursor) -> LiveCursor {
             Place::Listing => LivePlace::Listing,
             Place::C {
                 function,
-                reading,
+                assume,
                 line,
             } => LivePlace::C {
                 function,
-                reading,
+                assume: AssumeSet(assume),
                 line,
             },
             Place::Hex => LivePlace::Hex,

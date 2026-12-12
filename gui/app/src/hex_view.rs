@@ -316,7 +316,7 @@ impl Workspace {
             session.database(),
             ui.image.as_ref(),
             self.stage >= Stage::Callers,
-        ) && let Some(callers) = db.known_callers(&[])
+        ) && let Some(callers) = db.known_callers(session.assume(), &[])
             && ui
                 .program_table
                 .as_ref()

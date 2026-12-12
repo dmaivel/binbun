@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use binbun::cfg::FunctionId;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_session::debugger::{
     Binding, Breakpoint, Debug, Frame, How, LineRef, Read, Reason, Reply, Request, Started, State,
     Stopped, Thread, ThreadState,
@@ -43,9 +43,13 @@ pub const STEP_INTO_STATEMENT: &str = "Step Into (statement)";
 /// The step F8 (`over`) or F7 sends: a statement of the C in `c` (the
 /// view of the C the focused pane shows), else an instruction; of
 /// `thread` (none: the thread that stopped).
-pub const fn step_request(over: bool, c: Option<View>, thread: Option<u64>) -> Request {
+pub const fn step_request(over: bool, c: Option<Assumptions>, thread: Option<u64>) -> Request {
     match (c, over) {
-        (Some(view), over) => Request::StepStatement { over, view, thread },
+        (Some(view), over) => Request::StepStatement {
+            over,
+            assume: view,
+            thread,
+        },
         (None, true) => Request::StepOver { thread },
         (None, false) => Request::StepInto { thread },
     }
@@ -461,7 +465,7 @@ pub struct BreakpointView {
     pub addresses: Vec<u64>,
     /// The C line it was set on: its function's entry, the view of the C
     /// it was set in (a line number is its view's) and the line (from 0).
-    pub line: Option<(u64, View, usize)>,
+    pub line: Option<(u64, Assumptions, usize)>,
     /// Its glyph.
     pub glyph: Glyph,
     /// Why it is unbound, if it is.
@@ -483,7 +487,7 @@ impl From<&Breakpoint> for BreakpointView {
             line: breakpoint.line.map(
                 |LineRef {
                      function,
-                     view,
+                     assume: view,
                      line,
                  }| (function, view, line),
             ),
@@ -1017,7 +1021,7 @@ impl DebugView {
     pub fn breakpoint_on_line(
         &self,
         entry: u64,
-        view: View,
+        view: Assumptions,
         line: usize,
     ) -> Option<&BreakpointView> {
         self.breakpoints
@@ -1027,7 +1031,7 @@ impl DebugView {
 
     /// The glyph of the breakpoint set on line `line` of the C in `view`
     /// of the function at `entry`.
-    pub fn glyph_on_line(&self, entry: u64, view: View, line: usize) -> Option<Glyph> {
+    pub fn glyph_on_line(&self, entry: u64, view: Assumptions, line: usize) -> Option<Glyph> {
         self.breakpoint_on_line(entry, view, line)
             .map(|breakpoint| breakpoint.glyph)
     }
@@ -1047,14 +1051,14 @@ impl DebugView {
         &self,
         function: FunctionId,
         entry: u64,
-        view: View,
+        view: Assumptions,
         line: usize,
     ) -> Request {
         match self.breakpoint_on_line(entry, view, line) {
             Some(breakpoint) => Request::RemoveBreakpoint(breakpoint.id),
             None => Request::AddLineBreakpoint {
                 function,
-                view,
+                assume: view,
                 line,
             },
         }
@@ -1616,15 +1620,15 @@ mod tests {
         let mut view = DebugView::default();
         launched(&mut view, true);
         assert!(matches!(
-            step_request(true, Some(View::Reading), None),
+            step_request(true, Some(Assumptions::ALL), None),
             Request::StepStatement {
                 over: true,
-                view: View::Reading,
+                assume: Assumptions::ALL,
                 thread: None
             }
         ));
         assert!(matches!(
-            step_request(false, Some(View::Reading), None),
+            step_request(false, Some(Assumptions::ALL), None),
             Request::StepStatement { over: false, .. }
         ));
         assert!(matches!(
@@ -1646,11 +1650,11 @@ mod tests {
         assert_eq!(chip(&view).0, "Step");
         for (request, said) in [
             (
-                step_request(true, Some(View::Reading), None),
+                step_request(true, Some(Assumptions::ALL), None),
                 "Step Over (statement)",
             ),
             (
-                step_request(false, Some(View::Reading), None),
+                step_request(false, Some(Assumptions::ALL), None),
                 "Step Into (statement)",
             ),
             (step_request(true, None, None), "Step Over"),
@@ -1724,7 +1728,7 @@ mod tests {
         let mut line = breakpoint(2, &[0x14e0, 0x1510], true, Binding::Bound);
         line.line = Some(LineRef {
             function: 0x14cd,
-            view: View::Reading,
+            assume: Assumptions::ALL,
             line: 12,
         });
         view.apply(&Debug::Breakpoints(Arc::from([
@@ -1740,12 +1744,12 @@ mod tests {
         assert_eq!(view.glyph_at(0x1401), None);
         assert_eq!(view.breakpoints[2].reason.as_deref(), Some("not loaded"));
         assert_eq!(
-            view.glyph_on_line(0x14cd, View::Reading, 12),
+            view.glyph_on_line(0x14cd, Assumptions::ALL, 12),
             Some(Glyph::Enabled)
         );
-        assert_eq!(view.glyph_on_line(0x14cd, View::Reading, 11), None);
-        // A line number is its view's: the exact view's line 12 is another.
-        assert_eq!(view.glyph_on_line(0x14cd, View::Exact, 12), None);
+        assert_eq!(view.glyph_on_line(0x14cd, Assumptions::ALL, 11), None);
+        // A line number is its view's: line 12 under none is another.
+        assert_eq!(view.glyph_on_line(0x14cd, Assumptions::NONE, 12), None);
 
         assert!(matches!(
             view.toggle_at(0x1510),
@@ -1757,13 +1761,13 @@ mod tests {
         ));
         let function = FunctionId::from_raw(0);
         assert!(matches!(
-            view.toggle_line(function, 0x14cd, View::Reading, 12),
+            view.toggle_line(function, 0x14cd, Assumptions::ALL, 12),
             Request::RemoveBreakpoint(2)
         ));
         assert!(matches!(
-            view.toggle_line(function, 0x14cd, View::Exact, 12),
+            view.toggle_line(function, 0x14cd, Assumptions::NONE, 12),
             Request::AddLineBreakpoint {
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 line: 12,
                 ..
             }

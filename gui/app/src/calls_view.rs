@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use binbun::calls::Node;
 use binbun::queries::verify::Verdict;
+use binbun_gui_view::FunctionId;
 use binbun_gui_view::calls::{
     CallView, DEEPEST, Metrics, Point as GPoint, Rect as GRect, Shown, label,
 };
@@ -23,7 +24,6 @@ use binbun_gui_view::context::Surface;
 use binbun_gui_view::graph::{TEXT_ZOOM, fit_floor, overview_scale};
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::scroll::Wheel;
-use binbun_gui_view::{FunctionId, View};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -675,19 +675,25 @@ impl Workspace {
     }
 
     /// Whether `node` agreed with L1 (`Some(true)`), found to differ, or
-    /// not checked, in either view.
+    /// not checked, under any assumptions (every one first).
     fn verdict(&self, node: Node) -> Option<bool> {
         let Node::Function(f) = node else {
             return None;
         };
-        [View::Reading, View::Exact].iter().find_map(|&view| {
-            let verification = self.facts.verified.get(&(f, view == View::Reading))?;
-            match verification.verdict {
+        let mut checked: Vec<_> = self
+            .facts
+            .verified
+            .iter()
+            .filter(|((of, _), _)| *of == f)
+            .collect();
+        checked.sort_by_key(|((_, assume), _)| core::cmp::Reverse(assume.len()));
+        checked
+            .into_iter()
+            .find_map(|(_, verification)| match verification.verdict {
                 Verdict::Agreed(_) => Some(true),
                 Verdict::Differs(_) => Some(false),
                 Verdict::NotCheckable(_) => None,
-            }
-        })
+            })
     }
 
     /// The overview: every node a box, every edge a line, the view's

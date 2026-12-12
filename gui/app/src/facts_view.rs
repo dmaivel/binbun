@@ -25,7 +25,7 @@ use binbun_gui_view::facts::{
 };
 use binbun_gui_view::layout::{Axis, PaneId};
 use binbun_gui_view::session::Session;
-use binbun_gui_view::{Answer, Asked, FunctionId, Node, Question, View};
+use binbun_gui_view::{Answer, Asked, Assumptions, FunctionId, Node, Question};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Input as FieldInput;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -41,15 +41,15 @@ use crate::theme::{Theme, hsla, solid};
 use crate::ui::tooltip::Tip;
 use crate::workspace::{ICON, ICON_BUTTON, TOOLBAR_PAD, TabKind, Workspace, f};
 
-/// A function in a view.
-pub type Key = (FunctionId, bool);
+/// A function under some assumptions.
+pub type Key = (FunctionId, Assumptions);
 
-fn key(function: FunctionId, view: View) -> Key {
-    (function, view == View::Reading)
+const fn key(function: FunctionId, view: Assumptions) -> Key {
+    (function, view)
 }
 
-const fn view_of(key: Key) -> View {
-    if key.1 { View::Reading } else { View::Exact }
+const fn view_of(key: Key) -> Assumptions {
+    key.1
 }
 
 /// How long the cursor rests on a function before it is verified.
@@ -119,7 +119,7 @@ struct Shown {
 pub struct FoundReveals {
     /// The reading document they were found on.
     pub on: Arc<CDocument>,
-    /// Its lines hiding checks, each with the exact C's lines there.
+    /// Its lines hiding checks, each with the lines of the C under none there.
     pub by_line: Arc<BTreeMap<usize, Reveal>>,
 }
 
@@ -255,7 +255,7 @@ pub struct FactsUi {
     /// Run from Here: the function whose compact form opens once its C
     /// is shown.
     pub run_pending: Option<u64>,
-    /// The reading view's hidden checks, by function.
+    /// The checks assumptions hid, by function.
     pub reveals: HashMap<FunctionId, FoundReveals>,
     /// The saved processor setting ignored: for another architecture than
     /// the image's (an old project's).

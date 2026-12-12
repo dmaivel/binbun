@@ -44,7 +44,7 @@ use std::path::Path;
 
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::View;
+use crate::Assumptions;
 use crate::cdoc::folds::FoldKey;
 use crate::crash_safe;
 use crate::graph_memory::Pan;
@@ -160,7 +160,7 @@ pub enum SavedTab {
         /// The function's entry.
         entry: Option<u64>,
         /// The view.
-        view: View,
+        view: Assumptions,
     },
     /// The strings.
     Strings,
@@ -756,11 +756,7 @@ fn tab_value(tab: &Tab<SavedTab>) -> Value {
             if let Some(entry) = entry {
                 table.insert("entry", address(*entry));
             }
-            let view = match view {
-                View::Reading => "reading",
-                View::Exact => "exact",
-            };
-            table.insert("view", Value::from(view));
+            table.insert("assume", Value::from(view.to_string()));
         }
         SavedTab::Strings => {
             table.insert("kind", Value::from("strings"));
@@ -801,10 +797,16 @@ fn read_tab(table: &InlineTable) -> Option<Tab<SavedTab>> {
                 Some(entry) => Some(read_address(entry)?),
                 None => None,
             },
-            view: match table.get("view").and_then(Value::as_str)? {
-                "reading" => View::Reading,
-                "exact" => View::Exact,
-                _ => return None,
+            // An older layout's `view`: `reading` every assumption,
+            // `exact` none.
+            view: match (
+                table.get("assume").and_then(Value::as_str),
+                table.get("view").and_then(Value::as_str),
+            ) {
+                (Some(assume), _) => Assumptions::parse(assume).ok()?,
+                (None, Some("reading")) => Assumptions::ALL,
+                (None, Some("exact")) => Assumptions::NONE,
+                (None, _) => return None,
             },
         },
         "strings" => SavedTab::Strings,
@@ -1058,7 +1060,7 @@ mod tests {
                 Axis::Row,
                 SavedTab::C {
                     entry: Some(0x40_1000),
-                    view: View::Reading,
+                    view: Assumptions::ALL,
                 },
             )
             .unwrap();
@@ -1076,7 +1078,7 @@ mod tests {
             lists,
             SavedTab::C {
                 entry: None,
-                view: View::Exact,
+                view: Assumptions::NONE,
             },
             false,
         );
@@ -1177,7 +1179,7 @@ mod tests {
         let other = |entry: u64, first: u32| {
             let layout = Layout::new(SavedTab::C {
                 entry: Some(entry),
-                view: View::Reading,
+                view: Assumptions::ALL,
             });
             let (layout, _) = layout.copied(first, |_| true).unwrap();
             let tab = layout.active_tab(PaneId(first)).unwrap();
@@ -1259,7 +1261,7 @@ mod tests {
                 (
                     SavedTab::C {
                         entry: None,
-                        view: View::Exact
+                        view: Assumptions::NONE
                     },
                     false
                 ),

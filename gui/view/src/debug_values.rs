@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 #[cfg(target_os = "linux")]
 use binbun_session::debug::{self, Kind};
 use binbun_session::debugger::{
@@ -1396,7 +1396,7 @@ fn chain_read(thread: Option<u64>, value: u64) -> (Asked, Pending, Read) {
     let read = Read::Chain {
         thread,
         value,
-        view: View::Exact,
+        assume: Assumptions::NONE,
     };
     (Asked::Chain(value), Pending::Chain(value), read)
 }

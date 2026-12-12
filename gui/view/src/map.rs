@@ -1107,7 +1107,7 @@ fn string_items(session: &Session, strings: &[StringItem]) -> Vec<Item> {
 /// The globals in the image the whole program's pass found (none until
 /// it is known) that `named` does not hold, named as the C names them.
 fn detected_globals(session: &Session, db: &Database<'_>, named: &[Item]) -> Vec<Item> {
-    let Some(callers) = db.known_callers(&[]) else {
+    let Some(callers) = db.known_callers(session.assume(), &[]) else {
         return Vec::new();
     };
     let named: HashSet<u64> = named.iter().map(|item| item.address).collect();
