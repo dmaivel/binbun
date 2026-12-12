@@ -233,14 +233,9 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
             let parameters = function
                 .block(target.block)
                 .map_or(&[][..], |b| b.parameters.as_slice());
-            pairs.extend(
-                parameters
-                    .iter()
-                    .zip(&target.arguments)
-                    .map(|(&parameter, &argument)| {
-                        (argument.0 as usize, User::Argument(edges, parameter))
-                    }),
-            );
+            pairs.extend(parameters.iter().zip(&target.arguments).map(
+                |(&parameter, &argument)| (argument.0 as usize, User::Argument(edges, parameter)),
+            ));
             edges += 1;
         }
     }
