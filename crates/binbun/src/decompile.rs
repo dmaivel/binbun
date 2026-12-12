@@ -85,7 +85,13 @@ pub fn phase(what: &str) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     if std::env::var_os("BINBUN_PHASES").is_some() {
         let start = START.get_or_init(std::time::Instant::now);
-        eprintln!("phase {:8.3} {what}", start.elapsed().as_secs_f64());
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+        let ticks: f64 = fields.get(11).and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0)
+            + fields.get(12).and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let rss: String = status.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap_or("").to_owned() + " ").collect();
+        eprintln!("phase {:8.3} cpu {:8.2} kB {rss} {what}", start.elapsed().as_secs_f64(), ticks / 100.0);
     }
 }
 

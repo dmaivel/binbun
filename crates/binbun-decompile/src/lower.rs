@@ -987,6 +987,57 @@ impl Facts {
             })
             .clone()
     }
+
+    /// What lowering finds of `function` (these its analyses) before
+    /// reading its context, found now under `context` if not yet: whether
+    /// it is well formed, each value's definition and what it is a copy
+    /// of. Each later lowering of it starts from there.
+    ///
+    /// # Errors
+    ///
+    /// As for [`lower`], before reading its context.
+    pub fn prepare(&self, function: &Function, context: &Context<'_>) -> Result<(), LowerError> {
+        facts::Lowering::new(function, self, context).map(drop)
+    }
+
+    /// These facts as they move to another thread ([`SendFacts`]): the
+    /// analyses out of their [`Rc`]s (copied only where something else
+    /// still holds one), with what lowering found of the function once.
+    pub fn into_send(self) -> SendFacts {
+        SendFacts {
+            constants: Rc::unwrap_or_clone(self.constants),
+            stack: Rc::unwrap_or_clone(self.stack),
+            dominators: Rc::unwrap_or_clone(self.dominators),
+            switches: Rc::unwrap_or_clone(self.switches),
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
+}
+
+/// [`Facts`] as they move to another thread ([`Facts::into_send`]).
+#[derive(Debug)]
+pub struct SendFacts {
+    constants: Constants,
+    stack: Stack,
+    dominators: Dominators,
+    switches: Switches,
+    well_formed: OnceCell<Result<(), String>>,
+    start: OnceCell<facts::Start>,
+}
+
+impl SendFacts {
+    /// The facts as they were.
+    pub fn into_facts(self) -> Facts {
+        Facts {
+            constants: Rc::new(self.constants),
+            stack: Rc::new(self.stack),
+            dominators: Rc::new(self.dominators),
+            switches: Rc::new(self.switches),
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
 }
 
 /// `function` lowered to goto-only L2 under `context`, with its

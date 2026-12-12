@@ -4,21 +4,16 @@
 //! L1 kept from finding the interfaces to decompiling it ([`Lifted`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun_decompile::data::Data;
-use binbun_decompile::lower::{self as lowering, Context, Facts, Found, Interface};
+use binbun_decompile::lower::{self as lowering, Context, Found, Interface, SendFacts};
 use binbun_decompile::prototype::Prototypes;
 use binbun_decompile::typing::Summary;
 use binbun_loader::Image;
 use binbun_semantics::core::pass::PassStats;
-use binbun_ssa::constant::Constants;
-use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::Function;
-use binbun_ssa::jump::Switches;
-use binbun_ssa::stack::Stack;
 
 use super::callers::Callers;
 use super::pool::Pool;
@@ -139,9 +134,8 @@ pub fn stream_parallel<T: Send>(
 
 /// [`stream_parallel`] on `pool`, with the interfaces `known`, each
 /// function's L1 taken from `lifted` where it is kept there (else lifted
-/// by the worker doing its `work`): every function queued at its place
-/// in the order, so the earliest are done first and few results wait for
-/// those before them.
+/// by the worker doing its `work`): every function queued at once, the
+/// largest (by blocks) first, and the results handed on in the order.
 #[expect(
     clippy::too_many_arguments,
     reason = "what decompilation reads of the program, and how to share the work"
@@ -158,10 +152,23 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
     mut ready: impl FnMut(T),
 ) {
     let order = callees_first(program);
+    // The largest functions first, so none is left running alone at the
+    // end.
+    let mut largest: Vec<usize> = (0..order.len()).collect();
+    largest.sort_by_key(|&at| {
+        let blocks = order
+            .get(at)
+            .and_then(|&id| program.functions.get(id))
+            .map_or(0, |function| function.blocks.len());
+        core::cmp::Reverse(blocks)
+    });
     let (done, results) = mpsc::channel();
-    for (at, &id) in order.iter().enumerate() {
+    for (rank, at) in largest.into_iter().enumerate() {
+        let Some(&id) = order.get(at) else {
+            continue;
+        };
         let (done, known) = (done.clone(), Arc::clone(&known));
-        pool.spawn(at, move |pool| {
+        pool.spawn(rank, move |pool| {
             let prepared = lifted.lift(image, program, id, summaries, disabled);
             pool.post(&done, (at, work(id, prepared, &known)));
         });
@@ -226,7 +233,8 @@ impl Lifted {
 }
 
 /// A function's [`Prepared`] L1 as it moves to a worker thread: its
-/// analyses ([`Facts`]) out of the [`Rc`]s one thread shares them in.
+/// analyses ([`Facts`]) out of the [`Rc`](std::rc::Rc)s one thread shares
+/// them in, with what lowering found of it once ([`SendFacts`]).
 pub(super) struct Moved {
     /// The L1 function after the L1 passes.
     l1: Function,
@@ -234,19 +242,13 @@ pub(super) struct Moved {
     passes: Vec<(&'static str, PassStats)>,
     /// How many times each L1 analysis was computed, by type name.
     analyses: Vec<(&'static str, usize)>,
-    /// Its constant propagation.
-    constants: Constants,
-    /// Its stack.
-    stack: Stack,
-    /// Its dominator tree.
-    dominators: Dominators,
-    /// Its computed jumps read as switches.
-    switches: Switches,
+    /// Its analyses.
+    facts: SendFacts,
 }
 
 impl Moved {
-    /// `prepared`, its analyses taken out of their [`Rc`]s (copied only
-    /// where something else still holds one).
+    /// `prepared`, its analyses taken out of their [`Rc`](std::rc::Rc)s
+    /// (copied only where something else still holds one).
     pub(super) fn new(prepared: Prepared) -> Self {
         let Prepared {
             l1,
@@ -254,21 +256,11 @@ impl Moved {
             passes,
             analyses,
         } = prepared;
-        let Facts {
-            constants,
-            stack,
-            dominators,
-            switches,
-            ..
-        } = facts;
         Self {
             l1,
             passes,
             analyses,
-            constants: Rc::unwrap_or_clone(constants),
-            stack: Rc::unwrap_or_clone(stack),
-            dominators: Rc::unwrap_or_clone(dominators),
-            switches: Rc::unwrap_or_clone(switches),
+            facts: facts.into_send(),
         }
     }
 
@@ -276,12 +268,7 @@ impl Moved {
     pub(super) fn prepared(self) -> Prepared {
         Prepared {
             l1: self.l1,
-            facts: Facts::new(
-                Rc::new(self.constants),
-                Rc::new(self.stack),
-                Rc::new(self.dominators),
-                Rc::new(self.switches),
-            ),
+            facts: self.facts.into_facts(),
             passes: self.passes,
             analyses: self.analyses,
         }
