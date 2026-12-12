@@ -118,6 +118,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use binbun_ast::ir::Function as Ast;
 use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Value};
@@ -154,6 +155,7 @@ pub fn structure(
         absorbed: &graph.absorbed,
         exceptions,
         switches,
+        meets: RefCell::new(BTreeMap::new()),
     };
     let start = expected.contract(BlockId(0))?;
     let [start] = &start[..] else {
@@ -173,6 +175,7 @@ pub fn structure(
         absorbed: &graph.absorbed,
         exceptions,
         switches,
+        meets: RefCell::new(BTreeMap::new()),
     };
     // The blocks each joined test is entered as.
     let mut entered: BTreeMap<NodeId, BTreeSet<BlockId>> = BTreeMap::new();
@@ -329,6 +332,8 @@ struct L1<'a> {
     absorbed: &'a BTreeSet<BlockId>,
     exceptions: &'a Exceptions,
     switches: &'a Switches,
+    /// Where each branch's ways meet ([`Self::passes_on`]), once found.
+    meets: RefCell<BTreeMap<BlockId, Option<BlockId>>>,
 }
 
 impl L1<'_> {
@@ -679,7 +684,14 @@ impl L1<'_> {
             Terminator::Jump(target) => Some(target.block),
             Terminator::Branch {
                 then, otherwise, ..
-            } if !self.absorbed.contains(&at) => self.meet(then.block, otherwise.block, NESTED),
+            } if !self.absorbed.contains(&at) => {
+                if let Some(&found) = self.meets.borrow().get(&at) {
+                    return found;
+                }
+                let found = self.meet(then.block, otherwise.block, NESTED);
+                self.meets.borrow_mut().insert(at, found);
+                found
+            }
             Terminator::Branch { .. }
             | Terminator::Invoke { .. }
             | Terminator::IndirectJump { .. }

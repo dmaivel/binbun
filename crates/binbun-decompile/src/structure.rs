@@ -117,7 +117,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use binbun_ast::ir::{Function, LabelId, Stmt, StmtId};
+use binbun_ast::ir::{Block, Function, LabelId, Stmt, StmtId};
 use binbun_semantics::core::pass::{self, Changed, Cx, Pass};
 
 use crate::pass::{L2Env, size};
@@ -708,11 +708,18 @@ fn rewritten(
     let work = function.stmts.len() as u64;
     // The function as structuring takes it, with the changes kept.
     let mut base = function.clone();
-    let mut current = analysis.clone();
-    let mut costs = joins::Costs::new(function, &graph);
-    let cap = joins::cap(costs.total(function, &graph));
-    let mut simple = joins::simple(function, &graph, analysis);
     let mut best = lay(function, (&graph, analysis), &plan, options);
+    if best.emitted.small_gotos.is_empty() && analysis.irreducible.is_empty() {
+        return best;
+    }
+    let mut current = analysis.clone();
+    let mut costs = joins::Costs::new(&base, &graph);
+    let cap = joins::cap(costs.total(&base, &graph));
+    let mut simple = joins::simple(&base, &graph, analysis);
+    // Whether a trial was kept: `base` is then the function as laid out
+    // last (the copies' code is as it was; what a layout rewrites, a
+    // block's decision and jumps, copies take from the graph).
+    let mut kept = false;
     // Changes make no `goto` go into a block, nor statements nest more
     // than two levels deeper, than without them.
     let first = best.shape;
@@ -848,8 +855,7 @@ fn rewritten(
         let Ok(placing) = plan::Plan::new(&placed, &again, budget, options.choices) else {
             break;
         };
-        let mut out = with.clone();
-        let mut laid = lay(&mut out, (&placed, &again), &placing, options);
+        let mut laid = lay(&mut with, (&placed, &again), &placing, options);
         let fewer = (laid.gotos(), laid.stats.gotos_after + laid.stats.exits)
             < (best.gotos(), best.stats.gotos_after + best.stats.exits);
         if fewer && laid.shape.entering <= first.entering && laid.shape.depth <= first.depth + 2 {
@@ -862,27 +868,32 @@ fn rewritten(
             plan = placing;
             base = with;
             graph = placed;
-            *function = out;
+            kept = true;
         }
+    }
+    if kept {
+        *function = base;
     }
     best
 }
 
 /// Drops the labels no `goto` goes to.
 pub(super) fn drop_labels(function: &mut Function) {
-    let mut targets = BTreeSet::new();
-    let mut labels = Vec::new();
+    let count = function.labels as usize;
+    let mut targets = vec![false; count];
+    let mut labelled = false;
     let mut holders = Vec::new();
     let mut work = function.body.clone();
     while let Some(id) = work.pop() {
         let Some(stmt) = function.stmt(id) else {
             continue;
         };
-        if let Stmt::Goto(label) = *stmt {
-            targets.insert(label);
-        } else if let Stmt::Label(label) = *stmt {
-            labels.push((id, label));
+        if let Stmt::Goto(label) = *stmt
+            && let Some(slot) = targets.get_mut(label.0 as usize)
+        {
+            *slot = true;
         }
+        labelled |= matches!(stmt, Stmt::Label(_));
         let before = work.len();
         for inner in stmt.blocks() {
             work.extend_from_slice(inner);
@@ -891,22 +902,42 @@ pub(super) fn drop_labels(function: &mut Function) {
             holders.push(id);
         }
     }
-    let unused: BTreeSet<StmtId> = labels
-        .into_iter()
-        .filter(|(_, label)| !targets.contains(label))
-        .map(|(id, _)| id)
-        .collect();
-    if unused.is_empty() {
+    if !labelled {
         return;
     }
-    function.body.retain(|id| !unused.contains(id));
+    let stmts = &function.stmts;
+    let unused = |id: &StmtId| {
+        matches!(stmts.get(id.0 as usize), Some(&Stmt::Label(label))
+            if !targets.get(label.0 as usize).copied().unwrap_or(false))
+    };
+    let mut body = core::mem::take(&mut function.body);
+    body.retain(|id| !unused(id));
+    let mut blocks: Vec<(StmtId, Vec<Block>)> = Vec::new();
     for id in holders {
+        if let Some(stmt) = function.stmts.get(id.0 as usize)
+            && stmt.blocks().any(|block| block.iter().any(unused))
+        {
+            let kept = stmt
+                .blocks()
+                .map(|block| {
+                    block
+                        .iter()
+                        .copied()
+                        .filter(|inner| !unused(inner))
+                        .collect()
+                })
+                .collect();
+            blocks.push((id, kept));
+        }
+    }
+    for (id, kept) in blocks {
         if let Some(stmt) = function.stmts.get_mut(id.0 as usize) {
-            for block in stmt.blocks_mut() {
-                block.retain(|id| !unused.contains(id));
+            for (slot, block) in stmt.blocks_mut().zip(kept) {
+                *slot = block;
             }
         }
     }
+    function.body = body;
 }
 
 /// Counts the output's statements into `stats`.

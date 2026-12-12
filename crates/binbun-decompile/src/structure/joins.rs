@@ -11,7 +11,7 @@ use binbun_ast::ir::{Expr, Function, Place, Stmt, StmtId, VarId, VarKind};
 
 use super::analysis::{Analysis, NONE, number};
 use super::cfg::{Arm, Cfg, Edge, Node, Term, To};
-use super::exits::{copy_block, copy_exprs, copy_stmt};
+use super::exits::{copy_block, copy_exprs};
 
 /// The statements a copied region has at most: those that will remain
 /// once simplified ([`Costs`]), its decisions included.
@@ -178,13 +178,7 @@ fn copyable(function: &Function, node: &Node) -> bool {
         })
     };
     let (stmts, _) = contents(node);
-    let jumps = node
-        .term
-        .edges()
-        .into_iter()
-        .all(|edge| edge.jump.is_none_or(|jump| simple(&jump)));
     matches!(node.term, Term::Stop | Term::Jump(_) | Term::Branch { .. })
-        && jumps
         && stmts.iter().all(simple)
 }
 
@@ -851,17 +845,15 @@ fn copy_term(function: &mut Function, term: &Term, map: &BTreeMap<u32, u32>) -> 
 /// A copy of `edge`, going to the copy `map` has of its target if one.
 fn copy_edge(function: &mut Function, edge: &Edge, map: &BTreeMap<u32, u32>) -> Option<Edge> {
     let copies = copy_block(function, &edge.copies)?;
-    let jump = match edge.jump {
-        Some(jump) => Some(copy_stmt(function, jump)?),
-        None => None,
-    };
     let target = match edge.target {
         To::Node(target) => To::Node(map.get(&target).copied().unwrap_or(target)),
         other @ (To::End | To::Next) => other,
     };
+    // Its jump is made when it is laid out (the original's may be laid
+    // out already: a `break` or `continue`).
     Some(Edge {
         copies,
-        jump,
+        jump: None,
         target,
     })
 }
