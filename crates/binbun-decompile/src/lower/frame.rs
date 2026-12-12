@@ -2370,31 +2370,10 @@ impl Frame {
             if at < end {
                 cut.push((at, end));
             }
-            // Split into the reading view's objects, unless a slot the
-            // function only writes is in none an address starts (a save
-            // area past a saved register, reached by stepping back from
-            // its top): then the span's pieces stay frame structs.
-            let split: Option<Vec<(i64, i64, Option<u64>)>> = objects
+            match objects
                 .filter(|_| end <= 0)
-                .map(|objects| {
-                    cut.iter()
-                        .flat_map(|&(start, end)| self.objects(start, end, objects))
-                        .collect()
-                })
-                .filter(|split: &Vec<(i64, i64, Option<u64>)>| {
-                    split.iter().all(|&(first, past, _)| {
-                        objects.is_some_and(|objects| {
-                            objects.anchors.range(first..past).next().is_some()
-                        }) || !self.slots.iter().any(|slot| {
-                            slot.home == Home::Frame
-                                && slot.offset >= first
-                                && slot.end <= past
-                                && slot.written
-                                && !slot.read
-                        })
-                    })
-                });
-            match split {
+                .and_then(|objects| self.split(&cut, objects))
+            {
                 Some(split) => spans.extend(
                     split
                         .into_iter()
@@ -2427,6 +2406,30 @@ impl Frame {
         }
         self.regions.sort_by_key(|region| region.offset);
         self.finish(None);
+    }
+
+    /// The pieces `cut` of one span of memory below the entry stack
+    /// pointer split into the reading view's `objects`
+    /// ([`Self::objects`]); `None` where a slot the function only writes
+    /// is in none an address starts (a save area past a saved register,
+    /// reached by stepping back from its top): the pieces then stay
+    /// frame structs.
+    fn split(&self, cut: &[(i64, i64)], objects: &Objects) -> Option<Vec<(i64, i64, Option<u64>)>> {
+        let split: Vec<(i64, i64, Option<u64>)> = cut
+            .iter()
+            .flat_map(|&(start, end)| self.objects(start, end, objects))
+            .collect();
+        let stranded = |first: i64, past: i64| {
+            objects.anchors.range(first..past).next().is_none()
+                && self.slots.iter().any(|slot| {
+                    slot.home == Home::Frame
+                        && slot.offset >= first
+                        && slot.end <= past
+                        && slot.written
+                        && !slot.read
+                })
+        };
+        (!split.iter().any(|&(first, past, _)| stranded(first, past))).then_some(split)
     }
 
     /// The objects in the memory `start..end` below the entry stack
