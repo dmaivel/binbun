@@ -886,6 +886,8 @@ impl<'a, 'c> Lowering<'a, 'c> {
     fn see_through(&mut self) {
         let l1 = self.l1;
         let blocks: Vec<_> = self.blocks().collect();
+        // A block's pure operations so far, by fingerprint.
+        let mut seen: BTreeMap<u64, Vec<(Op, Value)>> = BTreeMap::new();
         for _ in 0..CANON_PASSES {
             let mut changed = false;
             for &(id, block) in &blocks {
@@ -903,7 +905,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                         changed = true;
                     }
                 }
-                let mut seen: BTreeMap<u64, Vec<(Op, Value)>> = BTreeMap::new();
+                seen.clear();
                 for &inst in &block.insts {
                     let Some(i) = l1.inst(inst) else {
                         continue;
@@ -1308,20 +1310,50 @@ fn pure(op: &Op) -> bool {
     }
 }
 
-/// A hash of `op` (FNV-1a), to find equal operations.
+/// A hash of `op`, to find equal operations: a word at a time, as
+/// rustc's `FxHasher` mixes them (operations hold constants of up to 64
+/// bytes).
 fn fingerprint(op: &Op) -> u64 {
-    struct Fnv(u64);
-    impl Hasher for Fnv {
+    struct Mix(u64);
+    impl Mix {
+        fn add(&mut self, word: u64) {
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    impl Hasher for Mix {
         fn finish(&self) -> u64 {
             self.0
         }
         fn write(&mut self, bytes: &[u8]) {
-            for &byte in bytes {
-                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let mut word = [0; 8];
+                word.copy_from_slice(chunk);
+                self.add(u64::from_le_bytes(word));
             }
+            let mut tail = [0; 8];
+            if let Some(start) = tail.get_mut(..chunks.remainder().len()) {
+                start.copy_from_slice(chunks.remainder());
+            }
+            self.add(u64::from_le_bytes(tail) ^ (bytes.len() as u64) << 56);
+        }
+        fn write_u8(&mut self, i: u8) {
+            self.add(u64::from(i));
+        }
+        fn write_u16(&mut self, i: u16) {
+            self.add(u64::from(i));
+        }
+        fn write_u32(&mut self, i: u32) {
+            self.add(u64::from(i));
+        }
+        fn write_u64(&mut self, i: u64) {
+            self.add(i);
+        }
+        fn write_usize(&mut self, i: usize) {
+            self.add(i as u64);
         }
     }
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut hasher = Mix(0);
     op.hash(&mut hasher);
     hasher.finish()
 }
