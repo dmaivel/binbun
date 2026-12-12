@@ -83,8 +83,14 @@ pub fn coverage(
     let declarations = database
         .declarations()
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
-    let printed = print_c(&decompiled.l2, declarations, style, database.data(), printing)
-        .map_err(|error| format!("cannot print: {error}"))?;
+    let printed = print_c(
+        &decompiled.l2,
+        declarations,
+        style,
+        database.data(),
+        printing,
+    )
+    .map_err(|error| format!("cannot print: {error}"))?;
     let (text, spans, items) = render_items(&printed.document, style);
     // The definition is the printer's last item.
     let definition = items
