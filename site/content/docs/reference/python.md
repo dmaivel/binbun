@@ -30,10 +30,10 @@ The decoders need no database: `binbun.x86` and `binbun.aarch64`, with the vocab
 `paths(*, sizes: bool = ...) -> dict[str, Folder]`
 : binbun's folders in order (`config`, `data`, `state`, `cache`, `runtime`), each `{"path": str | None, "size": int | None}`: its path (`None` without a place) and the bytes of its files, not counting another of the folders inside it (`None` without a place or with `sizes=False`, which does not walk them). The GIL is released while they are walked.
 
-`open(path: str | PathLike[str], *, project: str | PathLike[str] | Literal[False] | None = ..., debug: str | PathLike[str] | Literal['search', 'none'] | None = ..., symbols: Literal['never', 'ask', 'always'] = ..., view: View | Literal['exact', 'reading'] | None = ..., types: Literal['fixed', 'plain'] = ..., declarations: Literal['scoped', 'top'] = ..., names: Literal['numbered', 'registers'] = ..., warm: bool = ..., wait: Stage | int | None = ..., timeout: float | None = ..., slice: str | None = ..., signatures: bool | Literal['exact'] | None = ...) -> Database`
-: Opens the binary at `path` (see `Database`). Returns once the analysis reached `wait` (by default `Stage.ANALYSED`; `None`: at once). Of a universal Mach-O file, the slice `slice` (`x86_64`, `arm64e`; `None`: this machine's instruction set's, else the first), as the CLI's `--arch`. `signatures`: library functions named by the signature packs binbun reads (`True`: by identity at `Stage.SIGNATURES`, then by behaviour in the background; `"exact"`: by identity alone; `False`: none). `view`: which C its documents are by default (`"reading"`, as the app's, or `"exact"`). `types`: how the C spells integer types (`"fixed"`: `int32_t`; `"plain"`: `int`, `long`, as C programmers write them for the binary's platform). `declarations`: where the C declares locals (`"scoped"`: in the blocks using them; `"top"`: all at the top of each function). `names`: how the C names variables with no name of their own (`"numbered"`: `a1`, `v7`; `"registers"`: by where the machine code kept them, `arg1`, `rax`, `var_58`). The layout (braces, indentation) is `Database.set_style`'s.
+`open(path: str | PathLike[str], *, project: str | PathLike[str] | Literal[False] | None = ..., debug: str | PathLike[str] | Literal['search', 'none'] | None = ..., symbols: Literal['never', 'ask', 'always'] = ..., assume: str | Assumption | Iterable[Assumption | str] | None = ..., types: Literal['fixed', 'plain'] = ..., declarations: Literal['scoped', 'top'] = ..., names: Literal['numbered', 'registers'] = ..., warm: bool = ..., wait: Stage | int | None = ..., timeout: float | None = ..., slice: str | None = ..., signatures: bool | Literal['exact'] | None = ...) -> Database`
+: Opens the binary at `path` (see `Database`). Returns once the analysis reached `wait` (by default `Stage.ANALYSED`; `None`: at once). Of a universal Mach-O file, the slice `slice` (`x86_64`, `arm64e`; `None`: this machine's instruction set's, else the first), as the CLI's `--arch`. `signatures`: library functions named by the signature packs binbun reads (`True`: by identity at `Stage.SIGNATURES`, then by behaviour in the background; `"exact"`: by identity alone; `False`: none). `assume`: the assumptions its documents' C is decompiled under by default (`"all"`, the default, as the app's; `"none"`; names parted by commas; a `binbun.Assumption`; or an iterable of them). `types`: how the C spells integer types (`"fixed"`: `int32_t`; `"plain"`: `int`, `long`, as C programmers write them for the binary's platform). `declarations`: where the C declares locals (`"scoped"`: in the blocks using them; `"top"`: all at the top of each function). `names`: how the C names variables with no name of their own (`"numbered"`: `a1`, `v7`; `"registers"`: by where the machine code kept them, `arg1`, `rax`, `var_58`). The layout (braces, indentation) is `Database.set_style`'s.
 
-`connect(target: str | os.PathLike[str] | None = None, *, slice: str | None = None, sha256: str | None = None, socket: str | os.PathLike[str] | None = None, mode: Literal['remote', 'local'] | None = None, label: str | None = None, author: str | None = None, agent: str | None = None, protocol: tuple[int, int] = (1, 1)) -> RemoteDatabase | Database`
+`connect(target: str | os.PathLike[str] | None = None, *, slice: str | None = None, sha256: str | None = None, socket: str | os.PathLike[str] | None = None, mode: Literal['remote', 'local'] | None = None, label: str | None = None, author: str | None = None, agent: str | None = None, protocol: tuple[int, int] = (2, 2)) -> RemoteDatabase | Database`
 : Connects to a running binbun GUI (or a script's `db.serve()`): the database at `target` (a path, or a file name: `"libc.so.6"`; `slice`: its slice, of a universal Mach-O file, as `Database.slice` names it) or with SHA-256 `sha256`, else the one whose window had the focus last; `socket` names a server directly. `AmbiguousError` if those named match several, `PermissionError` if the server is another user's, `VersionError` without a common protocol version.
 
     `mode="remote"` (the default): a `RemoteDatabase`. `mode="local"`: the binary opened in this process (nothing saved; the slice the server opened, with the debug file its analysis read, its C printed as the server prints it) following the GUI's changes, its writes made in the GUI; `VersionError` if the server runs another build of binbun, whose analysis is not this one's. `label` names the run group (the script's name unless given); `author` makes its writes (`script:<name>` unless given).
@@ -83,7 +83,7 @@ How far a database's state has come: analyses swapped in (corrections, debug inf
 
 One binary opened (`binbun.open(path)`): analysed on threads of its own, its edits in its project (binbun's own, keyed by the file's SHA-256; a directory given; or none, `project=False`). Usable from several Python threads; heavy calls release the GIL. A context manager: `with binbun.open(path) as db:` closes it at the end.
 
-`Database.open(path: str | PathLike[str], *, project: str | PathLike[str] | Literal[False] | None = ..., debug: str | PathLike[str] | Literal['search', 'none'] | None = ..., symbols: Literal['never', 'ask', 'always'] = ..., view: View | Literal['exact', 'reading'] | None = ..., types: Literal['fixed', 'plain'] = ..., declarations: Literal['scoped', 'top'] = ..., names: Literal['numbered', 'registers'] = ..., warm: bool = ..., wait: Stage | int | None = ..., timeout: float | None = ..., slice: str | None = ..., signatures: bool | Literal['exact'] | None = ...) -> Database`
+`Database.open(path: str | PathLike[str], *, project: str | PathLike[str] | Literal[False] | None = ..., debug: str | PathLike[str] | Literal['search', 'none'] | None = ..., symbols: Literal['never', 'ask', 'always'] = ..., assume: str | Assumption | Iterable[Assumption | str] | None = ..., types: Literal['fixed', 'plain'] = ..., declarations: Literal['scoped', 'top'] = ..., names: Literal['numbered', 'registers'] = ..., warm: bool = ..., wait: Stage | int | None = ..., timeout: float | None = ..., slice: str | None = ..., signatures: bool | Literal['exact'] | None = ...) -> Database`
 : `binbun.open`, also reachable as `Database.open`.
 
 `set_style(*, braces: Literal['kr', 'llvm', 'linux', 'allman'] | None = ..., types: Literal['fixed', 'plain'] | None = ..., declarations: Literal['scoped', 'top'] | None = ..., names: Literal['numbered', 'registers'] | None = ..., spacing: Literal['paragraphs', 'compact'] | None = ...) -> None`
@@ -257,11 +257,11 @@ One binary opened (`binbun.open(path)`): analysed on threads of its own, its edi
 `serve(*, ui: bool = ...) -> Server`
 : Serves this database over the user's socket, as the GUI serves its own (`binbun.connect()` finds it), until the `Server` is closed; with `ui`, a window's cursor and selection too (set on the `Server`), which clients read as the GUI's.
 
-`decompile(function: FunctionLike, *, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> CDocument`
-: The C of `function` (a `Function` or an entry) in `view` (default: as opened): a `CDocument`. Decompiled once, kept.
+`decompile(function: FunctionLike, *, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> CDocument`
+: The C of `function` (a `Function` or an entry) under `assume` (default: as opened): a `CDocument`. Decompiled once, kept.
 
-`decompile_all(*, view: View | Literal['exact', 'reading'] | None = ..., workers: int | None = ...) -> DecompileAll`
-: Every function's C in `view`, made on `workers` threads (default: as `binbun decompile` does): `(Function, CDocument | DecompileError)` pairs in address order.
+`decompile_all(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., workers: int | None = ...) -> DecompileAll`
+: Every function's C under `assume`, made on `workers` threads (default: as `binbun decompile` does): `(Function, CDocument | DecompileError)` pairs in address order.
 
 ### Functions {#binbun.Functions}
 
@@ -395,28 +395,28 @@ A function, by its entry: found again on each use (a function gone after a re-an
 `xrefs_from() -> list[Xref]`
 : The references it makes.
 
-`decompile(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> CDocument`
-: Its C in `view` (default: as opened): a `CDocument`.
+`decompile(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> CDocument`
+: Its C under `assume` (default: as opened): a `CDocument`.
 
-`l2(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> L2`
-: Unstable: its L2 in `view`, as `decompile(view=view).l2` (a `binbun.ir.L2`).
+`l2(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> L2`
+: Unstable: its L2 under `assume`, as `decompile(assume=assume).l2` (a `binbun.ir.L2`).
 
-`variables_at(ea: AddressLike, *, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> tuple[Location, ...]`
-: Unstable: its variables live on arrival at the instruction holding `ea` in `view`, each with where it is: `l2(view=view).locations.at(ea)` (a tuple of `binbun.ir.Location`).
+`variables_at(ea: AddressLike, *, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> tuple[Location, ...]`
+: Unstable: its variables live on arrival at the instruction holding `ea` under `assume`, each with where it is: `l2(assume=assume).locations.at(ea)` (a tuple of `binbun.ir.Location`).
 
-`verify(*, view: View | Literal['exact', 'reading'] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Verification`
-: Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`, of its exact C unless `view` says (the check that rests on no assumption, whatever view the database was opened in). On a processor's `profile` (a shipped profile's name or a file) if given.
+`verify(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Verification`
+: Whether its C does what its machine code does (`binbun verify`, the interactive check's fuel): a `Verification`, of its C under `assume` (default: as opened; `"none"`: the strict check, which rests on no assumption). On a processor's `profile` (a shipped profile's name or a file) if given.
 
-`why(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> Explanation`
+`why(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> Explanation`
 : Why each variable has its type and name (`binbun why`).
 
-`origins(of: CVariable | CToken, *, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> Origins`
+`origins(of: CVariable | CToken, *, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> Origins`
 : Where a value comes from and goes (`binbun origin`): of a `CVariable`, or a `CToken`'s node.
 
-`run(state: str | None = ..., *, view: View | Literal['exact', 'reading'] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Run`
+`run(state: str | None = ..., *, assume: str | Assumption | Iterable[Assumption | str] | None = ..., profile: str | None = ..., timeout: float | None = ...) -> Run`
 : Its C and its machine code run from an example state (`binbun run`): the state as TOML (`None`: a scratch state); on a processor's `profile` (a shipped profile's name or a file) if given.
 
-`stages(*, view: View | Literal['exact', 'reading'] | None = ..., timeout: float | None = ...) -> Stages`
+`stages(*, assume: str | Assumption | Iterable[Assumption | str] | None = ..., timeout: float | None = ...) -> Stages`
 : It through every stage of decompilation, as text (`binbun stages`): a `binbun.ir.Stages`. Unstable.
 
 ### Block {#binbun.Block}
@@ -607,8 +607,8 @@ The bytes of the image (read-only), and the searches through it, its listing and
 `find_immediate(value: int, start: AddressLike | None = ..., end: AddressLike | None = ...) -> list[int]`
 : The instructions with an operand that is `value` (at its width or another: `-1` is `0FFFFFFFFh`), as the listing shows them; only in `start..end` if given.
 
-`find_text(text: str, *, where: Literal['listing', 'c'] = ..., regex: bool = ..., case: bool = ..., view: View | Literal['exact', 'reading'] | None = ...) -> list[TextHit]`
-: The lines with `text` (a regular expression if `regex`; its case ignored unless `case`): of the listing as shown (`where="listing"`) or of every function's C in `view` (`where="c"`, decompiling every function not yet).
+`find_text(text: str, *, where: Literal['listing', 'c'] = ..., regex: bool = ..., case: bool = ..., assume: str | Assumption | Iterable[Assumption | str] | None = ...) -> list[TextHit]`
+: The lines with `text` (a regular expression if `regex`; its case ignored unless `case`): of the listing as shown (`where="listing"`) or of every function's C under `assume` (`where="c"`, decompiling every function not yet).
 
 ### TextHit {#binbun.TextHit}
 
@@ -852,8 +852,8 @@ One function's C as printed, a value of the revision it was printed at: its text
 `function: Function`
 : The function.
 
-`view: View`
-: The view: a `View`.
+`assume: frozenset[Assumption]`
+: The assumptions: a `frozenset` of `Assumption`s.
 
 `text: str`
 : The C file, as `binbun decompile` prints the function (with the user's names and comments).
@@ -887,7 +887,7 @@ One function's C as printed, a value of the revision it was printed at: its text
 
 ### CLine {#binbun.CLine}
 
-A line of a function's C: as evidence (`evidence=[...]`, alone or in a list of one document's lines), these lines of its function's C in its view; a thread's anchor (`db.threads.create(line, ...)`), the line by its first instruction. Equal lines are of the same database, function, view and number, and read the same.
+A line of a function's C: as evidence (`evidence=[...]`, alone or in a list of one document's lines), these lines of its function's C in its assumptions; a thread's anchor (`db.threads.create(line, ...)`), the line by its first instruction. Equal lines are of the same database, function, assumptions and number, and read the same.
 
 `function: Function`
 : Its function.
@@ -901,8 +901,8 @@ A line of a function's C: as evidence (`evidence=[...]`, alone or in a list of o
 `addresses: list[int]`
 : The instructions its expressions and statements came from, sorted.
 
-`view: View`
-: The view of the document it was read from: a `View`.
+`assume: frozenset[Assumption]`
+: The assumptions of the document it was read from: a `frozenset` of `Assumption`s.
 
 ### CToken {#binbun.CToken}
 
@@ -949,7 +949,7 @@ A variable of a function's C: its printed name, its default name, kind and type,
 : Its name without the user's.
 
 `other_names: list[str]`
-: The other names the user's edits give it, besides the one printed, best first: renames made in the other view of what it is made from (where they disagree, or its own rename prints), its frame slot's name, the member of the frame struct over its slot.
+: The other names the user's edits give it, besides the one printed, best first: renames made under other assumptions of what it is made from (where they disagree, or its own rename prints), its frame slot's name, the member of the frame struct over its slot.
 
 `kind: str`
 : `parameter`, `local`, `global`, `frame` or `environment`.
@@ -966,8 +966,8 @@ A variable of a function's C: its printed name, its default name, kind and type,
 `function: Function`
 : Its function.
 
-`view: View`
-: The view of the document it was read from.
+`assume: frozenset[Assumption]`
+: The assumptions of the document it was read from.
 
 `rename(name: str | None) -> None`
 : Names it `name` (`None`: the printer's name again), in both views: the name goes to what it was made from.
@@ -990,13 +990,13 @@ Every function's C, made on threads of their own (the GIL released while waiting
 
 ### Verification {#binbun.Verification}
 
-Whether a function's C does what its machine code does: the differential check's verdict (`binbun verify`). As evidence (`evidence=[...]`): the verdict of its function in its view.
+Whether a function's C does what its machine code does: the differential check's verdict (`binbun verify`). As evidence (`evidence=[...]`): the verdict of its function under its assumptions.
 
 `function: Function`
 : The function.
 
-`view: View`
-: The view checked.
+`assume: frozenset[Assumption]`
+: The assumptions checked under.
 
 `verdict: Literal['agreed', 'differs', 'not_checkable']`
 : `agreed`, `differs` or `not_checkable`.
@@ -1046,13 +1046,13 @@ Why each variable of a function has its type and name (`binbun why`).
 
 ### ExplanationItem {#binbun.ExplanationItem}
 
-Why one variable has its type and name. As evidence (`evidence=[...]`): why its variable has them, in the view asked (the return value's item names no variable: not cited).
+Why one variable has its type and name. As evidence (`evidence=[...]`): why its variable has them, under the assumptions asked (the return value's item names no variable: not cited).
 
 `function: Function`
 : Its function.
 
-`view: View`
-: The view asked: a `View`.
+`assume: frozenset[Assumption]`
+: The assumptions asked under: a `frozenset` of `Assumption`s.
 
 `var: int | None`
 : The L2 variable, if it is one (not the return value).
@@ -1922,15 +1922,24 @@ CALLERS = 5
 WARMED = 6
 ```
 
-### View {#binbun.View}
+### Assumption {#binbun.Assumption}
 
-`class View(enum.Enum)`
+`class Assumption(enum.Enum)`
 
-Which C: the exact C, or the reading view (checks assumed away).
+An assumption C may be decompiled under (`binbun --help` states each). A `frozenset` of them is a document's `assume`; `assume=` takes `"all"` (every one, the default), `"none"` (the C as the machine code does it, every fault included), names parted by commas, one of these, or an iterable of them.
 
 ```python
-EXACT = 'exact'
-READING = 'reading'
+CANONICAL = 'canonical'
+STACK_ALIGNMENT = 'stack-alignment'
+RETURN_AUTHENTICATION = 'return-authentication'
+FLOAT_DEFAULTS = 'float-defaults'
+EMPTY_X87 = 'empty-x87'
+STACK_PROTECTOR = 'stack-protector'
+FUTEX = 'futex'
+FRAME_REACH = 'frame-reach'
+KEPT_REGISTERS = 'kept-registers'
+PASSED_ON = 'passed-on'
+ARGUMENTS_IN_ORDER = 'arguments-in-order'
 ```
 
 ### Format {#binbun.Format}
@@ -2401,7 +2410,7 @@ A function's C as the server prints it.
 `function: RemoteFunction`
 :
 
-`view: View`
+`assume: frozenset[Assumption]`
 :
 
 `text: str`
@@ -2412,12 +2421,12 @@ A function's C as the server prints it.
 
 ### RemoteCLine {#binbun.RemoteCLine}
 
-A line of a function's C as the server prints it: its `function`, the `view`, its `number` (from 0) and `text`. As evidence (`evidence=[...]`, alone or in a list of one document's lines): these lines of its function's C in its view.
+A line of a function's C as the server prints it: its `function`, the assumptions its C is under (`assume`), its `number` (from 0) and `text`. As evidence (`evidence=[...]`, alone or in a list of one document's lines): these lines of its function's C under those assumptions.
 
 `function: RemoteFunction`
 :
 
-`view: View`
+`assume: frozenset[Assumption]`
 :
 
 `number: int`
@@ -2445,8 +2454,8 @@ A function of the server's database, by entry; read on each use.
 `ranges: list[tuple[int, int]]`
 : Its blocks' address ranges, merged: `(start, end)` pairs.
 
-`decompile(*, view: View | str | None = None, timeout: float | None = None) -> RemoteDocument`
-: Its C as text.
+`decompile(*, assume: Assumption | str | Iterable[Assumption | str] | None = None, timeout: float | None = None) -> RemoteDocument`
+: Its C as text, under `assume` (every assumption by default).
 
 ### RemoteFunctions {#binbun.RemoteFunctions}
 
@@ -2575,8 +2584,8 @@ A database open in a binbun GUI (or a script's `db.serve()`), read and written o
 `suggestion(label: str | None = None, *, rationale: str | None = None, evidence: Iterable[_Citable] | None = None, thread: Thread | str | None = None, supersedes: Suggestion | str | None = None) -> SuggestionDraft`
 : A suggestion: `with db.suggestion(label, rationale=..., evidence=[...]) as s:` records the writes made in it on this thread instead of making them and makes them a suggestion when it ends (`s.suggestion`), as `binbun.Database.suggestion`. The server checks the writes then (`CDeclarationError`...).
 
-`decompile(function: object, *, view: View | str | None = None, timeout: float | None = None) -> RemoteDocument`
-: The C of `function` (a `RemoteFunction` or its entry) as the server prints it; `TimeoutError` after `timeout` seconds (the server goes on).
+`decompile(function: object, *, assume: Assumption | str | Iterable[Assumption | str] | None = None, timeout: float | None = None) -> RemoteDocument`
+: The C of `function` (a `RemoteFunction` or its entry) as the server prints it under `assume` (every assumption by default); `TimeoutError` after `timeout` seconds (the server goes on).
 
 `transaction(label: str, *, author: str | None = None, wait: bool = True) -> RemoteTransaction`
 : A transaction: one undo step labelled `label`.
@@ -4187,13 +4196,13 @@ Unstable. A function's L2, as the C of `document` was printed from it: read-only
 : Its statements.
 
 `assumptions: tuple[Assumption, ...]`
-: The checks the reading view assumed away (none in the exact view).
+: The checks its assumptions hid (none under none).
 
 `function: Function`
 : The function.
 
-`view: View`
-: The view it was decompiled in.
+`assume: frozenset[_enums.Assumption]`
+: The assumptions it was decompiled under.
 
 `revision: Revision`
 : The revision its document was printed at.
@@ -4296,7 +4305,7 @@ C's assignment expression `var = value` (in a condition).
 
 `class Assumption(NamedTuple)`
 
-A check the reading view assumed away, by the instruction it guards or is part of: `kind` `"dereferenced"` (an address is canonical), `"aligned"` (the stack is), `"authenticated"` (a return address is), `"float_controls"`, `"float_results"`, `"empty_x87"` or `"stack_protector"` (a canary check passes, by its branch or MSVC's call of the check).
+A check an assumption hid, by the instruction it guards or is part of: `kind` `"dereferenced"` (an address is canonical), `"aligned"` (the stack is), `"authenticated"` (a return address is), `"float_controls"`, `"float_results"`, `"empty_x87"` or `"stack_protector"` (a canary check passes, by its branch or MSVC's call of the check).
 
 `kind: str`
 :
@@ -6054,7 +6063,7 @@ A typed value of the program at a stop (drgn's, on binbun's types): a frame's va
 : How it was reached (`req->codes[2]`).
 
 `type: Type`
-: Its type, of the frame's function's L2 in the exact view.
+: Its type, of the frame's function's L2 under no assumption.
 
 `place: str | None`
 : Where it was read: a register's name, a place on the stack, else its live address; `None` where it is not live.
