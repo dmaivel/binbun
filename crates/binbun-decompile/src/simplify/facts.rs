@@ -374,7 +374,6 @@ impl<'e> Analysis<Function, L2Env<'e>> for Facts {
 }
 
 impl Facts {
-
     /// Where statement `id` is, if it is in the body.
     pub(super) fn position(&self, id: StmtId) -> Option<Position> {
         self.position.get(id.0 as usize).copied().flatten()

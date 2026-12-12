@@ -97,11 +97,10 @@ impl Planner<'_> {
             let mut changed = false;
             for (choice, made) in choices.iter().zip(&mut made_at) {
                 let unchanged = *made > 0
-                    && choice.statements.iter().all(|id| {
-                        changed_at
-                            .get(id.0 as usize)
-                            .is_some_and(|&at| at < *made)
-                    });
+                    && choice
+                        .statements
+                        .iter()
+                        .all(|id| changed_at.get(id.0 as usize).is_some_and(|&at| at < *made));
                 if unchanged {
                     continue;
                 }

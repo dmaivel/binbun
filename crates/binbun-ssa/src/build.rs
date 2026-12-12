@@ -656,7 +656,8 @@ impl<'a> Builder<'a> {
         let parameter = self.add_parameter(block, ty);
         self.set_def(var, block, parameter);
         if let Var::Register(register) = var {
-            self.parameter_held.push(Held::Parameter(parameter, register));
+            self.parameter_held
+                .push(Held::Parameter(parameter, register));
         }
         self.pending.push((block, var, parameter));
         parameter
@@ -1885,8 +1886,7 @@ impl<'a> Builder<'a> {
             .iter()
             .filter_map(|&held| match held {
                 Held::Parameter(parameter, register) => {
-                    let Definition::Parameter { block, .. } =
-                        self.f.value(parameter)?.definition
+                    let Definition::Parameter { block, .. } = self.f.value(parameter)?.definition
                     else {
                         return None;
                     };
