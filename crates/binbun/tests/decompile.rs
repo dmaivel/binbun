@@ -1940,7 +1940,7 @@ fn a_driver_reads_as_kernel_mode_code() {
         (&tag_c, "__readgsqword(0x188)"),
         (
             &cookie_c,
-            "binbun_interrupt(0x29); qword_140003008 = ~v0; return; }",
+            "binbun_interrupt(0x29); qword_140003008 = ~v0; }",
         ),
     ] {
         assert!(text.contains(&bare(expected)), "no {expected} in\n{text}");

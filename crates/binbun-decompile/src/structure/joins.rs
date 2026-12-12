@@ -15,7 +15,7 @@ use super::exits::{copy_block, copy_exprs};
 
 /// The statements a copied region has at most: those that will remain
 /// once simplified ([`Costs`]), its decisions included.
-const STATEMENTS: usize = 12;
+const STATEMENTS: usize = 16;
 
 /// [`STATEMENTS`] for a region that only leaves the function (a tail:
 /// its copy needs no jump after it).
@@ -54,10 +54,10 @@ impl Join {
 }
 
 /// The copied statements (that will remain) a function whose code has
-/// `statements` (that will remain) may have at most: half of them, at
-/// least 16.
+/// `statements` (that will remain) may have at most: twice them, at
+/// least 96.
 pub(super) fn cap(statements: usize) -> usize {
-    (statements / 2).max(16)
+    (statements * 2).max(96)
 }
 
 /// How many statements will remain of some code once simplified: the
