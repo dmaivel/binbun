@@ -29,10 +29,13 @@
 //! L1's or not. A block with a node in one copy of an exit may have none
 //! in another, where simplification folded its code into its neighbours'.
 //! Likewise a block that ends in a branch both of whose ways go, through
-//! such blocks alone, to one same block, and has no node in L2 (the
-//! `if` had nothing in either arm, and structuring dropped it:
-//! [`crate::structure`]): it too does nothing but go to that one place,
-//! whichever way its condition says.
+//! such blocks alone, to one same block, and has no node in L2 where
+//! control goes from an entry (the `if` had nothing in either arm, and
+//! structuring dropped it: [`crate::structure`]; or, in one copy of a
+//! region, its arms became the same code and `common-arms` moved it out
+//! of them): it too does nothing but go to that one place, whichever way
+//! its condition says. Such a branch L2 has a node of elsewhere is a way
+//! an entry may go, or past it, that place.
 //!
 //! Exceptions: an invoke goes to its normal and its unwind targets; one
 //! whose call resumes unwinding ([`Exceptions::resume`], which never
@@ -115,6 +118,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use binbun_ast::ir::Function as Ast;
 use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Value};
@@ -151,6 +155,7 @@ pub fn structure(
         absorbed: &graph.absorbed,
         exceptions,
         switches,
+        meets: RefCell::new(BTreeMap::new()),
     };
     let start = expected.contract(BlockId(0))?;
     let [start] = &start[..] else {
@@ -170,6 +175,7 @@ pub fn structure(
         absorbed: &graph.absorbed,
         exceptions,
         switches,
+        meets: RefCell::new(BTreeMap::new()),
     };
     // The blocks each joined test is entered as.
     let mut entered: BTreeMap<NodeId, BTreeSet<BlockId>> = BTreeMap::new();
@@ -326,6 +332,8 @@ struct L1<'a> {
     absorbed: &'a BTreeSet<BlockId>,
     exceptions: &'a Exceptions,
     switches: &'a Switches,
+    /// Where each branch's ways meet ([`Self::passes_on`]), once found.
+    meets: RefCell<BTreeMap<BlockId, Option<BlockId>>>,
 }
 
 impl L1<'_> {
@@ -545,6 +553,10 @@ impl L1<'_> {
     /// those a dispatch absorbed. One set per place it goes, of the ways
     /// an entry into L2 may go there: a block that only jumps and has a
     /// node, or past it (where that entry has none) its target.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one walk with each terminator's case in turn"
+    )]
     fn contract(&self, block: BlockId) -> Result<Vec<BTreeSet<Successor>>, Mismatch> {
         let mut found = Vec::new();
         // The absorbed branches gone through (each once).
@@ -581,8 +593,16 @@ impl L1<'_> {
                             at = target.block;
                             continue;
                         }
-                        Terminator::Branch { .. }
-                        | Terminator::Invoke { .. }
+                        Terminator::Branch { .. } => {
+                            ways.insert(Successor::Block(at));
+                            if let Some(next) = self.passes_on(at, terminator)
+                                && passed.insert(at)
+                            {
+                                at = next;
+                                continue;
+                            }
+                        }
+                        Terminator::Invoke { .. }
                         | Terminator::IndirectJump { .. }
                         | Terminator::Return { .. }
                         | Terminator::Leave { .. }
@@ -664,7 +684,14 @@ impl L1<'_> {
             Terminator::Jump(target) => Some(target.block),
             Terminator::Branch {
                 then, otherwise, ..
-            } if !self.absorbed.contains(&at) => self.meet(then.block, otherwise.block, NESTED),
+            } if !self.absorbed.contains(&at) => {
+                if let Some(&found) = self.meets.borrow().get(&at) {
+                    return found;
+                }
+                let found = self.meet(then.block, otherwise.block, NESTED);
+                self.meets.borrow_mut().insert(at, found);
+                found
+            }
             Terminator::Branch { .. }
             | Terminator::Invoke { .. }
             | Terminator::IndirectJump { .. }
@@ -680,8 +707,10 @@ impl L1<'_> {
     /// both come to through blocks that only jump (at most [`MEET`] each;
     /// one L2 has a node of elsewhere may have none on this way: an
     /// entry with code of one of them on one way only is no `if` with
-    /// two empty arms) and branches with no node in L2 whose own ways
-    /// meet (`if (a && b) {}` is two, `depth` deep at most), if they do.
+    /// two empty arms) and branches no dispatch absorbed whose own ways
+    /// meet (`if (a && b) {}` is two, `depth` deep at most; one L2 has a
+    /// node of elsewhere may have none on this way, as a jump), if they
+    /// do.
     fn meet(&self, a: BlockId, b: BlockId, depth: usize) -> Option<BlockId> {
         let chain = |start: BlockId| {
             let mut blocks = vec![start];
@@ -691,7 +720,7 @@ impl L1<'_> {
                     Some(Terminator::Jump(target)) => Some(target.block),
                     Some(Terminator::Branch {
                         then, otherwise, ..
-                    }) if depth > 0 && !self.present.contains(&at) => {
+                    }) if depth > 0 && !self.absorbed.contains(&at) => {
                         self.meet(then.block, otherwise.block, depth - 1)
                     }
                     Some(_) | None => None,

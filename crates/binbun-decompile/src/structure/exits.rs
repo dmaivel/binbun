@@ -15,6 +15,10 @@ use crate::pass::{L2Env, size};
 /// `if`s nested deeper than this are not in an exit.
 const DEPTH: usize = 64;
 
+/// Rounds of copying at most: a copy may make the code before an exit
+/// end in one, so that the exit it was in becomes small enough itself.
+const ROUNDS: usize = 4;
+
 /// The pass `exits`: a `goto` to a small exit becomes a copy of it.
 ///
 /// A label's *exit* is the code after it, in its block, up to and
@@ -46,14 +50,14 @@ const DEPTH: usize = 64;
 /// Preserves nothing. Fuel: a unit per statement and expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exits {
-    /// The most statements an exit may have to be copied. 3 by default.
+    /// The most statements an exit may have to be copied. 8 by default.
     pub statements: usize,
     copied: usize,
 }
 
 impl Default for Exits {
     fn default() -> Self {
-        Self::new(3)
+        Self::new(8)
     }
 }
 
@@ -84,7 +88,14 @@ impl<'e> Pass<Function, L2Env<'e>> for Exits {
     ) -> Result<Changed, Refusal> {
         self.copied = 0;
         cx.fuel.spend(size(function))?;
-        let copied = copy(function, self.statements);
+        let mut copied = 0;
+        for _ in 0..ROUNDS {
+            let round = copy(function, self.statements);
+            copied += round;
+            if round == 0 {
+                break;
+            }
+        }
         // Fold forward joins, including those exposed by copied exits.
         let folded = forward::fold(function);
         if folded > 0 {
@@ -331,8 +342,10 @@ impl Copier<'_, '_> {
 
 /// A copy of statement `id` of an exit: a new statement evaluating new
 /// copies of its expressions (an `if`'s arms copied too), all with the
-/// originals' provenance; `None` if it cannot be in one.
-fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
+/// originals' provenance (a `goto` goes to the same label); `None` if it
+/// cannot be copied (a loop, `switch`, label, `Try`, `va_start`, `break`
+/// or `continue`).
+pub(super) fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
     let stmt = function.stmt(id)?.clone();
     let memo = copy_exprs(function, &stmt.roots())?;
     let map = |expr: ExprId| memo.get(&expr).copied().unwrap_or(expr);
@@ -382,6 +395,16 @@ fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
             then: copy_block(function, &then)?,
             otherwise: copy_block(function, &otherwise)?,
         },
+        Stmt::Goto(label) => Stmt::Goto(label),
+        Stmt::Escape {
+            kind,
+            operands,
+            results,
+        } => Stmt::Escape {
+            kind,
+            operands: operands.into_iter().map(map).collect(),
+            results: results.into_iter().map(place).collect(),
+        },
         Stmt::While { .. }
         | Stmt::DoWhile { .. }
         | Stmt::For { .. }
@@ -389,8 +412,6 @@ fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
         | Stmt::Break(_)
         | Stmt::Continue(_)
         | Stmt::Label(_)
-        | Stmt::Goto(_)
-        | Stmt::Escape { .. }
         | Stmt::Try { .. }
         | Stmt::VaStart { .. } => return None,
     };
@@ -401,13 +422,16 @@ fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
 }
 
 /// Copies of the statements of `block` (of an exit), in order.
-fn copy_block(function: &mut Function, block: &[StmtId]) -> Option<Block> {
+pub(super) fn copy_block(function: &mut Function, block: &[StmtId]) -> Option<Block> {
     block.iter().map(|&id| copy_stmt(function, id)).collect()
 }
 
 /// Copies of the expressions `roots` reach (a node they share stays
 /// shared), with the originals' provenance: each original's copy.
-fn copy_exprs(function: &mut Function, roots: &[ExprId]) -> Option<BTreeMap<ExprId, ExprId>> {
+pub(super) fn copy_exprs(
+    function: &mut Function,
+    roots: &[ExprId],
+) -> Option<BTreeMap<ExprId, ExprId>> {
     let mut reached = BTreeSet::new();
     let mut work = roots.to_vec();
     while let Some(id) = work.pop() {

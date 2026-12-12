@@ -37,6 +37,11 @@ always read by later versions.
 
 ### Changed
 
+- Decompiler output has about half the `goto`s: short shared code
+  (returns, error paths, small `if`s with calls) is repeated where it is
+  reached instead of jumped to, a `goto` that only passes empty jumps is
+  a `break` or falls through, and an arm that leaves the function comes
+  first as a guard clause (`if (!p) return -1;`), so code nests less.
 - Decompiled C is shorter: under the default `kr` style a body of one
   statement stays on its `if`, `else` or loop line where it fits
   (`if (n < 0) return -1;`); a call's arguments, a function's
@@ -58,17 +63,13 @@ always read by later versions.
   `stru_30` (were `g_136450`, `field_18`). Symbols, debug information,
   library declarations and your renames still win; edits and the Python
   API still find globals by address.
-- Decompiling a whole file (`binbun decompile FILE`, the Python API's
-  and the app's whole-program decompile, `binbun verify`) and finding
-  the interfaces that decompiling one function first needs take about a
-  quarter less time and CPU on large binaries (bash, glibc), with the
-  same C: each function is lifted once, and the interface pass keeps
-  every CPU busy instead of waiting on call chains. Whole-file runs use
-  a few hundred MB more memory.
-- Decompiling (`binbun decompile`, the app) takes about 40% fewer
-  instructions, with the same C. Release builds check the IR once per
-  stage rather than after every pass; `BINBUN_VERIFY_PASSES=1` checks
-  after every pass again.
+- Decompiling (`binbun decompile FILE`, `binbun verify`, the Python API
+  and the app) takes about half the CPU it did on large binaries (bash,
+  glibc): each function is lifted once, the interface pass keeps every
+  CPU busy instead of waiting on call chains, and the per-function
+  analyses do less work. Whole-file runs use a few hundred MB more
+  memory. Release builds check the IR once per stage rather than after
+  every pass; `BINBUN_VERIFY_PASSES=1` checks after every pass again.
 
 ### Fixed
 

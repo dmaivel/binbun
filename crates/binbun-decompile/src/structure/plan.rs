@@ -455,7 +455,29 @@ impl Plan {
                 }
             }
             after.reverse();
+            // By count: where every block leaving the loop is a stub at its
+            // edge going on to one same block (or only leaving the
+            // function), none follows the loop: its `break` goes where
+            // control after it goes, and the stubs `break` too where that
+            // is their block (the loop's follow is then the first block
+            // after the loop that all its exits come to).
+            let stubs = by_count && {
+                let mut common = NONE;
+                leaving.iter().all(|&node| {
+                    let only = at(&outside, node);
+                    let single = list_of(forward, node).len() < 2;
+                    let agrees = only == NONE || common == NONE || common == only;
+                    if only != NONE && only != MANY {
+                        common = only;
+                    }
+                    single && only != MANY && agrees
+                }) && common != NONE
+            };
+            if stubs {
+                self.chosen += 1;
+            }
             if after.is_empty()
+                && !stubs
                 && let Some(main) = main
             {
                 after.push(main);

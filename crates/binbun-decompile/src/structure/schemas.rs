@@ -11,7 +11,6 @@ use binbun_semantics::bits::Bits;
 
 use super::analysis::{Analysis, NONE, at, list};
 use super::cfg::{Arm, Case, Cfg, Edge, Term, To};
-use super::joins::Join;
 use super::plan::{Plan, handler_edge};
 use super::refine::falls;
 use super::{GotoReason, Options};
@@ -110,11 +109,8 @@ struct Emitter<'a> {
     reasons: BTreeMap<StmtId, GotoReason>,
     /// Joins laid in a switch's arm ([`Plan::follow`]).
     sunk: Vec<bool>,
-    /// The blocks that may be copied onto a `goto` to them
-    /// ([`super::joins::small`]; empty: none).
-    small: &'a [Option<Join>],
-    /// The `goto`s to a block `small` allows copying, in order.
-    small_gotos: Vec<((u32, u32), u32, bool)>,
+    /// The `goto`s a copy may replace, in order ([`Emitted::small_gotos`]).
+    small_gotos: Vec<((u32, u32), u32, Vec<u32>)>,
     /// Whether each edge slot ([`Plan::slot`]) was written: its copies,
     /// then where it goes, once (checked in debug builds).
     #[cfg(debug_assertions)]
@@ -127,20 +123,21 @@ pub(super) struct Emitted {
     pub(super) deferred: usize,
     /// Why each `goto` it wrote is one.
     pub(super) reasons: BTreeMap<StmtId, GotoReason>,
-    /// Its `goto`s (`Join` or `Arm`) to a block `small` allows copying,
-    /// in order: the edge, the block, and whether the copy's jump would
-    /// be free there (to the code after the `goto`, or its `break` or
-    /// `continue`).
-    pub(super) small_gotos: Vec<((u32, u32), u32, bool)>,
+    /// Its `goto`s (`Join`, `Arm` or `LoopExit`, and `break`s of an
+    /// outer statement) a copy of what they go
+    /// to may replace ([`super::joins`]), in order: the edge, the block,
+    /// and the blocks a jump to is free where the `goto` is (control
+    /// after it goes there, or the `break` or `continue` there).
+    pub(super) small_gotos: Vec<((u32, u32), u32, Vec<u32>)>,
 }
 
-/// Lays `function`'s body out again by `plan`, noting the `goto`s to
-/// blocks `small` allows copying.
+/// Lays `function`'s body out again by `plan`, noting the `goto`s a
+/// copy may replace.
 pub(super) fn emit(
     function: &mut Function,
     (cfg, analysis): (&Cfg, &Analysis),
     plan: &Plan,
-    (options, small): (&Options, &[Option<Join>]),
+    options: &Options,
 ) -> Emitted {
     let mut later_exits = vec![false; cfg.nodes.len()];
     for node in plan
@@ -167,7 +164,6 @@ pub(super) fn emit(
         handlers: 0,
         reasons: BTreeMap::new(),
         sunk: vec![false; cfg.nodes.len()],
-        small,
         small_gotos: Vec::new(),
         #[cfg(debug_assertions)]
         written: vec![false; plan.slots.last().map_or(0, |&slots| slots as usize)],
@@ -563,6 +559,13 @@ impl Emitter<'_> {
                     size: at(&self.plan.size, target),
                 }
             }
+            // As [`Self::edge`] lays it: control falling off goes there.
+            To::Node(target)
+                if matches!(falloff, Target::Node(next) | Target::Top(next)
+                    if self.through(next) == self.through(target)) =>
+            {
+                Shape::Falls
+            }
             To::Node(_) | To::End | To::Next => Shape::Leaves,
         }
     }
@@ -720,7 +723,21 @@ impl Emitter<'_> {
             }
             return;
         }
+        // Control falling off goes where the edge goes, through blocks
+        // that only jump aside.
+        if let Target::Node(next) | Target::Top(next) = falloff
+            && self.through(next) == self.through(target)
+        {
+            return;
+        }
         if let Some(stmt) = self.exit_to(target) {
+            // A `break` of an outer statement is a `goto` in C.
+            if let Stmt::Break(named) = stmt
+                && self.frames.last().is_some_and(|frame| frame.stmt != named)
+            {
+                let free = self.free(falloff);
+                self.small_gotos.push((from, target, free));
+            }
             out.push(self.jump(edge.jump, stmt));
             return;
         }
@@ -728,41 +745,90 @@ impl Emitter<'_> {
         let id = self.jump(edge.jump, Stmt::Goto(self.label(target)));
         self.reasons.insert(id, reason);
         out.push(id);
-        if matches!(reason, GotoReason::Join | GotoReason::Arm)
-            && let Some(&Some(join)) = self.small.get(target as usize)
-        {
-            let free = self.free(join.end, falloff);
+        if matches!(
+            reason,
+            GotoReason::Join | GotoReason::Arm | GotoReason::LoopExit
+        ) {
+            let free = self.free(falloff);
             self.small_gotos.push((from, target, free));
         }
     }
 
-    /// Whether a jump to `node` is free where control falls off to
+    /// The blocks a jump to is free where control falls off to
     /// `falloff`: it falls there, or it is the innermost statement's
     /// `break` or the innermost loop's `continue`.
-    fn free(&self, node: u32, falloff: Target) -> bool {
-        let here = |target: Target| target == Target::Node(node) || target == Target::Top(node);
-        here(falloff)
-            || self.frames.last().is_some_and(|frame| here(frame.exit))
-            || self
-                .frames
+    fn free(&self, falloff: Target) -> Vec<u32> {
+        let block = |target: Target| match target {
+            Target::Node(node) | Target::Top(node) => Some(node),
+            Target::Nowhere => None,
+        };
+        let mut free: Vec<u32> = block(falloff).into_iter().collect();
+        free.extend(self.frames.last().and_then(|frame| block(frame.exit)));
+        free.extend(
+            self.frames
                 .iter()
                 .rev()
                 .find(|frame| frame.header != NONE)
-                .is_some_and(|frame| frame.header == node)
+                .map(|frame| frame.header),
+        );
+        let resolved: Vec<u32> = free.iter().map(|&node| self.through(node)).collect();
+        free.extend(resolved);
+        free.sort_unstable();
+        free.dedup();
+        free
     }
 
     /// The `break` or `continue` of an enclosing statement that goes to
     /// `target`, the innermost first.
     fn exit_to(&mut self, target: u32) -> Option<Stmt> {
+        let reached = self.through(target);
+        let cfg = self.cfg;
+        let same = |node: u32| node == target || through(cfg, node) == reached;
         for frame in self.frames.iter_mut().rev() {
-            if frame.exit == Target::Node(target) || frame.exit == Target::Top(target) {
+            if let Target::Node(exit) | Target::Top(exit) = frame.exit
+                && same(exit)
+            {
                 frame.broken = true;
                 return Some(Stmt::Break(frame.stmt));
             }
-            if frame.header == target {
+            if frame.header != NONE && same(frame.header) {
                 return Some(Stmt::Continue(frame.stmt));
             }
         }
         None
     }
+
+    /// Where control going to `node` goes, through ([`PASSING`]) blocks
+    /// with no code that only jump aside ([`through`]).
+    fn through(&self, node: u32) -> u32 {
+        through(self.cfg, node)
+    }
+}
+
+/// The blocks with no code that only jump aside [`through`] passes at
+/// most.
+const PASSING: usize = 8;
+
+/// Where control going to `node` of `cfg` goes, through (at most
+/// [`PASSING`]) blocks with no code that only jump aside: going there
+/// instead runs nothing less.
+pub(super) fn through(cfg: &Cfg, mut node: u32) -> u32 {
+    for _ in 0..PASSING {
+        let Some(block) = cfg.node(node) else {
+            break;
+        };
+        match &block.term {
+            Term::Jump(Edge {
+                copies,
+                target: To::Node(next),
+                ..
+            }) if block.code.is_empty() && copies.is_empty() => node = *next,
+            Term::Stop
+            | Term::Jump(_)
+            | Term::Branch { .. }
+            | Term::Switch { .. }
+            | Term::Try { .. } => break,
+        }
+    }
+    node
 }

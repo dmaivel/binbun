@@ -39,7 +39,9 @@ use binbun_semantics::core::pass::{Changed, Cx, Pass, Refusal};
 
 use super::drop_labels;
 use super::flow::Flow;
+use super::guards::guards;
 use super::refine::{drop_empty_ifs, negate};
+use super::retarget::retarget;
 use crate::pass::{L2Env, size};
 
 /// Statements nested deeper than this are left as they are.
@@ -49,8 +51,12 @@ const DEPTH: usize = 1000;
 /// in it fold in the next round.
 const ROUNDS: usize = 4;
 
-/// The pass `forward`: the forward `goto`s that fit folded into
-/// conditional arms ([`fold`]), once the other tree passes are done.
+/// The pass `forward`: the `break`s and `continue`s of an outer statement
+/// that go where the innermost one's `break` goes made that
+/// ([`super::retarget`]), then the forward `goto`s that fit folded into
+/// conditional arms ([`fold`]), then guard clauses ([`super::guards`]: the
+/// short way out of an `if` first, the long code after it), once the
+/// other tree passes are done.
 /// [`Exits`](super::Exits) folds those that fit when it runs; the passes
 /// after it make more fit: decisions merged to `&&`/`||` leave one `if`
 /// whose arm is the `goto` where there were several nested, a loop or a
@@ -71,12 +77,14 @@ impl<'e> Pass<Function, L2Env<'e>> for Forward {
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
         cx.fuel.spend(size(function))?;
+        let retargeted = retarget(function);
         let folded = fold(function);
         if folded > 0 {
             drop_labels(function);
             drop_empty_ifs(function);
         }
-        Ok((folded > 0).into())
+        let guarded = guards(function);
+        Ok((retargeted + folded + guarded > 0).into())
     }
 }
 
