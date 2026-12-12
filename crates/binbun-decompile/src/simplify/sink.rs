@@ -46,7 +46,7 @@ impl<'e> Pass<Function, L2Env<'e>> for Sink {
         function: &mut Function,
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
-        let info = Info::new(function);
+        let info = Info::of(function, cx);
         let mut summaries = Summaries {
             function,
             info: &info,

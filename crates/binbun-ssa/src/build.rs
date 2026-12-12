@@ -263,6 +263,26 @@ enum Var {
     Memory,
 }
 
+/// What a trivial parameter gets besides itself
+/// ([`Builder::remove_trivial_parameters`]).
+#[derive(Clone, Copy, Debug)]
+enum Gets {
+    /// One value, which replaces it.
+    One(Value),
+    /// Nothing: code nothing reaches, or a loop around nothing.
+    Nothing,
+}
+
+/// A register's value where a block starts, as the builder looked it up.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// The block parameter made for the register.
+    Parameter(Value, RegisterId),
+    /// The block (one predecessor) has no parameter for the register: its
+    /// value there is the value ([`Builder::through`]).
+    Through(BlockId, RegisterId, Value),
+}
+
 struct Builder<'a> {
     declarations: &'a Declarations,
     environment: &'a dyn Environment,
@@ -277,7 +297,9 @@ struct Builder<'a> {
     /// The register each block parameter made for one is of, recorded as
     /// held once the parameters left are known ([`Self::compact`]): most
     /// are removed, and a map entry each is the cost.
-    parameter_held: Vec<(Value, RegisterId)>,
+    /// Recording, also each block a register's value was looked up
+    /// through ([`Self::through`]), where a parameter would have been made.
+    parameter_held: Vec<Held>,
     /// Each block's predecessors: the block and which of its targets.
     preds: Vec<Vec<(BlockId, usize)>>,
     /// Removed parameters and what replaces them, per value.
@@ -644,7 +666,8 @@ impl<'a> Builder<'a> {
         let parameter = self.add_parameter(block, ty);
         self.set_def(var, block, parameter);
         if let Var::Register(register) = var {
-            self.parameter_held.push((parameter, register));
+            self.parameter_held
+                .push(Held::Parameter(parameter, register));
         }
         self.pending.push((block, var, parameter));
         parameter
@@ -653,7 +676,8 @@ impl<'a> Builder<'a> {
     /// Gives every parameter its arguments: from each predecessor, the
     /// variable's value at its end (a new parameter there if it has none,
     /// filled in turn). A worklist, not recursion: chains of blocks are as
-    /// long as functions are.
+    /// long as functions are. A parameter of a block with one predecessor
+    /// is its argument, looked up at once ([`Self::through`]).
     fn fill(&mut self) {
         // No value: a position no argument came for yet.
         const NONE: Value = Value(u32::MAX);
@@ -669,6 +693,7 @@ impl<'a> Builder<'a> {
         let mut arguments: Vec<Vec<Value>> = vec![Vec::new(); edges];
         // Reading variables adds no blocks or edges.
         let preds = core::mem::take(&mut self.preds);
+        let mut chain = Vec::new();
         while let Some((block, var, parameter)) = self.pending.pop() {
             let Some(Definition::Parameter { index, .. }) =
                 self.f.value(parameter).map(|info| info.definition)
@@ -676,10 +701,19 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let index = index as usize;
+            let through = self.through(&preds, block, var, parameter, &mut chain);
+            if let Some(value) = through {
+                self.replace(parameter, value);
+            }
             for &(pred, edge) in preds.get(block.0 as usize).map_or(&[][..], Vec::as_slice) {
-                let value = self
-                    .unwound_value(pred, edge, var)
-                    .unwrap_or_else(|| self.read_var_in(var, pred));
+                // The argument of a parameter removed, as what replaces
+                // it, keeps the others' places.
+                let value = match through {
+                    Some(value) => value,
+                    None => self
+                        .unwound_value(pred, edge, var)
+                        .unwrap_or_else(|| self.read_var_in(var, pred)),
+                };
                 let Some(list) = first_edge
                     .get(pred.0 as usize)
                     .and_then(|&first| arguments.get_mut(first + edge))
@@ -703,6 +737,84 @@ impl<'a> Builder<'a> {
                     target.arguments = core::mem::take(list);
                 }
             }
+        }
+    }
+
+    /// `var`'s value where `block` starts, if `block` has one predecessor:
+    /// its value at the predecessor's end, through predecessors with no
+    /// definition of it and one predecessor each (`chain`, each given the
+    /// value as its definition), up to a block that has one, or a new
+    /// parameter of the first block with other than one predecessor. What
+    /// a parameter of each block of the chain would be once trivial ones
+    /// are removed, without making them. `None` (nothing changed) where
+    /// `block` has other than one predecessor, or the value is
+    /// `parameter` itself or the chain a cycle (code nothing reaches),
+    /// left to the parameters.
+    fn through(
+        &mut self,
+        preds: &[Vec<(BlockId, usize)>],
+        block: BlockId,
+        var: Var,
+        parameter: Value,
+        chain: &mut Vec<BlockId>,
+    ) -> Option<Value> {
+        let &[(mut pred, mut edge)] = preds.get(block.0 as usize)?.as_slice() else {
+            return None;
+        };
+        chain.clear();
+        let held = self.parameter_held.len();
+        let recording = match var {
+            Var::Register(register) if self.f.recording.is_some() => Some(register),
+            Var::Register(_) | Var::Memory => None,
+        };
+        let value = loop {
+            if let Some(value) = self.unwound_value(pred, edge, var) {
+                break value;
+            }
+            if let Some(value) = self.def(var, pred) {
+                break self.find(value);
+            }
+            match preds.get(pred.0 as usize).map(Vec::as_slice) {
+                Some(&[(next, next_edge)]) => {
+                    if chain.len() >= self.f.blocks.len() {
+                        self.parameter_held.truncate(held);
+                        return None;
+                    }
+                    chain.push(pred);
+                    if let Some(register) = recording {
+                        self.parameter_held
+                            .push(Held::Through(pred, register, parameter));
+                    }
+                    (pred, edge) = (next, next_edge);
+                }
+                _ => break self.read_var_in(var, pred),
+            }
+        };
+        if value == parameter {
+            self.parameter_held.truncate(held);
+            return None;
+        }
+        for &at in chain.iter() {
+            self.set_def(var, at, value);
+        }
+        for entry in self.parameter_held.get_mut(held..).unwrap_or_default() {
+            if let Held::Through(_, _, through) = entry
+                && *through == parameter
+            {
+                *through = value;
+            }
+        }
+        Some(value)
+    }
+
+    /// Removes `parameter`, replaced by `value`.
+    fn replace(&mut self, parameter: Value, value: Value) {
+        let slot = parameter.0 as usize;
+        if self.replaced.len() <= slot {
+            self.replaced.resize(slot + 1, None);
+        }
+        if let Some(entry) = self.replaced.get_mut(slot) {
+            *entry = Some(value);
         }
     }
 
@@ -1782,16 +1894,23 @@ impl<'a> Builder<'a> {
         let entries: Vec<Entry> = self
             .parameter_held
             .iter()
-            .filter_map(|&(parameter, register)| {
-                let Definition::Parameter { block, .. } = self.f.value(parameter)?.definition
-                else {
-                    return None;
-                };
-                Some(Entry {
+            .filter_map(|&held| match held {
+                Held::Parameter(parameter, register) => {
+                    let Definition::Parameter { block, .. } = self.f.value(parameter)?.definition
+                    else {
+                        return None;
+                    };
+                    Some(Entry {
+                        block,
+                        register,
+                        value: self.find(parameter),
+                    })
+                }
+                Held::Through(block, register, value) => Some(Entry {
                     block,
                     register,
-                    value: self.find(parameter),
-                })
+                    value: self.find(value),
+                }),
             })
             .collect();
         if let Some(recording) = self.f.recording.as_deref_mut() {
@@ -1804,11 +1923,14 @@ impl<'a> Builder<'a> {
     /// gets none (a block nothing reaches, or a loop around nothing)
     /// becomes undefined (the memory: the entry's). A worklist: when a
     /// parameter goes, the parameters it is an argument of are looked at
-    /// again.
+    /// again; then, until none is left, those that became trivial through
+    /// an argument replaced by one that went later (which the worklist
+    /// does not see).
     fn remove_trivial_parameters(&mut self) {
         let count = self.f.values.len();
         // Every (parameter, argument) pair; then per parameter, its
-        // arguments, and per value, the parameters it is an argument of.
+        // arguments, and per value, the parameters it is an argument of
+        // (as what replaces it: [`Self::fill`] removed some).
         let mut pairs: Vec<(Value, Value)> = Vec::new();
         for block in &self.f.blocks {
             for target in block.terminator.targets() {
@@ -1821,7 +1943,7 @@ impl<'a> Builder<'a> {
                     parameters
                         .iter()
                         .copied()
-                        .zip(target.arguments.iter().copied()),
+                        .zip(target.arguments.iter().map(|&argument| self.find(argument))),
                 );
             }
         }
@@ -1835,45 +1957,56 @@ impl<'a> Builder<'a> {
             .skip(1)
             .flat_map(|b| b.parameters.iter().copied())
             .collect();
-        while let Some(parameter) = work.pop() {
-            if self
-                .replaced
-                .get(parameter.0 as usize)
-                .copied()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            let mut same: Option<Value> = None;
-            let mut trivial = true;
-            for &argument in arguments.get(parameter.0 as usize) {
-                let argument = self.find(argument);
-                if argument == parameter || Some(argument) == same {
+        loop {
+            while let Some(parameter) = work.pop() {
+                let Some(same) = self.trivial(&arguments, parameter) else {
                     continue;
-                }
-                if same.is_some() {
-                    trivial = false;
-                    break;
-                }
-                same = Some(argument);
+                };
+                let replacement = match same {
+                    Gets::One(value) => value,
+                    Gets::Nothing => self.nothing(parameter),
+                };
+                self.replace(parameter, replacement);
+                work.extend_from_slice(users.get(parameter.0 as usize));
             }
-            if !trivial {
+            let left = self
+                .f
+                .blocks
+                .iter()
+                .skip(1)
+                .flat_map(|b| b.parameters.iter().copied())
+                .filter(|&parameter| self.trivial(&arguments, parameter).is_some());
+            work.extend(left);
+            if work.is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// Whether `parameter` (its `arguments`) is trivial, not yet replaced:
+    /// what it gets other than itself.
+    fn trivial(&self, arguments: &Groups<Value>, parameter: Value) -> Option<Gets> {
+        if self
+            .replaced
+            .get(parameter.0 as usize)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
+        let mut same: Option<Value> = None;
+        for &argument in arguments.get(parameter.0 as usize) {
+            let argument = self.find(argument);
+            if argument == parameter || Some(argument) == same {
                 continue;
             }
-            let replacement = match same {
-                Some(value) => value,
-                None => self.nothing(parameter),
-            };
-            let slot = parameter.0 as usize;
-            if self.replaced.len() <= slot {
-                self.replaced.resize(slot + 1, None);
+            if same.is_some() {
+                return None;
             }
-            if let Some(entry) = self.replaced.get_mut(slot) {
-                *entry = Some(replacement);
-            }
-            work.extend_from_slice(users.get(slot));
+            same = Some(argument);
         }
+        Some(same.map_or(Gets::Nothing, Gets::One))
     }
 
     /// What replaces `parameter` when it gets no value: undefined, or the
@@ -1993,8 +2126,10 @@ impl<'a> Builder<'a> {
             .into_iter()
             .filter_map(|(value, register)| Some((renumbered(value)?, register)))
             .collect();
-        for &(parameter, register) in &self.parameter_held {
-            if let Some(parameter) = renumbered(parameter) {
+        for &entry in &self.parameter_held {
+            if let Held::Parameter(parameter, register) = entry
+                && let Some(parameter) = renumbered(parameter)
+            {
                 held.insert(parameter, register);
             }
         }

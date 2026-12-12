@@ -83,12 +83,37 @@ impl Planner<'_> {
     }
 
     /// Each of `choices` made, over and again while one changes, at most
-    /// [`ROUNDS`] times.
+    /// [`ROUNDS`] times. A choice is made again only where a statement of
+    /// it changed since it was last made (a choice changed it, itself
+    /// included): its costs depend on its statements' locals' types only,
+    /// so it would come out the same, changing nothing.
     fn choose_all(&mut self, choices: &[Choice]) -> Result<(), PrintError> {
+        // The step each statement last changed at, and each choice was
+        // last made at (0: never), counting from 1.
+        let mut changed_at = vec![0usize; self.function().stmts.len()];
+        let mut made_at = vec![0usize; choices.len()];
+        let mut step = 0;
         for _ in 0..ROUNDS {
             let mut changed = false;
-            for choice in choices {
-                changed |= self.choose(choice)?;
+            for (choice, made) in choices.iter().zip(&mut made_at) {
+                let unchanged = *made > 0
+                    && choice
+                        .statements
+                        .iter()
+                        .all(|id| changed_at.get(id.0 as usize).is_some_and(|&at| at < *made));
+                if unchanged {
+                    continue;
+                }
+                step += 1;
+                *made = step;
+                if self.choose(choice)? {
+                    changed = true;
+                    for id in &choice.statements {
+                        if let Some(at) = changed_at.get_mut(id.0 as usize) {
+                            *at = step;
+                        }
+                    }
+                }
             }
             if !changed {
                 break;

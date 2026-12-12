@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 
 use binbun_ast::ir::{Callee, Expr, ExprId, Function, Origin, Place, Stmt, VarId, VarKind};
 use binbun_ast::verify::expr_width;
+use binbun_semantics::core::pass::{Analyses, Analysis, Cx};
+
+use crate::pass::L2Env;
 
 /// The expression may fault: it loads (a [`Expr::Load`], or a read of a
 /// variable in memory) or calls. Whatever keeps a load from moving or
@@ -23,7 +26,7 @@ const CALLS: u8 = 4;
 
 /// The width and flags of each expression of a function, by id; extended
 /// with [`Info::update`] as expressions are appended.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Info {
     widths: Vec<u16>,
     flags: Vec<u8>,
@@ -33,6 +36,14 @@ impl Info {
     /// The facts of `function`'s expressions.
     pub(crate) fn new(function: &Function) -> Self {
         let mut info = Self::default();
+        info.update(function);
+        info
+    }
+
+    /// The facts of `function`'s expressions, from those the passes share
+    /// while it does not change ([`Analysis`]).
+    pub(crate) fn of(function: &Function, cx: &mut Cx<'_, Function, L2Env<'_>>) -> Self {
+        let mut info = Self::clone(&cx.analysis::<Self>(function));
         info.update(function);
         info
     }
@@ -117,6 +128,16 @@ pub(crate) fn in_memory(function: &Function, var: VarId) -> bool {
     function
         .var(var)
         .is_none_or(|variable| matches!(variable.kind, VarKind::Global(_) | VarKind::Frame(_)))
+}
+
+impl<'e> Analysis<Function, L2Env<'e>> for Info {
+    fn compute(
+        function: &Function,
+        _env: &L2Env<'e>,
+        _analyses: &mut Analyses<Function, L2Env<'e>>,
+    ) -> Self {
+        Self::new(function)
+    }
 }
 
 /// Appends `expr` with the provenance of `like` and returns it.

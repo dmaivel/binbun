@@ -554,7 +554,6 @@ impl<'e> Pass<Function, L2Env<'e>> for Divisions {
         function: &mut Function,
         cx: &mut Cx<'_, Function, L2Env<'e>>,
     ) -> Result<Changed, Refusal> {
-        let mut info = Info::new(function);
         if !function
             .exprs
             .iter()
@@ -562,7 +561,8 @@ impl<'e> Pass<Function, L2Env<'e>> for Divisions {
         {
             return Ok(Changed::No);
         }
-        let facts = Facts::new(function, &info, cx.fuel)?;
+        let mut info = Info::of(function, cx);
+        let facts = Facts::of(function, cx)?;
         let mut list = Vec::new();
         statements(function, &function.body, &mut list);
         let mut changed = false;
