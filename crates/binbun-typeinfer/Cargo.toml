@@ -12,6 +12,7 @@ keywords = ["type-inference", "subtyping", "decompiler", "binary-analysis"]
 categories = ["development-tools::debugging", "no-std"]
 
 [dependencies]
+hashbrown.workspace = true
 
 [lints]
 workspace = true

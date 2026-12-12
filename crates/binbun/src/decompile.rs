@@ -89,6 +89,30 @@ pub fn threads() -> usize {
         .unwrap_or(1)
 }
 
+/// Whether the L1 and L2 verifiers run after every pass that changes the
+/// function: in debug builds, and where `BINBUN_VERIFY_PASSES` is set;
+/// else once per stage ([`Manager::with_stage_verifier`]: the exact L1's
+/// passes, the assumptions', L2's), which finds the same broken
+/// functions for a fraction of the cost and names the passes of the stage.
+fn verify_each_pass() -> bool {
+    static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EACH.get_or_init(|| {
+        cfg!(debug_assertions) || std::env::var_os("BINBUN_VERIFY_PASSES").is_some()
+    })
+}
+
+/// `manager` with `verifier`, run as [`verify_each_pass`] says.
+fn verified<F, E>(
+    manager: Manager<F, E>,
+    verifier: fn(&F, &E) -> Result<(), String>,
+) -> Manager<F, E> {
+    if verify_each_pass() {
+        manager.with_verifier(verifier)
+    } else {
+        manager.with_stage_verifier(verifier)
+    }
+}
+
 /// How functions are decompiled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -585,8 +609,10 @@ pub(crate) fn l2_passes_recorded<'e>(
     disabled: &[String],
     record: bool,
 ) -> Result<Passed<'e>, String> {
-    let mut manager =
-        Manager::new(Fuel::new(L2_FUEL.saturating_mul(l2::size(l2)))).with_verifier(l2::verify);
+    let mut manager = verified(
+        Manager::new(Fuel::new(L2_FUEL.saturating_mul(l2::size(l2)))),
+        l2::verify,
+    );
     for name in disabled {
         manager.disable(name);
     }
@@ -649,6 +675,7 @@ pub(crate) fn l2_passes_recorded<'e>(
     manager.run(&mut Forward, l2, env).map_err(fails)?;
     manager.run(&mut Scopes, l2, env).map_err(fails)?;
     manager.run(&mut Indices, l2, env).map_err(fails)?;
+    manager.check(l2, env).map_err(fails)?;
     Ok(Passed {
         manager,
         floors: dispatch.floors,
@@ -1653,6 +1680,9 @@ pub(crate) fn exact_l1(
     manager
         .run(&mut FoldImplied, &mut l1, &env)
         .map_err(|broken| fails("L1", &broken))?;
+    manager
+        .check(&l1, &env)
+        .map_err(|broken| fails("L1", &broken))?;
     let facts = Facts::of(&mut manager, &l1, &env);
     let recorded = Recorded::of(&mut manager);
     let prepared = Prepared {
@@ -1672,8 +1702,10 @@ fn l1_manager<'e>(
     disabled: &[String],
     record: bool,
 ) -> Manager<Function, L1Env<'e>> {
-    let mut manager =
-        Manager::new(Fuel::new(FUEL.saturating_mul(l1::size(l1)))).with_verifier(l1::verify);
+    let mut manager = verified(
+        Manager::new(Fuel::new(FUEL.saturating_mul(l1::size(l1)))),
+        l1::verify,
+    );
     for name in disabled {
         manager.disable(name);
     }
@@ -1836,6 +1868,9 @@ fn assumed_of(
         *protected = pass.folded().to_vec();
     }
     run(&mut manager, &env, &mut FoldBranches, &mut l1)?;
+    manager
+        .check(&l1, &env)
+        .map_err(|broken| fails("L1", &broken))?;
     let mut facts = Facts::of(&mut manager, &l1, &env);
     if manager.stats().all(|(_, stats)| stats.changed == 0) {
         facts = facts.with_started(started);

@@ -49,6 +49,9 @@ xtask = { path = "xtask" }
 
 # `.pd_` files on symbol servers are cabinets (MSZIP or LZX).
 cab = "0.6.0"
+# Hash tables without `std` (`binbun-typeinfer`'s solver: the bounds,
+# edges and pairs it has met, looked up for each one it meets).
+hashbrown = { version = "0.17.1", default-features = false }
 # The debugger (`binbun-debugger`): GDB's Remote Serial Protocol without
 # I/O, its packets parsed and written (the owner's crate, shared with
 # ntoseye).

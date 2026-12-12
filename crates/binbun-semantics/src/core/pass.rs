@@ -17,7 +17,8 @@
 //!     (forgetting to declare one costs a recomputation, never a wrong
 //!     answer);
 //!   - one budget, [`Fuel`], that every pass draws from;
-//!   - the verifier, run after every pass that changed the function;
+//!   - the verifier, run after every pass that changed the function, or
+//!     once per stage ([`Manager::check`]) over the passes that did;
 //!   - passes disabled by name (to bisect which one does what);
 //!   - counts per pass and per analysis;
 //!   - on request ([`Manager::record`]), the function as each pass that
@@ -271,6 +272,15 @@ pub struct Manager<F, E> {
     analyses: Analyses<F, E>,
     fuel: Fuel,
     verifier: Option<Verifier<F, E>>,
+    /// Whether the verifier waits for [`Manager::check`] (else it runs
+    /// after every change).
+    staged: bool,
+    /// The passes that changed the function since the verifier last ran,
+    /// in order, if it waits for [`Manager::check`].
+    unchecked: Vec<&'static str>,
+    /// Whether the verifier passed the function as the last pass that
+    /// changed it left it ([`Manager::verified_by`]).
+    verified: bool,
     disabled: BTreeSet<String>,
     stats: BTreeMap<&'static str, PassStats>,
     refusals: Vec<(&'static str, Refusal)>,
@@ -306,6 +316,9 @@ impl<F, E> Manager<F, E> {
             analyses: Analyses::default(),
             fuel,
             verifier: None,
+            staged: false,
+            unchecked: Vec::new(),
+            verified: false,
             disabled: BTreeSet::new(),
             stats: BTreeMap::new(),
             refusals: Vec::new(),
@@ -318,6 +331,57 @@ impl<F, E> Manager<F, E> {
     pub fn with_verifier(mut self, verifier: Verifier<F, E>) -> Self {
         self.verifier = Some(verifier);
         self
+    }
+
+    /// With `verifier` run at each [`Manager::check`], over every pass
+    /// that changed the function since the last; after every change as
+    /// well while recording ([`Manager::record`]). A stage of many passes
+    /// is verified once: what release builds do, where the verifier
+    /// costs as much as some passes.
+    #[must_use]
+    pub fn with_stage_verifier(mut self, verifier: Verifier<F, E>) -> Self {
+        self.verifier = Some(verifier);
+        self.staged = true;
+        self
+    }
+
+    /// Runs the verifier if a pass changed the function since it last
+    /// ran (only a verifier waiting for checks has not:
+    /// [`Manager::with_stage_verifier`]).
+    ///
+    /// # Errors
+    ///
+    /// The verifier fails: with the first of the passes since the last
+    /// check, and all of them in the message.
+    pub fn check(&mut self, function: &F, env: &E) -> Result<(), Broken> {
+        let Some(&first) = self.unchecked.first() else {
+            return Ok(());
+        };
+        let passes = core::mem::take(&mut self.unchecked);
+        let Some(verifier) = self.verifier else {
+            return Ok(());
+        };
+        verifier(function, env).map_err(|message| Broken {
+            pass: first,
+            message: if passes.len() > 1 {
+                alloc::format!("{message} (one of {})", passes.join(", "))
+            } else {
+                message
+            },
+        })?;
+        self.verified = true;
+        Ok(())
+    }
+
+    /// Whether `verifier`, the manager's, passed the function as it is:
+    /// as the last pass that changed it left it, verified after it or at
+    /// a check since ([`Manager::check`]). Not where no pass changed it
+    /// (the manager never saw it verified).
+    pub fn verified_by(&self, verifier: Verifier<F, E>) -> bool {
+        self.verified
+            && self
+                .verifier
+                .is_some_and(|ours| core::ptr::fn_addr_eq(ours, verifier))
     }
 
     /// The pass named `name` is not run.
@@ -349,7 +413,8 @@ impl<F, E> Manager<F, E> {
 
     /// Runs `pass` on `function`: a refusal is recorded and changes
     /// nothing; a change drops the analyses the pass does not preserve and
-    /// runs the verifier.
+    /// runs the verifier (or leaves it to the next [`Manager::check`]:
+    /// [`Manager::with_stage_verifier`]).
     ///
     /// # Errors
     ///
@@ -381,11 +446,15 @@ impl<F, E> Manager<F, E> {
                 let mut preserved = Preserved::default();
                 pass.preserves(&mut preserved);
                 self.analyses.retain(&preserved);
-                if let Some(verifier) = self.verifier {
+                self.verified = false;
+                if self.staged && self.recording.is_none() {
+                    self.unchecked.push(name);
+                } else if let Some(verifier) = self.verifier {
                     verifier(function, env).map_err(|message| Broken {
                         pass: name,
                         message,
                     })?;
+                    self.verified = true;
                 }
                 if let Some(recording) = &mut self.recording {
                     recording.taken.push((name, (recording.copy)(function)));

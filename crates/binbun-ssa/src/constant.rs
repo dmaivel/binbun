@@ -82,27 +82,55 @@ impl ReadOnly for NoMemory {
     }
 }
 
+/// What is known of a value as propagation keeps it: a constant is its
+/// place among the constants found ([`Constants::bits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    Unknown,
+    Constant(u32),
+    Varies,
+}
+
 /// The result: a [`Lattice`] per value and whether each block can run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Constants {
-    values: Vec<Lattice>,
+    values: Vec<Known>,
+    /// The constants [`Known::Constant`] names.
+    bits: Vec<Bits>,
     reachable: Vec<bool>,
 }
+
+impl PartialEq for Constants {
+    fn eq(&self, other: &Self) -> bool {
+        self.reachable == other.reachable
+            && self.values.len() == other.values.len()
+            && (0..self.values.len()).all(|index| {
+                let value = Value(u32::try_from(index).unwrap_or(u32::MAX));
+                self.lattice(value) == other.lattice(value)
+            })
+    }
+}
+
+impl Eq for Constants {}
 
 impl Constants {
     /// What is known about `value`.
     pub fn lattice(&self, value: Value) -> Lattice {
-        self.values
-            .get(value.0 as usize)
-            .copied()
-            .unwrap_or(Lattice::Varies)
+        match self.values.get(value.0 as usize) {
+            Some(Known::Unknown) => Lattice::Unknown,
+            Some(&Known::Constant(index)) => self
+                .bits
+                .get(index as usize)
+                .map_or(Lattice::Varies, |&bits| Lattice::Constant(bits)),
+            Some(Known::Varies) | None => Lattice::Varies,
+        }
     }
 
     /// `value`'s constant, if it has one.
     pub fn constant(&self, value: Value) -> Option<Bits> {
-        match self.lattice(value) {
-            Lattice::Constant(bits) => Some(bits),
-            Lattice::Unknown | Lattice::Varies => None,
+        match self.values.get(value.0 as usize) {
+            Some(&Known::Constant(index)) => self.bits.get(index as usize).copied(),
+            Some(Known::Unknown | Known::Varies) | None => None,
         }
     }
 
@@ -129,7 +157,10 @@ impl<'e> Analysis<Function, L1Env<'e>> for Constants {
 #[derive(Clone, Copy, Debug)]
 enum User {
     Inst(InstId, BlockId),
+    /// The condition of a branch or the address of an indirect jump.
     Terminator(BlockId),
+    /// An argument of an edge ([`Propagation::edges`]) to this parameter.
+    Argument(u32, Value),
 }
 
 /// The pass `fold-branches`: every branch whose condition [`Constants`]
@@ -192,8 +223,13 @@ fn fold_branches(function: &mut Function, constants: &Constants) -> usize {
 
 /// Constant propagation over `function`, folding loads `memory` knows.
 pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
-    // Every (operand, user) pair, then the users of each value.
+    // Every (operand, user) pair, then the users of each value. Edges are
+    // numbered by block, then target position; an edge's arguments reach
+    // its parameters when it is first taken and, after that, each time one
+    // of them changes (not each time the block's terminator is looked at).
     let mut pairs: Vec<(usize, User)> = Vec::new();
+    let mut first_edge = Vec::with_capacity(function.blocks.len());
+    let mut edges = 0_u32;
     for (index, block) in function.blocks.iter().enumerate() {
         let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
         for &inst in &block.insts {
@@ -205,31 +241,49 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
                 );
             }
         }
-        let terminator = &block.terminator;
-        let arguments = terminator
-            .targets()
-            .flat_map(|t| t.arguments.iter().copied());
-        pairs.extend(
-            terminator
-                .operands()
-                .chain(arguments)
-                .map(|operand| (operand.0 as usize, User::Terminator(id))),
-        );
+        match &block.terminator {
+            Terminator::Branch { condition, .. } => {
+                pairs.push((condition.0 as usize, User::Terminator(id)));
+            }
+            Terminator::IndirectJump { address, .. } => {
+                pairs.push((address.0 as usize, User::Terminator(id)));
+            }
+            Terminator::Jump(_)
+            | Terminator::Invoke { .. }
+            | Terminator::Return { .. }
+            | Terminator::Leave { .. }
+            | Terminator::Trap(_)
+            | Terminator::Stop
+            | Terminator::Open => {}
+        }
+        first_edge.push(edges);
+        for target in block.terminator.targets() {
+            let parameters = function
+                .block(target.block)
+                .map_or(&[][..], |b| b.parameters.as_slice());
+            pairs.extend(parameters.iter().zip(&target.arguments).map(
+                |(&parameter, &argument)| (argument.0 as usize, User::Argument(edges, parameter)),
+            ));
+            edges += 1;
+        }
     }
     let users = Groups::new(function.values.len(), pairs.iter().copied());
     drop(pairs);
     let mut p = Propagation {
         function,
         memory,
-        values: vec![Lattice::Unknown; function.values.len()],
+        values: vec![Known::Unknown; function.values.len()],
+        bits: Vec::new(),
         reachable: vec![false; function.blocks.len()],
+        first_edge,
+        taken: vec![false; edges as usize],
         blocks: Vec::new(),
         changed: Vec::new(),
     };
     // The function's inputs vary.
     if let Some(entry) = function.blocks.first() {
         for &parameter in &entry.parameters {
-            p.set(parameter, Lattice::Varies);
+            p.set(parameter, Known::Varies);
         }
     }
     if let Some(entry) = p.reachable.first_mut() {
@@ -244,7 +298,11 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
                 match user {
                     User::Inst(inst, block) if p.is_reachable(block) => p.evaluate(inst),
                     User::Terminator(block) if p.is_reachable(block) => p.terminator(block),
-                    User::Inst(..) | User::Terminator(_) => {}
+                    User::Argument(edge, parameter) if p.is_taken(edge) => {
+                        let lattice = p.get(value);
+                        p.set(parameter, lattice);
+                    }
+                    User::Inst(..) | User::Terminator(_) | User::Argument(..) => {}
                 }
             }
         } else {
@@ -253,6 +311,7 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
     }
     Constants {
         values: p.values,
+        bits: p.bits,
         reachable: p.reachable,
     }
 }
@@ -260,8 +319,14 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
 struct Propagation<'a> {
     function: &'a Function,
     memory: &'a dyn ReadOnly,
-    values: Vec<Lattice>,
+    values: Vec<Known>,
+    /// The constants found ([`Known::Constant`]).
+    bits: Vec<Bits>,
     reachable: Vec<bool>,
+    /// The number of each block's first edge (its targets in order).
+    first_edge: Vec<u32>,
+    /// Whether each edge has been taken.
+    taken: Vec<bool>,
     /// Blocks newly reachable, to visit.
     blocks: Vec<BlockId>,
     /// Values whose lattice changed, whose users need another look.
@@ -276,26 +341,79 @@ impl Propagation<'_> {
             .unwrap_or(false)
     }
 
-    fn get(&self, value: Value) -> Lattice {
+    fn is_taken(&self, edge: u32) -> bool {
+        self.taken.get(edge as usize).copied().unwrap_or(false)
+    }
+
+    fn get(&self, value: Value) -> Known {
         self.values
             .get(value.0 as usize)
             .copied()
-            .unwrap_or(Lattice::Varies)
+            .unwrap_or(Known::Varies)
+    }
+
+    /// `value`'s constant, if it has one.
+    fn constant(&self, value: Value) -> Option<&Bits> {
+        match self.get(value) {
+            Known::Constant(index) => self.bits.get(index as usize),
+            Known::Unknown | Known::Varies => None,
+        }
+    }
+
+    /// What is known of `value`, as a [`Lattice`].
+    fn lattice(&self, value: Value) -> Lattice {
+        match self.get(value) {
+            Known::Unknown => Lattice::Unknown,
+            Known::Constant(_) => self
+                .constant(value)
+                .map_or(Lattice::Varies, |&bits| Lattice::Constant(bits)),
+            Known::Varies => Lattice::Varies,
+        }
+    }
+
+    /// Lowers `value` to `known` (met with what it was).
+    fn set(&mut self, value: Value, known: Known) {
+        // The top: it lowers nothing.
+        if known == Known::Unknown {
+            return;
+        }
+        let Some(&slot) = self.values.get(value.0 as usize) else {
+            return;
+        };
+        let lowered = match (slot, known) {
+            // The bottom: nothing lowers it (and comparing constants costs).
+            (Known::Varies, _) => return,
+            (Known::Unknown, known) => known,
+            (Known::Constant(a), Known::Constant(b))
+                if a == b || self.bits.get(a as usize) == self.bits.get(b as usize) =>
+            {
+                return;
+            }
+            (Known::Constant(_), Known::Constant(_) | Known::Varies | Known::Unknown) => {
+                Known::Varies
+            }
+        };
+        if let Some(slot) = self.values.get_mut(value.0 as usize) {
+            *slot = lowered;
+        }
+        self.changed.push(value);
     }
 
     /// Lowers `value` to `lattice` (met with what it was).
-    fn set(&mut self, value: Value, lattice: Lattice) {
-        let Some(slot) = self.values.get_mut(value.0 as usize) else {
-            return;
-        };
-        // The bottom: nothing lowers it (and comparing constants costs).
-        if matches!(slot, Lattice::Varies) {
-            return;
-        }
-        let lowered = slot.meet(lattice);
-        if lowered != *slot {
-            *slot = lowered;
-            self.changed.push(value);
+    fn set_lattice(&mut self, value: Value, lattice: Lattice) {
+        match lattice {
+            Lattice::Unknown => {}
+            Lattice::Varies => self.set(value, Known::Varies),
+            Lattice::Constant(bits) => match self.get(value) {
+                Known::Varies => {}
+                Known::Constant(_) if self.constant(value) == Some(&bits) => {}
+                Known::Constant(_) => self.set(value, Known::Varies),
+                Known::Unknown => {
+                    let index = u32::try_from(self.bits.len()).unwrap_or(u32::MAX);
+                    self.bits.push(bits);
+                    self.set(value, Known::Constant(index));
+                }
+            },
         }
     }
 
@@ -309,9 +427,14 @@ impl Propagation<'_> {
         self.terminator(block);
     }
 
-    /// Takes the edge to `target`: marks its block reachable and passes
-    /// the arguments to its parameters.
-    fn take(&mut self, target: &Target) {
+    /// Takes edge `edge`, to `target`, if not taken before: marks its block
+    /// reachable and passes the arguments to its parameters (later changes
+    /// to them pass on as they come).
+    fn take(&mut self, edge: u32, target: &Target) {
+        match self.taken.get_mut(edge as usize) {
+            Some(taken) if !*taken => *taken = true,
+            Some(_) | None => return,
+        }
         let to = target.block;
         let parameters = self
             .function
@@ -334,29 +457,38 @@ impl Propagation<'_> {
         let Some(b) = function.block(block) else {
             return;
         };
+        let first = self.first_edge.get(block.0 as usize).copied().unwrap_or(0);
         match &b.terminator {
-            Terminator::Jump(target) => self.take(target),
+            Terminator::Jump(target) => self.take(first, target),
             Terminator::Branch {
                 condition,
                 then,
                 otherwise,
             } => match self.get(*condition) {
-                Lattice::Constant(bits) if bits.low_u64() != 0 => self.take(then),
-                Lattice::Constant(_) => self.take(otherwise),
-                Lattice::Varies => {
-                    self.take(then);
-                    self.take(otherwise);
+                Known::Constant(_) => {
+                    if self
+                        .constant(*condition)
+                        .is_some_and(|bits| bits.low_u64() != 0)
+                    {
+                        self.take(first, then);
+                    } else {
+                        self.take(first + 1, otherwise);
+                    }
                 }
-                Lattice::Unknown => {}
+                Known::Varies => {
+                    self.take(first, then);
+                    self.take(first + 1, otherwise);
+                }
+                Known::Unknown => {}
             },
             // The callee may return or throw.
             Terminator::Invoke { normal, unwind } => {
-                self.take(normal);
-                self.take(unwind);
+                self.take(first, normal);
+                self.take(first + 1, unwind);
             }
             Terminator::IndirectJump { address, targets } => {
-                let lattice = self.get(*address);
-                for target in targets {
+                let lattice = self.lattice(*address);
+                for (edge, target) in (first..).zip(targets) {
                     let taken = match lattice {
                         Lattice::Constant(bits) => function
                             .block(target.block)
@@ -365,7 +497,7 @@ impl Propagation<'_> {
                         Lattice::Unknown => false,
                     };
                     if taken {
-                        self.take(target);
+                        self.take(edge, target);
                     }
                 }
             }
@@ -390,18 +522,19 @@ impl Propagation<'_> {
                 // Values the processor, a callee, the system or the
                 // unwinder supply.
                 for &value in &i.results {
-                    self.set(value, Lattice::Varies);
+                    self.set(value, Known::Varies);
                 }
                 return;
             }
             Op::Undefined(..) => Lattice::Varies,
             Op::Const(bits) => Lattice::Constant(*bits),
             Op::Load { address, bytes, .. } => match self.get(*address) {
-                Lattice::Constant(bits) => self
-                    .memory
-                    .read(bits.low_u64(), *bytes)
+                Known::Constant(_) => self
+                    .constant(*address)
+                    .and_then(|bits| self.memory.read(bits.low_u64(), *bytes))
                     .map_or(Lattice::Varies, Lattice::Constant),
-                other @ (Lattice::Unknown | Lattice::Varies) => other,
+                Known::Unknown => Lattice::Unknown,
+                Known::Varies => Lattice::Varies,
             },
             op @ (Op::Unary(..)
             | Op::Binary(..)
@@ -415,7 +548,7 @@ impl Propagation<'_> {
         };
         if let Some(&value) = i.results.first() {
             let memory = self.function.ty(value) == Some(Type::Memory);
-            self.set(value, if memory { Lattice::Varies } else { result });
+            self.set_lattice(value, if memory { Lattice::Varies } else { result });
         }
     }
 
@@ -429,33 +562,51 @@ impl Propagation<'_> {
         } = op
         {
             return match self.get(*condition) {
-                Lattice::Constant(bits) if bits.low_u64() != 0 => self.get(*then),
-                Lattice::Constant(_) => self.get(*otherwise),
-                Lattice::Varies => self.get(*then).meet(self.get(*otherwise)),
-                Lattice::Unknown => Lattice::Unknown,
+                Known::Constant(_) => {
+                    if self
+                        .constant(*condition)
+                        .is_some_and(|bits| bits.low_u64() != 0)
+                    {
+                        self.lattice(*then)
+                    } else {
+                        self.lattice(*otherwise)
+                    }
+                }
+                Known::Varies => self.lattice(*then).meet(self.lattice(*otherwise)),
+                Known::Unknown => Lattice::Unknown,
             };
         }
-        let mut operands = Vec::new();
         if let Op::Binary(binary @ (Binary::And | Binary::Or), a, b) = op {
             for side in [*a, *b] {
-                if let Lattice::Constant(bits) = self.get(side)
-                    && absorbs(*binary, &bits)
+                if let Some(bits) = self.constant(side)
+                    && absorbs(*binary, bits)
                 {
-                    return Lattice::Constant(bits);
+                    return Lattice::Constant(*bits);
                 }
             }
         }
         if let Some(bits) = self.idiom(op) {
             return Lattice::Constant(bits);
         }
+        // At most four operands (a float operation's rounding and three).
+        let mut operands = [Bitvalue::defined(Bits::zero(1)); 4];
+        let mut count = 0;
         for operand in op.operands() {
             match self.get(operand) {
-                Lattice::Constant(bits) => operands.push(Bitvalue::defined(bits)),
-                Lattice::Varies => return Lattice::Varies,
-                Lattice::Unknown => return Lattice::Unknown,
+                Known::Constant(_) => {
+                    let (Some(slot), Some(&bits)) =
+                        (operands.get_mut(count), self.constant(operand))
+                    else {
+                        return Lattice::Varies;
+                    };
+                    *slot = Bitvalue::defined(bits);
+                    count += 1;
+                }
+                Known::Varies => return Lattice::Varies,
+                Known::Unknown => return Lattice::Unknown,
             }
         }
-        evaluate(op, &operands)
+        evaluate(op, operands.get(..count).unwrap_or_default())
             .and_then(|value| value.known())
             .map_or(Lattice::Varies, Lattice::Constant)
     }

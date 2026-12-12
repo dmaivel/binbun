@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use binbun_ast::types::{Type, TypeId};
 use binbun_semantics::ir::{Binary, RegisterId};
+use binbun_ssa::groups::Groups;
 use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Terminator, Unknown, Value, ValueInfo};
 use binbun_ssa::locations::Save;
 
@@ -631,6 +632,8 @@ impl Lowering<'_, '_> {
                 .any(|a| a.write && a.offset < link && a.offset + i64::from(a.bytes) > 0),
             ..Frame::default()
         };
+        // Where each instruction is, made on first use ([`Self::places`]).
+        let mut places = None;
         for group in &overlapping(&accesses) {
             let members: Vec<&Access> = group.iter().filter_map(|&i| accesses.get(i)).collect();
             if members.is_empty() {
@@ -646,7 +649,8 @@ impl Lowering<'_, '_> {
             // address (Microsoft x64's home space).
             let own = end <= 0 || (offset >= link && end <= shadow);
             let parts = if !reached && own && end - offset <= 64 {
-                self.reuses(members)
+                let places = places.get_or_insert_with(|| self.places());
+                self.reuses(members, places.as_deref())
             } else {
                 alloc::vec![members]
             };
@@ -799,8 +803,12 @@ impl Lowering<'_, '_> {
     /// `sqlite3_context *` saved across one call, a `JsonParse *` across
     /// another) where every reuse is; else all of them one slot (in
     /// memory, whose bytes are then that slot's alone).
-    fn reuses<'m>(&self, members: Vec<&'m Access>) -> Vec<Vec<&'m Access>> {
-        let Some(webs) = self.webs(&members) else {
+    fn reuses<'m>(
+        &self,
+        members: Vec<&'m Access>,
+        places: Option<&[Option<(u32, u32)>]>,
+    ) -> Vec<Vec<&'m Access>> {
+        let Some(webs) = places.and_then(|places| self.webs(&members, places)) else {
             return alloc::vec![members];
         };
         let mut slots: Vec<Vec<&Access>> = Vec::new();
@@ -826,69 +834,45 @@ impl Lowering<'_, '_> {
     /// joined transitively. `None` where that is one reuse, an access is
     /// in no block lowered, a jump goes where nothing is known, or the walk
     /// passes [`REUSE_STEPS`].
-    fn webs(&self, members: &[&Access]) -> Option<Vec<Vec<usize>>> {
+    fn webs(&self, members: &[&Access], places: &[Option<(u32, u32)>]) -> Option<Vec<Vec<usize>>> {
         let (offset, end) = extent(members);
         let bytes = usize::try_from(end - offset).ok()?;
-        let mut at_inst: BTreeMap<InstId, Vec<usize>> = BTreeMap::new();
-        let mut at_end: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
-        for (index, access) in members.iter().enumerate() {
-            match access.at {
-                At::Inst(inst) | At::Argument(Site::Call(inst), _) => {
-                    at_inst.entry(inst).or_default().push(index);
-                }
-                At::Argument(Site::Tail(block), _) => at_end.entry(block).or_default().push(index),
-            }
-        }
-        // Each block's accesses, in order.
-        let mut order: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
-        let mut found = 0;
-        for (id, block) in self.blocks() {
-            if matches!(&block.terminator, Terminator::IndirectJump { targets, .. } if targets.is_empty())
-            {
-                return None;
-            }
-            let list = order.entry(id).or_default();
-            for inst in &block.insts {
-                if let Some(indices) = at_inst.get(inst) {
-                    list.extend(indices);
-                    found += indices.len();
-                }
-            }
-            if let Some(indices) = at_end.get(&id) {
-                list.extend(indices);
-                found += indices.len();
-            }
-        }
-        if found != members.len() {
-            return None;
-        }
+        let order = self.order(members, places)?;
         // The stores that may have written each byte last, where each
-        // block starts.
-        let mut start: BTreeMap<BlockId, Vec<BTreeSet<usize>>> = BTreeMap::new();
-        start.insert(BlockId(0), alloc::vec![BTreeSet::new(); bytes]);
-        let mut reaching: Vec<BTreeSet<usize>> = alloc::vec![BTreeSet::new(); members.len()];
-        let mut work = alloc::vec![BlockId(0)];
+        // block starts: per byte, a set of members as bits (`words` words).
+        let words = members.len().div_ceil(64);
+        let mut start: Vec<Option<Vec<u64>>> = vec![None; self.l1.blocks.len()];
+        *start.first_mut()? = Some(vec![0; bytes * words]);
+        let mut reaching: Vec<u64> = vec![0; members.len() * words];
+        let mut state: Vec<u64> = Vec::with_capacity(bytes * words);
+        let mut work = vec![BlockId(0)];
         let mut steps = 0;
         while let Some(id) = work.pop() {
             steps += 1;
             if steps > REUSE_STEPS {
                 return None;
             }
-            let Some(mut state) = start.get(&id).cloned() else {
+            let Some(Some(known)) = start.get(id.0 as usize) else {
                 continue;
             };
-            for &index in order.get(&id).map_or(&[][..], Vec::as_slice) {
+            state.clear();
+            state.extend_from_slice(known);
+            for &index in order.get(id.0 as usize) {
                 let access = members.get(index)?;
                 let from = usize::try_from(access.offset - offset).ok()?;
-                let touched = state.get_mut(from..from + usize::from(access.bytes))?;
+                let touched =
+                    state.get_mut(from * words..(from + usize::from(access.bytes)) * words)?;
                 if access.write {
-                    for byte in touched {
-                        *byte = BTreeSet::from([index]);
+                    touched.fill(0);
+                    for byte in touched.chunks_exact_mut(words) {
+                        *byte.get_mut(index / 64)? |= 1 << (index % 64);
                     }
                 } else {
-                    let into = reaching.get_mut(index)?;
-                    for byte in touched {
-                        into.extend(byte.iter().copied());
+                    let into = reaching.get_mut(index * words..(index + 1) * words)?;
+                    for byte in touched.chunks_exact(words) {
+                        for (into, &from) in into.iter_mut().zip(byte) {
+                            *into |= from;
+                        }
                     }
                 }
             }
@@ -896,16 +880,18 @@ impl Lowering<'_, '_> {
                 continue;
             };
             for target in block.terminator.targets() {
-                let changed = if let Some(known) = start.get_mut(&target.block) {
+                let Some(slot) = start.get_mut(target.block.0 as usize) else {
+                    continue;
+                };
+                let changed = if let Some(known) = slot {
                     let mut changed = false;
-                    for (into, from) in known.iter_mut().zip(&state) {
-                        for &store in from {
-                            changed |= into.insert(store);
-                        }
+                    for (into, &from) in known.iter_mut().zip(&state) {
+                        changed |= from & !*into != 0;
+                        *into |= from;
                     }
                     changed
                 } else {
-                    start.insert(target.block, state.clone());
+                    *slot = Some(state.clone());
                     true
                 };
                 if changed {
@@ -914,8 +900,10 @@ impl Lowering<'_, '_> {
             }
         }
         let mut parent: Vec<usize> = (0..members.len()).collect();
-        for (read, stores) in reaching.iter().enumerate() {
-            for &store in stores {
+        for (read, stores) in reaching.chunks_exact(words).enumerate() {
+            for store in (0..members.len())
+                .filter(|&i| stores.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1))
+            {
                 let (a, b) = (root(&mut parent, read), root(&mut parent, store));
                 if let Some(link) = parent.get_mut(a.max(b)) {
                     *link = a.min(b);
@@ -957,7 +945,6 @@ impl Lowering<'_, '_> {
         if !tricks.is_empty() {
             return true;
         }
-        let users = self.value_uses();
         // Each value computed from a stack address below the entry, and
         // whether it may be below it.
         let mut seen: BTreeMap<Value, bool> = BTreeMap::new();
@@ -966,13 +953,17 @@ impl Lowering<'_, '_> {
             .filter(|&v| self.canonical(v) == v && self.address(v).is_some_and(|o| o < 0))
             .map(|v| (v, false))
             .collect();
+        if work.is_empty() {
+            return false;
+        }
+        let users = self.value_uses();
         while let Some((v, back)) = work.pop() {
             // Again where it may be below now and was not.
             if seen.get(&v).is_some_and(|&was| was || !back) {
                 continue;
             }
             seen.insert(v, back);
-            for &user in users.get(&v).map_or(&[][..], Vec::as_slice) {
+            for &user in users.get(v.0 as usize) {
                 match user {
                     Use::Jump => return true,
                     Use::Param(parameter) => {
@@ -995,24 +986,70 @@ impl Lowering<'_, '_> {
         false
     }
 
+    /// Each block's accesses of `members`, in order (by block, then
+    /// instruction, a tail call's arguments after the block's
+    /// instructions, then member), as indices into `members`; `None` where
+    /// one is in no block lowered. `places`: [`Self::places`].
+    fn order(&self, members: &[&Access], places: &[Option<(u32, u32)>]) -> Option<Groups<usize>> {
+        let mut sorted: Vec<(u32, u32, usize)> = Vec::with_capacity(members.len());
+        for (index, access) in members.iter().enumerate() {
+            let (block, position) = match access.at {
+                At::Inst(inst) | At::Argument(Site::Call(inst), _) => {
+                    *places.get(inst.0 as usize)?.as_ref()?
+                }
+                At::Argument(Site::Tail(block), _) => {
+                    if !self.reached(block) {
+                        return None;
+                    }
+                    (block.0, u32::MAX)
+                }
+            };
+            sorted.push((block, position, index));
+        }
+        sorted.sort_unstable();
+        Some(Groups::new(
+            self.l1.blocks.len(),
+            sorted
+                .iter()
+                .map(|&(block, _, index)| (block as usize, index)),
+        ))
+    }
+
+    /// Each instruction's block and position in it, for those of the blocks
+    /// lowered ([`Self::webs`]); `None` where a lowered block jumps where
+    /// nothing is known (no reuse is then told apart).
+    fn places(&self) -> Option<Vec<Option<(u32, u32)>>> {
+        let mut places = vec![None; self.l1.insts.len()];
+        for (id, block) in self.blocks() {
+            if matches!(&block.terminator, Terminator::IndirectJump { targets, .. } if targets.is_empty())
+            {
+                return None;
+            }
+            for (position, inst) in (0..).zip(&block.insts) {
+                if let Some(place) = places.get_mut(inst.0 as usize) {
+                    *place = Some((id.0, position));
+                }
+            }
+        }
+        Some(places)
+    }
+
     /// Each canonical value's uses: the instructions with it as an
     /// operand, the block parameters it is an argument of, an indirect
     /// jump to it.
-    fn value_uses(&self) -> BTreeMap<Value, Vec<Use>> {
-        let mut users: BTreeMap<Value, Vec<Use>> = BTreeMap::new();
+    fn value_uses(&self) -> Groups<Use> {
+        let mut uses: Vec<(usize, Use)> = Vec::new();
         for (_, block) in self.blocks() {
             for &inst in &block.insts {
                 let Some(i) = self.l1.inst(inst) else {
                     continue;
                 };
                 for operand in i.op.operands() {
-                    let at = self.canonical(operand);
-                    users.entry(at).or_default().push(Use::Inst(inst));
+                    uses.push((self.canonical(operand).0 as usize, Use::Inst(inst)));
                 }
             }
             if let Terminator::IndirectJump { address, .. } = block.terminator {
-                let at = self.canonical(address);
-                users.entry(at).or_default().push(Use::Jump);
+                uses.push((self.canonical(address).0 as usize, Use::Jump));
             }
             for target in block.terminator.targets() {
                 let parameters = self
@@ -1020,12 +1057,11 @@ impl Lowering<'_, '_> {
                     .block(target.block)
                     .map_or(&[][..], |b| b.parameters.as_slice());
                 for (&argument, &parameter) in target.arguments.iter().zip(parameters) {
-                    let at = self.canonical(argument);
-                    users.entry(at).or_default().push(Use::Param(parameter));
+                    uses.push((self.canonical(argument).0 as usize, Use::Param(parameter)));
                 }
             }
         }
-        users
+        Groups::new(self.l1.values.len(), uses.iter().copied())
     }
 
     /// What instruction `inst` makes of `v`, a value computed from a stack

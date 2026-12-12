@@ -87,7 +87,7 @@ impl<'a> Feeds<'a> {
                 | Op::Float { .. }
                 | Op::Load { .. }
                 | Op::Store { .. }
-                | Op::Intrinsic { .. }) => op.operands(),
+                | Op::Intrinsic { .. }) => op.operands().to_vec(),
             };
             pairs.extend(read.into_iter().filter(bits).map(|v| (v, Reader::Inst(id))));
         }
