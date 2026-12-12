@@ -231,6 +231,8 @@ NAMES = (
     "Function.verify",
     "Function.stages",
     "CDocument",
+    "CDocument.assume",
+    "Assumption",
     "CDocument.text",
     "CDocument.lines",
     "CDocument.variables",

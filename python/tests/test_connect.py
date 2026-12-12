@@ -192,7 +192,7 @@ def test_versions_and_capabilities_are_checked(served: binbun.Database) -> None:
     ``CapabilityError`` without sending: the GUI's cursor of a server
     with no window, events a server never sends."""
     with pytest.raises(binbun.VersionError):
-        binbun.connect(served.path, protocol=(2, 2))
+        binbun.connect(served.path, protocol=(3, 3))
     with binbun.connect(served.path) as remote:
         connection = remote._connection
         assert "ir.unstable" not in connection.capabilities
