@@ -38,7 +38,7 @@ pub mod condition;
 pub mod constant;
 pub mod float;
 pub mod graph;
-mod groups;
+pub mod groups;
 pub mod implied;
 pub mod interpret;
 pub mod ir;

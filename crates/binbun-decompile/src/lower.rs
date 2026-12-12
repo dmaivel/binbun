@@ -966,17 +966,24 @@ impl Facts {
 
     /// The facts of `function` in `env` from `manager`'s analyses: those
     /// its passes left valid, the others computed now (and kept there).
+    /// Well formed already where L1's verifier
+    /// ([`binbun_ssa::pass::verify`]) passed it as it is
+    /// ([`Manager::verified_by`]).
     pub fn of<'e>(
         manager: &mut Manager<Function, L1Env<'e>>,
         function: &Function,
         env: &L1Env<'e>,
     ) -> Self {
-        Self::new(
+        let facts = Self::new(
             manager.analysis(function, env),
             manager.analysis(function, env),
             manager.analysis(function, env),
             manager.analysis(function, env),
-        )
+        );
+        if manager.verified_by(binbun_ssa::pass::verify) {
+            facts.well_formed.get_or_init(|| Ok(()));
+        }
+        facts
     }
 
     /// Whether `l1`, the function these are the analyses of, is well

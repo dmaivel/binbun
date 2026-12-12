@@ -108,6 +108,7 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeFloatControls {
     ) -> Result<Changed, Refusal> {
         cx.fuel.spend(insts(function))?;
         let mut reads: Vec<(usize, Bits)> = Vec::new();
+        let predecessors = crate::graph::predecessors(function);
         for (index, inst) in function.insts.iter().enumerate() {
             let Op::Extract {
                 value,
@@ -118,7 +119,8 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeFloatControls {
                 continue;
             };
             let control = self.controls.iter().find(|control| {
-                offset >= control.status_bits && keeps(function, control, value, &mut Vec::new())
+                offset >= control.status_bits
+                    && keeps(function, &predecessors, control, value, &mut Vec::new())
             });
             if let Some(control) = control {
                 let bits = control.default.checked_shr(u32::from(offset)).unwrap_or(0);
@@ -150,8 +152,15 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeFloatControls {
 /// (or-ed with a zero extension of no more bits than the status flags,
 /// or a constant within them); a block parameter of such values. `seen`
 /// holds the block parameters being looked at (a loop's keeps them if
-/// its other incoming values do).
-fn keeps(function: &Function, control: &Control, value: Value, seen: &mut Vec<Value>) -> bool {
+/// its other incoming values do). `predecessors`: the function's
+/// ([`crate::graph::predecessors`]).
+fn keeps(
+    function: &Function,
+    predecessors: &[Vec<(BlockId, usize)>],
+    control: &Control,
+    value: Value,
+    seen: &mut Vec<Value>,
+) -> bool {
     let Some(info) = function.value(value) else {
         return false;
     };
@@ -165,15 +174,15 @@ fn keeps(function: &Function, control: &Control, value: Value, seen: &mut Vec<Va
                 return true;
             }
             seen.push(value);
-            let incoming: Vec<Option<Value>> = function
-                .blocks
-                .iter()
-                .flat_map(|from| from.terminator.targets())
-                .filter(|target| target.block == block)
-                .map(|target| target.arguments.get(index as usize).copied())
-                .collect();
-            return incoming.into_iter().all(|argument| {
-                argument.is_some_and(|argument| keeps(function, control, argument, seen))
+            let incoming = predecessors
+                .get(block.0 as usize)
+                .map_or(&[][..], Vec::as_slice);
+            return incoming.iter().all(|&(from, edge)| {
+                function
+                    .block(from)
+                    .and_then(|from| from.terminator.targets().nth(edge))
+                    .and_then(|target| target.arguments.get(index as usize).copied())
+                    .is_some_and(|argument| keeps(function, predecessors, control, argument, seen))
             });
         }
         Definition::Result { inst, index } => (inst, index),
@@ -192,8 +201,8 @@ fn keeps(function: &Function, control: &Control, value: Value, seen: &mut Vec<Va
     };
     match function.inst(inst).map(|i| &i.op) {
         Some(&Op::Binary(Binary::Or, a, b)) => {
-            (flags(b) && keeps(function, control, a, seen))
-                || (flags(a) && keeps(function, control, b, seen))
+            (flags(b) && keeps(function, predecessors, control, a, seen))
+                || (flags(a) && keeps(function, predecessors, control, b, seen))
         }
         Some(Op::Call { changes, .. } | Op::SystemCall { changes, .. }) => {
             // The results: the memory, then the registers changed.
@@ -272,12 +281,23 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeEmptyX87 {
         // Only an entry value an instruction computes with gets a constant:
         // a call (which passes every register on) and a terminator (an exit
         // state, a jump's arguments) neither assume nor change it.
-        let mut read = BTreeSet::new();
+        let mut read = vec![false; entries.len()];
         for inst in function.insts.iter().filter(|inst| computes(&inst.op)) {
-            read.extend(inst.op.operands());
-            read.extend(inst.op.inputs().iter().copied());
+            for value in inst
+                .op
+                .operands()
+                .into_iter()
+                .chain(inst.op.inputs().iter().copied())
+            {
+                if let Some(at) = entries.iter().position(|&(entry, _)| entry == value)
+                    && let Some(read) = read.get_mut(at)
+                {
+                    *read = true;
+                }
+            }
         }
-        entries.retain(|(value, _)| read.contains(value));
+        let mut read = read.into_iter();
+        entries.retain(|_| read.next().unwrap_or(false));
         if entries.is_empty() {
             return Ok(Changed::No);
         }

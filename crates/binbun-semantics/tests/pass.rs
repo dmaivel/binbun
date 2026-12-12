@@ -176,6 +176,23 @@ fn the_verifier_names_the_pass_that_broke_the_function() {
 }
 
 #[test]
+fn a_stage_verifier_checks_once_over_the_passes_since_the_last_check() {
+    let mut m = Manager::new(Fuel::new(100)).with_stage_verifier(non_negative);
+    let mut f = vec![15, 1];
+    m.run(&mut Subtract, &mut f, &()).unwrap();
+    m.check(&f, &()).unwrap();
+    // Broken, but not verified until the check.
+    m.run(&mut Subtract, &mut f, &()).unwrap();
+    m.run(&mut Reverse, &mut f, &()).unwrap();
+    let broken = m.check(&f, &()).unwrap_err();
+    assert_eq!(broken.pass, "subtract");
+    assert!(broken.message.starts_with("-5 is negative"));
+    assert!(broken.message.contains("reverse"));
+    // Checked: nothing changed since.
+    assert!(m.check(&f, &()).is_ok());
+}
+
+#[test]
 fn recording_keeps_the_function_after_each_change_and_only_then() {
     let mut m = Manager::new(Fuel::new(100));
     let mut f = vec![4, 3];

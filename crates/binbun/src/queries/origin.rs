@@ -486,7 +486,7 @@ impl<'a> Tracer<'a> {
             | Op::Concat { .. }
             | Op::Extend { .. }
             | Op::Lanes { .. }
-            | Op::Float { .. }) => (Kind::Operation(operation(op)), op.operands()),
+            | Op::Float { .. }) => (Kind::Operation(operation(op)), op.operands().to_vec()),
             op @ (Op::Store { .. }
             | Op::Intrinsic { .. }
             | Op::SystemCall { .. }

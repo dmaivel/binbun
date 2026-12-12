@@ -16,11 +16,14 @@
 //! pairs: occurrences²) are finite and each is processed once.
 
 use alloc::collections::BTreeMap;
-use alloc::collections::btree_map::Entry;
+use core::hash::{BuildHasherDefault, Hasher};
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem;
+use hashbrown::HashMap;
+use hashbrown::hash_map::Entry;
 
 use crate::solution::{Bound, Conflict, Solution, TermRef};
 use crate::term::{Code, Constraint, ConstraintId, Record, Side, System, Term, Var};
@@ -149,6 +152,43 @@ enum Task {
     },
 }
 
+/// A hash table of what the solver has met, only looked up (never walked,
+/// so its order is no output's).
+pub(crate) type Table<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
+
+/// rustc's `FxHasher` mixing: the keys are a few small integers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Mix(u64);
+
+impl Mix {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.add(u64::from(byte));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
 /// The solver's state, kept by the [`Solution`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
@@ -156,10 +196,10 @@ pub(crate) struct State {
     pub(crate) occurrences: Vec<Occurrence>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) edges: Vec<Edge>,
-    pub(crate) edge_ids: BTreeMap<(u32, u32), u32>,
-    pub(crate) bounds: BTreeMap<(u32, u32, Side), Via>,
-    pub(crate) pairs: BTreeMap<(u32, u32), Pair>,
-    pub(crate) crosses: BTreeMap<(u32, u32), u32>,
+    pub(crate) edge_ids: Table<(u32, u32), u32>,
+    pub(crate) bounds: Table<(u32, u32, Side), Via>,
+    pub(crate) pairs: Table<(u32, u32), Pair>,
+    pub(crate) crosses: Table<(u32, u32), u32>,
     pub(crate) conflicts: Vec<Conflict>,
     /// Each conflict by its lower bound's occurrence: the upper bound's
     /// occurrence and the conflict's index.

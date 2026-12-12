@@ -214,7 +214,11 @@ impl Stack {
                         (Some(Type::Bits(width)), Some(Type::Bits(address))) => width >= address,
                         (Some(Type::Bits(_) | Type::Memory) | None, _) => false,
                     };
-                    if wide { op.operands() } else { Vec::new() }
+                    if wide {
+                        op.operands().to_vec()
+                    } else {
+                        Vec::new()
+                    }
                 }
             };
             escaping.extend(candidates.into_iter().filter_map(|v| self.offset(v)));
@@ -2438,10 +2442,10 @@ fn offsets_from(
     }
     let readers = Readers::new(function);
     let blocks = u32::try_from(function.blocks.len()).unwrap_or(u32::MAX);
-    let mut dirty: BTreeSet<u32> = (0..blocks).collect();
+    let mut dirty = Dirty::all(blocks);
     let mut next = 0;
-    while let Some(&index) = dirty.range(next..).next().or_else(|| dirty.first()) {
-        dirty.remove(&index);
+    while let Some(index) = dirty.from(next).or_else(|| dirty.from(0)) {
+        dirty.remove(index);
         next = index.saturating_add(1);
         let Some(block) = function.block(BlockId(index)) else {
             continue;
@@ -2479,6 +2483,57 @@ fn offsets_from(
         }
     }
     offsets
+}
+
+/// The blocks [`offsets_from`] has yet to visit again, as bits.
+struct Dirty(Vec<u64>);
+
+impl Dirty {
+    /// Blocks `0..blocks`.
+    fn all(blocks: u32) -> Self {
+        let blocks = blocks as usize;
+        let mut words = vec![u64::MAX; blocks.div_ceil(64)];
+        if let Some(last) = words.last_mut()
+            && !blocks.is_multiple_of(64)
+        {
+            *last = (1 << (blocks % 64)) - 1;
+        }
+        Self(words)
+    }
+
+    /// The first block from `from` on.
+    fn from(&self, from: u32) -> Option<u32> {
+        let at = from as usize / 64;
+        let first = self.0.get(at)? & (u64::MAX << (from % 64));
+        if first != 0 {
+            return u32::try_from(at * 64)
+                .ok()?
+                .checked_add(first.trailing_zeros());
+        }
+        let (index, word) = self
+            .0
+            .iter()
+            .enumerate()
+            .skip(at + 1)
+            .find(|(_, word)| **word != 0)?;
+        u32::try_from(index * 64)
+            .ok()?
+            .checked_add(word.trailing_zeros())
+    }
+
+    fn remove(&mut self, block: u32) {
+        if let Some(word) = self.0.get_mut(block as usize / 64) {
+            *word &= !(1 << (block % 64));
+        }
+    }
+
+    fn extend(&mut self, blocks: &[u32]) {
+        for &block in blocks {
+            if let Some(word) = self.0.get_mut(block as usize / 64) {
+                *word |= 1 << (block % 64);
+            }
+        }
+    }
 }
 
 /// The blocks whose offsets ([`offsets_from`]) read each value's: those

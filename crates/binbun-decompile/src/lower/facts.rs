@@ -886,6 +886,8 @@ impl<'a, 'c> Lowering<'a, 'c> {
     fn see_through(&mut self) {
         let l1 = self.l1;
         let blocks: Vec<_> = self.blocks().collect();
+        // A block's pure operations so far.
+        let mut seen = Seen::default();
         for _ in 0..CANON_PASSES {
             let mut changed = false;
             for &(id, block) in &blocks {
@@ -903,7 +905,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                         changed = true;
                     }
                 }
-                let mut seen: BTreeMap<u64, Vec<(Op, Value)>> = BTreeMap::new();
+                seen.reset(block.insts.len());
                 for &inst in &block.insts {
                     let Some(i) = l1.inst(inst) else {
                         continue;
@@ -940,18 +942,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                         | Op::SystemCall { .. }
                         | Op::Landing { .. } => None,
                     };
-                    let same = same.or_else(|| {
-                        let key = fingerprint(&op);
-                        let bucket = seen.entry(key).or_default();
-                        let earlier = bucket
-                            .iter()
-                            .find(|(other, _)| *other == op)
-                            .map(|&(_, value)| value);
-                        if earlier.is_none() {
-                            bucket.push((op, result));
-                        }
-                        earlier
-                    });
+                    let same = same.or_else(|| seen.earlier(op, result));
                     if let Some(same) = same
                         && same != result
                         && let Some(slot) = self.canon.get_mut(result.0 as usize)
@@ -1308,20 +1299,91 @@ fn pure(op: &Op) -> bool {
     }
 }
 
-/// A hash of `op` (FNV-1a), to find equal operations.
+/// The pure operations of a block so far, each with its result, found by
+/// their [`fingerprint`]s in an open-addressed table (a slot holds an
+/// operation's place in `entries` plus one; 0 is empty).
+#[derive(Default)]
+struct Seen {
+    table: Vec<u32>,
+    entries: Vec<(u64, Op, Value)>,
+}
+
+impl Seen {
+    /// Empty, for a block of `insts` instructions.
+    fn reset(&mut self, insts: usize) {
+        let size = (insts * 2).next_power_of_two().max(8);
+        self.table.clear();
+        self.table.resize(size, 0);
+        self.entries.clear();
+    }
+
+    /// The result of an operation equal to `op` seen before; else `op`
+    /// (of `result`) is seen now.
+    fn earlier(&mut self, op: Op, result: Value) -> Option<Value> {
+        let key = fingerprint(&op);
+        let mask = self.table.len().checked_sub(1)?;
+        // The fingerprint's high bits are the ones its multiply mixed.
+        let mut at = (key >> 32) as usize & mask;
+        loop {
+            let slot = self.table.get_mut(at)?;
+            let Some(index) = slot.checked_sub(1) else {
+                self.entries.push((key, op, result));
+                *slot = u32::try_from(self.entries.len()).ok()?;
+                return None;
+            };
+            if let Some((other, same, value)) = self.entries.get(index as usize)
+                && *other == key
+                && *same == op
+            {
+                return Some(*value);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+}
+
+/// A hash of `op`, to find equal operations: a word at a time, as
+/// rustc's `FxHasher` mixes them (operations hold constants of up to 64
+/// bytes).
 fn fingerprint(op: &Op) -> u64 {
-    struct Fnv(u64);
-    impl Hasher for Fnv {
+    struct Mix(u64);
+    impl Mix {
+        fn add(&mut self, word: u64) {
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    impl Hasher for Mix {
         fn finish(&self) -> u64 {
             self.0
         }
         fn write(&mut self, bytes: &[u8]) {
-            for &byte in bytes {
-                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            let (words, rest) = bytes.as_chunks::<8>();
+            for &word in words {
+                self.add(u64::from_le_bytes(word));
             }
+            let mut tail = [0; 8];
+            if let Some(start) = tail.get_mut(..rest.len()) {
+                start.copy_from_slice(rest);
+            }
+            self.add(u64::from_le_bytes(tail) ^ (bytes.len() as u64) << 56);
+        }
+        fn write_u8(&mut self, i: u8) {
+            self.add(u64::from(i));
+        }
+        fn write_u16(&mut self, i: u16) {
+            self.add(u64::from(i));
+        }
+        fn write_u32(&mut self, i: u32) {
+            self.add(u64::from(i));
+        }
+        fn write_u64(&mut self, i: u64) {
+            self.add(i);
+        }
+        fn write_usize(&mut self, i: usize) {
+            self.add(i as u64);
         }
     }
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut hasher = Mix(0);
     op.hash(&mut hasher);
     hasher.finish()
 }

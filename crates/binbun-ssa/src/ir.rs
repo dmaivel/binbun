@@ -621,19 +621,19 @@ impl Op {
 
     /// The values its results are computed from; not a site's inputs
     /// ([`Op::inputs`]).
-    pub fn operands(&self) -> Vec<Value> {
+    pub fn operands(&self) -> Operands {
         match self {
-            Self::Const(_) | Self::Undefined(..) => Vec::new(),
+            Self::Const(_) | Self::Undefined(..) => Operands::few(&[]),
             Self::Unary(_, a) | Self::Extract { value: a, .. } | Self::Extend { value: a, .. } => {
-                alloc::vec![*a]
+                Operands::few(&[*a])
             }
-            Self::Binary(_, a, b) | Self::Concat { high: a, low: b } => alloc::vec![*a, *b],
+            Self::Binary(_, a, b) | Self::Concat { high: a, low: b } => Operands::few(&[*a, *b]),
             Self::Flag(_, a, b, c)
             | Self::Select {
                 condition: a,
                 then: b,
                 otherwise: c,
-            } => alloc::vec![*a, *b, *c],
+            } => Operands::few(&[*a, *b, *c]),
             Self::Lanes { op, operands, .. } => operands.iter().take(op.arity()).copied().collect(),
             Self::Float {
                 op,
@@ -645,13 +645,13 @@ impl Op {
                 .collect(),
             Self::Load {
                 memory, address, ..
-            } => alloc::vec![*memory, *address],
+            } => Operands::few(&[*memory, *address]),
             Self::Store {
                 memory,
                 address,
                 value,
                 ..
-            } => alloc::vec![*memory, *address, *value],
+            } => Operands::few(&[*memory, *address, *value]),
             Self::Intrinsic { memory, inputs, .. } => core::iter::once(*memory)
                 .chain(inputs.iter().copied())
                 .collect(),
@@ -670,7 +670,7 @@ impl Op {
             } => core::iter::once(*memory)
                 .chain(registers.iter().copied())
                 .collect(),
-            Self::Landing { memory, .. } => alloc::vec![*memory],
+            Self::Landing { memory, .. } => Operands::few(&[*memory]),
         }
     }
 
@@ -698,3 +698,113 @@ impl Op {
         }
     }
 }
+
+/// The values an operation's results are computed from ([`Op::operands`]),
+/// in order: up to [`Operands::FEW`] in place, more (a call's registers)
+/// on the heap. A slice ([`Deref`](core::ops::Deref)); iterating it by
+/// value gives the values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operands {
+    /// Up to [`Operands::FEW`]: the first `.1` of `.0`.
+    Few([Value; Operands::FEW], u8),
+    /// More.
+    Many(Vec<Value>),
+}
+
+impl Operands {
+    /// How many are kept in place.
+    pub const FEW: usize = 4;
+
+    /// `values`, at most [`Operands::FEW`] of them.
+    fn few(values: &[Value]) -> Self {
+        let mut few = [Value(0); Self::FEW];
+        let count = values.len().min(Self::FEW);
+        if let (Some(into), Some(from)) = (few.get_mut(..count), values.get(..count)) {
+            into.copy_from_slice(from);
+        }
+        Self::Few(few, u8::try_from(count).unwrap_or(0))
+    }
+}
+
+impl Default for Operands {
+    /// None.
+    fn default() -> Self {
+        Self::Few([Value(0); Self::FEW], 0)
+    }
+}
+
+impl core::ops::Deref for Operands {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Few(values, count) => values.get(..usize::from(*count)).unwrap_or_default(),
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl FromIterator<Value> for Operands {
+    fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
+        let mut few = [Value(0); Self::FEW];
+        let mut count = 0;
+        let mut iter = iter.into_iter();
+        for value in iter.by_ref() {
+            if let Some(slot) = few.get_mut(count) {
+                *slot = value;
+                count += 1;
+            } else {
+                let mut many = few.to_vec();
+                many.push(value);
+                many.extend(iter);
+                return Self::Many(many);
+            }
+        }
+        Self::Few(few, u8::try_from(count).unwrap_or(0))
+    }
+}
+
+impl IntoIterator for Operands {
+    type Item = Value;
+    type IntoIter = OperandsIter;
+
+    fn into_iter(self) -> OperandsIter {
+        OperandsIter {
+            operands: self,
+            next: 0,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Operands {
+    type Item = &'a Value;
+    type IntoIter = core::slice::Iter<'a, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// [`Operands`] by value.
+#[derive(Clone, Debug)]
+pub struct OperandsIter {
+    operands: Operands,
+    next: usize,
+}
+
+impl Iterator for OperandsIter {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Value> {
+        let value = self.operands.get(self.next).copied();
+        self.next += 1;
+        value
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.operands.len().saturating_sub(self.next);
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for OperandsIter {}

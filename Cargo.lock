@@ -738,6 +738,9 @@ dependencies = [
 [[package]]
 name = "binbun-typeinfer"
 version = "0.2.0"
+dependencies = [
+ "hashbrown 0.17.1",
+]
 
 [[package]]
 name = "binbun-x86"

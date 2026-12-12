@@ -2,6 +2,7 @@
 //! conflicts, the graph of a solved type, and why.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{OnceCell, RefCell};
@@ -137,7 +138,7 @@ pub struct Solution {
     /// The answers given so far, by variable: rounding asks for one
     /// variable's many times (a pointer family's members, their views'
     /// fields), and an answer reads every bound that reached it.
-    answers: RefCell<BTreeMap<u32, Answer>>,
+    answers: RefCell<BTreeMap<u32, Arc<Answer>>>,
     /// Per variable, [`Self::enumeration`] (found for all at the first
     /// question).
     enumerations: OnceCell<Vec<Option<Atom>>>,
@@ -183,13 +184,13 @@ impl Solution {
         Some(self.state.occurrences.get(term.0 as usize)?.constraint)
     }
 
-    /// What `var` solved to.
-    pub fn answer(&self, var: Var) -> Answer {
+    /// What `var` solved to (shared with later asks).
+    pub fn answer(&self, var: Var) -> Arc<Answer> {
         if let Some(known) = self.answers.borrow().get(&var.0) {
-            return known.clone();
+            return Arc::clone(known);
         }
-        let answer = self.compute(var);
-        self.answers.borrow_mut().insert(var.0, answer.clone());
+        let answer = Arc::new(self.compute(var));
+        self.answers.borrow_mut().insert(var.0, Arc::clone(&answer));
         answer
     }
 
