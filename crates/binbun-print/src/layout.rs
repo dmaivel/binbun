@@ -265,7 +265,11 @@ impl<'a> Engine<'a> {
             self.space();
         }
         // A function's node is the `return;` its closing brace stands for.
-        let opening = if kind == BlockKind::Function { None } else { node };
+        let opening = if kind == BlockKind::Function {
+            None
+        } else {
+            node
+        };
         self.brace("{", opening);
         stack.push(Cmd::Close {
             column,
