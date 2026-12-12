@@ -17,6 +17,10 @@ use super::exits::{copy_block, copy_exprs, copy_stmt};
 /// once simplified ([`Costs`]), its decisions included.
 const STATEMENTS: usize = 12;
 
+/// [`STATEMENTS`] for a region that only leaves the function (a tail:
+/// its copy needs no jump after it).
+const TAIL: usize = 24;
+
 /// The blocks a copied region has at most, blocks with no code that only
 /// jump aside.
 const BLOCKS: usize = 16;
@@ -209,6 +213,69 @@ pub(super) fn simple(function: &Function, cfg: &Cfg, analysis: &Analysis) -> Vec
     simple
 }
 
+/// The blocks from `node` of `cfg` (of `function`) on, through jumps, up
+/// to the first block with more than one edge in, as a region, if they
+/// can be copied ([`copyable`]) and are small enough ([`STATEMENTS`],
+/// [`BLOCKS`]): the way from the block an irreducible edge goes to, to
+/// where the cycle's other entry joins it, copied onto its other edges in
+/// (node splitting: the cycle then has one entry).
+pub(super) fn chain(function: &Function, cfg: &Cfg, costs: &Costs, node: u32) -> Option<Join> {
+    if node == 0 {
+        return None;
+    }
+    let mut into = vec![0usize; cfg.nodes.len()];
+    for block in &cfg.nodes {
+        for edge in block.term.edges() {
+            if let To::Node(target) = edge.target
+                && let Some(slot) = into.get_mut(target as usize)
+            {
+                *slot += 1;
+            }
+        }
+    }
+    let mut nodes = vec![node];
+    let mut at = node;
+    let ends = loop {
+        let block = cfg.node(at)?;
+        if !copyable(function, block) || nodes.len() > ALL_BLOCKS {
+            return None;
+        }
+        let Term::Jump(Edge {
+            target: To::Node(next),
+            ..
+        }) = &block.term
+        else {
+            let mut ends = Vec::new();
+            for edge in block.term.edges() {
+                if let To::Node(target) = edge.target
+                    && !ends.contains(&target)
+                {
+                    ends.push(target);
+                }
+            }
+            break ends;
+        };
+        let next = *next;
+        if nodes.contains(&next) || into.get(next as usize).copied().unwrap_or(0) != 1 {
+            break vec![next];
+        }
+        nodes.push(next);
+        at = next;
+    };
+    let mut stmts = Vec::new();
+    let mut decisions = 0;
+    let mut blocks = 0;
+    for &node in &nodes {
+        let block = cfg.node(node)?;
+        blocks += usize::from(!passing(block));
+        let (own, decided) = contents(block);
+        stmts.extend(own);
+        decisions += decided;
+    }
+    let size = costs.size(function, &stmts, decisions);
+    (size <= STATEMENTS && blocks <= BLOCKS).then_some(Join { nodes, ends, size })
+}
+
 /// The region `start` begins in `cfg` (of `function`, analysed by
 /// `analysis`), if it is one: the blocks reached from it that `simple`
 /// allows ([`simple`]: no loop's header, so none of a loop it is not
@@ -304,7 +371,8 @@ pub(super) fn region(
         decisions += decided;
     }
     let size = costs.size(function, &stmts, decisions);
-    (size <= STATEMENTS).then_some(Join { nodes, ends, size })
+    let limit = if ends.is_empty() { TAIL } else { STATEMENTS };
+    (size <= limit).then_some(Join { nodes, ends, size })
 }
 
 /// Whether `block` has no code and only jumps aside.

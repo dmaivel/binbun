@@ -665,12 +665,16 @@ fn exit(function: &Function, code: &[StmtId]) -> bool {
 const EXIT: usize = 8;
 
 /// A trial of [`rewritten`]: the `goto`s whose copy's way on is free,
-/// the `goto`s to a block, or the joins placed before a block.
+/// the `goto`s to a block, the joins placed before a block, or a block an
+/// irreducible edge goes to.
 #[derive(Clone, Copy, Debug)]
 enum Trial {
     Free,
     Target(u32),
     Blockers(u32),
+    /// The target of an irreducible edge copied onto its other edges in,
+    /// so that the cycle has one entry.
+    Split(u32),
 }
 
 /// How many times [`rewritten`] lays a function out again at most.
@@ -713,7 +717,15 @@ fn rewritten(
     // than two levels deeper, than without them.
     let first = best.shape;
     let mut tried = BTreeSet::new();
-    let mut pending = vec![Trial::Free];
+    let mut pending: Vec<Trial> = analysis
+        .irreducible
+        .iter()
+        .map(|&(_, to)| to)
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .map(Trial::Split)
+        .collect();
+    pending.push(Trial::Free);
     for _ in 0..TRIALS {
         let trial = if let Some(trial) = pending.pop() {
             trial
@@ -756,6 +768,19 @@ fn rewritten(
                     Some((*edge, join))
                 })
                 .collect(),
+            Trial::Split(target) => {
+                // Its edges in but the retreating ones (those from blocks
+                // it does not come before).
+                let position = current.position(target);
+                match joins::chain(&base, &graph, &costs, target) {
+                    Some(found) => joins::into(&graph, target)
+                        .into_iter()
+                        .filter(|&(source, _)| current.position(source) < position)
+                        .map(|edge| (edge, found.clone()))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
             Trial::Blockers(target) => {
                 // The joins placed before `target` after the same block,
                 // and those control after a `goto` to it goes on to, each

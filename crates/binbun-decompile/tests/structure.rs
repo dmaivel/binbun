@@ -1210,7 +1210,7 @@ fn a_goto_to_a_small_join_becomes_a_copy_of_it() {
 }
 
 #[test]
-fn an_irreducible_loop_keeps_a_goto() {
+fn an_irreducible_loop_is_split_at_its_second_entry() {
     // 0: if (x0 == 0) goto 1 else goto 2; 1: if (k < 9) goto 2 else goto 3;
     // 2: k += 1; goto 1;  3: return. The cycle 1–2 has two entries.
     let mut g = Goto::new(4);
@@ -1229,11 +1229,21 @@ fn an_irreducible_loop_keeps_a_goto() {
     let analysis = regions(&before).unwrap();
     assert_eq!(analysis.irreducible.len(), 1);
     assert_eq!(analysis.loops, []);
+    // Block 2 copied onto block 0's edge to it: one entry, no `goto`.
     let (_, stats, ended, _) = check(&before, &Options::default(), &[[0, 0], [1, 0]]);
+    assert_eq!(ended, 2);
+    assert_eq!((stats.irreducible, stats.gotos_after), (1, 0));
+    assert_eq!(reasons(&before, &Options::default()), BTreeMap::new());
+    // Without copies: the retreating edge is a `goto`.
+    let plain = Options {
+        rewrites: Rewrites { joins: false },
+        ..Options::default()
+    };
+    let (_, stats, ended, _) = check(&before, &plain, &[[0, 0], [1, 0]]);
     assert_eq!(ended, 2);
     assert_eq!((stats.irreducible, stats.gotos_after), (1, 1));
     assert_eq!(
-        reasons(&before, &Options::default()),
+        reasons(&before, &plain),
         [(GotoReason::Retreating, 1)].into()
     );
 }
