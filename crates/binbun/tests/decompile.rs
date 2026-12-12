@@ -944,8 +944,8 @@ fn a_locked_instruction_is_one_atomic_operation() {
             "compare_exchange",
             "=binbun_atomic_compare_exchange32(a1,v13,a3);",
         ),
-        ("increment", "binbun_atomic_fetch_add64(a1,3);return;"),
-        ("set_bits", "binbun_atomic_fetch_or32(a1,a2);return;"),
+        ("increment", "binbun_atomic_fetch_add64(a1,3);"),
+        ("set_bits", "binbun_atomic_fetch_or32(a1,a2);"),
         (
             "fetch_or",
             "=binbun_atomic_compare_exchange32(a1,v11,v11|a2);",

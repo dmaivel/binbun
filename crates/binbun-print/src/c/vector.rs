@@ -1003,15 +1003,16 @@ impl Printer<'_> {
         let otherwise = self.vector_view(otherwise, ty)?;
         let loads = condition.loads || then.loads || otherwise.loads;
         let depth = condition.depth.max(then.depth).max(otherwise.depth);
-        let mut doc = self.operand(condition, Op::Conditional, false);
+        // Packed: `c ? a : b` broken only where what follows does not fit.
+        let mut doc = fill_item(self.operand(condition, Op::Conditional, false));
         doc.extend([Doc::Space, Doc::op("?", self.node), Doc::Line]);
-        let then = self.operand(then, Op::Conditional, true);
+        let then = fill_item(self.operand(then, Op::Conditional, true));
         self.append(&mut doc, then);
         doc.extend([Doc::Space, Doc::op(":", self.node), Doc::Line]);
-        let otherwise = self.operand(otherwise, Op::Conditional, true);
+        let otherwise = fill_item(self.operand(otherwise, Op::Conditional, true));
         self.append(&mut doc, otherwise);
         Ok(vector_value(
-            vec![Doc::Group(doc)],
+            vec![Doc::Fill(doc)],
             Op::Conditional,
             ty,
             width,

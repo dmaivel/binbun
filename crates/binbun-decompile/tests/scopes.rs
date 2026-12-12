@@ -580,10 +580,7 @@ fn a_declaration_after_a_label_follows_an_empty_statement() {
     let after = placed(&b.done(vec![branch, at, set, back]));
     assert_eq!(declared_at(&after, v), Some(set));
     let text = c(&after, Placement::Scoped);
-    assert!(
-        text.contains(":\n    ;\n    int32_t v2 = a2 + 1;\n"),
-        "{text}"
-    );
+    assert!(text.contains(":;\n    int32_t v2 = a2 + 1;\n"), "{text}");
 }
 
 #[test]

@@ -91,7 +91,7 @@ impl Printer<'_> {
     pub(super) fn block(&mut self, block: &Block) -> Result<Vec<Doc>, PrintError> {
         let mut items = self.items(block)?;
         if items.label_last {
-            items.docs.push(Doc::Group(vec![Doc::punct(";", None)]));
+            null_statement(&mut items.docs);
         }
         Ok(items.docs)
     }
@@ -144,6 +144,15 @@ impl Printer<'_> {
                 continue;
             }
             position += 1;
+            // A function's body ends in a `return;` it need not spell.
+            if position == block.len()
+                && core::ptr::eq(block, &raw const self.f.body)
+                && matches!(self.f.stmt(id), Some(Stmt::Return(None)))
+                && !self.break_labels.contains_key(&id)
+                && !self.scoped.contains_key(&id)
+            {
+                continue;
+            }
             let (declared, (docs, simple, label)) = self.planned_statement(id)?;
             // A statement that is a declaration (`T v = e;`) is one too:
             // its block keeps its braces.
@@ -1421,8 +1430,7 @@ impl Printer<'_> {
             };
             let mut source = source.with_width(width);
             source.class = Class::Low;
-            let tokens = self.store(lhs, place_ty, source)?;
-            out.push(self.line(tokens));
+            out.push(self.result_line(place, lhs, place_ty, source)?);
         }
         Ok(out)
     }
@@ -1454,8 +1462,7 @@ impl Printer<'_> {
                     Class::Zero,
                     width,
                 );
-                let tokens = self.store(lhs, place_ty, value)?;
-                Ok(vec![self.line(tokens)])
+                Ok(vec![self.result_line(place, lhs, place_ty, value)?])
             }
             ([value], []) => {
                 let value = self.expr(*value)?;
@@ -1476,6 +1483,26 @@ impl Printer<'_> {
                 "an atomic access is a load with one result or a store without",
             )),
         }
+    }
+
+    /// The line giving an escape's or atomic access's one result `place`
+    /// (as `lhs` of type `ty`) `value`: `T v = value;` where the statement
+    /// declares `v` ([`Printer::initializes`]), else a store.
+    fn result_line(
+        &mut self,
+        place: &Place,
+        lhs: Value,
+        ty: TypeId,
+        value: Value,
+    ) -> Result<Doc, PrintError> {
+        if let (&Place::Var(var), Some(Node::Stmt(id))) = (place, self.node)
+            && self.initializes(id) == Some(var)
+        {
+            let tokens = self.initialized(var, value)?;
+            return Ok(self.line(tokens));
+        }
+        let tokens = self.store(lhs, ty, value)?;
+        Ok(self.line(tokens))
     }
 
     /// The address of an atomic access, as a pointer.
@@ -1537,8 +1564,7 @@ impl Printer<'_> {
                 };
                 let value = self.helper(&name, arguments, ty, Class::Zero, width);
                 let (lhs, place_ty) = self.place(place)?;
-                let tokens = self.store(lhs, place_ty, value)?;
-                Ok(vec![self.line(tokens)])
+                Ok(vec![self.result_line(place, lhs, place_ty, value)?])
             }
             _ => Err(error(self.node, "an atomic update with several results")),
         }
@@ -1618,7 +1644,7 @@ impl Printer<'_> {
             items.push(Part::Simple, extra);
         }
         if label_last {
-            items.docs.push(Doc::Group(vec![Doc::punct(";", None)]));
+            null_statement(&mut items.docs);
             items.simple = false;
         }
         Ok(Doc::Block {
@@ -1960,7 +1986,7 @@ impl Printer<'_> {
                 items.label_last = false;
             }
             if items.label_last {
-                items.docs.push(Doc::Group(vec![Doc::punct(";", None)]));
+                null_statement(&mut items.docs);
             }
             body.extend(items.docs);
         }
@@ -2014,9 +2040,18 @@ fn strip_semicolon(doc: Doc) -> Vec<Doc> {
 /// (C17 puts no declaration right after a label).
 fn after_label(items: &mut Items) {
     if items.label_last {
-        items.docs.push(Doc::Group(vec![Doc::punct(";", None)]));
+        null_statement(&mut items.docs);
         items.label_last = false;
         items.last = Some(Part::Simple);
+    }
+}
+
+/// The null statement a label last in `docs` needs (a label must label a
+/// statement): on the label's line (`out:;`).
+fn null_statement(docs: &mut Vec<Doc>) {
+    match docs.last_mut() {
+        Some(Doc::Outdent(label)) => label.push(Doc::punct(";", None)),
+        Some(_) | None => docs.push(Doc::Group(vec![Doc::punct(";", None)])),
     }
 }
 

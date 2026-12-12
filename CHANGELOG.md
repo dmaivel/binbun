@@ -35,6 +35,18 @@ always read by later versions.
 
 ## Unreleased
 
+### Changed
+
+- Decompiled C is shorter: under the default `kr` style a body of one
+  statement stays on its `if`, `else` or loop line where it fits
+  (`if (n < 0) return -1;`); a call's arguments, a function's
+  parameters and a chain of one operator are packed onto as few lines as
+  they fit, the closing parenthesis after the last; a void function no
+  longer ends in `return;`; a label before a declaration reads `out:;`.
+- A parameter the machine code copied to another register to keep it
+  across calls reads as the parameter (no more `int32_t v5 = a3;`), and
+  `result = -1; return result;` reads `return -1;`.
+
 ## v0.2.0 (2026-12-10)
 
 **Highlights**

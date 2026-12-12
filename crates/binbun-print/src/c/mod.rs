@@ -1667,7 +1667,9 @@ impl<'a> Printer<'a> {
                 place: Place::Var(var),
                 ..
             } => var,
-            Stmt::Call { results, .. } => one_var(results)?,
+            // One result: a call's, `v = binbun_syscall(…)`, an atomic
+            // access's.
+            Stmt::Call { results, .. } | Stmt::Escape { results, .. } => one_var(results)?,
             Stmt::Intrinsic {
                 results, intrinsic, ..
             } => {
@@ -1699,7 +1701,6 @@ impl<'a> Printer<'a> {
             | Stmt::Return(_)
             | Stmt::Trap(_)
             | Stmt::Unreachable
-            | Stmt::Escape { .. }
             | Stmt::Try { .. }
             | Stmt::VaStart { .. } => return None,
         };

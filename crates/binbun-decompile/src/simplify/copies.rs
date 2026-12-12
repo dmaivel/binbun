@@ -49,11 +49,10 @@ use crate::pass::{Feeds, L2Env, size};
 /// [`Prune`] gives them). A call directly in a
 /// `Try`'s body stays a statement: it unwinds to the `Try`'s handlers
 /// from where it is, and its block's decision (return or unwind) is its
-/// own. A value that neither loads, calls nor has an undefined part, of
-/// variables that hold one value from before the assignment on (a
-/// parameter never assigned, a local assigned once at the top of the body
-/// before any label: [`Facts::settled`]), is available to every reader
-/// whatever lies between (a parameter's copy kept in a register across
+/// own. A copy of a variable that holds one value from before the
+/// assignment on (a parameter never assigned, a local assigned once at
+/// the top of the body before any label: [`Facts::settled`]) is available
+/// to every reader whatever lies between (a parameter's copy kept in a register across
 /// calls reads as the parameter). An assignment (or a call of one result)
 /// right before a `return` reading its local moves into the return
 /// (`x = -1; return x;` is `return -1;`), the assignment removed: nothing
@@ -120,22 +119,7 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
                 continue;
             }
             let value = typed_constant(function, &mut info, var, value);
-            // A value that neither loads, calls nor has an undefined part,
-            // of variables that keep one value from before `def` on, is the
-            // same wherever it is read: no path need be checked.
-            let invariant = !info.faults(value)
-                && !info.calls(value)
-                && !info.undefined(value)
-                && facts.top(def).is_some_and(|top| {
-                    read.iter().all(|&source| {
-                        !in_memory(function, source)
-                            && settled
-                                .get(source.0 as usize)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|from| from <= top)
-                    })
-                });
+            let invariant = invariant(function, &info, &facts, &settled, def, value, &read);
             let mut moved = false;
             for &at in facts.readers.get(index).map_or(&[][..], Vec::as_slice) {
                 if at == def
@@ -175,41 +159,94 @@ impl<'e> Pass<Function, L2Env<'e>> for Propagate {
             }
         }
         if !out_of_fuel {
-            // `x = e; return x;`: the return reads `e`, the assignment goes.
-            let mut pairs = Vec::new();
-            returning(function, &function.body, &mut pairs);
-            for (def, at) in pairs {
-                if !moved_out.contains(&def)
-                    && returned(function, &mut info, &guarded, &touched, def, at)
-                {
-                    changed = true;
-                    moved_out.push(def);
-                }
-            }
+            changed |= fold_returns(function, &mut info, &guarded, &touched, &mut moved_out);
         }
         if !moved_out.is_empty() {
-            if let Some(feeds) = cx.env.feeds {
-                // In the body's order, as `forward` passes them on.
-                let going: BTreeSet<StmtId> = moved_out.iter().copied().collect();
-                let mut ordered = Vec::new();
-                super::rules::statements(function, &function.body, &mut ordered);
-                ordered.retain(|id| going.contains(id));
-                forward(function, &facts, feeds, &ordered);
-            }
-            let removed: BTreeMap<StmtId, Vec<StmtId>> =
-                moved_out.into_iter().map(|id| (id, Vec::new())).collect();
-            splice(&mut function.body, &removed);
-            for (index, stmt) in function.stmts.iter_mut().enumerate() {
-                let id = StmtId(u32::try_from(index).unwrap_or(u32::MAX));
-                if facts.position(id).is_some() {
-                    for block in blocks_mut(stmt) {
-                        splice(block, &removed);
-                    }
-                }
-            }
+            remove_moved(function, &facts, cx.env.feeds, moved_out);
         }
         Ok(changed.into())
     }
+}
+
+/// Removes the assignments `moved_out` whose values moved into their
+/// readers, their instructions given on as [`forward`] says.
+fn remove_moved(
+    function: &mut Function,
+    facts: &Facts,
+    feeds: Option<&Feeds<'_>>,
+    moved_out: Vec<StmtId>,
+) {
+    if let Some(feeds) = feeds {
+        // In the body's order, as `forward` passes them on.
+        let going: BTreeSet<StmtId> = moved_out.iter().copied().collect();
+        let mut ordered = Vec::new();
+        super::rules::statements(function, &function.body, &mut ordered);
+        ordered.retain(|id| going.contains(id));
+        forward(function, facts, feeds, &ordered);
+    }
+    let removed: BTreeMap<StmtId, Vec<StmtId>> =
+        moved_out.into_iter().map(|id| (id, Vec::new())).collect();
+    splice(&mut function.body, &removed);
+    for (index, stmt) in function.stmts.iter_mut().enumerate() {
+        let id = StmtId(u32::try_from(index).unwrap_or(u32::MAX));
+        if facts.position(id).is_some() {
+            for block in blocks_mut(stmt) {
+                splice(block, &removed);
+            }
+        }
+    }
+}
+
+/// Whether `value`, assigned by `def` and reading `read`, is the same
+/// wherever it is read, so no path need be checked: a copy of a variable
+/// that keeps one value from before `def` on ([`Facts::settled`]). (Other
+/// values, rewritten in a condition, could lose which block decides
+/// there.)
+fn invariant(
+    function: &Function,
+    info: &Info,
+    facts: &Facts,
+    settled: &[Option<usize>],
+    def: StmtId,
+    value: ExprId,
+    read: &BTreeSet<VarId>,
+) -> bool {
+    !info.faults(value)
+        && !info.calls(value)
+        && !info.undefined(value)
+        && !decides(function, value)
+        && matches!(function.expr(value), Some(Expr::Var(_)))
+        && facts.top(def).is_some_and(|top| {
+            read.iter().all(|&source| {
+                !in_memory(function, source)
+                    && settled
+                        .get(source.0 as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|from| from <= top)
+            })
+        })
+}
+
+/// `x = e; return x;`: the return reads `e`, the assignment goes (into
+/// `moved_out`, to be removed); whether any did ([`returned`]).
+fn fold_returns(
+    function: &mut Function,
+    info: &mut Info,
+    guarded: &BTreeSet<StmtId>,
+    touched: &BTreeSet<VarId>,
+    moved_out: &mut Vec<StmtId>,
+) -> bool {
+    let mut pairs = Vec::new();
+    returning(function, &function.body, &mut pairs);
+    let mut changed = false;
+    for (def, at) in pairs {
+        if !moved_out.contains(&def) && returned(function, info, guarded, touched, def, at) {
+            changed = true;
+            moved_out.push(def);
+        }
+    }
+    changed
 }
 
 /// Each assignment (or call of one result) directly followed in its block
@@ -220,10 +257,12 @@ fn returning(function: &Function, block: &Block, out: &mut Vec<(StmtId, StmtId)>
             && matches!(function.stmt(at), Some(Stmt::Return(Some(_))))
             && matches!(
                 function.stmt(def),
-                Some(Stmt::Assign {
-                    place: Place::Var(_),
-                    ..
-                } | Stmt::Call { .. })
+                Some(
+                    Stmt::Assign {
+                        place: Place::Var(_),
+                        ..
+                    } | Stmt::Call { .. }
+                )
             )
         {
             out.push((def, at));
@@ -292,6 +331,27 @@ fn returned(
     let value = typed_constant(function, info, var, value);
     substitute(function, info, at, var, value);
     true
+}
+
+/// Whether a node of `root` stands for a block's decision
+/// ([`Origin::Block`]): moved into another block's condition it would
+/// say that block decides there.
+fn decides(function: &Function, root: ExprId) -> bool {
+    let mut work = vec![root];
+    while let Some(id) = work.pop() {
+        if function
+            .provenance
+            .expr(id)
+            .iter()
+            .any(|origin| matches!(origin, Origin::Block(_)))
+        {
+            return true;
+        }
+        if let Some(expr) = function.expr(id) {
+            work.extend(expr.operands(function));
+        }
+    }
+    false
 }
 
 /// How many times `root` reads `var` (each use of a shared node counted).

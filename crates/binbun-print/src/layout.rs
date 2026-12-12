@@ -305,7 +305,17 @@ impl<'a> Engine<'a> {
         let space = match first {
             Doc::Line => 1,
             Doc::SoftLine => 0,
-            _ => {
+            Doc::Token(_)
+            | Doc::Space
+            | Doc::HardLine
+            | Doc::BlankLine
+            | Doc::Gap
+            | Doc::Group(_)
+            | Doc::Fill(_)
+            | Doc::Nest(_)
+            | Doc::Block { .. }
+            | Doc::AfterBlock
+            | Doc::Outdent(_) => {
                 stack.push(Cmd::Doc {
                     indent,
                     mode: Mode::Break,
@@ -319,7 +329,11 @@ impl<'a> Engine<'a> {
             .position(|doc| matches!(doc, Doc::Line | Doc::SoftLine))
             .unwrap_or(rest.len());
         let run = rest.get(..end).unwrap_or_default();
-        let pieces = run.iter().rev().map(|doc| (true, Mode::Flat, doc)).collect();
+        let pieces = run
+            .iter()
+            .rev()
+            .map(|doc| (true, Mode::Flat, doc))
+            .collect();
         // After the last run, what follows the fill.
         let after: &[Cmd<'a>] = if end == rest.len() {
             stack.get(..stack.len() - 1).unwrap_or_default()

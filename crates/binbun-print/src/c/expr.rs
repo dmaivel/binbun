@@ -15,7 +15,7 @@ use super::chars::Spelling;
 use super::convert::{Ask, Class, IntTy, Range, common, constant_value, int_of, promote};
 use super::enums::Context;
 use super::types::{CTy, container, native};
-use super::value::{EndLiteral, Op, Value, parenthesized};
+use super::value::{EndLiteral, Op, Value, fill_item, parenthesized};
 use super::{PrintError, Printer, error};
 use crate::document::Doc;
 
@@ -1654,15 +1654,16 @@ impl Printer<'_> {
             )
         };
         let depth = condition.depth.max(then.depth).max(otherwise.depth);
-        let mut doc = self.operand(condition, Op::Conditional, false);
+        // Packed: `c ? a : b` broken only where what follows does not fit.
+        let mut doc = fill_item(self.operand(condition, Op::Conditional, false));
         doc.extend([Doc::Space, Doc::op("?", self.node), Doc::Line]);
-        let then = self.operand(then, Op::Conditional, true);
+        let then = fill_item(self.operand(then, Op::Conditional, true));
         self.append(&mut doc, then);
         doc.extend([Doc::Space, Doc::op(":", self.node), Doc::Line]);
-        let otherwise = self.operand(otherwise, Op::Conditional, true);
+        let otherwise = fill_item(self.operand(otherwise, Op::Conditional, true));
         self.append(&mut doc, otherwise);
         Ok(Value {
-            doc: vec![Doc::Group(doc)],
+            doc: vec![Doc::Fill(doc)],
             op: Op::Conditional,
             ty,
             class,

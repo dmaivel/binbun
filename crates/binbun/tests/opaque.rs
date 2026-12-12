@@ -174,14 +174,14 @@ fn a_branch_reads_what_an_instruction_without_semantics_leaves() {
         .iter()
         .position(|&line| line == "__asm {")
         .unwrap_or_else(|| panic!("{reading}"));
+    assert!(lines[block + 5].starts_with("if (_EAX == 0)"), "{reading}");
     assert_eq!(
-        lines[block + 1..block + 6],
+        lines[block + 1..block + 5],
         [
             "vmovdqu64 ymm17, ymmword ptr [rsi]",
             "vpcmpub k1, ymm17, ymmword ptr [rdi], 0x4",
             "kmovd eax, k1",
             "}",
-            "if (_EAX == 0)",
         ][..],
         "{reading}"
     );
