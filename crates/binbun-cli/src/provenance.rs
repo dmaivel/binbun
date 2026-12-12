@@ -68,8 +68,7 @@ impl fmt::Display for Coverage {
 
 /// The instructions of function `id` of `database` (its blocks') against
 /// the lines of `decompiled`'s C printed in `style`: which a line's
-/// provenance names (its instructions without semantics as `opaque`
-/// says).
+/// provenance names (printed as `printing` says).
 ///
 /// # Errors
 ///
@@ -79,13 +78,19 @@ pub fn coverage(
     id: FunctionId,
     decompiled: &Decompiled,
     style: &Style,
-    opaque: binbun_print::c::Opaque,
+    printing: binbun_print::c::Mode,
 ) -> Result<Coverage, String> {
     let declarations = database
         .declarations()
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
-    let printed = print_c(&decompiled.l2, declarations, style, database.data(), opaque)
-        .map_err(|error| format!("cannot print: {error}"))?;
+    let printed = print_c(
+        &decompiled.l2,
+        declarations,
+        style,
+        database.data(),
+        printing,
+    )
+    .map_err(|error| format!("cannot print: {error}"))?;
     let (text, spans, items) = render_items(&printed.document, style);
     // The definition is the printer's last item.
     let definition = items

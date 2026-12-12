@@ -16,7 +16,7 @@ use binbun_gui_view::listing::Role;
 use binbun_gui_view::peek::how;
 use binbun_gui_view::session::StringItem;
 use binbun_gui_view::tabs::Opening;
-use binbun_gui_view::{FunctionId, Stage, View};
+use binbun_gui_view::{Assumptions, FunctionId, Stage};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, KeyDownEvent, MouseButton, MouseDownEvent, ScrollEvent,
@@ -634,7 +634,7 @@ impl Workspace {
 
     /// Reference `r`'s line: its C when its function's is here (trimmed),
     /// else its listing line without the address prefix.
-    fn excerpt(&self, r: &XrefRow, view: View) -> (String, Vec<TextRun>) {
+    fn excerpt(&self, r: &XrefRow, view: Assumptions) -> (String, Vec<TextRun>) {
         let (_, text, runs) = self.excerpt_at(r.function.map(|(f, _)| f), r.from, view);
         (text, runs)
     }
@@ -668,7 +668,7 @@ impl Workspace {
         &self,
         function: Option<FunctionId>,
         address: u64,
-        view: View,
+        view: Assumptions,
     ) -> (Option<usize>, String, Vec<TextRun>) {
         let document: Option<&Arc<CDocument>> =
             function.and_then(|f| self.session.as_ref()?.document(f, view));

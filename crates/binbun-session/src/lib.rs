@@ -46,9 +46,9 @@
 //!   every request waiting before warming the next function. A function
 //!   is decompiled once (its L2 kept) and printed with the user's names
 //!   ([`Document`]); without edits its text is `binbun decompile`'s.
-//!   A request names a [`View`] ([`Session::request_view`]; without one,
-//!   [`Options::view`]): the exact C or the reading view, each decompiled
-//!   and kept on its own. A document carries each variable's default name
+//!   A request names a set of [`Assumptions`] ([`Session::request_under`]; without
+//!   one, [`Options::assume`]), the C under each decompiled and kept on
+//!   its own. A document carries each variable's default name
 //!   ([`Document::default_name`]).
 //! - **Cancelling** ([`Session::cancel`], [`Session::close`], dropping the
 //!   session) stops the worker at its next step: between stages, requests
@@ -61,7 +61,7 @@
 //!   values, [`CallSite`]; paths from it, [`PathRequest`]), answered on
 //!   three lanes of their own (verification and the call graph's
 //!   apart), each cancellable ([`Asked::cancel`]) and kept per
-//!   function, view and question ([`Session::answer`]), told as
+//!   function, assumptions and question ([`Session::answer`]), told as
 //!   [`Event::Answer`].
 //! - **Edits** ([`Edits`]) name functions, globals and variables and
 //!   comment addresses by identities that survive re-analysis, never by
@@ -208,7 +208,7 @@ use binbun_print::layout::render;
 use binbun_print::style::Style;
 
 pub use binbun::corrections::{self, Bounds, Corrections, Item};
-pub use binbun::decompile::View;
+pub use binbun::decompile::{Assumption, Assumptions};
 pub use binbun_debuginfo::info::model::Unit;
 pub use binbun_print::style::IntSpelling;
 pub use binbun_print::style::Naming;
@@ -310,8 +310,8 @@ pub enum Event {
         request: u64,
         /// The function asked about.
         function: FunctionId,
-        /// The view.
-        view: View,
+        /// The assumptions.
+        assume: Assumptions,
         /// The answer.
         answer: Answer,
     },
@@ -480,10 +480,10 @@ pub struct Options {
     /// Whether the worker, once idle, warms every function's interfaces
     /// callees first ([`Stage::Warmed`]).
     pub warm: bool,
-    /// The view requests without one are answered in
-    /// ([`Session::request`], [`Session::document`]): exact by default,
-    /// as `binbun decompile`.
-    pub view: View,
+    /// The assumptions requests without any are answered under
+    /// ([`Session::request`], [`Session::document`]): none by default
+    /// (front ends take every one).
+    pub assume: Assumptions,
     /// Where the binary's debug information is.
     pub debug: DebugSource,
     /// Whether, and from where, debug information found nowhere local is
@@ -526,7 +526,7 @@ impl Default for Options {
             names: Naming::Numbered,
             spacing: Spacing::Paragraphs,
             warm: true,
-            view: View::Exact,
+            assume: Assumptions::NONE,
             debug: DebugSource::Search,
             symbols: Symbols::default(),
             identity: None,
@@ -578,7 +578,7 @@ pub struct Session {
     /// The answers kept.
     answers: Arc<Answers>,
     next: AtomicU64,
-    view: View,
+    assume: Assumptions,
     /// The synthesised structs as last listed ([`Session::synthesised`]):
     /// the table they were listed from, the user's versions then.
     synthesised: Mutex<Option<SynthesisedCache>>,
@@ -668,7 +668,7 @@ impl Session {
             path,
             place,
             style,
-            options.warm,
+            (options.warm, options.assume),
             journaled,
             autosave,
             DebugInput {
@@ -683,7 +683,7 @@ impl Session {
             let _ = shared.loaded.set(loaded);
         }
         shared.locations.store(options.locations, Ordering::Relaxed);
-        let view = options.view;
+        let assume = options.assume;
         let (requests, received) = mpsc::channel();
         let worker = {
             let shared = Arc::clone(&shared);
@@ -718,7 +718,7 @@ impl Session {
             lanes,
             answers,
             next: AtomicU64::new(0),
-            view,
+            assume,
             synthesised: Mutex::new(None),
             options,
             listing: Mutex::new(None),
@@ -737,7 +737,7 @@ impl Session {
             lanes: [None, None, None],
             answers: Arc::new(Answers::default()),
             next: AtomicU64::new(0),
-            view: View::Exact,
+            assume: Assumptions::NONE,
             synthesised: Mutex::new(None),
             options: Options::default(),
             listing: Mutex::new(None),
@@ -1004,11 +1004,9 @@ impl Session {
             database.set_user(user);
             let mut state = self.shared.state();
             state.retyped += 1;
-            for &function in &change.documents {
-                for view in [View::Exact, View::Reading] {
-                    state.decompiled.remove(&(function, worker::slot(view)));
-                }
-            }
+            state
+                .decompiled
+                .retain(|(function, _), _| !change.documents.contains(function));
             drop(state);
             self.shared
                 .found_unresolved(worker::resolve(database, &edits));
@@ -1208,20 +1206,27 @@ impl Session {
         }));
     }
 
+    /// The assumptions requests without any are answered under
+    /// ([`Options::assume`]), which the worker finds the program's
+    /// interfaces under first.
+    pub const fn assume(&self) -> Assumptions {
+        self.assume
+    }
+
     /// Asks for function `function`'s document; the request's number, which
     /// the [`Event::Document`] answering it carries.
     pub fn request(&self, function: FunctionId) -> u64 {
-        self.request_view(function, self.view)
+        self.request_under(function, self.assume)
     }
 
-    /// Asks for function `function`'s document in `view`; the request's
+    /// Asks for function `function`'s document under `assume`; the request's
     /// number, which the [`Event::Document`] answering it carries. Each
-    /// view of a function is decompiled once and kept.
-    pub fn request_view(&self, function: FunctionId, view: View) -> u64 {
+    /// function is decompiled once under each and kept.
+    pub fn request_under(&self, function: FunctionId, assume: Assumptions) -> u64 {
         let request = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let sent = self.send(Request::Document {
             function,
-            view,
+            assume,
             reply: Reply::Event(request),
         });
         if !sent {
@@ -1242,21 +1247,25 @@ impl Session {
     /// The function does not decompile or print (as `binbun decompile`
     /// says), or the worker stopped.
     pub fn document(&self, function: FunctionId) -> Result<Arc<Document>, String> {
-        self.document_view(function, self.view)
+        self.document_under(function, self.assume)
     }
 
-    /// Function `function`'s document in `view`, waiting for it (as
+    /// Function `function`'s document under `assume`, waiting for it (as
     /// [`Session::document`]).
     ///
     /// # Errors
     ///
-    /// The function does not decompile or print in `view`, or the worker
+    /// The function does not decompile or print under `assume`, or the worker
     /// stopped.
-    pub fn document_view(&self, function: FunctionId, view: View) -> Result<Arc<Document>, String> {
+    pub fn document_under(
+        &self,
+        function: FunctionId,
+        assume: Assumptions,
+    ) -> Result<Arc<Document>, String> {
         let (reply, answer) = mpsc::channel();
         if !self.send(Request::Document {
             function,
-            view,
+            assume,
             reply: Reply::Channel(reply),
         }) {
             return Err(STOPPED.to_owned());
@@ -1264,7 +1273,7 @@ impl Session {
         answer.recv().unwrap_or_else(|_| Err(STOPPED.to_owned()))
     }
 
-    /// Function `function`'s document in `view`, made on the calling
+    /// Function `function`'s document under `assume`, made on the calling
     /// thread (decompiled first if it is not yet; kept, as the worker
     /// keeps it): for a pass through every function on threads of its own
     /// (a search) that never holds up the worker's requests.
@@ -1272,15 +1281,19 @@ impl Session {
     /// # Errors
     ///
     /// The functions are not recovered yet, or the function does not
-    /// decompile or print in `view`.
-    pub fn document_here(&self, function: FunctionId, view: View) -> Result<Arc<Document>, String> {
+    /// decompile or print under `assume`.
+    pub fn document_here(
+        &self,
+        function: FunctionId,
+        assume: Assumptions,
+    ) -> Result<Arc<Document>, String> {
         let database = self
             .database()
             .ok_or_else(|| Error::NotAnalysed.to_string())?;
-        worker::document(&self.shared, database, function, view)
+        worker::document(&self.shared, database, function, assume)
     }
 
-    /// Function `function`'s C in `view` before change `id` and after it:
+    /// Function `function`'s C under `assume` before change `id` and after it:
     /// its kept decompilation printed twice with the edits as they are,
     /// each name, comment and number form `id` wrote holding its value from
     /// before `id`, then the value `id` wrote. What later changes did to
@@ -1292,11 +1305,11 @@ impl Session {
     /// # Errors
     ///
     /// The functions are not recovered yet, or the function does not
-    /// decompile or print in `view`.
+    /// decompile or print under `assume`.
     pub fn change_documents(
         &self,
         function: FunctionId,
-        view: View,
+        assume: Assumptions,
         id: journal::ChangeId,
     ) -> Result<Option<(Document, Document)>, String> {
         let database = self
@@ -1311,28 +1324,28 @@ impl Session {
         if !printed {
             return Ok(None);
         }
-        let then = worker::print_with(&self.shared, database, function, view, &before)?;
-        let after = worker::print_with(&self.shared, database, function, view, &after)?;
+        let then = worker::print_with(&self.shared, database, function, assume, &before)?;
+        let after = worker::print_with(&self.shared, database, function, assume, &after)?;
         Ok(Some((then, after)))
     }
 
-    /// Asks `question` of function `function` in `view`; what cancels it.
+    /// Asks `question` of function `function` under `assume`; what cancels it.
     /// The [`Event::Answer`] with its number answers it: at once, on this
     /// thread, if the answer is kept ([`Session::answer`]); else from a
     /// lane once the functions are recovered (asked before, it is never
     /// answered). Verification has a lane of its own, the call graph's
     /// questions another; the other questions share one, in order.
-    pub fn ask(&self, function: FunctionId, view: View, question: Question) -> Asked {
+    pub fn ask(&self, function: FunctionId, assume: Assumptions, question: Question) -> Asked {
         let request = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let kept = self.answers.get(function, view, &question);
+        let kept = self.answers.get(function, assume, &question);
         let lane = question.lane();
-        let (job, asked) = facts::job(request, function, view, question);
+        let (job, asked) = facts::job(request, function, assume, question);
         if let Some(answer) = kept {
             job.answer(answer.clone());
             self.shared.emit(&Event::Answer {
                 request,
                 function,
-                view,
+                assume,
                 answer,
             });
         } else if let Some(Some((jobs, _))) = self.lanes.get(lane) {
@@ -1341,10 +1354,15 @@ impl Session {
         asked
     }
 
-    /// The answer kept to `question` of function `function` in `view`, if
+    /// The answer kept to `question` of function `function` under `assume`, if
     /// it was asked and answered.
-    pub fn answer(&self, function: FunctionId, view: View, question: &Question) -> Option<Answer> {
-        self.answers.get(function, view, question)
+    pub fn answer(
+        &self,
+        function: FunctionId,
+        assume: Assumptions,
+        question: &Question,
+    ) -> Option<Answer> {
+        self.answers.get(function, assume, question)
     }
 
     /// The user's edits.
@@ -1422,12 +1440,12 @@ impl Session {
         var: VarId,
         name: Option<&str>,
     ) -> Result<Arc<Change>, Error> {
-        self.rename_variable_in(function, self.view, var, name)
+        self.rename_variable_in(function, self.assume, var, name)
     }
 
     /// Names variable `var` of function `function` as its document in
-    /// `view` shows it `name` (as [`Session::rename_variable`]): the name
-    /// goes to what the variable was made from, so both views print it. A
+    /// under `assume` shows it `name` (as [`Session::rename_variable`]): the name
+    /// goes to what the variable was made from, so the C under any assumptions prints it. A
     /// global is named as such ([`Session::rename_global`], or
     /// [`Session::rename_function`] when a function starts there): one name
     /// wherever it is used, the listing's and every C's; a name the
@@ -1435,13 +1453,13 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// The function is not decompiled in `view` (or does not decompile),
+    /// The function is not decompiled under `assume` (or does not decompile),
     /// or has no such variable; the change cannot be made, or the share
     /// does not take it ([`Error::Refused`]).
     pub fn rename_variable_in(
         &self,
         function: FunctionId,
-        view: View,
+        assume: Assumptions,
         var: VarId,
         name: Option<&str>,
     ) -> Result<Arc<Change>, Error> {
@@ -1451,7 +1469,7 @@ impl Session {
             .shared
             .state()
             .decompiled
-            .get(&(function, worker::slot(view)))
+            .get(&(function, assume))
             .and_then(|decompiled| decompiled.clone().ok())
             .ok_or(Error::NotDecompiled(function))?;
         let variable =
@@ -1522,7 +1540,7 @@ impl Session {
     /// The functions are not recovered yet, or it does not decompile.
     pub fn slot_variable(&self, function: FunctionId, offset: i64) -> Result<Option<VarId>, Error> {
         let database = self.database().ok_or(Error::NotAnalysed)?;
-        let document = worker::document(&self.shared, database, function, View::Exact)
+        let document = worker::document(&self.shared, database, function, Assumptions::NONE)
             .map_err(|_| Error::NotDecompiled(function))?;
         let printed: BTreeSet<VarId> = document
             .spans
@@ -1689,16 +1707,16 @@ impl Session {
     }
 
     /// The identity of variable `var` of function `function` as its
-    /// document in `view` shows it: what renames and types attach to.
+    /// document under `assume` shows it: what renames and types attach to.
     ///
     /// # Errors
     ///
-    /// The function is not decompiled in `view` (or does not decompile),
+    /// The function is not decompiled under `assume` (or does not decompile),
     /// or has no such variable.
     pub fn variable(
         &self,
         function: FunctionId,
-        view: View,
+        assume: Assumptions,
         var: VarId,
     ) -> Result<Variable, Error> {
         let database = self.database().ok_or(Error::NotAnalysed)?;
@@ -1707,7 +1725,7 @@ impl Session {
             .shared
             .state()
             .decompiled
-            .get(&(function, worker::slot(view)))
+            .get(&(function, assume))
             .and_then(|decompiled| decompiled.clone().ok())
             .ok_or(Error::NotDecompiled(function))?;
         Variable::of(&decompiled.l2, var, declarations).ok_or(Error::NoVariable(var))
@@ -1751,7 +1769,7 @@ impl Session {
     }
 
     /// The width in bits of `variable` as its function is decompiled (in
-    /// either view), if it is.
+    /// any assumptions), if it is.
     fn width(&self, variable: &Variable) -> Option<u64> {
         let declarations = self.database()?.declarations()?;
         let state = self.shared.state();
@@ -2027,7 +2045,7 @@ impl Session {
     /// for the table.
     pub fn synthesised(&self) -> Option<Arc<Vec<Synthesised>>> {
         let database = self.database()?;
-        let callers = database.known_callers(&[])?;
+        let callers = database.known_callers(self.assume, &[])?;
         let stated: Vec<(Typed, String)> = self
             .shared
             .state()
@@ -2074,7 +2092,7 @@ impl Session {
     /// with [`Self::set_type`] on [`Typed::Global`].
     pub fn global_type(&self, address: u64) -> Option<GlobalTyped> {
         let database = self.database()?;
-        let callers = database.known_callers(&[])?;
+        let callers = database.known_callers(self.assume, &[])?;
         let start = database.global_start(address);
         let ty = callers.schemes.globals().get(start)?.clone();
         let name = self.global_name(start);
@@ -2096,7 +2114,7 @@ impl Session {
         self.name(start).unwrap_or_else(|| {
             self.database()
                 .and_then(|database| {
-                    let callers = database.known_callers(&[])?;
+                    let callers = database.known_callers(self.assume, &[])?;
                     Some(database.automatic_global_name(&callers, start))
                 })
                 .unwrap_or_else(|| format!("unk_{start:x}"))
@@ -2112,7 +2130,7 @@ impl Session {
     /// lifted. Never waits for the table.
     pub fn global_table(&self, start: u64) -> Option<GlobalTable> {
         let database = self.database()?;
-        let callers = database.known_callers(&[])?;
+        let callers = database.known_callers(self.assume, &[])?;
         let ty = callers.schemes.globals().get(start)?;
         let (types, id) = database.global_table(&callers, ty)?;
         let style = &self.shared.style();

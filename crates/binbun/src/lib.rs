@@ -36,7 +36,7 @@
 //! - [`profile`]: processor profiles, what one microarchitecture does
 //!   where the architecture leaves a value undefined, for runs and
 //!   verification.
-//! - [`queries`]: what the reading view shows beside a function's C: its
+//! - [`queries`]: what binbun shows beside a function's C: its
 //!   verification against L1 on demand, why its variables have their
 //!   types and names, where a value comes from and goes.
 //! - [`stages`]: one function through every stage of decompilation

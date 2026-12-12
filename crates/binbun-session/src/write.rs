@@ -11,7 +11,6 @@ use std::slice;
 use std::sync::Arc;
 
 use binbun::cfg::FunctionId;
-use binbun::decompile::View;
 
 use crate::identity::Identity;
 use crate::journal::{
@@ -297,12 +296,13 @@ impl Session {
         state.generation += 1;
         state.overlay = None;
         for &function in &change.documents {
-            for view in [View::Exact, View::Reading] {
-                let key = (function, worker::slot(view));
-                if state.documents.contains_key(&key) {
-                    state.stale.insert(key);
-                }
-            }
+            let printed: Vec<worker::Key> = state
+                .documents
+                .keys()
+                .filter(|(printed, _)| *printed == function)
+                .copied()
+                .collect();
+            state.stale.extend(printed);
         }
     }
 
@@ -364,11 +364,9 @@ impl Session {
         database.set_user(user);
         let mut state = self.shared.state();
         state.retyped += 1;
-        for &function in documents {
-            for view in [View::Exact, View::Reading] {
-                state.decompiled.remove(&(function, worker::slot(view)));
-            }
-        }
+        state
+            .decompiled
+            .retain(|(function, _), _| !documents.contains(function));
         drop(state);
         self.shared.found_unresolved(unresolved);
     }

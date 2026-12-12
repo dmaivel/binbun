@@ -18,28 +18,29 @@ usage:
   binbun eval types FILE [--debug PATH] [--totals]
   binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                    [--disable-pass NAME]... [--debug PATH]
-                   [--view reading|exact] [--symbols[=always|never]]
+                   [--assume LIST] [--no-assume LIST] [--symbols[=always|never]]
                    [--types fixed|plain] [--declarations scoped|top]
                    [--names numbered|registers]
                    [--spacing paragraphs|compact]
   binbun strings FILE [--min N] [--referenced]
   binbun xrefs FILE TARGET
   binbun xrefs FILE --from FUNCTION
-  binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
+  binbun run FILE FUNCTION --state STATE.toml [--assume LIST] [--no-assume LIST]
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
-                [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
+  binbun verify FILE [FUNCTION] [--assume LIST] [--no-assume LIST] [--states N]
+                [--shaped N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
-  binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
-  binbun why FILE --all [--view reading|exact]
+  binbun why FILE FUNCTION [VAR] [--assume LIST] [--no-assume LIST] [--project DIR]
+  binbun why FILE --all [--assume LIST] [--no-assume LIST]
   binbun why FILE --global TARGET
-  binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
-  binbun origin FILE --sample N [--seed S] [--view reading|exact]
-  binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
-                [--types fixed|plain] [--declarations scoped|top]
+  binbun origin FILE FUNCTION VAR [--assume LIST] [--no-assume LIST] [--depth N]
+                [--steps N]
+  binbun origin FILE --sample N [--seed S] [--assume LIST] [--no-assume LIST]
+  binbun stages FILE FUNCTION [--assume LIST] [--no-assume LIST] [--stage NAME]
+                [--diff] [--types fixed|plain] [--declarations scoped|top]
                 [--names numbered|registers] [--spacing paragraphs|compact]
                 [--profile NAME|PATH]
   binbun sig make --library NAME --version V --licence SPDX [--build ID] [--toolchain T]
@@ -71,39 +72,49 @@ verify exits 0 when all it checked agrees (some functions may be not checkable),
   1 when a function differs (with --compare: between the processors), 2 when it
   fails (a file, a function or an argument wrong), 3 when nothing was checkable
 
-the reading view (the default; verify checks exact C; --view picks) assumes:
-  - every address a function dereferences (loads from, stores to, calls or jumps
-    to) is canonical, and aligned for the type it is read or written as
-  - the stack pointer is aligned at entry as the ABI says (x86-64: 16-byte
-    aligned at the call, before it pushed the return address)
-  - a return address signed with pointer authentication authenticates (AArch64)
-  - floating-point instructions run with the controls a process starts with (to
-    nearest, every exception masked, no flush to zero, denormals as they are)
-    unless the function loads the control register itself, a NaN is not told
-    from another and a float converted to an integer is in its range
-  - the x87 register stack is empty at a function's entry, TOP 0, and the x87
-    unit holds no argument (x86-64)
-  - a function the stack protector guards finds the canary (MSVC: the security
-    cookie) it saved at entry unchanged when it checks it before returning (no
-    write past a buffer reaches it), so it never calls __stack_chk_fail, and
-    MSVC's __security_check_cookie returns having changed only its scratch
-    registers, nothing else reading the saved cookie
-  - a futex operation made of a constant and another value has the constant's
-    command, the other value giving only its private and clock flags (Linux)
-  - no code steps back from an address of a function's stack frame that the
-    function passes or stores to the frame's bytes below it (as container_of
-    does)
-  - a register a function must keep, and saves and restores, holds no argument
-  - an argument register a function only passes on as it found it holds no
-    argument where the function's declaration places no parameter in it, where
-    some call of the program leaves it undefined, or where it goes past a
-    variadic function's named parameters, to an undeclared import, or to a call
-    through a pointer after the last argument that call sets, and no call sets
-    it
-  - a call passes its arguments in order, each one set, so past the parameters
-    its callee's declaration or interface places it passes nothing at or after
-    the first argument register it leaves undefined or as an earlier call may
-    have left it
+assumptions: decompile, run, why, origin, stages and verify take every one
+  unless told otherwise; --assume LIST takes those LIST names (all, none, or
+  names parted by commas), --no-assume LIST takes those away (in the order
+  given). Under none the C is what the machine code does, every fault
+  included, and compiles as written; verify checks the C against the machine
+  code under the same assumptions (--assume none: the strict check). Each:
+  - canonical: every address a function dereferences (loads from, stores to,
+    calls or jumps to) is canonical, and aligned for the type it is read or
+    written as
+  - stack-alignment: the stack pointer is aligned at entry as the ABI says
+    (x86-64: 16-byte aligned at the call, before it pushed the return address)
+  - return-authentication: a return address signed with pointer authentication
+    authenticates (AArch64)
+  - float-defaults: floating-point instructions run with the controls a process
+    starts with (to nearest, every exception masked, no flush to zero, denormals
+    as they are) unless the function loads the control register itself, a NaN is
+    not told from another and a float converted to an integer is in its range
+  - empty-x87: the x87 register stack is empty at a function's entry, TOP 0, and
+    the x87 unit holds no argument (x86-64)
+  - stack-protector: a function the stack protector guards finds the canary
+    (MSVC: the security cookie) it saved at entry unchanged when it checks it
+    before returning (no write past a buffer reaches it), so it never calls
+    __stack_chk_fail, and MSVC's __security_check_cookie returns having changed
+    only its scratch registers, nothing else reading the saved cookie
+  - futex: a futex operation made of a constant and another value has the
+    constant's command, the other value giving only its private and clock flags
+    (Linux)
+  - frame-reach: no code steps back from an address of a function's stack frame
+    that the function passes or stores to the frame's bytes below it (as
+    container_of does), nor past the object there: the bytes up to the next the
+    function accesses itself, unless a declared parameter's type says more
+  - kept-registers: a register a function must keep, and saves and restores,
+    holds no argument
+  - passed-on: an argument register a function only passes on as it found it
+    holds no argument where the function's declaration places no parameter in
+    it, where some call of the program leaves it undefined, or where it goes
+    past a variadic function's named parameters, to an undeclared import, or to
+    a call through a pointer after the last argument that call sets, and no call
+    sets it
+  - arguments-in-order: a call passes its arguments in order, each one set, so
+    past the parameters its callee's declaration or interface places it passes
+    nothing at or after the first argument register it leaves undefined or as an
+    earlier call may have left it
 
 folders (each under BINBUN_HOME if set, else under its XDG variable if set;
 `binbun paths` lists them with their sizes):
@@ -146,7 +157,7 @@ binbun eval types FILE [--debug PATH] [--totals]
 ```text
 binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                  [--disable-pass NAME]... [--debug PATH]
-                 [--view reading|exact] [--symbols[=always|never]]
+                 [--assume LIST] [--no-assume LIST] [--symbols[=always|never]]
                  [--types fixed|plain] [--declarations scoped|top]
                  [--names numbered|registers]
                  [--spacing paragraphs|compact]
@@ -168,7 +179,7 @@ binbun xrefs FILE --from FUNCTION
 ### binbun run
 
 ```text
-binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
+binbun run FILE FUNCTION --state STATE.toml [--assume LIST] [--no-assume LIST]
            [--types fixed|plain] [--declarations scoped|top]
            [--names numbered|registers] [--spacing paragraphs|compact]
            [--depth N] [--steps N] [--profile NAME|PATH]
@@ -177,8 +188,8 @@ binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
 ### binbun verify
 
 ```text
-binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
-              [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
+binbun verify FILE [FUNCTION] [--assume LIST] [--no-assume LIST] [--states N]
+              [--shaped N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
 binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
               [--seed N] [--fuel N] [--save DIR] [--states-full]
 ```
@@ -186,23 +197,24 @@ binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shape
 ### binbun why
 
 ```text
-binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
-binbun why FILE --all [--view reading|exact]
+binbun why FILE FUNCTION [VAR] [--assume LIST] [--no-assume LIST] [--project DIR]
+binbun why FILE --all [--assume LIST] [--no-assume LIST]
 binbun why FILE --global TARGET
 ```
 
 ### binbun origin
 
 ```text
-binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
-binbun origin FILE --sample N [--seed S] [--view reading|exact]
+binbun origin FILE FUNCTION VAR [--assume LIST] [--no-assume LIST] [--depth N]
+              [--steps N]
+binbun origin FILE --sample N [--seed S] [--assume LIST] [--no-assume LIST]
 ```
 
 ### binbun stages
 
 ```text
-binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
-              [--types fixed|plain] [--declarations scoped|top]
+binbun stages FILE FUNCTION [--assume LIST] [--no-assume LIST] [--stage NAME]
+              [--diff] [--types fixed|plain] [--declarations scoped|top]
               [--names numbered|registers] [--spacing paragraphs|compact]
               [--profile NAME|PATH]
 ```

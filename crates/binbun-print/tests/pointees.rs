@@ -47,7 +47,7 @@ fn loads(evidence: Evidence, offsets: &[u64]) -> (String, usize) {
 #[test]
 fn a_void_pointer_loaded_as_words_points_to_words() {
     let (c, casts) = loads(Evidence::Deduced, &[0, 4, 8]);
-    // The exact view's words are of alignment 1 (`binbun_i32_u`).
+    // The no-assumption C's words are of alignment 1 (`binbun_i32_u`).
     assert!(c.contains("binbun_i32_u *v;"), "{c}");
     assert!(c.contains("return *v + v[1] + v[2];"), "{c}");
     assert_eq!(casts, 0, "{c}");

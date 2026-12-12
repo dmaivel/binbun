@@ -27,7 +27,7 @@ use binbun_ast::verify::verify;
 use binbun_decompile::itanium::NONE;
 use binbun_decompile::pass::{self as l2, L2Env};
 use binbun_decompile::scopes::Scopes;
-use binbun_print::c::{self, HEADER, Opaque};
+use binbun_print::c::{self, HEADER, Mode};
 use binbun_print::layout;
 use binbun_print::style::{Placement, Style};
 use binbun_semantics::Declarations;
@@ -185,7 +185,7 @@ fn declared_at(f: &Function, var: VarId) -> Option<StmtId> {
 /// `f` as C, locals placed as `placement` says.
 fn c(f: &Function, placement: Placement) -> String {
     let style = Style::kr().with_declarations(placement);
-    let printed = c::function(f, &DECLARATIONS, &style, &|_: u64| None, Opaque::Calls)
+    let printed = c::function(f, &DECLARATIONS, &style, &|_: u64| None, Mode::default())
         .unwrap_or_else(|error| panic!("{error}"));
     layout::render(&printed.document, &style)
 }

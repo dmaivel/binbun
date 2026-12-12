@@ -25,7 +25,7 @@ use binbun_gui_view::search::{
     TextRows, immediate,
 };
 use binbun_gui_view::tabs::Opening;
-use binbun_gui_view::{FunctionId, View};
+use binbun_gui_view::{Assumptions, FunctionId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -54,7 +54,7 @@ pub enum FindKind {
     /// The listing's lines.
     Listing,
     /// A function's C in a view.
-    C(FunctionId, View),
+    C(FunctionId, Assumptions),
     /// A hex view's bytes in its space.
     Hex(Mode),
 }
@@ -381,7 +381,7 @@ impl Workspace {
         id: PaneId,
         query: &Query,
         function: FunctionId,
-        view: View,
+        view: Assumptions,
         origin: u64,
     ) -> Option<Hit> {
         let document = Arc::clone(self.session.as_ref()?.document(function, view)?);

@@ -460,8 +460,8 @@ def write(path, lines):
 
 # How the decompiler report names each tool.
 DECOMPILERS = {
-    "binbun": "binbun (exact)",
-    "binbun-reading": "binbun (reading view)",
+    "binbun": "binbun (no assumption)",
+    "binbun-reading": "binbun (every assumption)",
     "hexrays": "Hex-Rays",
     "ghidra": "Ghidra",
     "binja": "Binary Ninja",
@@ -596,8 +596,8 @@ def decompile_notes(results):
         else ""
     )
     lines += [
-        "**Running the tools.** binbun runs as `binbun decompile FILE --view exact` (exact C) and "
-        f"`binbun decompile FILE --view reading`, every function in parallel. {hexrays}"
+        "**Running the tools.** binbun runs as `binbun decompile FILE --assume none` (no "
+        f"assumption) and `binbun decompile FILE` (every assumption), every function in parallel. {hexrays}"
         "Ghidra runs in `analyzeHeadless` with `bench/decompile/ghidra/DecompileAll.java`, which "
         "does what File > Export Program > C/C++ does (its decompiler options and default "
         "timeout, its parallel decompiler, the same C) but keeps each function apart. angr runs "
@@ -735,8 +735,8 @@ def decompile_notes(results):
         "functions (its types are the binary's, not the headers'), so binbun gains nothing there.",
         f"- binbun's whole-file time runs on 16 CPUs, {alone} on one; Ghidra's decompiler runs "
         "in parallel too.",
-        "- binbun's exact C and reading view are counted as separate rows; the reading view "
-        "hides checks under stated assumptions.",
+        "- binbun's C under no assumption and under every assumption are counted as separate "
+        "rows; the assumptions hide the checks they rule out.",
         "- The first version of this page (binbun 49fc7f4) was scored with two errors, both "
         "fixed since and applied to every tool: binbun's `BINBUN_SYMBOL` annotations made the "
         "parser take some declarations for the next function's definition (186 of bash's "
@@ -771,7 +771,7 @@ def structure_apart(tool):
 
 
 def decompile_losses(results):
-    """Each score where another tool beats binbun's exact C, stated."""
+    """Each score where another tool beats binbun's C under no assumption, stated."""
     quality = results.get("quality", {})
     behaviour = {f["name"]: f for f in results.get("behaviour", {}).get("files", [])}
     losses = []
@@ -856,13 +856,13 @@ def decompile_losses(results):
     lines = ["", "## Where binbun loses", ""]
     if losses:
         lines.append(
-            "Every score above where another tool does better than binbun's exact C (for the "
+            "Every score above where another tool does better than binbun's C under no assumption (for the "
             "ratios: is nearer 1; the lines and locals ratios are a description, not a goal):"
         )
         lines.append("")
         lines += losses
     else:
-        lines.append("No score above has another tool ahead of binbun's exact C.")
+        lines.append("No score above has another tool ahead of binbun's C under no assumption.")
     return lines
 
 

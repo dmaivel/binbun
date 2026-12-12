@@ -9,7 +9,7 @@
 //!   Branches it proves go one way become jumps
 //!   ([`FoldBranches`](constant::FoldBranches)).
 //! - [`condition`]: branch conditions read as comparisons.
-//! - [`float`]: the reading view's floating-point assumptions: the
+//! - [`float`]: the assumptions' floating-point assumptions: the
 //!   controls a process starts with
 //!   ([`AssumeFloatControls`](float::AssumeFloatControls)), and results C
 //!   does not tell apart ([`AssumeFloatResults`](float::AssumeFloatResults)).

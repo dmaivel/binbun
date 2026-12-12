@@ -2,10 +2,10 @@
 //! never printed as a constant.
 //!
 //! - One the architecture leaves undefined ([`Unknown::Architecture`]),
-//!   which processors set differently: the exact view
+//!   which processors set differently: with calls
 //!   ([`Opaque::Calls`]) calls `binbun_defs.h`'s `binbun_undefined_bool()` or
 //!   `binbun_undefined_u8()` to `binbun_undefined_u128()`, which no
-//!   compiler folds, at each use; the reading view ([`Opaque::Asm`])
+//!   compiler folds, at each use; with `__asm` blocks ([`Opaque::Asm`])
 //!   gives it a register-style name after what the instruction leaves
 //!   undefined, `_OF_undefined` (one name per instruction and register: a
 //!   second instruction's is `_OF_undefined_2`).
@@ -25,10 +25,10 @@
 //! ([`Printer::declared_width`]). The others (at a landing pad, read
 //! before any write) still print as `0`, counted.
 //!
-//! The reading view hides, never lies: a local merged from several paths
+//! [`Opaque::Asm`] hides, never lies: a local merged from several paths
 //! is not assigned on a path where it would take a named unknown value
 //! other than the architecture's ([`unassigned`]), and a name used
-//! nowhere else is not declared. The exact view keeps every assignment.
+//! nowhere else is not declared. [`Opaque::Calls`] keeps every assignment.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -174,7 +174,7 @@ fn places(stmt: &Stmt) -> &[Place] {
     }
 }
 
-/// The assignments the reading view does not print: of a named unknown
+/// The assignments [`Opaque::Asm`] does not print: of a named unknown
 /// value that is not the architecture's ([`unassigned_value`]) to a local
 /// merged from several paths (written more than once), where no other
 /// write of the local can reach it (`v8 = (int64_t *)_RDX_clobbered_4;`
@@ -440,7 +440,7 @@ impl Printer<'_> {
         let ty = self.types.intern(Type::UInt(width));
         let helper = helper(width)
             .ok_or_else(|| self.unsupported(self.node, "unknown values over 128 bits"))?;
-        let mut value = if unknown.architectural() && self.opaque == Opaque::Calls {
+        let mut value = if unknown.architectural() && self.mode.opaque == Opaque::Calls {
             let (doc, _) = self.call_doc(vec![self.helper_name(&helper)], Vec::new(), 0);
             let mut value = self.named(String::new(), ty)?;
             value.doc = doc;

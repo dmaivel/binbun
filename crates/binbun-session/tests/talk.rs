@@ -17,13 +17,14 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{Key, Origin, Value};
 use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceItem, EvidenceRef, Mention, SuggestionState,
 };
 use binbun_session::{
-    Bounds, Corrections, Event, Lineage, Located, Options, Say, Session, Stage, Suggesting, Typed,
-    View,
+    Assumptions, Bounds, Corrections, Event, Lineage, Located, Options, Say, Session, Stage,
+    Suggesting, Typed,
 };
 use common::Scratch;
 
@@ -80,7 +81,7 @@ fn a_thread_on_a_c_line_follows_its_address_across_a_reanalysis_that_renumbers_f
     // `checked` (after `classify`, whose padding gets a function).
     let checked = entry(&session, "checked");
     let before = session.database().unwrap().function_at(checked).unwrap();
-    let document = session.document_view(before, View::Exact).unwrap();
+    let document = session.document_under(before, Assumptions::NONE).unwrap();
     // Its last line made from an instruction: the anchor is that
     // instruction, the line where it first prints.
     let (address, line) = (0..document.lines().len())
@@ -93,7 +94,7 @@ fn a_thread_on_a_c_line_follows_its_address_across_a_reanalysis_that_renumbers_f
     let quote = document.line_text(line).trim().to_owned();
     let anchor = Anchor::Line {
         function: checked,
-        reading: false,
+        assume: AssumeSet(Assumptions::NONE),
         address,
     };
     let thread = session.open_thread(anchor.clone(), &quote).unwrap();
@@ -127,14 +128,14 @@ fn a_thread_on_a_c_line_follows_its_address_across_a_reanalysis_that_renumbers_f
     assert_eq!(now.threads_of(checked)[0].id, thread);
     let Located::Line {
         function,
-        view,
+        assume,
         line: Some(line),
     } = now.locate(&anchor)
     else {
         panic!("not on a line: {:?}", now.locate(&anchor));
     };
-    assert_eq!((function, view), (after, View::Exact));
-    let document = now.document_view(after, View::Exact).unwrap();
+    assert_eq!((function, assume), (after, Assumptions::NONE));
+    let document = now.document_under(after, Assumptions::NONE).unwrap();
     assert!(document.provenance.addresses_of(line).contains(&address));
     assert_eq!(document.line_text(line).trim(), quote);
     // A thread on a function that is gone is detached.
@@ -292,19 +293,19 @@ fn evidence_asked_again_is_marked_stale_where_the_analysis_now_says_otherwise() 
     // `loop_sum`'s local `result`.
     let checked = entry(&session, "loop_sum");
     let id = session.database().unwrap().function_at(checked).unwrap();
-    let document = session.document_view(id, View::Exact).unwrap();
+    let document = session.document_under(id, Assumptions::NONE).unwrap();
     let (&var, _) = document
         .defaults
         .iter()
         .find(|(_, name)| *name == "result")
         .unwrap();
-    let variable = session.variable(id, View::Exact, var).unwrap();
+    let variable = session.variable(id, Assumptions::NONE, var).unwrap();
     let mut evidence = Evidence {
         items: vec![
             EvidenceItem {
                 reference: EvidenceRef::Why {
                     function: checked,
-                    reading: false,
+                    assume: AssumeSet(Assumptions::NONE),
                     variable: variable.clone(),
                 },
                 quote: None,
@@ -312,7 +313,7 @@ fn evidence_asked_again_is_marked_stale_where_the_analysis_now_says_otherwise() 
             EvidenceItem {
                 reference: EvidenceRef::Lines {
                     function: checked,
-                    reading: false,
+                    assume: AssumeSet(Assumptions::NONE),
                     lines: vec![0],
                 },
                 quote: None,

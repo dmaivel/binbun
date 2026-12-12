@@ -29,7 +29,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use binbun::cfg::{BlockId, FunctionId};
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun::locations::Locations;
 use binbun_debugger::frames::{Base, StackOffsets, dwarf_number};
 use binbun_debugger::target::Target;
@@ -130,13 +130,13 @@ pub struct Function {
 }
 
 /// A line of a function's C: its number (from 0) in the function's
-/// document in `view`, and its text.
+/// document under `assume`, and its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     /// The function.
     pub function: FunctionId,
-    /// The view of the document it is a line of.
-    pub view: View,
+    /// The assumptions of the document it is a line of.
+    pub assume: Assumptions,
     /// Its number, from 0 ([`Document::lines`]).
     pub number: usize,
     /// Its text.
@@ -201,20 +201,25 @@ pub(crate) fn function_holding(session: &Session, address: u64) -> Option<Functi
     holding(session, address).into_iter().next()
 }
 
-/// The first line of `function`'s C in `view` made from the instruction at
+/// The first line of `function`'s C under `assume` made from the instruction at
 /// the static `address`, if the function prints.
-fn line_of(session: &Session, function: FunctionId, view: View, address: u64) -> Option<Line> {
-    let document = session.document_here(function, view).ok()?;
+fn line_of(
+    session: &Session,
+    function: FunctionId,
+    assume: Assumptions,
+    address: u64,
+) -> Option<Line> {
+    let document = session.document_here(function, assume).ok()?;
     let number = document.lines_of(address).next()?;
     Some(Line {
         function,
-        view,
+        assume,
         number,
         text: document.line_text(number).to_owned(),
     })
 }
 
-/// Function `function`'s locations in `view`, of `document` (its
+/// Function `function`'s locations under `assume`, of `document` (its
 /// decompilation there), made once per decompilation.
 fn locations(session: &Session, document: &Document) -> Option<Arc<Locations>> {
     let database = session.database()?;
@@ -222,7 +227,7 @@ fn locations(session: &Session, document: &Document) -> Option<Arc<Locations>> {
         &session.shared,
         database,
         document.function,
-        document.view,
+        document.assume,
         &document.decompiled,
     )
 }
@@ -230,7 +235,7 @@ fn locations(session: &Session, document: &Document) -> Option<Arc<Locations>> {
 /// The database's stack pointer tables and save slots, as the unwinder
 /// asks for them at static addresses of the main image: those of the
 /// function holding the address (of those whose blocks hold it, the one
-/// with the greatest entry at or below it) in the exact view, from its
+/// with the greatest entry at or below it) under no assumption, from its
 /// location table ([`Locations::stack_pointer`]), made once per
 /// decompilation.
 #[derive(Debug)]
@@ -252,7 +257,10 @@ impl<'s> Offsets<'s> {
             .filter(|function| function.entry <= pc)
             .max_by_key(|function| function.entry)
             .or_else(|| candidates.first())?;
-        let document = self.session.document_here(chosen.id, View::Exact).ok()?;
+        let document = self
+            .session
+            .document_here(chosen.id, Assumptions::NONE)
+            .ok()?;
         locations(self.session, &document)
     }
 

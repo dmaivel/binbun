@@ -33,8 +33,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use binbun_session::Conflict;
 use binbun_session::journal::{EngineVersion, Key, PublicKey, Value};
+use binbun_session::{Assumptions, Conflict};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
@@ -758,12 +758,12 @@ pub fn trust_text(trust: &Trust, name: &str) -> (String, bool) {
 pub enum Place {
     /// The listing.
     Listing,
-    /// A function's C: its entry, the view, the line.
+    /// A function's C: its entry, its assumptions, the line.
     C {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions its C is decompiled under.
+        assume: Assumptions,
         /// The line.
         line: u32,
     },
@@ -2377,7 +2377,7 @@ mod tests {
         };
         let c = Place::C {
             function: 0x1E680,
-            reading: true,
+            assume: Assumptions::ALL,
             line: 9,
         };
         let here = Whereabouts::of(&at(c), Some("push_stream".to_owned()));

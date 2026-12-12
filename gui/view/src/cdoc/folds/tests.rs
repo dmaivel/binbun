@@ -12,7 +12,7 @@ use binbun_ast::ir::{Function as Ast, Node, Origin, StmtId};
 use binbun_ast::types::{TypeId, Types};
 use binbun_print::document::TokenKind;
 use binbun_semantics::core::Id as _;
-use binbun_session::View;
+use binbun_session::Assumptions;
 use binbun_ssa::ir::Function as L1;
 
 use super::{FoldKey, Folds, Region, Shown};
@@ -110,7 +110,7 @@ fn doc(lines: &[(&str, &[u64])]) -> CDocument {
     CDocument::from_parts(
         FunctionId::from_raw(0),
         0x1000,
-        View::Exact,
+        Assumptions::NONE,
         text,
         spans,
         BTreeMap::new(),

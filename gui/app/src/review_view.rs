@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use binbun_gui_view::View;
+use binbun_gui_view::Assumptions;
 use binbun_gui_view::collab::local_full;
 use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::review::{
@@ -227,7 +227,7 @@ impl Workspace {
         let core = session.core();
         self.review.before.insert(key, Before::Making);
         let made = cx.background_executor().spawn(async move {
-            match core.change_documents(function, View::Reading, id) {
+            match core.change_documents(function, Assumptions::ALL, id) {
                 Ok(Some((before, after))) => {
                     Before::Diff(review::line_diff(&before.text, &after.text).into())
                 }

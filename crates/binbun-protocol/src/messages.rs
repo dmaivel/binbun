@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hex;
-use crate::types::{HistoryItem, RevisionData, Viewed};
+use crate::types::{AssumeData, HistoryItem, RevisionData};
 use crate::write::Write;
 
 /// The methods, by name.
@@ -326,9 +326,9 @@ pub struct Text {
     /// The function's entry.
     #[serde(with = "hex")]
     pub entry: u64,
-    /// The view.
+    /// The assumptions (every one by default).
     #[serde(default)]
-    pub view: Viewed,
+    pub assume: AssumeData,
 }
 
 /// How far a client knows one chain of changes.

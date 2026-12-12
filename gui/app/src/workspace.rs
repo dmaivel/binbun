@@ -34,7 +34,7 @@ use binbun_gui_view::selection::{Lines, Text, TextPos};
 use binbun_gui_view::session::project::{self, Project};
 use binbun_gui_view::session::{Event, Session, StringItem};
 use binbun_gui_view::settings::{
-    self, CView, FeatureMap, File, KEY_BINDINGS, ListingView, Numbers, PAGES, Setting, Settings,
+    self, FeatureMap, File, KEY_BINDINGS, ListingView, Numbers, PAGES, Setting, Settings,
     Theme as ThemeSetting, Watch,
 };
 use binbun_gui_view::slices::{self, Chosen, Slice};
@@ -42,7 +42,7 @@ use binbun_gui_view::structedit::StructTarget;
 use binbun_gui_view::symbols::Bar;
 use binbun_gui_view::tabs::{Opening, Places, retarget};
 use binbun_gui_view::unified::UnifiedPane;
-use binbun_gui_view::{Answer, FunctionId, Node, NumberForm, Stage, View};
+use binbun_gui_view::{Answer, Assumptions, FunctionId, Node, NumberForm, Stage};
 use binbun_session::journal::Origin;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::input::InputState;
@@ -103,7 +103,7 @@ pub enum TabKind {
         /// The function, once the cursor is in one.
         function: Option<FunctionId>,
         /// The view.
-        view: View,
+        view: Assumptions,
     },
     /// The settings.
     Settings,
@@ -191,8 +191,8 @@ pub struct CState {
     pub restore: Option<(Anchor, usize)>,
     /// The address the cursor goes to when the document arrives.
     pub target: Option<u64>,
-    /// The reading view's line whose reveal mark the pointer is on (its
-    /// card shows the exact C there).
+    /// The line (of C under assumptions) whose reveal mark the pointer is on (its
+    /// card shows the C under none there).
     pub reveal: Option<usize>,
 }
 
@@ -419,7 +419,7 @@ pub enum Link {
         /// The function.
         function: FunctionId,
         /// The view.
-        view: View,
+        view: Assumptions,
         /// The token.
         span: usize,
         /// Its instructions.
@@ -466,7 +466,7 @@ pub struct Clocks {
     /// When the window opened.
     pub opened: Option<Instant>,
     /// C requests sent, by function and view.
-    pub requests: HashMap<(FunctionId, bool), Instant>,
+    pub requests: HashMap<(FunctionId, Assumptions), Instant>,
     /// When the last rename was committed.
     pub rename: Option<Instant>,
     /// When the last correction of recovery was made.
@@ -1553,8 +1553,13 @@ impl Workspace {
             .or_else(|| self.functions.first().map(|&(entry, _)| entry))
     }
 
-    fn on_document(&mut self, function: FunctionId, view: View, document: Option<&Arc<CDocument>>) {
-        let k = (function, view == View::Reading);
+    fn on_document(
+        &mut self,
+        function: FunctionId,
+        view: Assumptions,
+        document: Option<&Arc<CDocument>>,
+    ) {
+        let k = (function, view);
         if let Some(sent) = self.clocks.requests.remove(&k) {
             trace!(
                 "C request → document: {:.1} ms ({} lines)",
@@ -1571,7 +1576,7 @@ impl Workspace {
         let Some(document) = document else {
             return;
         };
-        self.find_reveals(function);
+        self.find_reveals(function, view);
         let ids: Vec<PaneId> = self.layout.panes().map(|p| p.id).collect();
         for id in ids {
             let shows = matches!(
@@ -1623,7 +1628,7 @@ impl Workspace {
         if self.session.as_ref().is_none_or(|s| s.database().is_none()) {
             return;
         }
-        let mut wanted: Vec<(FunctionId, View)> = self
+        let mut wanted: Vec<(FunctionId, Assumptions)> = self
             .layout
             .panes()
             .filter_map(|p| match p.tabs.get(p.active).map(|t| &t.content) {
@@ -1647,24 +1652,22 @@ impl Workspace {
                 | None => None,
             })
             .collect();
-        // A reading view's reveals show the exact C: it comes along.
-        let exact: Vec<(FunctionId, View)> = wanted
+        // The reveals of C under assumptions show the C under none: it
+        // comes along.
+        let exact: Vec<(FunctionId, Assumptions)> = wanted
             .iter()
             .filter(|&&(f, view)| {
-                view == View::Reading
+                !view.is_empty()
                     && self
                         .session
                         .as_ref()
                         .and_then(|s| s.document(f, view))
                         .is_some_and(|d| !d.assumed().is_empty())
             })
-            .map(|&(f, _)| (f, View::Exact))
+            .map(|&(f, _)| (f, Assumptions::NONE))
             .collect();
         wanted.extend(exact);
-        let view = match self.settings.c_view {
-            CView::Reading => View::Reading,
-            CView::Exact => View::Exact,
-        };
+        let view = self.settings.c_assume;
         if let Some(f) = self.peek.as_ref().and_then(|p| p.peek.function) {
             wanted.push((f, view));
         }
@@ -1676,7 +1679,7 @@ impl Workspace {
             if session.ensure(function, view) {
                 self.clocks
                     .requests
-                    .insert((function, view == View::Reading), Instant::now());
+                    .insert((function, view), Instant::now());
             }
         }
         self.ensure_stages();
@@ -2168,11 +2171,8 @@ impl Workspace {
     }
 
     /// The view new C tabs open in.
-    pub fn default_view(&self) -> View {
-        match self.settings.c_view {
-            CView::Reading => View::Reading,
-            CView::Exact => View::Exact,
-        }
+    pub fn default_view(&self) -> Assumptions {
+        self.settings.c_assume
     }
 
     /// Whether the theme is dark now.
@@ -2449,13 +2449,7 @@ impl Workspace {
             forward: self
                 .focused_trail_ref()
                 .is_some_and(binbun_gui_view::history::History::can_forward),
-            reading: matches!(
-                kind,
-                Some(TabKind::C {
-                    view: View::Reading,
-                    ..
-                })
-            ),
+            assumed: matches!(kind, Some(TabKind::C { view, .. }) if !view.is_empty()),
             settings: kind == Some(&TabKind::Settings),
             ir: self.shows_ir(id),
             ir_diff: self.shows_ir(id) && self.panes.get(&id).is_some_and(|s| s.ir.diff),
@@ -2827,7 +2821,7 @@ impl Workspace {
             Command::OpenGraphInSplit => self.open_graph_in_split(window, cx),
             Command::FitGraph => self.fit_graph(id),
             Command::ToggleOverview => self.overview = !self.overview,
-            Command::ToggleReadingView => self.toggle_view(id),
+            Command::ToggleAssumptions => self.toggle_view(id),
             Command::ShowInIr => self.show_in_ir(window, cx),
             Command::IrPreviousStage => self.ir_step(id, -1),
             Command::IrNextStage => self.ir_step(id, 1),
@@ -3035,27 +3029,31 @@ impl Workspace {
         }
     }
 
-    /// Switches pane `id`'s C between the reading view and the exact C,
-    /// the cursor kept on its instruction.
+    /// Switches pane `id`'s C between every assumption and none, the
+    /// cursor kept on its instruction.
     pub fn toggle_view(&mut self, id: PaneId) {
-        let address = self.cursor_address(id);
-        if let Some(TabKind::C { view, .. }) = self.layout.active_mut(id) {
-            *view = match view {
-                View::Exact => View::Reading,
-                View::Reading => View::Exact,
+        if let Some(TabKind::C { view, .. }) = self.layout.active(id) {
+            let to = if view.is_empty() {
+                Assumptions::ALL
+            } else {
+                Assumptions::NONE
             };
+            self.set_view(id, to);
+        }
+    }
+
+    /// Shows pane `id`'s C under the assumptions `to`, the cursor kept on
+    /// its instruction.
+    pub fn set_view(&mut self, id: PaneId, to: Assumptions) {
+        let address = self.cursor_address(id);
+        match self.layout.active_mut(id) {
+            Some(TabKind::C { view, .. }) if *view != to => *view = to,
+            Some(_) | None => return,
         }
         if let Some(address) = address {
             self.set_cursor(id, address, false);
         }
         self.ensure_documents();
-    }
-
-    /// Sets pane `id`'s C view.
-    pub fn set_view(&mut self, id: PaneId, to: View) {
-        if matches!(self.layout.active(id), Some(TabKind::C { view, .. }) if *view != to) {
-            self.toggle_view(id);
-        }
     }
 
     /// Moves the focus between a listing and a C pane (Tab), the cursor

@@ -40,7 +40,7 @@ int32_t classify(int64_t a1)
 }
 ```
 
-This is recovered C, not the original source. Here the parameter remains width-based, despite the comparison using 32 bits. **Analysis → Why…** explains the evidence. Hover or select the C to find the instructions behind it. The **Reading View** and **Exact C** controls choose how much machine-level detail to show; read [The decompiler](@/docs/decompiler.md) before treating either as source code.
+This is recovered C, not the original source. Here the parameter remains width-based, despite the comparison using 32 bits. **Analysis → Why…** explains the evidence. Hover or select the C to find the instructions behind it. The **Assumptions** submenu of a C pane's view menu chooses how much machine-level detail to show; read [The decompiler](@/docs/decompiler.md) before treating either as source code.
 
 ## Make and save an edit
 

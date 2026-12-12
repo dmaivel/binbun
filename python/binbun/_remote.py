@@ -33,7 +33,7 @@ import weakref
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal, TypeAlias, Union, cast
 
-from binbun._enums import Stage, View
+from binbun._enums import Assumption, Stage
 from binbun._errors import (
     CapabilityError,
     InvalidAddressError,
@@ -79,10 +79,29 @@ def _hex(address: int) -> str:
     return f"{address:#x}"
 
 
-def _view(view: View | str | None) -> str:
-    if view is None:
-        return View.READING.value
-    return View(view).value
+def _assume(assume: Assumption | str | Iterable[Assumption | str] | None) -> frozenset[Assumption]:
+    """The assumptions ``assume`` names (``None``: every one), as ``assume=``
+    takes them: ``"all"``, ``"none"``, names parted by commas, an
+    ``Assumption``, or an iterable of them."""
+    if assume is None or assume == "all":
+        return frozenset(Assumption)
+    if assume == "none":
+        return frozenset()
+    if isinstance(assume, Assumption):
+        return frozenset((assume,))
+    if isinstance(assume, str):
+        return frozenset(Assumption(name.strip()) for name in assume.split(","))
+    return frozenset(name if isinstance(name, Assumption) else Assumption(name) for name in assume)
+
+
+def _assume_text(assume: frozenset[Assumption]) -> str:
+    """``assume`` as the protocol sends it: ``"all"``, ``"none"``, or names
+    parted by commas."""
+    if assume == frozenset(Assumption):
+        return "all"
+    if not assume:
+        return "none"
+    return ",".join(assumption.value for assumption in Assumption if assumption in assume)
 
 
 _NOTIFICATIONS: dict[type, str] = {
@@ -168,24 +187,25 @@ class RemoteDocument:
     """A function's C as the server prints it."""
 
     function: RemoteFunction
-    view: View
+    assume: frozenset[Assumption]
     text: str
 
     @property
     def lines(self) -> list[RemoteCLine]:
         """Its lines, from 0."""
-        return [RemoteCLine(self.function, self.view, n, text) for n, text in enumerate(self.text.split("\n"))]
+        return [RemoteCLine(self.function, self.assume, n, text) for n, text in enumerate(self.text.split("\n"))]
 
 
 @dataclasses.dataclass(frozen=True)
 class RemoteCLine:
     """A line of a function's C as the server prints it: its ``function``,
-    the ``view``, its ``number`` (from 0) and ``text``. As evidence
-    (``evidence=[...]``, alone or in a list of one document's lines):
-    these lines of its function's C in its view."""
+    the assumptions its C is under (``assume``), its ``number`` (from 0)
+    and ``text``. As evidence (``evidence=[...]``, alone or in a list of
+    one document's lines): these lines of its function's C under those
+    assumptions."""
 
     function: RemoteFunction
-    view: View
+    assume: frozenset[Assumption]
     number: int
     text: str
 
@@ -193,7 +213,7 @@ class RemoteCLine:
         return {
             "kind": "lines",
             "function": _hex(self.function.entry),
-            "view": self.view.value,
+            "assume": _assume_text(self.assume),
             "lines": [self.number],
         }
 
@@ -240,9 +260,14 @@ class RemoteFunction:
         """Its blocks' address ranges, merged: ``(start, end)`` pairs."""
         return [(int(r["start"], 16), int(r["end"], 16)) for r in self._info()["ranges"]]
 
-    def decompile(self, *, view: View | str | None = None, timeout: float | None = None) -> RemoteDocument:
-        """Its C as text."""
-        return self._db.decompile(self, view=view, timeout=timeout)
+    def decompile(
+        self,
+        *,
+        assume: Assumption | str | Iterable[Assumption | str] | None = None,
+        timeout: float | None = None,
+    ) -> RemoteDocument:
+        """Its C as text, under ``assume`` (every assumption by default)."""
+        return self._db.decompile(self, assume=assume, timeout=timeout)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, RemoteFunction) and other._db is self._db and other.entry == self.entry
@@ -533,14 +558,21 @@ class RemoteDatabase:
         )
 
     def decompile(
-        self, function: object, *, view: View | str | None = None, timeout: float | None = None
+        self,
+        function: object,
+        *,
+        assume: Assumption | str | Iterable[Assumption | str] | None = None,
+        timeout: float | None = None,
     ) -> RemoteDocument:
         """The C of ``function`` (a ``RemoteFunction`` or its entry) as the
-        server prints it; ``TimeoutError`` after ``timeout`` seconds (the
-        server goes on)."""
+        server prints it under ``assume`` (every assumption by default);
+        ``TimeoutError`` after ``timeout`` seconds (the server goes on)."""
         entry = _entry(function)
-        text = self._connection.call("c.text", {"entry": _hex(entry), "view": _view(view)}, timeout=timeout)
-        return RemoteDocument(RemoteFunction(self, entry), View(_view(view)), str(text))
+        assumed = _assume(assume)
+        text = self._connection.call(
+            "c.text", {"entry": _hex(entry), "assume": _assume_text(assumed)}, timeout=timeout
+        )
+        return RemoteDocument(RemoteFunction(self, entry), assumed, str(text))
 
     def transaction(self, label: str, *, author: str | None = None, wait: bool = True) -> RemoteTransaction:
         """A transaction: one undo step labelled ``label``."""
@@ -627,7 +659,7 @@ def connect(
     label: str | None = None,
     author: str | None = None,
     agent: str | None = None,
-    protocol: tuple[int, int] = (1, 1),
+    protocol: tuple[int, int] = (2, 2),
 ) -> RemoteDatabase | Database:
     """Connects to a running binbun GUI (or a script's ``db.serve()``): the
     database at ``target`` (a path, or a file name: ``"libc.so.6"``;

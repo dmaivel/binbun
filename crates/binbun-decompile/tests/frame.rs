@@ -144,7 +144,7 @@ fn lowered(l1: &Function) -> Ast {
     lowered_assuming(l1, false)
 }
 
-/// [`lowered`], under the reading view's assumption that no code steps
+/// [`lowered`], under the assumption that no code steps
 /// back from a stack address if `forward`.
 fn lowered_assuming(l1: &Function, forward: bool) -> Ast {
     let convention = Convention {

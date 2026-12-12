@@ -569,7 +569,8 @@ class Frame:
         target._fresh(self._generation)
         if self.function is None or self.address is None:
             raise DebuggerError(f"frame {self.index} is in none of the database's functions")
-        # The engine's values are of the exact view's L2: their types too.
+        # The engine's values are of the L2 under no assumption: their
+        # types too.
         types = target._l2(self.function).types
         found = _debug._frame_variables(
             target._native, target.db, self.live_address, self.cfa, self.how, list(self.registers.items())
@@ -620,7 +621,7 @@ class Value:
 
     @property
     def type(self) -> Type:
-        """Its type, of the frame's function's L2 in the exact view."""
+        """Its type, of the frame's function's L2 under no assumption."""
         return self._types[self._native.type_id]
 
     @property
@@ -1401,9 +1402,9 @@ class Target:
             raise StaleHandleError("read at an earlier stop: the program resumed since (frames and values are of the stop they were read at)")
 
     def _l2(self, function: Function) -> L2:
-        """`function`'s L2 in the exact view, kept per revision of the
+        """`function`'s L2 under no assumption, kept per revision of the
         database (a rename prints it again)."""
-        document = function.decompile(view="exact")
+        document = function.decompile(assume="none")
         revision = document.revision
         key = (function.entry, revision.analysis, revision.edits)
         l2 = self._l2s.get(key)

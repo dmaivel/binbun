@@ -3,6 +3,7 @@ from typing import TypeAlias, Union
 from binbun._enums import (
     Access as Access,
     Arch as Arch,
+    Assumption as Assumption,
     BranchKind as BranchKind,
     Format as Format,
     Machine as Machine,
@@ -13,7 +14,6 @@ from binbun._enums import (
     TextOptions as TextOptions,
     TokenKind as TokenKind,
     Unit as Unit,
-    View as View,
     XrefKind as XrefKind,
 )
 from binbun._errors import (
@@ -248,6 +248,7 @@ __all__ = [
     "Address",
     "AddressLike",
     "Arch",
+    "Assumption",
     "BinbunError",
     "Block",
     "Bookmarks",
@@ -355,7 +356,6 @@ __all__ = [
     "UnsupportedError",
     "Use",
     "Verification",
-    "View",
     "Xref",
     "XrefKind",
     "XrefTable",

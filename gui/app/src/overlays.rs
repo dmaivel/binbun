@@ -70,7 +70,7 @@ impl Workspace {
     // ---- cards ----
 
     /// A card over the panes (the peek card, the why card, a reveal's
-    /// exact C): the popover surface, a border the editor's colour does not
+    /// the C under none): the popover surface, a border the editor's colour does not
     /// swallow and a shadow lifting it off the text under it.
     pub fn card(&self) -> Div {
         let theme = self.theme;

@@ -15,7 +15,7 @@
 mod common;
 
 use binbun_ast::ir::{Callee, Expr, ExprId, Function, Origin, Stmt};
-use binbun_print::c::{self, Opaque, Unknowns};
+use binbun_print::c::{self, Mode, Opaque, Unknowns};
 use binbun_print::layout;
 use binbun_print::style::Style;
 use binbun_semantics::ir::{Binary, RegisterId};
@@ -24,9 +24,11 @@ use common::{Builder, DECLARATIONS, Scratch, compilers, warnings};
 
 const RDI: RegisterId = RegisterId(0);
 
-/// `f` printed in the view `opaque` stands for, and its unknowns.
+/// `f` printed with `opaque`, aligned and in the default floating-point
+/// environment where that is `__asm` blocks (as under every assumption), and its unknowns.
 fn printed(f: &Function, opaque: Opaque) -> (String, Unknowns) {
-    let printed = c::function(f, &DECLARATIONS, &Style::kr(), &|_: u64| None, opaque).unwrap();
+    let printed =
+        c::function(f, &DECLARATIONS, &Style::kr(), &|_: u64| None, mode(opaque)).unwrap();
     assert_eq!(printed.counts.unplanned, 0);
     (
         layout::render(&printed.document, &Style::kr()),
@@ -314,7 +316,7 @@ fn a_landing_pads_value_still_prints_as_zero_and_is_counted() {
 }
 
 #[test]
-fn the_reading_view_leaves_a_merged_local_unassigned_where_nothing_reaches() {
+fn every_assumption_leaves_a_merged_local_unassigned_where_nothing_reaches() {
     let (text, unknowns) = printed(&merged(), Opaque::Asm);
     let lines = lines(&text);
     // `v` not assigned on the path the call at 0x4010 left `rdi`, nor `u`
@@ -346,7 +348,7 @@ fn the_reading_view_leaves_a_merged_local_unassigned_where_nothing_reaches() {
             ..Unknowns::default()
         }
     );
-    // The exact view keeps every assignment.
+    // The C under no assumption keeps every assignment.
     let (text, unknowns) = printed(&merged(), Opaque::Calls);
     for kept in ["0x4010", "0x4050", "a1 == 3"] {
         assert!(text.contains(kept), "{kept} in\n{text}");
@@ -371,7 +373,7 @@ fn named_unknowns_compile_without_warnings() {
     let scratch = Scratch::new("unknowns");
     for f in [widened(), leftovers(), landing(), merged(), under()] {
         for opaque in [Opaque::Calls, Opaque::Asm] {
-            // The reading view's merged local is unassigned on a path, which
+            // The assumptions' merged local is unassigned on a path, which
             // compilers warn of.
             let unassigned = opaque == Opaque::Asm && f.address == 0x4000;
             let (text, _) = printed(&f, opaque);
@@ -385,5 +387,16 @@ fn named_unknowns_compile_without_warnings() {
                 }
             }
         }
+    }
+}
+
+/// The mode printing with `opaque`, as every assumption has it where that
+/// is `__asm` blocks.
+fn mode(opaque: Opaque) -> Mode {
+    let assumed = opaque == Opaque::Asm;
+    Mode {
+        opaque,
+        aligned: assumed,
+        float_defaults: assumed,
     }
 }

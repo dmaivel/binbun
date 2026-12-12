@@ -27,7 +27,8 @@ use binbun_session::search::{
     ByteMode, BytePattern, Matcher, Query, Search, Source, TextHit, TextRows,
 };
 use binbun_session::{
-    Answer, Options, Placement, Question, Revision, Session, Stage, Unanswered, View, Waited, Wake,
+    Answer, Assumptions, Options, Placement, Question, Revision, Session, Stage, Unanswered,
+    Waited, Wake,
 };
 use common::Scratch;
 
@@ -174,12 +175,12 @@ fn answers_are_waited_for_kept_and_cancelled() {
         .unwrap()
         .find_function("loop_sum")
         .unwrap();
-    let asked = session.ask(id, View::Exact, Question::Verify(None));
+    let asked = session.ask(id, Assumptions::NONE, Question::Verify(None));
     let Ok(Answer::Verified(verified)) = asked.wait(None) else {
         panic!("not verified");
     };
     // Asked again: the kept answer, at once.
-    let again = session.ask(id, View::Exact, Question::Verify(None));
+    let again = session.ask(id, Assumptions::NONE, Question::Verify(None));
     let Ok(Answer::Verified(kept)) = again.wait(Some(Duration::ZERO)) else {
         panic!("not kept");
     };
@@ -190,10 +191,10 @@ fn answers_are_waited_for_kept_and_cancelled() {
         .unwrap()
         .find_function("checked")
         .unwrap();
-    let cancelled = session.ask(checked, View::Exact, Question::Verify(None));
+    let cancelled = session.ask(checked, Assumptions::NONE, Question::Verify(None));
     cancelled.cancel();
     assert_eq!(cancelled.wait(None).unwrap_err(), Unanswered::Cancelled);
-    let next = session.ask(checked, View::Reading, Question::Explain);
+    let next = session.ask(checked, Assumptions::ALL, Question::Explain);
     assert!(matches!(next.wait(None), Ok(Answer::Explained(Ok(_)))));
     // A closed session answers nothing more: a question answered in time keeps its answer, one
     // under way when it closes is cancelled (`close` cancels), and one not yet started is dropped.
@@ -203,7 +204,7 @@ fn answers_are_waited_for_kept_and_cancelled() {
         .unwrap()
         .find_function("classify")
         .unwrap();
-    let asked = session.ask(classify, View::Reading, Question::Stages);
+    let asked = session.ask(classify, Assumptions::ALL, Question::Stages);
     Arc::into_inner(session).unwrap().close();
     assert!(matches!(
         asked.wait(Some(Duration::from_secs(60))),
@@ -307,6 +308,10 @@ fn a_line_comes_from_every_instruction_folded_into_it() {
         0x123a, 0x123c, 0x1241,
     ]
     .to_vec();
+    // The loop and its one statement on one line.
+    let mut for_line = division;
+    for_line.extend([0x1203, 0x120a, 0x1219, 0x1243, 0x1246]);
+    for_line.sort_unstable();
     lines(
         "loop_sum",
         &[
@@ -314,14 +319,15 @@ fn a_line_comes_from_every_instruction_folded_into_it() {
                 "int32_t loop_sum(int32_t a1)",
                 &[0x11f0, 0x11f4, 0x11fc, 0x1205],
             ),
-            ("if (a1 <= 0)", &[0x11f8, 0x11fa]),
-            ("return 0;", &[0x1260, 0x1262, 0x1264, 0x1268, 0x126c]),
+            (
+                "if (a1 <= 0) return 0;",
+                &[0x11f8, 0x11fa, 0x1260, 0x1262, 0x1264, 0x1268, 0x126c],
+            ),
             ("int32_t result = 0;", &[0x1201]),
             (
-                "for (int32_t i = 0; i < a1; i++)",
-                &[0x1203, 0x120a, 0x1219, 0x1243, 0x1246],
+                "for (int32_t i = 0; i < a1; i++) result += checked(i % 7);",
+                for_line.as_slice(),
             ),
-            ("result += checked(i % 7);", division.as_slice()),
             (
                 "return result;",
                 &[0x1248, 0x124a, 0x124f, 0x1254, 0x1258, 0x125c],
@@ -451,7 +457,8 @@ fn searches_find_the_listing_the_c_and_bytes_as_shown() {
         .unwrap()
         .unwrap(),
     );
-    let hits = drain(session.search_text(Some(&listing), Some(View::Exact), &matcher, &quiet()));
+    let hits =
+        drain(session.search_text(Some(&listing), Some(Assumptions::NONE), &matcher, &quiet()));
     // The call in the listing and in the C, both in `checked`.
     assert!(hits.iter().any(|h| h.source == Source::Listing
         && h.function == Some(checked_entry)
@@ -518,7 +525,7 @@ fn a_declaration_every_function_prints_is_listed_once_and_is_no_code() {
         .unwrap()
         .unwrap(),
     );
-    let hits = drain(session.search_text(None, Some(View::Exact), &matcher, &quiet()));
+    let hits = drain(session.search_text(None, Some(Assumptions::NONE), &matcher, &quiet()));
     let declared = |hit: &TextHit| hit.text.starts_with("extern struct struct_fill_1 record;");
     // Every function's copy is a declaration of no function, at `record`.
     let copies: Vec<&TextHit> = hits.iter().filter(|h| declared(h)).collect();
@@ -569,7 +576,7 @@ fn a_declaration_every_function_prints_is_listed_once_and_is_no_code() {
         "{}",
         document.text
     );
-    let found = drain(session.search_immediate(None, Some(View::Exact), 48, &quiet()));
+    let found = drain(session.search_immediate(None, Some(Assumptions::NONE), 48, &quiet()));
     assert!(
         found
             .iter()

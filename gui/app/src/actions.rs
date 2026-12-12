@@ -118,7 +118,7 @@ command_actions!(
     OpenGraphInSplit,
     FitGraph,
     ToggleOverview,
-    ToggleReadingView,
+    ToggleAssumptions,
     ShowInIr,
     IrPreviousStage,
     IrNextStage,

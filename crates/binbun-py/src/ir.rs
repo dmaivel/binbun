@@ -24,7 +24,7 @@
 //! - `indices`: expression id → the signed values the engine proved for it
 //!   as an index of an access (`Function::indices`), `(lo, hi)`.
 //! - `strings`: expression id → the string literal the C prints for it.
-//! - `assumptions`: the reading view's assumed checks, `(kind, address)`.
+//! - `assumptions`: the checks the assumptions hid, `(kind, address)`.
 //!
 //! A call's record ends with its callee's name, where it has one.
 //!

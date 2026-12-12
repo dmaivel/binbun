@@ -5,7 +5,7 @@
 //! still forwarded past a call. And the assumption that the stack, the
 //! caller's return address and the thread pointer plus a constant are
 //! canonical, which folds L0's checks of those addresses (and of what a
-//! fixed import slot holds) and no others; and the reading view's, that
+//! fixed import slot holds) and no others; and the assumptions', that
 //! every address dereferenced is, which folds the checks that guard an
 //! access and no others.
 
@@ -367,7 +367,7 @@ fn what_a_fixed_import_slot_holds_is_assumed_canonical_and_no_other_slot() {
 }
 
 /// Checks of `lr + k`: guarding a load, a store and a return to it (which
-/// fold under the reading view's assumption); followed by no access; by
+/// fold under the assumption); followed by no access; by
 /// an access only in the next instruction; by an access of another
 /// address; and the program's own test of the same form, whose other way
 /// does not trap (which do not fold).
@@ -431,7 +431,7 @@ fn guards() -> Function {
 }
 
 #[test]
-fn the_reading_view_assumes_only_checks_that_guard_an_access() {
+fn every_assumption_assumes_only_checks_that_guard_an_access() {
     // The exact assumption folds none of these (no stack address).
     assert_eq!(folds(&mut AssumeCanonical, guards(), &Nothing), 0);
     let mut pass = AssumeDereferenced::default();

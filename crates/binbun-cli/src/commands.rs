@@ -18,24 +18,26 @@
 //!                                    information ([`crate::score`])
 //! binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
 //!                  [--disable-pass NAME]... [--debug PATH]
-//!                  [--view reading|exact] [--symbols[=always|never]]
+//!                  [--assume LIST] [--no-assume LIST] [--symbols[=always|never]]
 //!                  [--types fixed|plain] [--declarations scoped|top]
 //!                  [--names numbered|registers]
 //!                  [--spacing paragraphs|compact]
 //! binbun strings FILE [--min N] [--referenced]
 //! binbun xrefs FILE TARGET           references to a name or address
 //! binbun xrefs FILE --from FUNCTION  what a function refers to
-//! binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
+//! binbun run FILE FUNCTION --state STATE.toml [--assume LIST] [--no-assume LIST]
 //!            [--types fixed|plain] [--declarations scoped|top]
 //!            [--names numbered|registers] [--spacing paragraphs|compact]
 //!            [--depth N] [--steps N] [--profile NAME|PATH]
 //!                                    one function run from an example
 //!                                    state, its C with each line's values,
 //!                                    on a processor's profile if given
-//! binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
-//!               [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
+//! binbun verify FILE [FUNCTION] [--assume LIST] [--no-assume LIST] [--states N]
+//!               [--shaped N] [--seed N] [--fuel N] [--project DIR]
+//!               [--profile NAME|PATH]
 //!                                    a function (or every one) checked
-//!                                    against its L1 ([`binbun::queries::verify`]),
+//!                                    against its L1 under the same
+//!                                    assumptions ([`binbun::queries::verify`]),
 //!                                    recovered with the corrections of
 //!                                    the project in DIR, on a processor's
 //!                                    profile if given
@@ -51,8 +53,8 @@
 //!                                    (either: exit status 0 all checked
 //!                                    agree, 1 one differs, 2 an error,
 //!                                    3 none checkable)
-//! binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
-//! binbun why FILE --all [--view reading|exact]
+//! binbun why FILE FUNCTION [VAR] [--assume LIST] [--no-assume LIST] [--project DIR]
+//! binbun why FILE --all [--assume LIST] [--no-assume LIST]
 //!                                    why the function has its name (a
 //!                                    library signature's, with the
 //!                                    project in DIR) and variables their
@@ -62,12 +64,13 @@
 //!                                    with every function's evidence and
 //!                                    each field's references
 //!                                    ([`binbun::Database::global_type`])
-//! binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
-//! binbun origin FILE --sample N [--seed S] [--view reading|exact]
+//! binbun origin FILE FUNCTION VAR [--assume LIST] [--no-assume LIST] [--depth N]
+//!               [--steps N]
+//! binbun origin FILE --sample N [--seed S] [--assume LIST] [--no-assume LIST]
 //!                                    where a value comes from and goes
 //!                                    ([`binbun::queries::origin`])
-//! binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
-//!               [--types fixed|plain] [--declarations scoped|top]
+//! binbun stages FILE FUNCTION [--assume LIST] [--no-assume LIST] [--stage NAME]
+//!               [--diff] [--types fixed|plain] [--declarations scoped|top]
 //!               [--names numbered|registers] [--profile NAME|PATH]
 //!                                    one function through every stage of
 //!                                    decompilation ([`binbun::stages`]):
@@ -212,7 +215,7 @@ use std::time::Instant;
 use binbun::analysis::{Seeds, names, x86_mode};
 use binbun::cfg::{BlockId, Destination, Exit, Program, Returns};
 use binbun::debug::DebugInfo;
-use binbun::decompile::{self, Output, Stats};
+use binbun::decompile::{self, Assumption, Assumptions, Output, Stats};
 use binbun::eval::{evaluate, lifting};
 use binbun::{Database, Error};
 use binbun_aarch64::decode_bytes;
@@ -240,28 +243,29 @@ const USAGE: &str = "usage:
   binbun eval types FILE [--debug PATH] [--totals]
   binbun decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
                    [--disable-pass NAME]... [--debug PATH]
-                   [--view reading|exact] [--symbols[=always|never]]
+                   [--assume LIST] [--no-assume LIST] [--symbols[=always|never]]
                    [--types fixed|plain] [--declarations scoped|top]
                    [--names numbered|registers]
                    [--spacing paragraphs|compact]
   binbun strings FILE [--min N] [--referenced]
   binbun xrefs FILE TARGET
   binbun xrefs FILE --from FUNCTION
-  binbun run FILE FUNCTION --state STATE.toml [--view reading|exact]
+  binbun run FILE FUNCTION --state STATE.toml [--assume LIST] [--no-assume LIST]
              [--types fixed|plain] [--declarations scoped|top]
              [--names numbered|registers] [--spacing paragraphs|compact]
              [--depth N] [--steps N] [--profile NAME|PATH]
-  binbun verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped N]
-                [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
+  binbun verify FILE [FUNCTION] [--assume LIST] [--no-assume LIST] [--states N]
+                [--shaped N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]
   binbun verify FILE [FUNCTION] --compare PROFILE,PROFILE... [--states N] [--shaped N]
                 [--seed N] [--fuel N] [--save DIR] [--states-full]
-  binbun why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]
-  binbun why FILE --all [--view reading|exact]
+  binbun why FILE FUNCTION [VAR] [--assume LIST] [--no-assume LIST] [--project DIR]
+  binbun why FILE --all [--assume LIST] [--no-assume LIST]
   binbun why FILE --global TARGET
-  binbun origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps N]
-  binbun origin FILE --sample N [--seed S] [--view reading|exact]
-  binbun stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
-                [--types fixed|plain] [--declarations scoped|top]
+  binbun origin FILE FUNCTION VAR [--assume LIST] [--no-assume LIST] [--depth N]
+                [--steps N]
+  binbun origin FILE --sample N [--seed S] [--assume LIST] [--no-assume LIST]
+  binbun stages FILE FUNCTION [--assume LIST] [--no-assume LIST] [--stage NAME]
+                [--diff] [--types fixed|plain] [--declarations scoped|top]
                 [--names numbered|registers] [--spacing paragraphs|compact]
                 [--profile NAME|PATH]
   binbun sig make --library NAME --version V --licence SPDX [--build ID] [--toolchain T]
@@ -316,16 +320,22 @@ fn files() -> String {
 /// 89,361 take 17 s), so beyond this a deterministic sample is built.
 const L1_SAMPLE: usize = 5000;
 
-/// The reading view's assumptions, for `--help`
-/// ([`decompile::View::ASSUMPTIONS`]): each a bullet, wrapped at 80
-/// columns.
+/// The assumptions, for `--help` ([`Assumption::statement`]): how
+/// `--assume` and `--no-assume` take them, then each a bullet with its
+/// name, wrapped at 80 columns.
 fn assumptions() -> String {
-    let mut text =
-        "the reading view (the default; verify checks exact C; --view picks) assumes:".to_owned();
-    for assumption in decompile::View::ASSUMPTIONS {
+    let mut text = "assumptions: decompile, run, why, origin, stages and verify take every one
+  unless told otherwise; --assume LIST takes those LIST names (all, none, or
+  names parted by commas), --no-assume LIST takes those away (in the order
+  given). Under none the C is what the machine code does, every fault
+  included, and compiles as written; verify checks the C against the machine
+  code under the same assumptions (--assume none: the strict check). Each:"
+        .to_owned();
+    for assumption in Assumption::ALL {
         text.push_str("\n  -");
         let mut column = 3;
-        for word in assumption.split(' ') {
+        let named = format!("{}:", assumption.name());
+        for word in std::iter::once(named.as_str()).chain(assumption.statement().split(' ')) {
             if column + 1 + word.len() > 80 {
                 text.push_str("\n   ");
                 column = 3;
@@ -336,6 +346,46 @@ fn assumptions() -> String {
         }
     }
     text
+}
+
+/// `--assume LIST` (`flag`, with its `value`): `assume` becomes the
+/// assumptions LIST names ([`Assumptions::parse`]: `all`, `none`, or
+/// names parted by commas); `--no-assume LIST`: those are taken away.
+///
+/// # Errors
+///
+/// No value, or a name no assumption has.
+pub(crate) fn assume_flag(
+    assume: &mut Assumptions,
+    flag: &str,
+    value: Option<&String>,
+) -> Result<(), String> {
+    let value = value.ok_or_else(|| format!("{flag} needs a list of assumptions"))?;
+    let named = Assumptions::parse(value)?;
+    *assume = if flag == "--no-assume" {
+        named.iter().fold(*assume, Assumptions::without)
+    } else {
+        named
+    };
+    Ok(())
+}
+
+/// The line the C of `binbun decompile` starts with under `assume`: which
+/// assumptions are on (nothing under none).
+fn assumptions_line(assume: Assumptions) -> String {
+    if assume.is_empty() {
+        return String::new();
+    }
+    let on = if assume == Assumptions::ALL {
+        format!("all {}", Assumption::ALL.len())
+    } else {
+        assume
+            .iter()
+            .map(Assumption::name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("/* Assumptions: {on} (binbun --help states them; none: --assume none). */\n\n")
 }
 
 /// `--arch`: the slice of a universal Mach-O file every command opens.
@@ -976,15 +1026,15 @@ fn eval_types(args: &[String]) -> Result<String, String> {
 }
 
 /// `decompile FILE [FUNCTION...] [--style PRESET] [--l2] [--stats]
-/// [--disable-pass NAME]... [--debug PATH] [--view reading|exact]
+/// [--disable-pass NAME]... [--debug PATH] [--assume LIST] [--no-assume LIST]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact]`: the
 /// functions named (by name or address; each printed as it is asked for
 /// alone, in the order asked, the file read once), or every function, as
 /// C (or L2's text), without the passes
 /// named (to see what each does), with the debug information at `PATH`
-/// as evidence, exact (the default) or as the reading view
-/// ([`decompile::View::Reading`], said in a first comment), its integer
+/// as evidence, under the assumptions asked for (every one unless told
+/// otherwise, [`assume_flag`]; those on said in a first comment), its integer
 /// types fixed-width (the default) or C's own names for the image's data
 /// model ([`IntSpelling::Plain`]), its locals declared in the blocks
 /// using them (`scoped`, the default) or all at the top of each function
@@ -1025,20 +1075,13 @@ fn decompile(args: &[String]) -> Result<String, String> {
     let options = decompile::Options {
         style: (!flags.l2).then(|| flags.style.clone()),
         disabled: flags.disabled.clone(),
-        view: flags.view,
+        assume: flags.assume,
         types: flags.types,
         declarations: flags.declarations,
         names: flags.names,
         spacing: flags.spacing,
     };
-    let reading = if flags.view == decompile::View::Reading {
-        format!(
-            "/* Reading view: {} assumptions (binbun --help lists them); exact C: --view exact. */\n\n",
-            decompile::View::ASSUMPTIONS.len()
-        )
-    } else {
-        String::new()
-    };
+    let reading = assumptions_line(flags.assume);
     if !wanted.is_empty() {
         let mut text = String::new();
         for function in wanted {
@@ -1260,8 +1303,8 @@ struct Flags {
     debug: Option<String>,
     /// Whether debug information may be fetched from a symbol server.
     symbols: bool,
-    /// Exact C, or the reading view.
-    view: decompile::View,
+    /// The assumptions the C is decompiled under.
+    assume: Assumptions,
     /// How the C spells integer types.
     types: IntSpelling,
     /// Where the C declares locals.
@@ -1282,7 +1325,7 @@ fn decompile_arguments(args: &[String]) -> Result<(Flags, &str, Vec<&str>), Stri
         disabled: Vec::new(),
         debug: None,
         symbols: false,
-        view: decompile::View::Reading,
+        assume: Assumptions::ALL,
         types: IntSpelling::Fixed,
         declarations: Placement::Scoped,
         names: Naming::Numbered,
@@ -1304,13 +1347,7 @@ fn decompile_arguments(args: &[String]) -> Result<(Flags, &str, Vec<&str>), Stri
             }
             "--symbols" | "--symbols=always" => flags.symbols = true,
             "--symbols=never" => flags.symbols = false,
-            "--view" => {
-                flags.view = match args.next().map(String::as_str) {
-                    Some("exact") => decompile::View::Exact,
-                    Some("reading") => decompile::View::Reading,
-                    _ => return Err(USAGE.to_owned()),
-                };
-            }
+            "--assume" | "--no-assume" => assume_flag(&mut flags.assume, arg, args.next())?,
             "--types" => flags.types = int_spelling(args.next())?,
             "--declarations" => flags.declarations = placement(args.next())?,
             "--names" => flags.names = naming(args.next())?,
@@ -1441,7 +1478,7 @@ fn rendered(database: &Database<'_>, output: Output, flags: &Flags) -> Rendered 
             && let Some(style) = Style::preset(&flags.style)
         {
             let style = style.with_int_spelling(flags.types);
-            covered = coverage(database, id, &decompiled, &style, flags.view.opaque()).ok();
+            covered = coverage(database, id, &decompiled, &style, flags.assume.mode()).ok();
         }
         let mut asm = 0;
         let mut unplanned = 0;

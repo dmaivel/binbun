@@ -12,7 +12,6 @@ use binbun_semantics::ir::{Binary, FloatOp, FloatOutput, Format};
 
 use super::convert::Class;
 use super::types::CTy;
-use super::unlifted::Opaque;
 use super::value::{Op, Value};
 use super::{PrintError, Printer, error};
 use crate::document::Doc;
@@ -279,11 +278,13 @@ impl Printer<'_> {
     }
 
     /// A float converted to an integer of `bits` bits as C converts one,
-    /// in the reading view, which assumes the float in the integer's
-    /// range (where L2's conversion and C's agree; out of it L2's gives
-    /// 0 and C's is undefined, so the exact C calls `binbun_defs.h`): toward
-    /// zero a cast, to nearest (the rounding the view assumes the
-    /// environment has) `lrint` or `llrint`. `None` otherwise.
+    /// where the C assumes the default floating-point environment
+    /// ([`Mode::float_defaults`](super::Mode::float_defaults)), the float
+    /// in the integer's range (where L2's conversion and C's agree; out
+    /// of it L2's gives 0 and C's is undefined, so otherwise the C calls
+    /// `binbun_defs.h`): toward zero a cast, to nearest (the rounding the
+    /// assumption gives the environment) `lrint` or `llrint`. `None`
+    /// otherwise.
     fn in_range(
         &mut self,
         floats: &[Value],
@@ -295,7 +296,7 @@ impl Printer<'_> {
         let [a] = floats else {
             return None;
         };
-        if self.opaque != Opaque::Asm || !matches!(bits, 32 | 64) {
+        if !self.mode.float_defaults || !matches!(bits, 32 | 64) {
             return None;
         }
         let ty = CTy::Int { signed, bits };
@@ -328,8 +329,9 @@ impl Printer<'_> {
     /// that holds for exactly those; for a set with unordered, the
     /// negation of the operator for the others (`!(a < b)`, and `a != b`,
     /// which C says holds for a NaN); C's quiet comparison macros for
-    /// less-or-greater and unordered. In the exact view the four
-    /// relational ones are C's quiet macros too (`isless`): C's operators
+    /// less-or-greater and unordered. Unless the C assumes the default
+    /// floating-point environment ([`Mode::float_defaults`](super::Mode::float_defaults)),
+    /// the four relational ones are C's quiet macros too (`isless`): C's operators
     /// are IEEE's signalling comparisons, which GCC compiles as such
     /// (`comisd`), so that a quiet NaN would set the invalid flag, and
     /// trap where the program unmasked it, at a comparison the program
@@ -350,7 +352,7 @@ impl Printer<'_> {
             bits: 32,
         };
         let (text, kind) = match (ordered, unordered) {
-            (1 | 3 | 4 | 6, _) if self.opaque == Opaque::Calls => {
+            (1 | 3 | 4 | 6, _) if !self.mode.float_defaults => {
                 let name = match ordered {
                     1 => "__builtin_isless",
                     3 => "__builtin_islessequal",

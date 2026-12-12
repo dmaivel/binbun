@@ -71,7 +71,8 @@ use binbun_gui_view::talk::{
     gone_text, line_hint, line_mark, mark_mentions, may_decide, mention_at, mentions_in,
     participant_meta, post_text, quote_of, resolved_text, state_text, thread_summary, timeline,
 };
-use binbun_gui_view::{FunctionId, View, c_lexer};
+use binbun_gui_view::{Assumptions, FunctionId, c_lexer};
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{Key, OpId, PublicKey};
 use binbun_session::talk::{
     Anchor, Evidence, Finding, Mention, Mentioned, Say, Suggestion, SuggestionState, Talked, Thread,
@@ -321,7 +322,7 @@ impl std::fmt::Debug for ThreadsUi {
 }
 
 /// Where a click on an anchor goes, through the C of a function kept.
-fn line_address(session: &Session, entry: u64, view: View, line: usize) -> Option<u64> {
+fn line_address(session: &Session, entry: u64, view: Assumptions, line: usize) -> Option<u64> {
     let id: FunctionId = session.database()?.function_at(entry)?;
     session
         .document(id, view)?
@@ -600,7 +601,7 @@ impl Workspace {
                 let anchor = match line.addresses.first() {
                     Some(&address) => Anchor::Line {
                         function: document.entry,
-                        reading: *view == View::Reading,
+                        assume: AssumeSet(*view),
                         address,
                     },
                     None => Anchor::Function(document.entry),
@@ -1593,20 +1594,22 @@ impl Workspace {
         let (function, entry) = listing.function_of(address)?;
         let id = session.database()?.function_at(entry)?;
         let inside = |a: u64| listing.function_of(a).is_some_and(|(f, _)| f == function);
-        [View::Reading, View::Exact].into_iter().find_map(|view| {
-            let document = session.document(id, view)?;
-            let marks = c_marks(std::slice::from_ref(thread), document, inside);
-            let line = *marks.keys().next()?;
-            Some(AnchorShown {
-                text: format!("{} \u{b7} line {}", self.place_name(entry), line + 1),
-                detached: false,
-                goes: Some(Goes::Line {
-                    function: entry,
-                    view,
-                    line,
-                }),
+        [Assumptions::ALL, Assumptions::NONE]
+            .into_iter()
+            .find_map(|view| {
+                let document = session.document(id, view)?;
+                let marks = c_marks(std::slice::from_ref(thread), document, inside);
+                let line = *marks.keys().next()?;
+                Some(AnchorShown {
+                    text: format!("{} \u{b7} line {}", self.place_name(entry), line + 1),
+                    detached: false,
+                    goes: Some(Goes::Line {
+                        function: entry,
+                        view,
+                        line,
+                    }),
+                })
             })
-        })
     }
 
     /// The panel's list, in sections: the suggestions waiting for this

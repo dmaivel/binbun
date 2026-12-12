@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{View, threads};
+use binbun::decompile::{Assumptions, threads};
 use binbun::profile::{self, Profile};
 use binbun::queries::compare;
 use binbun::queries::evidence::{self, Explanation, Item, NameSource, Source};
@@ -23,12 +23,12 @@ use binbun_session::Edits;
 use binbun_session::project::Project;
 
 use super::xrefs::resolve;
-use super::{USAGE, database, load, read};
+use super::{USAGE, assume_flag, database, load, read};
 
 /// The flags and positional arguments of the three commands.
 struct Arguments<'a> {
     positional: Vec<&'a str>,
-    view: View,
+    assume: Assumptions,
     states: usize,
     shaped: usize,
     seed: Option<u64>,
@@ -50,13 +50,13 @@ struct Arguments<'a> {
     states_full: bool,
 }
 
-/// The arguments of `args`, the view `view` unless `--view` says
-/// (`verify`'s exact, `why`'s and `origin`'s the reading view).
-fn arguments(args: &[String], view: View) -> Result<Arguments<'_>, String> {
+/// The arguments of `args`, every assumption unless `--assume` or
+/// `--no-assume` say otherwise ([`assume_flag`]).
+fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
     let query = Query::default();
     let mut out = Arguments {
         positional: Vec::new(),
-        view,
+        assume: Assumptions::ALL,
         states: verify::STATES,
         shaped: verify::SHAPED,
         seed: None,
@@ -84,13 +84,7 @@ fn arguments(args: &[String], view: View) -> Result<Arguments<'_>, String> {
     let size = |n: u64| usize::try_from(n).map_err(|_| USAGE.to_owned());
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--view" => {
-                out.view = match args.next().map(String::as_str) {
-                    Some("exact") => View::Exact,
-                    Some("reading") => View::Reading,
-                    _ => return Err(USAGE.to_owned()),
-                };
-            }
+            "--assume" | "--no-assume" => assume_flag(&mut out.assume, arg, args.next())?,
             "--states" => out.states = size(number(args.next())?)?,
             "--shaped" => out.shaped = size(number(args.next())?)?,
             "--seed" => out.seed = Some(number(args.next())?),
@@ -122,16 +116,11 @@ fn arguments(args: &[String], view: View) -> Result<Arguments<'_>, String> {
     Ok(out)
 }
 
-fn view_name(view: View) -> &'static str {
-    match view {
-        View::Exact => "exact",
-        View::Reading => "reading",
-    }
-}
-
-/// `verify FILE [FUNCTION] [--view exact|reading] [--states N] [--shaped
-/// N] [--seed N] [--fuel N] [--project DIR] [--profile NAME|PATH]`: one
-/// function checked against its L1 (the
+/// `verify FILE [FUNCTION] [--assume LIST] [--no-assume LIST] [--states
+/// N] [--shaped N] [--seed N] [--fuel N] [--project DIR] [--profile
+/// NAME|PATH]`: one function checked against its L1 under the
+/// assumptions its C is made under (every one unless told otherwise;
+/// `--assume none`: the strict check, which rests on none) (the
 /// structure check and the differential from N random states, 16 by
 /// default, and N states shaped by its types, 8 by default, of the seed,
 /// its entry by default, each run with the fuel, the full check's by
@@ -150,8 +139,7 @@ fn view_name(view: View) -> &'static str {
 /// The report and the exit status ([`status`]), or what went wrong (exit
 /// status [`FAILED`]).
 pub fn verify(args: &[String]) -> Result<(String, u8), String> {
-    // Exact unless asked: the check that rests on no assumption.
-    let flags = arguments(args, View::Exact)?;
+    let flags = arguments(args)?;
     let (path, wanted) = match flags.positional[..] {
         [path] => (path, None),
         [path, wanted] => (path, Some(wanted)),
@@ -172,7 +160,7 @@ pub fn verify(args: &[String]) -> Result<(String, u8), String> {
     };
     let profile = flags.profile.map(profile::resolve).transpose()?;
     let options = Options {
-        view: flags.view,
+        assume: flags.assume,
         states: flags.states,
         shaped: flags.shaped,
         seed: flags.seed,
@@ -476,7 +464,7 @@ fn describe_verification(
     v: &Verification,
     profile: Option<&Profile>,
 ) -> String {
-    let mut out = format!("{name} at {:#x}, {} view", v.entry, view_name(v.view));
+    let mut out = format!("{name} at {:#x}, assuming {}", v.entry, v.assume);
     if let Some(profile) = profile {
         let _ = write!(out, ", on {}", profile.label());
     }
@@ -643,8 +631,8 @@ fn verify_every(database: &Database<'_>, path: &str, options: &Options) -> (Stri
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{path}, {} view, {} random and up to {} shaped states each{}: {} functions: agreed {agreeing}, differs {}, not checkable {}",
-        view_name(options.view),
+        "{path}, assuming {}, {} random and up to {} shaped states each{}: {} functions: agreed {agreeing}, differs {}, not checkable {}",
+        options.assume,
         options.states,
         options.shaped,
         options
@@ -702,7 +690,8 @@ fn verify_every(database: &Database<'_>, path: &str, options: &Options) -> (Stri
     (out, status(agreeing + differs.len(), differs.len()))
 }
 
-/// `why FILE FUNCTION [VAR] [--view reading|exact] [--project DIR]`: where
+/// `why FILE FUNCTION [VAR] [--assume LIST] [--no-assume LIST] [--project
+/// DIR]`: where
 /// the function's name comes from (with `--project`, the project's edits:
 /// the user's, or a library signature's with its pack and how it
 /// matched), then each variable (or `VAR` alone) and the return value
@@ -713,7 +702,7 @@ fn verify_every(database: &Database<'_>, path: &str, options: &Options) -> (Stri
 /// a hexadecimal address) over the program, with every function's
 /// evidence and each field's references.
 pub fn why(args: &[String]) -> Result<String, String> {
-    let flags = arguments(args, View::Reading)?;
+    let flags = arguments(args)?;
     let Some((&path, rest)) = flags.positional.split_first() else {
         return Err(USAGE.to_owned());
     };
@@ -743,7 +732,7 @@ pub fn why(args: &[String]) -> Result<String, String> {
         None => database_of(path, &image)?,
     };
     match rest {
-        [] => Ok(coverage(&database, path, flags.view)),
+        [] => Ok(coverage(&database, path, flags.assume)),
         [function, rest @ ..] => {
             let edited = edits.as_ref().and_then(|edits| {
                 edits
@@ -755,7 +744,7 @@ pub fn why(args: &[String]) -> Result<String, String> {
                 Some(id) => id,
                 None => database.find_function(function)?,
             };
-            let explanation = evidence::explain(&database, id, flags.view)?;
+            let explanation = evidence::explain(&database, id, flags.assume)?;
             let items: Vec<&Item> = match rest.first() {
                 Some(name) => vec![
                     explanation
@@ -985,19 +974,20 @@ fn describe_item(item: &Item) -> String {
 
 /// Over every function: how many variables, of them typed by a source
 /// other than the default, by source and by name source.
-fn coverage(database: &Database<'_>, path: &str, view: View) -> String {
+fn coverage(database: &Database<'_>, path: &str, assume: Assumptions) -> String {
     let start = Instant::now();
     let (mut items, mut sourced, mut failed) = (0usize, 0usize, 0usize);
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
     each(
         database,
-        view,
+        assume,
         &[],
         threads(),
         |_, lowered, interfaces| {
-            lowered
-                .and_then(|lowered| evidence::explain_lowered(database, &lowered, interfaces, view))
+            lowered.and_then(|lowered| {
+                evidence::explain_lowered(database, &lowered, interfaces, assume)
+            })
         },
         |explained: Result<Explanation, String>| {
             let Ok(explanation) = explained else {
@@ -1033,8 +1023,7 @@ fn coverage(database: &Database<'_>, path: &str, view: View) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a share for a report")]
     let share = 100.0 * sourced as f64 / items.max(1) as f64;
     let mut out = format!(
-        "{path}, {} view: {items} variables and return values, {sourced} ({share:.1}%) with a source other than the default; {failed} functions not decompiled; {:.2?}\n",
-        view_name(view),
+        "{path}, assuming {assume}: {items} variables and return values, {sourced} ({share:.1}%) with a source other than the default; {failed} functions not decompiled; {:.2?}\n",
         start.elapsed()
     );
     for (source, n) in by_source {
@@ -1046,14 +1035,14 @@ fn coverage(database: &Database<'_>, path: &str, view: View) -> String {
     out
 }
 
-/// `origin FILE FUNCTION VAR [--view reading|exact] [--depth N] [--steps
-/// N]`: where variable `VAR` (as the C names it) comes from and where it
+/// `origin FILE FUNCTION VAR [--assume LIST] [--no-assume LIST] [--depth
+/// N] [--steps N]`: where variable `VAR` (as the C names it) comes from and where it
 /// goes; `origin FILE --sample N [--seed S]`: N variables of N functions
 /// picked by the seed, with chain-length statistics.
 pub fn origin(args: &[String]) -> Result<String, String> {
-    let flags = arguments(args, View::Reading)?;
+    let flags = arguments(args)?;
     let query = Query {
-        view: flags.view,
+        assume: flags.assume,
         depth: flags.depth,
         steps: flags.steps,
     };
@@ -1075,7 +1064,7 @@ pub fn origin(args: &[String]) -> Result<String, String> {
             let image = load(path, &data)?;
             let database = database_of(path, &image)?;
             let id = database.find_function(function)?;
-            let explanation = evidence::explain(&database, id, flags.view)?;
+            let explanation = evidence::explain(&database, id, flags.assume)?;
             let var = explanation
                 .named(name)
                 .and_then(|item| item.var)
@@ -1200,7 +1189,7 @@ fn sample(database: &Database<'_>, path: &str, count: usize, seed: u64, query: &
     let mut failed = 0usize;
     each(
         database,
-        query.view,
+        query.assume,
         &[],
         threads(),
         |_, lowered: Result<Lowered, String>, _| {
@@ -1246,8 +1235,8 @@ fn sample(database: &Database<'_>, path: &str, count: usize, seed: u64, query: &
     let slowest = found.iter().map(|s| s.time).max().unwrap_or_default();
     let uses: usize = found.iter().map(|s| s.uses).sum();
     let mut out = format!(
-        "{path}, {} view: {} variables queried ({} functions picked, {failed} without a variable), {} chains, {:.2?}, slowest {slowest:.2?}\n",
-        view_name(query.view),
+        "{path}, assuming {}: {} variables queried ({} functions picked, {failed} without a variable), {} chains, {:.2?}, slowest {slowest:.2?}\n",
+        query.assume,
         found.len(),
         picked.len(),
         sizes.len(),

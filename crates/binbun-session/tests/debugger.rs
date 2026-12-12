@@ -30,7 +30,7 @@ mod linux {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use binbun::decompile::View;
+    use binbun::decompile::Assumptions;
     use binbun_session::debugger::{
         Binding, ChainContent, Debug, DebuggerFile, EnvChange, Helper, Input, LineRef, Matched,
         Options as DebugOptions, Read, Reason, RegionKind, Reply, Request, RunConfig, State,
@@ -183,17 +183,22 @@ mod linux {
         (id, database.function(id).unwrap().entry)
     }
 
-    /// The first line of function `name`'s C in the exact view holding
+    /// The first line of function `name`'s C under no assumption holding
     /// `text`, with its instructions.
     fn line(session: &Session, name: &str, text: &str) -> (usize, Vec<u64>) {
-        line_in(session, name, text, View::Exact)
+        line_in(session, name, text, Assumptions::NONE)
     }
 
-    /// The first line of function `name`'s C in `view` holding `text`,
+    /// The first line of function `name`'s C under `assume` holding `text`,
     /// with its instructions.
-    fn line_in(session: &Session, name: &str, text: &str, view: View) -> (usize, Vec<u64>) {
+    fn line_in(
+        session: &Session,
+        name: &str,
+        text: &str,
+        assume: Assumptions,
+    ) -> (usize, Vec<u64>) {
         let (id, _) = function(session, name);
-        let document = session.document_view(id, view).unwrap();
+        let document = session.document_under(id, assume).unwrap();
         let number = (0..document.lines().len())
             .find(|&n| document.line_text(n).contains(text))
             .unwrap_or_else(|| panic!("no line with {text:?} in:\n{}", document.text));
@@ -276,7 +281,7 @@ mod linux {
             &told,
             Request::AddLineBreakpoint {
                 function: id,
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 line: number,
             },
         ) else {
@@ -287,7 +292,7 @@ mod linux {
             set[0].line,
             Some(LineRef {
                 function: entry,
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 line: number
             })
         );
@@ -798,7 +803,7 @@ mod linux {
                 &told,
                 Request::AddLineBreakpoint {
                     function: id,
-                    view: View::Exact,
+                    assume: Assumptions::NONE,
                     line: number,
                 },
             );
@@ -833,7 +838,7 @@ mod linux {
             read.breakpoints[1].line,
             Some(LineRef {
                 function: entry,
-                view: View::Exact,
+                assume: Assumptions::NONE,
                 line: number
             })
         );
@@ -884,7 +889,7 @@ mod linux {
         frames
     }
 
-    /// A statement step in the reading view, calls run whole if `over`:
+    /// A statement step in the C under assumptions, calls run whole if `over`:
     /// its stop.
     fn statement(debugger: &Debugger, told: &Told, over: bool) -> Arc<Stopped> {
         ask(
@@ -892,7 +897,7 @@ mod linux {
             told,
             Request::StepStatement {
                 over,
-                view: View::Reading,
+                assume: Assumptions::ALL,
                 thread: None,
             },
         );
@@ -901,23 +906,23 @@ mod linux {
         stopped
     }
 
-    /// A breakpoint on the first line of `function`'s C in `view` holding
+    /// A breakpoint on the first line of `function`'s C under `assume` holding
     /// `text`.
     fn line_breakpoint(
         debugger: &Debugger,
         told: &Told,
         session: &Session,
         (function, text): (&str, &str),
-        view: View,
+        assume: Assumptions,
     ) -> u64 {
         let (id, _) = self::function(session, function);
-        let (number, _) = line_in(session, function, text, view);
+        let (number, _) = line_in(session, function, text, assume);
         let Reply::Breakpoint(breakpoint) = ask(
             debugger,
             told,
             Request::AddLineBreakpoint {
                 function: id,
-                view,
+                assume,
                 line: number,
             },
         ) else {
@@ -930,12 +935,12 @@ mod linux {
         let binary = fixture("debuggee-O0-x86_64.elf");
         let session = open(&binary);
         let (debugger, told) = debugger(&session);
-        // In the reading view, where the loop's body is one line.
+        // In the C under assumptions, where the loop's body is one line.
         let entries = |function: &str, text: &str| {
             let (id, _) = self::function(&session, function);
-            let (number, addresses) = line_in(&session, function, text, View::Reading);
+            let (number, addresses) = line_in(&session, function, text, Assumptions::ALL);
             (
-                debug::line_entries(&session, id, View::Reading, number),
+                debug::line_entries(&session, id, Assumptions::ALL, number),
                 addresses,
             )
         };
@@ -949,14 +954,14 @@ mod linux {
             &told,
             &session,
             ("parse_header", "= memchr("),
-            View::Reading,
+            Assumptions::ALL,
         );
         let at_loop = line_breakpoint(
             &debugger,
             &told,
             &session,
             ("count_request", "for ("),
-            View::Reading,
+            Assumptions::ALL,
         );
         debugger.request(Request::Launch {
             config: config(&binary, "values", "statement", false),
@@ -1035,7 +1040,7 @@ mod linux {
             &told,
             &session,
             ("count_request", "+= weigh("),
-            View::Exact,
+            Assumptions::NONE,
         );
         debugger.request(Request::Launch {
             config: config(&binary, "values", "panels", false),
@@ -1127,7 +1132,7 @@ mod linux {
         let Reply::Chain(chain) = at(Read::Chain {
             thread: None,
             value: req,
-            view: View::Exact,
+            assume: Assumptions::NONE,
         }) else {
             panic!("no chain");
         };
@@ -1147,7 +1152,7 @@ mod linux {
         let Reply::Chain(chain) = at(Read::Chain {
             thread: None,
             value: pc,
-            view: View::Exact,
+            assume: Assumptions::NONE,
         }) else {
             panic!("no chain");
         };
@@ -1377,7 +1382,7 @@ mod linux {
             &told,
             Request::StepStatement {
                 over: true,
-                view: View::Reading,
+                assume: Assumptions::ALL,
                 thread: worker,
             },
         );

@@ -39,7 +39,7 @@ from binbun._errors import StaleError
 from binbun._native import Stages, StageText, __version__
 
 if TYPE_CHECKING:
-    from binbun._enums import View
+    from binbun import _enums
     from binbun._native import CDocument, CToken, CVariable, Function, Revision
 
 IR_VERSION: str = __version__
@@ -892,7 +892,7 @@ class Other(Stmt):
 
 
 class Assumption(NamedTuple):
-    """A check the reading view assumed away, by the instruction it guards
+    """A check an assumption hid, by the instruction it guards
     or is part of: ``kind`` ``"dereferenced"`` (an address is canonical),
     ``"aligned"`` (the stack is), ``"authenticated"`` (a return address
     is), ``"float_controls"``, ``"float_results"``, ``"empty_x87"`` or
@@ -1294,7 +1294,7 @@ class L2:
     body: tuple[Stmt, ...]
     """Its statements."""
     assumptions: tuple[Assumption, ...]
-    """The checks the reading view assumed away (none in the exact view)."""
+    """The checks its assumptions hid (none under none)."""
 
     def _load(self, document: CDocument, payload: dict[str, Any]) -> None:
         """Itself from `document` and the extension's `payload` (its
@@ -1366,9 +1366,9 @@ class L2:
         return self.document.function
 
     @property
-    def view(self) -> View:
-        """The view it was decompiled in."""
-        return self.document.view
+    def assume(self) -> frozenset[_enums.Assumption]:
+        """The assumptions it was decompiled under."""
+        return self.document.assume
 
     @property
     def revision(self) -> Revision:

@@ -5,13 +5,13 @@
 use std::fmt::Write as _;
 
 use binbun::analysis::Seeds;
-use binbun::decompile::{Options as Decompiling, View};
+use binbun::decompile::{Assumptions, Options as Decompiling};
 use binbun::profile;
 use binbun::stages::{Change, Level, Options, Stage, Stages, stages};
 
-use super::{USAGE, database, int_spelling, load, naming, placement, read, spacing};
+use super::{USAGE, assume_flag, database, int_spelling, load, naming, placement, read, spacing};
 
-/// `stages FILE FUNCTION [--view reading|exact] [--stage NAME] [--diff]
+/// `stages FILE FUNCTION [--assume LIST] [--no-assume LIST] [--stage NAME] [--diff]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact]
 /// [--profile NAME|PATH]`:
@@ -29,7 +29,7 @@ use super::{USAGE, database, int_spelling, load, naming, placement, read, spacin
 /// empty lines part its blocks' statements.
 pub fn stages_command(args: &[String]) -> Result<String, String> {
     let mut positional = Vec::new();
-    let mut view = View::Reading;
+    let mut assume = Assumptions::ALL;
     let mut types = Options::default().types;
     let mut declarations = Options::default().declarations;
     let mut names = Options::default().names;
@@ -40,13 +40,7 @@ pub fn stages_command(args: &[String]) -> Result<String, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--view" => {
-                view = match args.next().map(String::as_str) {
-                    Some("exact") => View::Exact,
-                    Some("reading") => View::Reading,
-                    _ => return Err(USAGE.to_owned()),
-                };
-            }
+            "--assume" | "--no-assume" => assume_flag(&mut assume, arg, args.next())?,
             "--types" => types = int_spelling(args.next())?,
             "--declarations" => declarations = placement(args.next())?,
             "--names" => names = naming(args.next())?,
@@ -72,7 +66,7 @@ pub fn stages_command(args: &[String]) -> Result<String, String> {
     let database = database(path, &image, Seeds::ALL)?;
     let id = database.find_function(function)?;
     let options = Options {
-        view,
+        assume,
         types,
         declarations,
         names,
@@ -102,7 +96,7 @@ pub fn stages_command(args: &[String]) -> Result<String, String> {
             .decompile(
                 id,
                 &Decompiling {
-                    view,
+                    assume,
                     ..Decompiling::default()
                 },
             )

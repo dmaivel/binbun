@@ -73,7 +73,7 @@ mod tests {
     use binbun_ast::types::Types;
     use binbun_print::document::TokenKind;
     use binbun_semantics::core::Id as _;
-    use binbun_session::View;
+    use binbun_session::Assumptions;
     use binbun_ssa::ir::Function as L1;
 
     use super::{CommentField, normalized};
@@ -171,7 +171,7 @@ mod tests {
         let mut doc = CDocument::from_parts(
             FunctionId::from_raw(0),
             0,
-            View::Exact,
+            Assumptions::NONE,
             text,
             spans,
             BTreeMap::new(),

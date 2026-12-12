@@ -1,6 +1,6 @@
 //! `binbun decompile FILE F1 F2 ...`: each function printed as
 //! `binbun decompile FILE Fi` prints it alone, in the order given, byte
-//! for byte, in both views; a function it cannot find fails it as alone.
+//! for byte, under every assumption and under none; a function it cannot find fails it as alone.
 
 #![allow(clippy::unwrap_used, reason = "test helpers fail loudly")]
 
@@ -30,13 +30,13 @@ fn printed(args: &[&str]) -> String {
 fn several_functions_print_as_each_alone_in_the_order_given() {
     // Not in address order (main is first there), one by address.
     let wanted = ["loop_sum", "main", "0x1190"];
-    for view in ["exact", "reading"] {
+    for assume in ["none", "all"] {
         let alone: String = wanted
             .iter()
-            .map(|function| printed(&[function, "--view", view]))
+            .map(|function| printed(&[function, "--assume", assume]))
             .collect();
-        let together = printed(&[wanted[0], wanted[1], wanted[2], "--view", view]);
-        assert_eq!(together, alone, "{view}");
+        let together = printed(&[wanted[0], wanted[1], wanted[2], "--assume", assume]);
+        assert_eq!(together, alone, "{assume}");
     }
 }
 

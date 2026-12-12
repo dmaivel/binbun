@@ -218,8 +218,7 @@ def _anchor(about: object) -> dict[str, Any]:
     """What a thread about ``about`` is anchored to, as the protocol
     states it."""
     from binbun import _native
-    from binbun._enums import View
-    from binbun._remote import RemoteCLine, RemoteFunction
+    from binbun._remote import RemoteCLine, RemoteFunction, _assume_text
 
     if isinstance(about, Anchor):
         return dict(about.data)
@@ -231,7 +230,7 @@ def _anchor(about: object) -> dict[str, Any]:
         return {
             "kind": "line",
             "function": _hex(about.function.entry),
-            "view": View(about.view).value,
+            "assume": _assume_text(about.assume),
             "address": _hex(about.addresses[0]),
         }
     if isinstance(about, RemoteCLine):
@@ -319,7 +318,7 @@ def _reference(item: object) -> dict[str, Any]:
     if isinstance(item, (list, tuple)) and item:
         lines = [_reference(line) for line in item]
         if all(line["kind"] == "lines" for line in lines) and (
-            len({(line["function"], line["view"]) for line in lines}) == 1
+            len({(line["function"], line["assume"]) for line in lines}) == 1
         ):
             return {**lines[0], "lines": [n for line in lines for n in line["lines"]]}
         raise _not_cited("a list as one item is C lines of one document")

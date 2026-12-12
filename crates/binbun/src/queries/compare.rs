@@ -28,7 +28,7 @@ use super::verify::{SHAPED, STATES};
 use super::{Lowered, lower, lower_prepared};
 use crate::Database;
 use crate::cfg::FunctionId;
-use crate::decompile::{Interfaces, Prepared, View, stream_parallel};
+use crate::decompile::{Assumptions, Interfaces, Prepared, stream_parallel};
 use crate::memory::ImageOracle;
 use crate::profile::{Choice, Profile, embedded, fits};
 use crate::run::state::{Region, RegisterValue, format_value};
@@ -168,7 +168,7 @@ pub fn compare_cancellable(
     cancel: &AtomicBool,
 ) -> Option<Comparison> {
     let entry = database.function(id).map_or(0, |function| function.entry);
-    match lower(database, id, View::Exact, &[]) {
+    match lower(database, id, Assumptions::NONE, &[]) {
         Ok((lowered, _)) => compare_lowered(database, &lowered, options, cancel),
         Err(why) => Some(Comparison::not_checkable(entry, options, why)),
     }
@@ -206,7 +206,7 @@ fn compare_prepared(
     let entry = database.function(id).map_or(0, |function| function.entry);
     let never = AtomicBool::new(false);
     match prepared
-        .and_then(|prepared| lower_prepared(database, prepared, interfaces, View::Exact, &[]))
+        .and_then(|prepared| lower_prepared(database, prepared, interfaces, Assumptions::NONE, &[]))
     {
         Ok(lowered) => compare_lowered(database, &lowered, options, &never)
             .unwrap_or_else(|| Comparison::not_checkable(entry, options, String::new())),

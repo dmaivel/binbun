@@ -192,7 +192,7 @@ def test_versions_and_capabilities_are_checked(served: binbun.Database) -> None:
     ``CapabilityError`` without sending: the GUI's cursor of a server
     with no window, events a server never sends."""
     with pytest.raises(binbun.VersionError):
-        binbun.connect(served.path, protocol=(2, 2))
+        binbun.connect(served.path, protocol=(3, 3))
     with binbun.connect(served.path) as remote:
         connection = remote._connection
         assert "ir.unstable" not in connection.capabilities
@@ -249,11 +249,11 @@ def test_functions_are_found_by_entry_or_by_an_address_they_hold_the_same_over_t
         with pytest.raises(binbun.NoFunctionError):
             remote.functions[inside]
         assert inside not in remote.functions and there in remote.functions
-        document = remote.decompile(there, view="exact", timeout=60)
+        document = remote.decompile(there, assume="none", timeout=60)
         assert isinstance(document, binbun.RemoteDocument) and document.function == there
-        assert document == there.decompile(view="exact", timeout=60)
+        assert document == there.decompile(assume="none", timeout=60)
         assert all(line.function == there for line in document.lines)
-        assert document.text == db.decompile(loop_sum, view="exact").text
+        assert document.text == db.decompile(loop_sum, assume="none").text
 
 
 # Windows' socket is a named pipe, its owner's alone by its DACL, not by

@@ -3,9 +3,9 @@
 //! addresses and the file each function compiles as.
 //!
 //! - binbun: `binbun decompile FILE` (`BINBUN`, default `binbun` on the
-//!   path), `--view exact` and `--view reading` (each named: the CLI's
-//!   default is the reading view), each a file per function including
-//!   `binbun_defs.h`.
+//!   path), `--assume none` (tool `binbun`) and every assumption, the
+//!   CLI's default (tool `binbun-reading`), each a file per function
+//!   including `binbun_defs.h`.
 //! - Hex-Rays (only with `--private`: [`tools`]): `idat` with
 //!   `ida_decompile.py` (IDA's File > Produce file > Create C file); a
 //!   function's file is `defs.h` and the declarations the produced file
@@ -173,24 +173,25 @@ pub fn run(mut command: Command, log: &Path, timeout: Duration) -> Ended {
     }
 }
 
-/// `binbun decompile FILE` (`--view reading` for the reading view) at
+/// `binbun decompile FILE` (under every assumption if `assumed`, the
+/// CLI's default; else `--assume none`) at
 /// `places.binbun`, scratch files in `work`: each function's C (the
 /// command prints a file per function, after a line `/* NAME at 0xADDR,
 /// decompiled by binbun. */`, or `/* 0xADDR NAME: not decompiled: WHY */`),
 /// timed whole.
 pub fn binbun(
     file: &Path,
-    reading: bool,
+    assumed: bool,
     places: &Places,
     work: &Path,
     timeout: Duration,
 ) -> Result<Decompilation, String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
-    let tool = if reading { "binbun-reading" } else { "binbun" };
+    let tool = if assumed { "binbun-reading" } else { "binbun" };
     let out = work.join(format!("{tool}.c"));
     let mut command = Command::new(&places.binbun);
     command.arg("decompile").arg(file);
-    command.args(["--view", if reading { "reading" } else { "exact" }]);
+    command.args(["--assume", if assumed { "all" } else { "none" }]);
     let seconds = finished(run(command, &out, timeout), "binbun")?;
     let text = std::fs::read_to_string(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let _ = std::fs::remove_file(&out);

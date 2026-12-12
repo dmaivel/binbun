@@ -18,14 +18,14 @@ use binbun_print::c::type_names;
 use binbun_print::document::TokenKind;
 use binbun_print::layout::render;
 use binbun_protocol::talk::EvidenceRefData;
-use binbun_protocol::{VariableRef, Viewed, Write};
-use binbun_session::{Document, Revision as SessionRevision, View};
+use binbun_protocol::{AssumeData, VariableRef, Write};
+use binbun_session::{Assumptions, Document, Revision as SessionRevision};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 
-use crate::database::{Address, Db, Revision, revision, view_object};
+use crate::database::{Address, Db, Revision, assume_object, revision};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
 use crate::ir::{Known, Names, export, l2_node_text, locations, ranges};
@@ -194,7 +194,7 @@ impl CDocument {
         Some(CLine {
             db: Arc::clone(&self.db),
             entry: self.document.entry,
-            view: self.document.view,
+            assume: self.document.assume,
             number: n,
             text: self.document.line_text(n).to_owned(),
             addresses: line.addresses.clone(),
@@ -222,10 +222,10 @@ impl CDocument {
         Function::new(&self.db, self.document.entry)
     }
 
-    /// The view: a `View`.
+    /// The assumptions: a `frozenset` of `Assumption`s.
     #[getter]
-    fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        view_object(py, self.document.view)
+    fn assume<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        assume_object(py, self.document.assume)
     }
 
     /// The C file, as `binbun decompile` prints the function (with the
@@ -289,10 +289,10 @@ impl CDocument {
             .into_iter()
             .filter_map(|var| {
                 let variable = l2.var(var)?;
-                let identity = session.variable(function, document.view, var).ok();
+                let identity = session.variable(function, document.assume, var).ok();
                 Some(CVariable {
                     db: Arc::clone(&self.db),
-                    view: document.view,
+                    assume: document.assume,
                     var: var.0,
                     name: printed.get(&var).cloned().unwrap_or_default(),
                     default_name: document.default_name(var).map(str::to_owned),
@@ -412,14 +412,19 @@ impl CDocument {
     /// Where its L2's variables are at each instruction, with its stack
     /// pointer table and stack accesses, for `binbun.ir`'s
     /// `L2.locations` (`ir::locations`'s payload): the function lifted
-    /// again with a recording, in its view. `None` if it does not lift.
+    /// again with a recording, under its assumptions. `None` if it does not lift.
     #[pyo3(name = "_locations")]
     fn locations<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let session = self.db.session(py)?;
         let database = engine(py, &session)?;
         let document = Arc::clone(&self.document);
         let found = py.detach(|| {
-            database.locations(document.function, document.view, &[], &document.decompiled)
+            database.locations(
+                document.function,
+                document.assume,
+                &[],
+                &document.decompiled,
+            )
         });
         found
             .map(|found| locations(py, database.image(), database.declarations(), &found))
@@ -429,17 +434,17 @@ impl CDocument {
 
 /// A line of a function's C: as evidence (`evidence=[...]`, alone or in a
 /// list of one document's lines), these lines of its function's C in its
-/// view; a thread's anchor (`db.threads.create(line, ...)`), the line by
+/// assumptions; a thread's anchor (`db.threads.create(line, ...)`), the line by
 /// its first instruction. Equal lines are of the same database,
-/// function, view and number, and read the same.
+/// function, assumptions and number, and read the same.
 #[pyclass(frozen, eq, hash, module = "binbun._native")]
 #[derive(Debug)]
 pub(crate) struct CLine {
     db: Arc<Db>,
     /// Its function's entry.
     entry: u64,
-    /// The view of the document it was read from.
-    view: View,
+    /// The assumptions of the document it was read from.
+    assume: Assumptions,
     /// Its number, from 0.
     #[pyo3(get)]
     number: usize,
@@ -456,13 +461,13 @@ impl PartialEq for CLine {
         Arc::ptr_eq(&self.db, &other.db)
             && (
                 self.entry,
-                self.view,
+                self.assume,
                 self.number,
                 &self.text,
                 &self.addresses,
             ) == (
                 other.entry,
-                other.view,
+                other.assume,
                 other.number,
                 &other.text,
                 &other.addresses,
@@ -475,8 +480,7 @@ impl Eq for CLine {}
 impl Hash for CLine {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.db).hash(state);
-        let reading = self.view == View::Reading;
-        (self.entry, reading, self.number, &self.text).hash(state);
+        (self.entry, self.assume, self.number, &self.text).hash(state);
     }
 }
 
@@ -492,10 +496,11 @@ impl CLine {
         Function::new(&self.db, self.entry)
     }
 
-    /// The view of the document it was read from: a `View`.
+    /// The assumptions of the document it was read from: a `frozenset` of
+    /// `Assumption`s.
     #[getter]
-    fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        view_object(py, self.view)
+    fn assume<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        assume_object(py, self.assume)
     }
 
     /// What it is cited as: this line of its function's C.
@@ -506,7 +511,7 @@ impl CLine {
             py,
             &EvidenceRefData::Lines {
                 function: self.entry,
-                view: Viewed::of(self.view),
+                assume: AssumeData(self.assume),
                 lines: vec![line],
             },
         )
@@ -523,7 +528,7 @@ impl CLine {
             return Ok(Vec::new());
         };
         Ok(py.detach(|| {
-            binbun_session::debug::line_entries(&session, function, self.view, self.number)
+            binbun_session::debug::line_entries(&session, function, self.assume, self.number)
         }))
     }
 }
@@ -588,8 +593,8 @@ impl CToken {
 #[derive(Debug)]
 pub(crate) struct CVariable {
     db: Arc<Db>,
-    /// The view of the document it was read from.
-    view: View,
+    /// The assumptions of the document it was read from.
+    assume: Assumptions,
     pub(crate) var: u32,
     /// Its name as printed.
     #[pyo3(get)]
@@ -598,7 +603,7 @@ pub(crate) struct CVariable {
     #[pyo3(get)]
     default_name: Option<String>,
     /// The other names the user's edits give it, besides the one printed,
-    /// best first: renames made in the other view of what it is made from
+    /// best first: renames made under other assumptions of what it is made from
     /// (where they disagree, or its own rename prints), its frame slot's
     /// name, the member of the frame struct over its slot.
     #[pyo3(get)]
@@ -631,10 +636,10 @@ impl CVariable {
         Function::new(&self.db, self.function_entry)
     }
 
-    /// The view of the document it was read from.
+    /// The assumptions of the document it was read from.
     #[getter]
-    fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        view_object(py, self.view)
+    fn assume<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        assume_object(py, self.assume)
     }
 
     /// Names it `name` (`None`: the printer's name again), in both
@@ -668,7 +673,7 @@ impl PartialEq for CVariable {
                 other.var,
                 &other.name,
             )
-            && (self.view == other.view)
+            && (self.assume == other.assume)
     }
 }
 
@@ -678,13 +683,13 @@ impl CVariable {
         VarId(self.var)
     }
 
-    /// It as a write names it: its identity and its view.
+    /// It as a write names it: its identity and its assumptions.
     pub(crate) fn reference(&self) -> VariableRef {
         VariableRef {
             function: self.function_entry,
             origins: self.origins.clone(),
             ordinal: self.ordinal,
-            view: Viewed::of(self.view),
+            assume: AssumeData(self.assume),
         }
     }
 }
@@ -713,11 +718,11 @@ pub(crate) struct DecompileAll {
 }
 
 impl DecompileAll {
-    /// Starts `threads` threads making every function's C in `view`.
+    /// Starts `threads` threads making every function's C under `assume`.
     pub(crate) fn start(
         py: Python<'_>,
         db: &Arc<Db>,
-        view: View,
+        assume: Assumptions,
         threads: Option<usize>,
     ) -> PyResult<Self> {
         let session = db.analysed(py)?;
@@ -744,7 +749,7 @@ impl DecompileAll {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let result = session.document_here(id, view);
+                        let result = session.document_here(id, assume);
                         if sender.send((i, result)).is_err() {
                             break;
                         }

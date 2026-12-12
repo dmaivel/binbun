@@ -130,13 +130,13 @@ def test_a_rename_keeps_the_nodes_and_a_type_makes_another_decompilation(
     assert retyped.variable(counter).type.signed is False
 
 
-@pytest.mark.parametrize("view", ["exact", "reading"])
+@pytest.mark.parametrize("assume", ["none", "all"])
 def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_left(
-    cycles_db: binbun.Database, view: str
+    cycles_db: binbun.Database, assume: str
 ) -> None:
-    l2 = cycles_db.functions.get_by_name("scan").l2(view=view)
+    l2 = cycles_db.functions.get_by_name("scan").l2(assume=assume)
     [frame] = l2.frames
-    # `buf[i++ & 63] = *s++`: in the exact view through a pointer the code
+    # `buf[i++ & 63] = *s++`: under no assumption through a pointer the code
     # computes first (`v11 = &frame + (result & 0x3f); *v11 = ...`).
     [store] = [a for a in l2.accesses() if a.kind == "store" and a.index is not None]
     assert store.points_to == ir.PointsTo(frame, 0)
@@ -150,7 +150,7 @@ def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_lef
 
 
 def test_references_say_what_each_use_of_a_variable_is_for(cycles_db: binbun.Database) -> None:
-    l2 = cycles_db.functions.get_by_name("scan").l2(view="reading")
+    l2 = cycles_db.functions.get_by_name("scan").l2(assume="all")
     counter = {(r.access, r.context) for r in l2.references("result")}
     assert {("read", "index"), ("read", "return"), ("write", "assignment")} <= counter
     s = l2.references(l2.parameters[0])
@@ -181,10 +181,10 @@ def test_nodes_print_in_l2s_own_form_and_say_their_constants(fixture_db: binbun.
     assert (guard.condition.right.constant, guard.condition.left.constant) == (0, None)
 
 
-def test_the_reading_view_says_which_checks_it_assumed(cycles_db: binbun.Database) -> None:
+def test_the_l2_says_which_checks_its_assumptions_hid(cycles_db: binbun.Database) -> None:
     scan = cycles_db.functions.get_by_name("scan")
-    assert scan.l2(view="exact").assumptions == ()
-    assumed = scan.l2(view="reading").assumptions
+    assert scan.l2(assume="none").assumptions == ()
+    assumed = scan.l2(assume="all").assumptions
     assert "dereferenced" in {a.kind for a in assumed}
     assert all(any(s <= a.address < e for s, e in scan.ranges) for a in assumed)
 
@@ -231,9 +231,9 @@ def test_a_runs_recording_says_what_each_statement_and_call_did(fixture_db: binb
         recording.trace(checked.l2().body[0])
 
 
-@pytest.mark.parametrize("view", ["exact", "reading"])
+@pytest.mark.parametrize("assume", ["none", "all"])
 def test_a_run_logs_its_stores_with_the_statement_that_made_them(
-    cycles_db: binbun.Database, view: str
+    cycles_db: binbun.Database, assume: str
 ) -> None:
     scan = cycles_db.functions.get_by_name("scan")
     state = (
@@ -243,7 +243,7 @@ def test_a_run_logs_its_stores_with_the_statement_that_made_them(
         + ", ".join(['"u64:0"'] * 8)
         + "]\n"
     )
-    recording = scan.run(state, view=view).recording
+    recording = scan.run(state, assume=assume).recording
     assert recording.stop.kind == "returned" and recording.writes_count == len(recording.writes)
     assert recording.l2 is not None
     [store] = [a for a in recording.l2.accesses() if a.kind == "store" and a.index is not None]
@@ -262,7 +262,7 @@ def test_locations_say_where_each_variable_is_at_each_instruction() -> None:
     with binbun.open(path, project=False) as db:
         f = db.functions.get_by_name("count_request")
         assert f is not None
-        l2 = f.l2(view="exact")
+        l2 = f.l2(assume="none")
         located = l2.locations
         assert located is not None
         # At the entry: the parameters in their registers, nothing else.

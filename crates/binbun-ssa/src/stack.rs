@@ -826,7 +826,7 @@ impl<'e> Pass<Function, L1Env<'e>> for TailJumps {
     }
 }
 
-/// The pass `assume-dereferenced-canonical`, the reading view's
+/// The pass `assume-dereferenced-canonical`, the assumptions'
 /// assumption: `function` under the assumption that every address it
 /// dereferences (loads from, stores to,
 /// calls or jumps to) is canonical. Every branch on L0's check that an
@@ -843,7 +843,7 @@ impl<'e> Pass<Function, L1Env<'e>> for TailJumps {
 /// pointer-tagging test) traps nowhere and is left alone; so is a check
 /// no access follows.
 ///
-/// Not part of decompilation's exact pipeline: the reading view runs it on
+/// Not part of decompilation's exact pipeline: the C under assumptions runs it on
 /// a copy of the exact L1 and decompiles that. Preserves nothing, as
 /// [`AssumeCanonical`]. Fuel: a unit per block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -905,7 +905,7 @@ impl<'e> Pass<Function, L1Env<'e>> for AssumeDereferenced {
     }
 }
 
-/// The pass `assume-aligned-stack`, the reading view's assumption that
+/// The pass `assume-aligned-stack`, the assumption that
 /// the stack pointer at entry is 16-byte aligned as the ABI says: as
 /// AAPCS64 requires at every public interface ("Universal stack
 /// constraints": `SP mod 16 = 0`), and as x86-64's ABIs (System V's,
@@ -1049,7 +1049,7 @@ fn only_traps(function: &Function, block: BlockId, trap: Trap) -> bool {
         .is_some_and(|block| block.insts.is_empty() && block.terminator == Terminator::Trap(trap))
 }
 
-/// The pass `assume-authenticated-returns`, the reading view's assumption
+/// The pass `assume-authenticated-returns`, the assumption
 /// that a return address signed with pointer authentication
 /// (`paciasp`, `pacibsp`: the link register's entry value, an
 /// instruction key, the stack pointer as the modifier) authenticates
@@ -1398,7 +1398,7 @@ impl Named {
     }
 }
 
-/// The pass `assume-stack-protector`, the reading view's assumption that
+/// The pass `assume-stack-protector`, the assumption that
 /// a function's stack-protector check passes: the canary it copied from
 /// the guard at entry still equals the guard when it checks it before
 /// returning (no write past a buffer reached it).
@@ -1692,7 +1692,7 @@ struct Leftover {
 }
 
 /// Forgets what the assumed checks of `function` (whose stack is `stack`)
-/// leave (`leftovers`), so the reading view shows none of it:
+/// leave (`leftovers`), so the C under assumptions shows none of it:
 ///
 /// 1. the loads each check compared, where nothing depends on them but
 ///    for their equality ([`zero_loads`]);

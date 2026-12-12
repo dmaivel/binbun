@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use binbun_print::style::{
     BraceStyle, IntSpelling, Naming, Placement, SingleStatementBraces, Spacing, Style,
 };
+use binbun_session::Assumptions;
 use binbun_session::signatures::Options as SignatureOptions;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
@@ -217,30 +218,18 @@ impl ListingView {
     }
 }
 
-/// The view the C pane opens in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CView {
-    /// The reading view.
-    #[default]
-    Reading,
-    /// The exact view.
-    Exact,
+/// The assumptions the C pane opens under: every one, or none (each
+/// toggles in a C pane's view menu).
+fn assumptions_name(assume: Assumptions) -> &'static str {
+    if assume.is_empty() { "none" } else { "all" }
 }
 
-impl CView {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Reading => "reading",
-            Self::Exact => "exact",
-        }
-    }
-
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "reading" => Some(Self::Reading),
-            "exact" => Some(Self::Exact),
-            _ => None,
-        }
+/// [`assumptions_name`]'s assumptions of `name`.
+fn assumptions_from_name(name: &str) -> Option<Assumptions> {
+    match name {
+        "all" => Some(Assumptions::ALL),
+        "none" => Some(Assumptions::NONE),
+        _ => None,
     }
 }
 
@@ -605,8 +594,8 @@ pub struct Settings {
     /// The view new listing panes open in (`listing.default_view`, default
     /// last).
     pub listing_view: ListingView,
-    /// The C pane's default view (`c.view`, default reading).
-    pub c_view: CView,
+    /// The assumptions the C pane opens under (`c.assume`, default all).
+    pub c_assume: Assumptions,
     /// How the C spells integer types (`c.types`, default fixed).
     pub c_types: CTypes,
     /// Where the C declares locals (`c.declarations`, default scoped: in
@@ -728,7 +717,7 @@ impl Default for Settings {
             xrefs: 2,
             arrow_lanes: 10,
             listing_view: ListingView::Last,
-            c_view: CView::Reading,
+            c_assume: Assumptions::ALL,
             c_types: CTypes::Fixed,
             declarations: Placement::Scoped,
             names: Naming::Numbered,
@@ -825,7 +814,7 @@ const BACKDROPS: &[&str] = &[
     "mica-alt",
 ];
 const NUMBER_STYLES: &[&str] = &["masm", "c"];
-const C_VIEWS: &[&str] = &["reading", "exact"];
+const C_ASSUMPTIONS: &[&str] = &["all", "none"];
 const C_TYPES: &[&str] = &["fixed", "plain"];
 const DECLARATIONS: &[&str] = &["scoped", "top"];
 const NAMES: &[&str] = &["numbered", "registers"];
@@ -1170,12 +1159,12 @@ pub const SETTINGS: &[Info] = &[
         kind: Kind::Choice(HEXES),
     },
     Info {
-        key: "c.view",
+        key: "c.assume",
         group: "C",
         section: "Display",
-        name: "Default view",
-        tooltip: "The view the C pane opens in: reading or exact.",
-        kind: Kind::Choice(C_VIEWS),
+        name: "Default assumptions",
+        tooltip: "The assumptions the C pane opens under: all (every one binbun --help states; checks they rule out hidden) or none (the C as the machine code does it, every fault included). Each one toggles in a C pane's view menu.",
+        kind: Kind::Choice(C_ASSUMPTIONS),
     },
     Info {
         key: "c.line_height",
@@ -1331,7 +1320,7 @@ enum Slot<'a> {
     Dropped(&'a mut Dropped),
     FeatureMap(&'a mut FeatureMap),
     Numbers(&'a mut Numbers),
-    CView(&'a mut CView),
+    Assume(&'a mut Assumptions),
     CTypes(&'a mut CTypes),
     Placement(&'a mut Placement),
     Naming(&'a mut Naming),
@@ -1375,7 +1364,7 @@ impl Settings {
             "listing.default_view" => name(self.listing_view.name()),
             "listing.arrow_lanes" => whole(self.arrow_lanes),
             "c.line_height" => Setting::Number(widen(self.c_line_height)),
-            "c.view" => name(self.c_view.name()),
+            "c.assume" => name(assumptions_name(self.c_assume)),
             "c.types" => name(self.c_types.name()),
             "c.declarations" => name(placement_name(self.declarations)),
             "c.names" => name(naming_name(self.names)),
@@ -1442,7 +1431,7 @@ impl Settings {
             Slot::Dropped(field) => *field = choose(info, value, Dropped::from_name)?,
             Slot::FeatureMap(field) => *field = choose(info, value, FeatureMap::from_name)?,
             Slot::Numbers(field) => *field = choose(info, value, Numbers::from_name)?,
-            Slot::CView(field) => *field = choose(info, value, CView::from_name)?,
+            Slot::Assume(field) => *field = choose(info, value, assumptions_from_name)?,
             Slot::CTypes(field) => *field = choose(info, value, CTypes::from_name)?,
             Slot::Placement(field) => *field = choose(info, value, placement_from_name)?,
             Slot::Naming(field) => *field = choose(info, value, naming_from_name)?,
@@ -1483,7 +1472,7 @@ impl Settings {
             "listing.default_view" => Slot::ListingView(&mut self.listing_view),
             "listing.arrow_lanes" => Slot::Whole(&mut self.arrow_lanes),
             "c.line_height" => Slot::Float(&mut self.c_line_height),
-            "c.view" => Slot::CView(&mut self.c_view),
+            "c.assume" => Slot::Assume(&mut self.c_assume),
             "c.types" => Slot::CTypes(&mut self.c_types),
             "c.declarations" => Slot::Placement(&mut self.declarations),
             "c.names" => Slot::Naming(&mut self.names),
@@ -2613,7 +2602,7 @@ x = 1
             ("listing.xrefs", Setting::Number(17.0)),
             ("listing.xrefs", Setting::Number(1.5)),
             ("window.theme", Setting::Text("blue".to_owned())),
-            ("c.view", Setting::Bool(true)),
+            ("c.assume", Setting::Text("some".to_owned())),
             ("c.types", Setting::Text("long".to_owned())),
             ("font.code", Setting::Text("  ".to_owned())),
             ("font.ligatures", Setting::Number(1.0)),

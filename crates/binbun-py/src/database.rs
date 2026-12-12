@@ -19,12 +19,12 @@ use binbun_protocol::server::members;
 use binbun_protocol::{Host, Owner, Write, stage_number, talk};
 use binbun_session::signatures::Options as SignatureOptions;
 use binbun_session::{
-    DebugSource, Document, Download, Lineage, Options, Placement, Revision as SessionRevision,
-    Session, Stage, Symbols, View, Waited,
+    Assumptions, DebugSource, Document, Download, Lineage, Options, Placement,
+    Revision as SessionRevision, Session, Stage, Symbols, Waited,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyInt, PyString, PyTuple};
 use pyo3::{Borrowed, FromPyObject};
 
 use crate::aarch64::Instruction as Aarch64Instruction;
@@ -212,8 +212,8 @@ pub(crate) struct Db {
     link: RwLock<Option<Arc<Link>>>,
     /// The binary's path.
     pub(crate) path: PathBuf,
-    /// The view documents are asked in without one.
-    pub(crate) view: View,
+    /// The assumptions documents are asked under without any.
+    pub(crate) assume: Assumptions,
     /// Whether nothing is saved.
     ephemeral: bool,
     /// The functions holding each block, of the analysis numbered.
@@ -390,27 +390,38 @@ pub(crate) fn stage_object(py: Python<'_>, stage: Stage) -> PyResult<Bound<'_, P
     member(py, "Stage", stage_number(stage))
 }
 
-/// The view `view` (a `binbun.View` or its value) names; `default` for
-/// `None`.
+/// The assumptions `assume` names; `default` for `None`: `"all"`,
+/// `"none"`, names parted by commas (`"canonical,futex"`), a
+/// `binbun.Assumption`, or an iterable of names and `binbun.Assumption`s
+/// (a `frozenset` a document's `assume` gives).
 ///
 /// # Errors
 ///
-/// It names no view.
-pub(crate) fn view_of(view: Option<&Bound<'_, PyAny>>, default: View) -> PyResult<View> {
-    let Some(view) = view.filter(|view| !view.is_none()) else {
+/// A name no assumption has, or something else.
+pub(crate) fn assume_of(
+    assume: Option<&Bound<'_, PyAny>>,
+    default: Assumptions,
+) -> PyResult<Assumptions> {
+    let Some(assume) = assume.filter(|assume| !assume.is_none()) else {
         return Ok(default);
     };
-    let value = match view.getattr("value") {
-        Ok(value) => value,
-        Err(_) => view.clone(),
+    let named = |name: &Bound<'_, PyAny>| -> PyResult<Assumptions> {
+        let name = match name.getattr("value") {
+            Ok(value) => value,
+            Err(_) => name.clone(),
+        };
+        Assumptions::parse(&name.extract::<String>()?).map_err(PyValueError::new_err)
     };
-    match value.extract::<String>()?.as_str() {
-        "exact" => Ok(View::Exact),
-        "reading" => Ok(View::Reading),
-        other => Err(PyValueError::new_err(format!(
-            "no view {other:?} (exact, reading)"
-        ))),
+    if assume.is_instance_of::<PyString>() || assume.hasattr("value")? {
+        return named(assume);
     }
+    let mut set = Assumptions::NONE;
+    for name in assume.try_iter()? {
+        for assumption in named(&name?)?.iter() {
+            set = set.with(assumption);
+        }
+    }
+    Ok(set)
 }
 
 /// How `types` (`"fixed"` or `"plain"`) has the C spell integer types.
@@ -461,13 +472,13 @@ fn spacing_of(spacing: &str) -> PyResult<Spacing> {
     }
 }
 
-/// `view` as a `binbun.View`.
-pub(crate) fn view_object(py: Python<'_>, view: View) -> PyResult<Bound<'_, PyAny>> {
-    let value = match view {
-        View::Exact => "exact",
-        View::Reading => "reading",
-    };
-    member(py, "View", value)
+/// `assume` as a `frozenset` of `binbun.Assumption`s.
+pub(crate) fn assume_object(py: Python<'_>, assume: Assumptions) -> PyResult<Bound<'_, PyAny>> {
+    let members = assume
+        .iter()
+        .map(|assumption| member(py, "Assumption", assumption.name()))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyFrozenSet::new(py, &members)?.into_any())
 }
 
 /// A session's revision as a [`Revision`].
@@ -525,8 +536,9 @@ fn signatures_of(signatures: Option<&Bound<'_, PyAny>>) -> PyResult<SignatureOpt
 /// `--arch`. `signatures`: library functions named by the signature
 /// packs binbun reads (`True`: by identity at `Stage.SIGNATURES`, then by
 /// behaviour in the background; `"exact"`: by identity alone; `False`:
-/// none). `view`: which C its documents are by default (`"reading"`, as
-/// the app's, or `"exact"`). `types`: how the C spells integer types
+/// none). `assume`: the assumptions its documents' C is decompiled under
+/// by default (`"all"`, the default, as the app's; `"none"`; names parted
+/// by commas; a `binbun.Assumption`; or an iterable of them). `types`: how the C spells integer types
 /// (`"fixed"`: `int32_t`;
 /// `"plain"`: `int`, `long`, as C programmers write them for the
 /// binary's platform). `declarations`: where the C declares locals
@@ -537,14 +549,14 @@ fn signatures_of(signatures: Option<&Bound<'_, PyAny>>) -> PyResult<SignatureOpt
 /// indentation) is `Database.set_style`'s.
 #[expect(clippy::too_many_arguments, reason = "open's keyword arguments")]
 #[pyfunction]
-#[pyo3(signature = (path, *, project = None, debug = None, symbols = "never", view = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
+#[pyo3(signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
 pub(crate) fn open(
     py: Python<'_>,
     path: PathBuf,
     project: Option<&Bound<'_, PyAny>>,
     debug: Option<&Bound<'_, PyAny>>,
     symbols: &str,
-    view: Option<&Bound<'_, PyAny>>,
+    assume: Option<&Bound<'_, PyAny>>,
     types: &str,
     declarations: &str,
     names: &str,
@@ -554,13 +566,13 @@ pub(crate) fn open(
     slice: Option<String>,
     signatures: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Database> {
-    let view = view_of(view, View::Reading)?;
+    let assume = assume_of(assume, Assumptions::ALL)?;
     let mut options = Options {
         types: spelling_of(types)?,
         declarations: placement_of(declarations)?,
         names: naming_of(names)?,
         warm,
-        view,
+        assume,
         arch: slice,
         signatures: signatures_of(signatures)?,
         ..Options::default()
@@ -613,7 +625,7 @@ pub(crate) fn open(
             host: RwLock::new(Some(host)),
             link: RwLock::new(None),
             path,
-            view,
+            assume,
             ephemeral,
             holders: Mutex::new(None),
             strings: Mutex::new(None),
@@ -638,14 +650,14 @@ impl Database {
     /// `binbun.open`, also reachable as `Database.open`.
     #[expect(clippy::too_many_arguments, reason = "open's keyword arguments")]
     #[staticmethod]
-    #[pyo3(name = "open", signature = (path, *, project = None, debug = None, symbols = "never", view = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
+    #[pyo3(name = "open", signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
     fn open_static(
         py: Python<'_>,
         path: PathBuf,
         project: Option<&Bound<'_, PyAny>>,
         debug: Option<&Bound<'_, PyAny>>,
         symbols: &str,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         types: &str,
         declarations: &str,
         names: &str,
@@ -661,7 +673,7 @@ impl Database {
             project,
             debug,
             symbols,
-            view,
+            assume,
             types,
             declarations,
             names,
@@ -1319,32 +1331,32 @@ impl Database {
         follow_with(py, &self.db, connection)
     }
 
-    /// The C of `function` (a `Function` or an entry) in `view` (default:
+    /// The C of `function` (a `Function` or an entry) under `assume` (default:
     /// as opened): a `CDocument`. Decompiled once, kept.
-    #[pyo3(signature = (function, *, view = None, timeout = None))]
+    #[pyo3(signature = (function, *, assume = None, timeout = None))]
     fn decompile(
         &self,
         py: Python<'_>,
         function: Entry,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<CDocument> {
-        let view = view_of(view, self.db.view)?;
-        decompile(py, &self.db, function.0, view, timeout)
+        let assume = assume_of(assume, self.db.assume)?;
+        decompile(py, &self.db, function.0, assume, timeout)
     }
 
-    /// Every function's C in `view`, made on `workers` threads (default:
+    /// Every function's C under `assume`, made on `workers` threads (default:
     /// as `binbun decompile` does): `(Function, CDocument | DecompileError)`
     /// pairs in address order.
-    #[pyo3(signature = (*, view = None, workers = None))]
+    #[pyo3(signature = (*, assume = None, workers = None))]
     fn decompile_all(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         workers: Option<usize>,
     ) -> PyResult<DecompileAll> {
-        let view = view_of(view, self.db.view)?;
-        DecompileAll::start(py, &self.db, view, workers)
+        let assume = assume_of(assume, self.db.assume)?;
+        DecompileAll::start(py, &self.db, assume, workers)
     }
 }
 
@@ -1380,7 +1392,7 @@ fn talking(database: &Bound<'_, Database>, class: &str) -> PyResult<Py<PyAny>> {
         .unbind())
 }
 
-/// The C of the function at `entry` of `db` in `view`.
+/// The C of the function at `entry` of `db` under `assume`.
 ///
 /// # Errors
 ///
@@ -1390,19 +1402,19 @@ pub(crate) fn decompile(
     py: Python<'_>,
     db: &Arc<Db>,
     entry: u64,
-    view: View,
+    assume: Assumptions,
     timeout: Option<f64>,
 ) -> PyResult<CDocument> {
     touch(entry);
     let session = db.analysed(py)?;
     let id = Db::function_id(&session, entry)
         .ok_or_else(|| Raise::NoFunction.err(py, format!("no function starts at {entry:#x}")))?;
-    let document = document(py, &session, id, view, timeout)?
+    let document = document(py, &session, id, assume, timeout)?
         .map_err(|message| Raise::Decompile.err(py, message))?;
     Ok(CDocument::new(db, document, session.revision()))
 }
 
-/// Function `id`'s document in `view`, made on a thread of its own while
+/// Function `id`'s document under `assume`, made on a thread of its own while
 /// this one waits (Ctrl-C and `timeout` stop the wait, not the work).
 ///
 /// # Errors
@@ -1412,7 +1424,7 @@ pub(crate) fn document(
     py: Python<'_>,
     session: &Arc<Session>,
     id: FunctionId,
-    view: View,
+    assume: Assumptions,
     timeout: Option<f64>,
 ) -> PyResult<Result<Arc<Document>, String>> {
     let (sender, received) = mpsc::channel();
@@ -1420,7 +1432,7 @@ pub(crate) fn document(
     thread::Builder::new()
         .name("binbun-py-decompile".to_owned())
         .spawn(move || {
-            let _ = sender.send(working.document_here(id, view));
+            let _ = sender.send(working.document_here(id, assume));
         })
         .map_err(|error| Raise::Binbun.err(py, format!("cannot start a thread: {error}")))?;
     wait_for(

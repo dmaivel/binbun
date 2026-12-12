@@ -9,15 +9,15 @@
 //! The fixtures with debug files and the glibc build with its debug file
 //! (if present) lower and run so with their debug information as input
 //! too: its names and types change no meaning.
-//! The reading view (`binbun::decompile::View::Reading`) is checked the
-//! same way against the L1 it is made from, the exact L1 under its
-//! assumption ([`reading_l1`]): on the fixtures, libc and bash, structure
-//! and the differential. That is the sound comparison: every run of the
-//! exact L1 that takes no fault the assumption rules out runs the same in
-//! the assumed L1 (each folded branch goes the way it went), so agreement
-//! with the assumed L1 is agreement with the exact L1 on those runs; on
-//! the others the reading view goes on where the machine faults, as the
-//! assumption says.
+//! The C under every assumption (`binbun::decompile::Assumptions::ALL`)
+//! is checked the same way against the L1 it is made from, the L1 under
+//! those assumptions ([`assumed_l1`]): on the fixtures, libc and bash,
+//! structure and the differential. That is the sound comparison: every
+//! run of the L1 under none that takes no fault the assumptions rule out
+//! runs the same in the assumed L1 (each folded branch goes the way it
+//! went), so agreement with the assumed L1 is agreement with the L1 under
+//! none on those runs; on the others the C goes on where the machine
+//! faults, as the assumptions say.
 //! Prints failures by cause, escapes by kind, variables before and after
 //! coalescing and after the passes, and the time taken (`--nocapture`).
 
@@ -36,7 +36,7 @@ use binbun::analysis::{Seeds, analyse, names, type_library};
 use binbun::data::ImageData;
 use binbun::debug::DebugInfo;
 use binbun::decompile::{
-    Interfaces, Prepared, View, callers, exceptions, l2_passes, lower_function, reading_l1,
+    Assumptions, Interfaces, Prepared, assumed_l1, callers, exceptions, l2_passes, lower_function,
     stream_parallel, threads,
 };
 use binbun::lift::ImageEnvironment;
@@ -72,7 +72,7 @@ const FIXTURES: &[&str] = &[
     // A call of a function that never throws in an exception table's
     // range: its unwind edge is no way control goes.
     "nothrow-x86_64.elf",
-    // The x87 environment stored and loaded: the reading view's empty
+    // The x87 environment stored and loaded: the assumptions' empty
     // stack settles its tag word.
     "x87-x86_64.elf",
 ];
@@ -314,9 +314,9 @@ fn used_variables(l2: &Ast) -> usize {
 /// Lowers every function of the image at `path` as
 /// [`stream`](binbun::decompile::stream) hands it over, on [`threads`]
 /// threads ([`stream_parallel`]), with the debug information at `debug`
-/// as input if given, in `view`; with `states` > 0, runs each from that
+/// as input if given, under `assume`; with `states` > 0, runs each from that
 /// many random states.
-fn corpus(path: &str, debug: Option<&str>, states: usize, view: View, tally: &mut Tally) {
+fn corpus(path: &str, debug: Option<&str>, states: usize, assume: Assumptions, tally: &mut Tally) {
     let data = std::fs::read(path).unwrap();
     let image = Image::parse(&data).unwrap();
     let debug = debug.map(|debug| {
@@ -338,7 +338,7 @@ fn corpus(path: &str, debug: Option<&str>, states: usize, view: View, tally: &mu
         exceptions: exceptions(&image, imports.thunk_names(), imports.nothrow(&library)),
         oracle: ImageOracle::new(&image),
         states,
-        view,
+        assume,
     };
     let callers = callers(
         &image,
@@ -349,7 +349,7 @@ fn corpus(path: &str, debug: Option<&str>, states: usize, view: View, tally: &mu
         &corpus.data,
         &[],
         threads(),
-        view.assumes_arguments_set(),
+        assume,
     );
     stream_parallel(
         &image,
@@ -383,19 +383,19 @@ struct Corpus<'a> {
     oracle: ImageOracle<'a>,
     /// Random states each function runs from (none: no differential).
     states: usize,
-    /// Exact, or the reading view (from the assumed L1).
-    view: View,
+    /// The assumptions (those that make the L1: from the assumed L1).
+    assume: Assumptions,
 }
 
 impl Corpus<'_> {
-    /// Lowers `prepared` (in the reading view: its assumed L1) with the
+    /// Lowers `prepared` (under assumptions that make the L1: its assumed
+    /// L1) with the
     /// interfaces `known` and checks it against the L1 it is lowered from.
     fn check(&self, prepared: &Prepared, known: &Interfaces, tally: &mut Tally) {
         let (path, image) = (self.path, self.image);
         let reading;
-        let prepared = match self.view {
-            View::Exact => prepared,
-            View::Reading => match reading_l1(image, self.data.protector(), prepared, &[]) {
+        let prepared = if self.assume.assumes_l1() {
+            match assumed_l1(image, self.data.protector(), prepared, &[], self.assume) {
                 Ok((assumed, _)) => {
                     reading = assumed;
                     &reading
@@ -406,7 +406,9 @@ impl Corpus<'_> {
                         .push(format!("{path} {:#x}: {message}", prepared.l1.entry));
                     return;
                 }
-            },
+            }
+        } else {
+            prepared
         };
         let l1 = &prepared.l1;
         let entry = l1.entry;
@@ -476,20 +478,20 @@ impl Corpus<'_> {
 fn fixture_functions_lower_and_run_as_l1() {
     let mut tally = Tally::default();
     for name in FIXTURES {
-        corpus(&fixture(name), None, 64, View::Exact, &mut tally);
+        corpus(&fixture(name), None, 64, Assumptions::NONE, &mut tally);
     }
     assert!(tally.lowered >= 40, "only {} lowered", tally.lowered);
     tally.assert_clean("fixtures");
 }
 
 #[test]
-fn fixture_functions_in_the_reading_view_lower_and_run_as_the_assumed_l1() {
+fn fixture_functions_under_every_assumption_lower_and_run_as_the_assumed_l1() {
     let mut tally = Tally::default();
     for name in FIXTURES {
-        corpus(&fixture(name), None, 64, View::Reading, &mut tally);
+        corpus(&fixture(name), None, 64, Assumptions::ALL, &mut tally);
     }
     assert!(tally.lowered >= 40, "only {} lowered", tally.lowered);
-    tally.assert_clean("fixtures, reading view");
+    tally.assert_clean("fixtures, every assumption");
 }
 
 #[test]
@@ -500,7 +502,7 @@ fn fixture_functions_lower_and_run_as_l1_with_debug_information() {
             &fixture(name),
             Some(&fixture(debug)),
             64,
-            View::Exact,
+            Assumptions::NONE,
             &mut tally,
         );
     }
@@ -523,7 +525,7 @@ fn libc_functions_lower_and_run_as_l1_with_debug_information() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(&libc, Some(&debug), 16, View::Exact, &mut tally);
+    corpus(&libc, Some(&debug), 16, Assumptions::NONE, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
     tally.assert_clean("libc with debug information");
 }
@@ -534,20 +536,20 @@ fn libc_functions_lower_and_run_as_l1() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(LIBC, None, 16, View::Exact, &mut tally);
+    corpus(LIBC, None, 16, Assumptions::NONE, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
     tally.assert_clean("libc");
 }
 
 #[test]
-fn libc_functions_in_the_reading_view_lower_and_run_as_the_assumed_l1() {
+fn libc_functions_under_every_assumption_lower_and_run_as_the_assumed_l1() {
     if !Path::new(LIBC).exists() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(LIBC, None, 16, View::Reading, &mut tally);
+    corpus(LIBC, None, 16, Assumptions::ALL, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
-    tally.assert_clean("libc, reading view");
+    tally.assert_clean("libc, every assumption");
 }
 
 #[test]
@@ -556,30 +558,30 @@ fn bash_functions_lower() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(BASH, None, 0, View::Exact, &mut tally);
+    corpus(BASH, None, 0, Assumptions::NONE, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
     tally.assert_clean("bash");
 }
 
 #[test]
-fn bash_functions_in_the_reading_view_lower() {
+fn bash_functions_in_every_assumption_lower() {
     if !Path::new(BASH).exists() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(BASH, None, 0, View::Reading, &mut tally);
+    corpus(BASH, None, 0, Assumptions::ALL, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
-    tally.assert_clean("bash, reading view");
+    tally.assert_clean("bash, every assumption");
 }
 
 #[test]
-#[ignore = "runs all of bash's reading view from 16 random states (about 15 minutes)"]
-fn bash_functions_in_the_reading_view_lower_and_run_as_the_assumed_l1() {
+#[ignore = "runs all of bash under every assumption from 16 random states (about 15 minutes)"]
+fn bash_functions_under_every_assumption_lower_and_run_as_the_assumed_l1() {
     if !Path::new(BASH).exists() {
         return;
     }
     let mut tally = Tally::default();
-    corpus(BASH, None, 16, View::Reading, &mut tally);
+    corpus(BASH, None, 16, Assumptions::ALL, &mut tally);
     assert!(tally.lowered >= 1000, "only {} lowered", tally.lowered);
-    tally.assert_clean("bash, reading view");
+    tally.assert_clean("bash, every assumption");
 }

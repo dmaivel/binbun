@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use binbun_gui_view::Stage;
 use binbun_gui_view::agents::{self, Agent, SetupRow, setup_rows};
 use binbun_gui_view::banners::Banner;
 use binbun_gui_view::chat::{self, Places};
@@ -78,7 +79,6 @@ use binbun_gui_view::sharing::{
     request_meta, request_title, turned_away_text,
 };
 use binbun_gui_view::talk::{ChatUnread, Names, Participant, mentions_in};
-use binbun_gui_view::{Stage, View};
 use binbun_protocol::messages::Member;
 use binbun_session::identity::{self, Identity};
 use binbun_session::journal::{
@@ -1821,7 +1821,7 @@ impl Workspace {
                 column = c_column(document, state.c.line, state.c.span);
                 Place::C {
                     function: document.entry,
-                    reading: *view == View::Reading,
+                    assume: *view,
                     line: u32::try_from(state.c.line).unwrap_or(u32::MAX),
                 }
             }
@@ -1941,12 +1941,12 @@ impl Workspace {
         if let (
             Place::C {
                 function,
-                reading,
+                assume,
                 line,
             },
             Some(kind @ TabKind::C { view, .. }),
         ) = (cursor.place, &kind)
-            && (*view == View::Reading) == reading
+            && *view == assume
             && self.document(kind).is_some_and(|d| d.entry == function)
             && let Some(state) = self.panes.get_mut(&id)
         {

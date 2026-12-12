@@ -9,9 +9,18 @@ class Stage(enum.IntEnum):
     CALLERS = 5
     WARMED = 6
 
-class View(enum.Enum):
-    EXACT = "exact"
-    READING = "reading"
+class Assumption(enum.Enum):
+    CANONICAL = "canonical"
+    STACK_ALIGNMENT = "stack-alignment"
+    RETURN_AUTHENTICATION = "return-authentication"
+    FLOAT_DEFAULTS = "float-defaults"
+    EMPTY_X87 = "empty-x87"
+    STACK_PROTECTOR = "stack-protector"
+    FUTEX = "futex"
+    FRAME_REACH = "frame-reach"
+    KEPT_REGISTERS = "kept-registers"
+    PASSED_ON = "passed-on"
+    ARGUMENTS_IN_ORDER = "arguments-in-order"
 
 class Format(enum.Enum):
     ELF = "elf"

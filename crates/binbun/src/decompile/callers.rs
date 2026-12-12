@@ -74,8 +74,10 @@
 //! declaration may say less than the definition takes (`main`'s of
 //! `envp`).
 //!
-//! The reading view makes five assumptions here (`assume`, stated in its
-//! C with its others: [`View::ASSUMPTIONS`](super::View::ASSUMPTIONS)).
+//! Three of the assumptions C may be decompiled under make five rules
+//! here ([`Callers::assume`]; [`Assumption`] states each): the first
+//! three are [`Assumption::PassedOn`]'s, the fourth
+//! [`Assumption::EmptyX87`]'s, the fifth [`Assumption::KeptRegisters`]'s.
 //! The first: **an argument register a function only passes on as it
 //! found it, where nothing says the callee reads it, holds no argument**
 //! ([`Found::forwarded`]: past a variadic prototype's named parameters
@@ -93,17 +95,17 @@
 //! read or is itself set (a value handed down a chain of functions that
 //! each only pass it on is an argument of each).
 //! `open(path, O_RDONLY)` leaves `rdx` as it was, and so does a
-//! wrapper passing its third argument on: the exact view keeps the
-//! register a parameter of both (sound: the wrapper's is one), the
-//! reading view of neither unless a caller is seen to set it. So the
+//! wrapper passing its third argument on: without the assumption the
+//! register is a parameter of both (sound: the wrapper's is one), with
+//! it of neither unless a caller is seen to set it. So the
 //! assumption can hide an argument a function with callers unseen passes
 //! on; it adds nothing.
 //! A recognised definition says no more than a prototype's `...`: its
 //! `va_start` saves every unnamed argument register whatever a call
 //! passes (System V AMD64 psABI §3.5.7, the register save area), and
 //! which of them a `va_arg` then reads its named arguments decide when
-//! it runs. The exact view keeps the register (the saved copy may be
-//! read); the reading view assumes as for the prototype.
+//! it runs. Without the assumption the register stays (the saved copy
+//! may be read); with it, as for the prototype.
 //!
 //! The second: **an argument register a function only passes on as it
 //! found it, to whatever callees no declaration states the parameters
@@ -133,17 +135,17 @@
 //! `__stack_chk_fail()` is no argument of it), and what the function
 //! passes on of it is left undefined for its callee (the second
 //! assumption's evidence; what a function passes on of a register its
-//! own prototype places nothing in is so too). The exact view keeps the
-//! register, as stated above. The assumption hides an argument only of
+//! own prototype places nothing in is so too). Without the assumption
+//! the register stays, as stated above. The assumption hides an argument only of
 //! a definition that takes more than its declaration states and does
 //! nothing with it but pass it on in place; a register its code reads,
-//! computes from or passes in another register stays in both views.
+//! computes from or passes in another register stays either way.
 //!
 //! The fourth: **no function takes an argument in the x87 unit**
 //! ([`Convention::x87`]: its registers, tag word, TOP, control and status
 //! words and condition codes): no convention passes one there (System V
 //! x86-64 passes the X87 classes in memory; Microsoft x64 leaves the
-//! stack unused), and the reading view takes the stack as empty at entry
+//! stack unused), and the assumption takes the stack as empty at entry
 //! ([`AssumeEmptyX87`](binbun_ssa::float::AssumeEmptyX87)), so what a
 //! function reads of the unit there (a stored environment, an exception
 //! raised with `fwait`) is no caller's argument.
@@ -161,7 +163,7 @@
 //! callers', which only passed theirs on. Code that does take a value in
 //! such a register does not save it (a retpoline thunk, `setjmp`), or is
 //! Swift's (`self` in `r13`/`x20`), whose mangled functions are left out;
-//! the exact view keeps the read.
+//! without the assumption the read stays.
 //!
 //! Soundness: every call of the program to a function of the program with
 //! no prototype is seen (its passes, [`Found::passes`]), and every other
@@ -242,7 +244,7 @@ use binbun_semantics::ir::RegisterId;
 
 use super::pool::Pool;
 use super::stream::{Lifted, Moved, interface, lower_ahead, round_ahead};
-use super::{Interfaces, Prepared, with_context, with_context_reading};
+use super::{Assumption, Assumptions, Interfaces, Prepared, with_context, with_context_reading};
 use crate::analysis::names;
 use crate::cfg::{Destination, Exit, FunctionId, Program};
 use crate::classes::classes;
@@ -280,11 +282,11 @@ pub struct Callers {
     /// register's though every exit leaves a value in the integer one
     /// too, that register, by entry ([`preferred`]).
     pub preferred: BTreeMap<u64, RegisterId>,
-    /// Whether these are the reading view's: lowering with them takes its
-    /// `futex` assumption ([`Context::assume_futex`](binbun_decompile::lower::Context::assume_futex)),
-    /// its frame's ([`Context::assume_forward_reach`](binbun_decompile::lower::Context::assume_forward_reach))
-    /// and its calls' ([`Context::assume_arguments_in_order`](binbun_decompile::lower::Context::assume_arguments_in_order)).
-    pub assume: bool,
+    /// The assumptions they were found under: lowering with them takes
+    /// those it reads ([`Assumption::Futex`],
+    /// [`Assumption::FrameReach`], [`Assumption::ArgumentsInOrder`]), and
+    /// the rules of the [module](self) those it states.
+    pub assume: Assumptions,
 }
 
 impl Callers {
@@ -329,9 +331,8 @@ impl Callers {
 /// them on a pool of `threads` workers, and the rounds that settle the
 /// interfaces lower there too, each function as lowering them one after
 /// another in order would, so the result is the same whatever the
-/// threads. With
-/// `assume`, under the reading view's assumption about registers only
-/// passed on (the [module](self) states it).
+/// threads. Under the assumptions `assume` (the [module](self) states
+/// those it reads).
 #[expect(
     clippy::too_many_arguments,
     reason = "what the sweep reads of the program, and how to share the lifting"
@@ -345,7 +346,7 @@ pub fn callers(
     data: &(dyn Data + Sync),
     disabled: &[String],
     threads: usize,
-    assume: bool,
+    assume: Assumptions,
 ) -> Callers {
     callers_for(
         image,
@@ -356,19 +357,13 @@ pub fn callers(
         data,
         disabled,
         threads,
-        &[assume],
+        assume,
         &Progress::default(),
     )
-    .pop()
-    .unwrap_or_default()
 }
 
-/// [`callers`] under each of `assume` (the reading view's assumption or
-/// not), in its order, found together: the sweeps, which no assumption
-/// changes, run once, and [`settle`] lowers a function once a round for
-/// every view that finds it again. Each is the same as found alone; both
-/// views together cost little more than one. Each sweep and round is a
-/// pass of `progress`, each function lowered a step.
+/// [`callers`], each sweep and round a pass of `progress`, each function
+/// lowered a step.
 #[expect(
     clippy::too_many_arguments,
     reason = "what the sweep reads of the program, and how to share the lifting"
@@ -382,9 +377,9 @@ pub fn callers_for(
     data: &(dyn Data + Sync),
     disabled: &[String],
     threads: usize,
-    assume: &[bool],
+    assume: Assumptions,
     progress: &Progress,
-) -> Vec<Callers> {
+) -> Callers {
     let lifted = Lifted::default();
     let lowerer = Lowerer {
         image,
@@ -396,26 +391,25 @@ pub fn callers_for(
         threads,
         progress,
         lifted: &lifted,
+        assume,
     };
-    Pool::scope(threads, |pool| {
-        callers_on(pool, lowerer, references, assume)
-    })
+    Pool::scope(threads, |pool| callers_on(pool, lowerer, references))
 }
 
 /// [`callers_for`] on `pool`, with what `lowerer` reads (its threads the
-/// pool's), keeping each function's L1 in its `lifted` for what
-/// decompiles them next.
+/// pool's, its assumptions those found under), keeping each function's L1
+/// in its `lifted` for what decompiles them next.
 pub(crate) fn callers_on<'s>(
     pool: &Pool<'s>,
     lowerer: Lowerer<'s>,
     references: &References,
-    assume: &[bool],
-) -> Vec<Callers> {
+) -> Callers {
     let Lowerer {
         image,
         program,
         prototypes,
         data,
+        assume,
         ..
     } = lowerer;
     let names = names(image);
@@ -435,46 +429,37 @@ pub(crate) fn callers_on<'s>(
     unkept_in_swift(&mut found, &names);
     let convention = setup(image, image.entry.unwrap_or_default())
         .map(|setup| convention(image, setup.declarations));
-    let assumed = reading_found(&found);
+    let assumed = assumed_found(&found);
     let specialised = specialised(&whole, &found);
     let unread = unread(program, whole.clone(), &found);
-    let mut views: Vec<Interfaces> = assume
-        .iter()
-        .map(|&assume| {
-            let view = match &assumed {
-                Some(assumed) if assume => assumed,
-                Some(_) | None => &found,
-            };
-            let dropped = convention
-                .as_ref()
-                .map(|convention| drops(convention, &whole, view, assume))
-                .unwrap_or_default();
-            Interfaces {
-                interfaces: less(view, &dropped, &unread),
-                functions: known.functions.clone(),
-                callers: Callers {
-                    unread: unread.clone(),
-                    dropped,
-                    interfaces: BTreeMap::new(),
-                    schemes: Arc::clone(&known.callers.schemes),
-                    specialised: specialised.clone(),
-                    preferred: preferred.clone(),
-                    assume,
-                },
-            }
-        })
-        .collect();
+    let basis = assumed.as_ref().unwrap_or(&found);
+    let dropped = convention
+        .as_ref()
+        .map(|convention| drops(convention, &whole, basis, assume))
+        .unwrap_or_default();
+    let mut known = Interfaces {
+        interfaces: less(basis, &dropped, &unread),
+        functions: known.functions,
+        callers: Callers {
+            unread,
+            dropped,
+            interfaces: BTreeMap::new(),
+            schemes: known.callers.schemes,
+            specialised,
+            preferred,
+            assume,
+        },
+    };
+    drop(assumed);
     let found = Arc::new(found);
-    settle(lowerer, pool, &order, &found, &mut views);
+    settle(lowerer, pool, &order, &found, &mut known);
     let pointer = u16::from(data_model(image).pointer) * 8;
-    views
-        .into_iter()
-        .map(|known| typed(known, own_signatures(&found), prototypes, data, pointer))
-        .collect()
+    typed(known, own_signatures(&found), prototypes, data, pointer)
 }
 
 /// Each function's signature as the sweep's solve rounds it, of those
-/// `found` (the schemes' solves, which both views read).
+/// `found` (the schemes' solves, which lowering under any assumptions
+/// reads).
 fn own_signatures(found: &BTreeMap<u64, Found>) -> BTreeMap<u64, FunctionTypes> {
     found
         .iter()
@@ -482,11 +467,12 @@ fn own_signatures(found: &BTreeMap<u64, Found>) -> BTreeMap<u64, FunctionTypes> 
         .collect()
 }
 
-/// The functions `found` as the reading view lowers them, where that
-/// differs: one making a `futex` call its code does not settle, or whose
-/// frame is all memory only because a stack address may step back from
-/// where it points, as under the view's assumptions ([`Found::assumed`]).
-fn reading_found(found: &BTreeMap<u64, Found>) -> Option<BTreeMap<u64, Found>> {
+/// The functions `found` as lowering under the assumptions it takes
+/// finds them, where that differs: one making a `futex` call its code
+/// does not settle, whose frame is all memory only because a stack
+/// address may step back from where it points, or whose calls leave a
+/// gap in their arguments ([`Found::assumed`]).
+fn assumed_found(found: &BTreeMap<u64, Found>) -> Option<BTreeMap<u64, Found>> {
     found.values().any(|f| f.assumed.is_some()).then(|| {
         found
             .iter()
@@ -497,13 +483,13 @@ fn reading_found(found: &BTreeMap<u64, Found>) -> Option<BTreeMap<u64, Found>> {
 
 /// The parameter registers dropped from the interfaces of the functions
 /// `found` (of `whole`, those whose callers are not all seen), under
-/// `convention`, with the reading view's assumptions if `assume`: those no
-/// run reads, and those every caller leaves garbage in.
+/// `convention`, under the assumptions `assume`: those no run reads, and
+/// those every caller leaves garbage in.
 fn drops(
     convention: &Convention,
     whole: &BTreeSet<u64>,
     found: &BTreeMap<u64, Found>,
-    assume: bool,
+    assume: Assumptions,
 ) -> BTreeMap<u64, Vec<RegisterId>> {
     let unread = unread_parameters(convention, found, assume);
     let garbage = garbage(convention, whole, found, &unread);
@@ -602,15 +588,13 @@ const ROUNDS: usize = 64;
 type Time = (usize, usize, bool);
 
 /// Every function's interface ([`Callers::interfaces`]) with the drops
-/// each of `views` has, into it: found by lowering each function of
-/// `order` (callees first) with the interfaces known then, which start as
-/// each function's from the sweep less its drops; then again each whose
+/// `known` has, into it: found by lowering each function of `order`
+/// (callees first) with the interfaces known then, which start as each
+/// function's from the sweep less its drops; then again each whose
 /// lowering read an interface (of a function it calls or jumps to) that
 /// changed after, until none did or [`ROUNDS`] rounds, each a pass of
-/// the lowerer's `progress`. Each round lowers only the functions some
-/// view finds again, each once for all of them ([`Lowerer::round`]); a
-/// view lowers only its own. A function that does not lower, or leaves
-/// for code it does not know, has none.
+/// the lowerer's `progress` ([`Lowerer::round`]). A function that does
+/// not lower, or leaves for code it does not know, has none.
 ///
 /// A round is as lowering its functions one after another in `order`
 /// would have it: a function reads the interfaces of its callees before
@@ -625,79 +609,70 @@ fn settle<'s>(
     pool: &Pool<'s>,
     order: &[FunctionId],
     found: &Arc<BTreeMap<u64, Found>>,
-    views: &mut Vec<Interfaces>,
+    known: &mut Interfaces,
 ) {
     let place: BTreeMap<FunctionId, usize> =
         order.iter().enumerate().map(|(at, &id)| (id, at)).collect();
-    let mut settling: Vec<Settling> = views
-        .iter()
-        .map(|_| Settling {
-            work: order.iter().copied().collect(),
-            ..Settling::default()
-        })
-        .collect();
+    let mut settling = Settling {
+        work: order.iter().copied().collect(),
+        ..Settling::default()
+    };
     for round in 0..ROUNDS {
         let work: Vec<FunctionId> = order
             .iter()
             .copied()
-            .filter(|id| settling.iter().any(|view| view.work.contains(id)))
+            .filter(|id| settling.work.contains(id))
             .collect();
         if work.is_empty() {
             break;
         }
         lowerer.progress.start(work.len());
-        let shared = Arc::new(core::mem::take(views));
+        let shared = Arc::new(core::mem::take(known));
         // The first round takes what the sweep found where its lowering
         // read the same.
         let swept = (round == 0).then(|| Arc::clone(found));
         let findings = lowerer.round(pool, &work, &place, found, swept, &shared, &settling);
-        *views = Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+        *known = Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
         for (&id, finding) in work.iter().zip(findings) {
-            let (Some(entry), Some(&at)) = (
+            let (Some(entry), Some(&at), Some((interface, callees))) = (
                 lowerer.program.functions.get(id).map(|f| f.entry),
                 place.get(&id),
+                finding,
             ) else {
                 continue;
             };
-            for ((known, view), finding) in views.iter_mut().zip(&mut settling).zip(finding) {
-                let Some((interface, callees)) = finding else {
-                    continue;
+            if known.interfaces.get(&entry) != interface.as_ref() {
+                settling.changed.insert(entry, (round, at, true));
+                match interface {
+                    Some(interface) => known.interfaces.insert(entry, interface),
+                    None => known.interfaces.remove(&entry),
                 };
-                if known.interfaces.get(&entry) != interface.as_ref() {
-                    view.changed.insert(entry, (round, at, true));
-                    match interface {
-                        Some(interface) => known.interfaces.insert(entry, interface),
-                        None => known.interfaces.remove(&entry),
-                    };
-                }
-                view.read.insert(id, ((round, at, false), callees));
             }
+            settling.read.insert(id, ((round, at, false), callees));
         }
-        for view in &mut settling {
-            view.work = order
-                .iter()
-                .copied()
-                .filter(|id| {
-                    view.read.get(id).is_some_and(|(at, callees)| {
-                        callees
-                            .iter()
-                            .any(|callee| view.changed.get(callee).is_some_and(|when| when > at))
-                    })
+        settling.work = order
+            .iter()
+            .copied()
+            .filter(|id| {
+                settling.read.get(id).is_some_and(|(at, callees)| {
+                    callees
+                        .iter()
+                        .any(|callee| settling.changed.get(callee).is_some_and(|when| when > at))
                 })
-                .collect();
-        }
+            })
+            .collect();
     }
 }
 
 /// The entries whose interfaces the lowering of function `id` of
 /// `program` may read: what it calls or jumps to, as recovery found it,
-/// and as the sweep's lowering of it, `found`, and each view's last,
-/// `settling`, read.
+/// and as the sweep's lowering of it, `found`, and the last, `settling`,
+/// read.
 fn reads(
     program: &Program,
     id: FunctionId,
     found: &BTreeMap<u64, Found>,
-    settling: &[Settling],
+    settling: &Settling,
 ) -> BTreeSet<u64> {
     let entry = program.functions.get(id).map(|f| f.entry);
     let swept = entry.and_then(|entry| found.get(&entry));
@@ -706,17 +681,17 @@ fn reads(
         .chain(swept.into_iter().flat_map(|f| f.callees.iter().copied()))
         .chain(
             settling
-                .iter()
-                .filter_map(|view| view.read.get(&id))
+                .read
+                .get(&id)
+                .into_iter()
                 .flat_map(|(_, callees)| callees.iter().copied()),
         )
         .collect()
 }
 
-/// What a function's lowering finds for each view ([`Lowerer::find`]):
-/// its interface and the entries whose interfaces it read, `None` for a
-/// view that does not find it again.
-type Finding = Vec<Option<(Option<Interface>, BTreeSet<u64>)>>;
+/// What a function's lowering finds ([`Lowerer::finding`]): its
+/// interface and the entries whose interfaces it read.
+type Finding = (Option<Interface>, BTreeSet<u64>);
 
 /// What a round of [`settle`] knows of its functions, by their index in
 /// the round ([`Lowerer::round`]), shared by its tasks.
@@ -732,15 +707,13 @@ struct Round {
     /// The entries whose interfaces each function's lowering may read
     /// ([`reads`]).
     reads: Vec<BTreeSet<u64>>,
-    /// Whether each view finds each function again.
-    finds: Vec<Vec<bool>>,
     /// How many of its callees before it each function waits for.
     unmet: Vec<usize>,
     /// The functions waiting for each.
     waiting: Vec<Vec<usize>>,
     /// What each function found before the callees before it it waits
     /// for were found, with what it read then ([`Round::reading`]).
-    guessed: Vec<Option<(Vec<Reading>, Finding)>>,
+    guessed: Vec<Option<(Reading, Finding)>>,
     /// What each function found, once found.
     found: Vec<Option<Finding>>,
     /// What the sweep found of each function, where the round may take
@@ -779,23 +752,17 @@ impl Round {
 
     /// Whether what function `at` found, `finding`, with the interfaces
     /// it read, `read` ([`Self::reading`]), is what it finds with those
-    /// it reads now, of `views`: every interface it looked up (of its
+    /// it reads now, of `known`: every interface it looked up (of its
     /// callees, and its own) is the same.
-    fn agrees(&self, at: usize, views: &[Interfaces], read: &[Reading], finding: &Finding) -> bool {
-        let now = self.reading(at, views);
+    fn agrees(&self, at: usize, known: &Interfaces, read: &Reading, finding: &Finding) -> bool {
+        let now = self.reading(at, known);
         let own = self.entries.get(at).copied();
         finding
+            .1
             .iter()
-            .zip(read.iter().zip(&now))
-            .all(|(finding, (then, now))| {
-                finding.as_ref().is_none_or(|(_, callees)| {
-                    callees
-                        .iter()
-                        .copied()
-                        .chain(own)
-                        .all(|entry| then.get(&entry) == now.get(&entry))
-                })
-            })
+            .copied()
+            .chain(own)
+            .all(|entry| read.get(&entry) == now.get(&entry))
     }
 
     /// Function `at` found, `finding`: then each function waiting for
@@ -806,7 +773,7 @@ impl Round {
         &mut self,
         at: usize,
         finding: Finding,
-        views: &[Interfaces],
+        known: &Interfaces,
     ) -> (Vec<usize>, Vec<usize>) {
         let (mut found, mut again) = (Vec::new(), Vec::new());
         let mut next = vec![(at, finding)];
@@ -833,7 +800,7 @@ impl Round {
                     // Still finding: it checks once through.
                     continue;
                 };
-                if self.agrees(waiter, views, &read, &finding) {
+                if self.agrees(waiter, known, &read, &finding) {
                     next.push((waiter, finding));
                 } else {
                     again.push(waiter);
@@ -843,28 +810,23 @@ impl Round {
         (found, again)
     }
 
-    /// What the sweep found of function `at`, as `known` (a view) finds
-    /// it with the interfaces `read`, where that is what its lowering
-    /// finds: the sweep's lowering of it ran under the same context but
-    /// for the interfaces of its callees, and those it looked up are the
-    /// same in `read`. The sweep lowered with none of its callers'
-    /// findings: no register dropped, its return value read, and the
-    /// interfaces of those of its callees before it in the order as the
-    /// sweep found them (the others none); under the reading view's
-    /// assumptions, it found what they change ([`Found::assumed`]), or
-    /// they change nothing.
-    fn swept(
-        &self,
-        at: usize,
-        known: &Interfaces,
-        read: &Reading,
-    ) -> Option<(Option<Interface>, BTreeSet<u64>)> {
+    /// What the sweep found of function `at`, as `known` finds it with
+    /// the interfaces `read`, where that is what its lowering finds: the
+    /// sweep's lowering of it ran under the same context but for the
+    /// interfaces of its callees, and those it looked up are the same in
+    /// `read`. The sweep lowered with none of its callers' findings: no
+    /// register dropped, its return value read, and the interfaces of
+    /// those of its callees before it in the order as the sweep found
+    /// them (the others none); under the assumptions lowering takes, it
+    /// found what they change ([`Found::assumed`]), or they change
+    /// nothing.
+    fn swept(&self, at: usize, known: &Interfaces, read: &Reading) -> Option<Finding> {
         let swept = self.swept.as_ref()?;
         let entry = *self.entries.get(at)?;
         let place = *self.places.get(at)?;
         let callers = &known.callers;
         let unread = callers.result_unread(entry)
-            || (callers.assume
+            || (callers.assume.assumes_l1()
                 && known
                     .interfaces
                     .get(&entry)
@@ -873,10 +835,7 @@ impl Round {
             return None;
         }
         let found = swept.get(&entry)?;
-        let found = match &found.assumed {
-            Some(assumed) if callers.assume => assumed,
-            Some(_) | None => found,
-        };
+        let found = found.assumed.as_deref().unwrap_or(found);
         let alike = found.callees.iter().all(|callee| {
             let before = self
                 .index
@@ -891,67 +850,47 @@ impl Round {
         alike.then(|| (found.interface.clone(), found.callees.clone()))
     }
 
-    /// The interfaces function `at` reads in each view of `views` that
-    /// finds it again (the others' empty): of its callees before it in
+    /// The interfaces function `at` reads: of its callees before it in
     /// the order as found this round, the others' (its own too) as
-    /// `views` has them.
-    fn reading(&self, at: usize, views: &[Interfaces]) -> Vec<Reading> {
+    /// `known` has them.
+    fn reading(&self, at: usize, known: &Interfaces) -> Reading {
         let place = self.places.get(at).copied().unwrap_or_default();
         let own = self.entries.get(at).copied();
-        let finds = self.finds.get(at).map_or(&[][..], Vec::as_slice);
-        views
-            .iter()
-            .enumerate()
-            .map(|(view, known)| {
-                if !finds.get(view).copied().unwrap_or(false) {
-                    return Reading::new();
-                }
-                let reads = self.reads.get(at).into_iter().flatten().copied();
-                reads
-                    .chain(own)
-                    .filter_map(|entry| {
-                        let this_round = self
-                            .index
-                            .get(&entry)
-                            .copied()
-                            .filter(|&callee| {
-                                self.places.get(callee).is_some_and(|&p| p < place)
-                                    && self
-                                        .finds
-                                        .get(callee)
-                                        .and_then(|finds| finds.get(view))
-                                        .copied()
-                                        .unwrap_or(false)
-                            })
-                            .and_then(|callee| {
-                                self.found.get(callee)?.as_ref()?.get(view)?.as_ref()
-                            });
-                        let interface = match this_round {
-                            Some((interface, _)) => interface.clone(),
-                            None => known.interfaces.get(&entry).cloned(),
-                        };
-                        Some((entry, interface?))
-                    })
-                    .collect()
+        let reads = self.reads.get(at).into_iter().flatten().copied();
+        reads
+            .chain(own)
+            .filter_map(|entry| {
+                let this_round = self
+                    .index
+                    .get(&entry)
+                    .copied()
+                    .filter(|&callee| self.places.get(callee).is_some_and(|&p| p < place))
+                    .and_then(|callee| self.found.get(callee)?.as_ref());
+                let interface = match this_round {
+                    Some((interface, _)) => interface.clone(),
+                    None => known.interfaces.get(&entry).cloned(),
+                };
+                Some((entry, interface?))
             })
             .collect()
     }
 }
 
 /// What a task of a round of [`settle`] holds ([`Lowerer::round`]): the
-/// round, the views as they were when it started, and where to say a
-/// function is found.
+/// round, what was known when it started, and where to say a function is
+/// found.
 #[derive(Clone)]
 struct RoundTasks {
     round: Arc<Mutex<Round>>,
-    views: Arc<Vec<Interfaces>>,
+    known: Arc<Interfaces>,
     done: Sender<usize>,
 }
 
 /// What [`callers_on`] lowers with: the program (recovered from `image`,
 /// with its `summaries`), what lowering reads, the passes `disabled`, how
 /// many threads lift and lower, the progress, shared by those threads,
-/// and where each function's L1 is kept from one pass to the next.
+/// where each function's L1 is kept from one pass to the next, and the
+/// assumptions the interfaces are found under.
 #[derive(Clone, Copy)]
 pub(crate) struct Lowerer<'a> {
     pub(crate) image: &'a Image<'a>,
@@ -963,6 +902,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) threads: usize,
     pub(crate) progress: &'a Progress,
     pub(crate) lifted: &'a Lifted,
+    pub(crate) assume: Assumptions,
 }
 
 impl<'s> Lowerer<'s> {
@@ -1136,6 +1076,7 @@ impl<'s> Lowerer<'s> {
                     self.data,
                     &read,
                     base,
+                    self.assume,
                 );
                 Done::Lowered(
                     at,
@@ -1226,6 +1167,7 @@ impl<'s> Lowerer<'s> {
                 self.data,
                 &known.interfaces,
                 known,
+                self.assume,
             )
             .and_then(|ahead| {
                 self.solve(
@@ -1254,14 +1196,14 @@ impl<'s> Lowerer<'s> {
     }
 
     /// What each function of `work` (in `order`, at their `place`s
-    /// there) finds ([`Self::find`]) for each of `views` that finds it
-    /// again (`settling`), in its order, each a step of the progress: as
-    /// lowering them one after another in `order` would, each queued on
-    /// `pool` once its callees before it in `order` are found. `found`
-    /// is the sweep's.
+    /// there) finds ([`Self::find`]) with `known`, in its order (`None`
+    /// where the pool stopped), each a step of the progress: as lowering
+    /// them one after another in `order` would, each queued on `pool`
+    /// once its callees before it in `order` are found. `found` is the
+    /// sweep's, `settling` how far [`settle`] got.
     #[expect(
         clippy::too_many_arguments,
-        reason = "what a round reads of the program, the sweep and the views"
+        reason = "what a round reads of the program, the sweep and the settling"
     )]
     fn round(
         self,
@@ -1270,9 +1212,9 @@ impl<'s> Lowerer<'s> {
         place: &BTreeMap<FunctionId, usize>,
         found: &BTreeMap<u64, Found>,
         swept: Option<Arc<BTreeMap<u64, Found>>>,
-        views: &Arc<Vec<Interfaces>>,
-        settling: &[Settling],
-    ) -> Vec<Finding> {
+        known: &Arc<Interfaces>,
+        settling: &Settling,
+    ) -> Vec<Option<Finding>> {
         let entries: Vec<u64> = work
             .iter()
             .map(|&id| self.program.functions.get(id).map_or(0, |f| f.entry))
@@ -1290,10 +1232,6 @@ impl<'s> Lowerer<'s> {
                 .iter()
                 .map(|&id| reads(self.program, id, found, settling))
                 .collect(),
-            finds: work
-                .iter()
-                .map(|id| settling.iter().map(|view| view.work.contains(id)).collect())
-                .collect(),
             unmet: vec![0; work.len()],
             waiting: vec![Vec::new(); work.len()],
             guessed: (0..work.len()).map(|_| None).collect(),
@@ -1307,7 +1245,7 @@ impl<'s> Lowerer<'s> {
         let (done, finished) = mpsc::channel();
         let tasks = RoundTasks {
             round: Arc::new(Mutex::new(round)),
-            views: Arc::clone(views),
+            known: Arc::clone(known),
             done,
         };
         for at in 0..work.len() {
@@ -1322,69 +1260,51 @@ impl<'s> Lowerer<'s> {
             }
             self.progress.step();
         }
-        let found = core::mem::take(&mut lock(&round).found);
-        found.into_iter().map(Option::unwrap_or_default).collect()
+        core::mem::take(&mut lock(&round).found)
     }
 
-    /// What function `id` finds in each of `views` that `finds` it again,
-    /// with the interfaces it reads there (`reading`): where the sweep's
-    /// finding stands (`swept`, [`Round::swept`]), that; else lowered.
+    /// What function `id` finds with `known`, with the interfaces it
+    /// reads (`reading`): where the sweep's finding stands (`swept`,
+    /// [`Round::swept`]), that; else lowered.
     fn finding(
         self,
         id: FunctionId,
-        views: &[Interfaces],
-        reading: &[Reading],
-        finds: &[bool],
-        swept: Vec<Option<(Option<Interface>, BTreeSet<u64>)>>,
+        known: &Interfaces,
+        reading: &Reading,
+        swept: Option<Finding>,
     ) -> Finding {
-        let lowers = finds
-            .iter()
-            .zip(&swept)
-            .any(|(&finds, swept)| finds && swept.is_none());
-        let prepared = lowers.then(|| self.prepared(id));
-        let finding = views
-            .iter()
-            .zip(reading)
-            .zip(finds.iter().zip(swept))
-            .map(|((known, read), (&finds, swept))| {
-                finds.then(|| {
-                    if let Some(swept) = swept {
-                        return swept;
-                    }
-                    prepared
-                        .as_ref()
-                        .and_then(|prepared| prepared.as_ref().ok())
-                        .and_then(|prepared| {
-                            interface(
-                                self.image,
-                                prepared,
-                                self.prototypes,
-                                self.data,
-                                read,
-                                known,
-                            )
-                            .ok()
-                        })
-                        .map_or((None, BTreeSet::new()), |found| {
-                            (found.interface, found.callees)
-                        })
-                })
-            })
-            .collect();
-        if let Some(prepared) = prepared {
-            self.lifted.keep(id, prepared);
+        if let Some(swept) = swept {
+            return swept;
         }
+        let prepared = self.prepared(id);
+        let finding = prepared
+            .as_ref()
+            .ok()
+            .and_then(|prepared| {
+                interface(
+                    self.image,
+                    prepared,
+                    self.prototypes,
+                    self.data,
+                    reading,
+                    known,
+                )
+                .ok()
+            })
+            .map_or((None, BTreeSet::new()), |found| {
+                (found.interface, found.callees)
+            });
+        self.lifted.keep(id, prepared);
         finding
     }
 
     /// Queues on `pool` finding function `at` of the round `tasks` share:
-    /// its interface in each view that finds it again, with what it reads
-    /// ([`Round::reading`]), the callees before it not found yet as they
-    /// were before the round. Once they are found, it is found if it
-    /// looked up the same interfaces of them, else found again
-    /// ([`Round::found`]); so are the functions waiting for it. Where it
-    /// read an interface that was not among those it may read
-    /// ([`Round::reads`]), it may read that one too.
+    /// its interface, with what it reads ([`Round::reading`]), the callees
+    /// before it not found yet as they were before the round. Once they
+    /// are found, it is found if it looked up the same interfaces of
+    /// them, else found again ([`Round::found`]); so are the functions
+    /// waiting for it. Where it read an interface that was not among
+    /// those it may read ([`Round::reads`]), it may read that one too.
     fn find(self, pool: &Pool<'s>, tasks: &RoundTasks, at: usize) {
         let place = lock(&tasks.round)
             .places
@@ -1394,28 +1314,22 @@ impl<'s> Lowerer<'s> {
         let tasks = tasks.clone();
         pool.spawn(place, move |pool| {
             loop {
-                let (id, reading, finds, swept) = {
+                let (id, reading, swept) = {
                     let round = lock(&tasks.round);
                     let id = round.ids.get(at).copied();
-                    let finds = round.finds.get(at).cloned().unwrap_or_default();
-                    let reading = round.reading(at, &tasks.views);
-                    let swept: Vec<_> = tasks
-                        .views
-                        .iter()
-                        .zip(&reading)
-                        .map(|(known, read)| round.swept(at, known, read))
-                        .collect();
-                    (id, reading, finds, swept)
+                    let reading = round.reading(at, &tasks.known);
+                    let swept = round.swept(at, &tasks.known, &reading);
+                    (id, reading, swept)
                 };
                 let Some(id) = id else {
                     return;
                 };
-                let finding = self.finding(id, &tasks.views, &reading, &finds, swept);
+                let finding = self.finding(id, &tasks.known, &reading, swept);
                 let mut round = lock(&tasks.round);
                 let unread: BTreeSet<u64> = finding
+                    .1
                     .iter()
-                    .flatten()
-                    .flat_map(|(_, callees)| callees.iter().copied())
+                    .copied()
                     .filter(|callee| {
                         round
                             .reads
@@ -1433,18 +1347,18 @@ impl<'s> Lowerer<'s> {
                     }
                     return;
                 }
-                if !round.agrees(at, &tasks.views, &reading, &finding) {
+                if !round.agrees(at, &tasks.known, &reading, &finding) {
                     continue;
                 }
-                let (found, again) = round.found(at, finding, &tasks.views);
+                let (found, again) = round.found(at, finding, &tasks.known);
                 drop(round);
                 for waiter in again {
                     self.find(pool, &tasks, waiter);
                 }
-                // The round's views are its caller's again once every
-                // task is through with them.
-                let RoundTasks { round, views, done } = tasks;
-                drop((round, views));
+                // What the round knows is its caller's again once every
+                // task is through with it.
+                let RoundTasks { round, known, done } = tasks;
+                drop((round, known));
                 for at in found {
                     pool.post(&done, at);
                 }
@@ -1826,7 +1740,7 @@ fn read_alike(found: &Found, read: &Reading, known: &BTreeMap<u64, Interface>) -
         .all(|callee| read.get(callee) == known.get(callee))
 }
 
-/// One view's progress through [`settle`].
+/// How far [`settle`] got.
 #[derive(Default)]
 struct Settling {
     /// The functions it finds again this round.
@@ -2046,32 +1960,34 @@ fn takes(convention: &Convention, interface: Option<&Interface>, register: Regis
 /// user's: [`Found::own_reads`]) reads only what its body reads or
 /// computes from: what it passes on in place to a callee that may read it
 /// the declaration says it takes nothing in.
-/// With `assume`, a register a function only passes on is not read where
-/// some call leaves it undefined ([`Found::passed_on`],
-/// [`left_by_calls`]), and, if nothing says the callee reads it
-/// ([`Found::forwarded`]; one with no interface, a variadic definition
-/// past its named parameters), read only where a call sets it
-/// ([`Reads::set_by_calls`]; to a fixed point with the rest); and a
-/// function with a declaration that is not its own reads as one whose
-/// prototype is ([`taken`]); and no register of the x87 unit is a
-/// parameter ([`Convention::x87`]: no convention passes an argument
-/// there).
+/// Under `assume`: with [`Assumption::PassedOn`], a register a function
+/// only passes on is not read where some call leaves it undefined
+/// ([`Found::passed_on`], [`left_by_calls`]), and, if nothing says the
+/// callee reads it ([`Found::forwarded`]; one with no interface, a
+/// variadic definition past its named parameters), read only where a
+/// call sets it ([`Reads::set_by_calls`]; to a fixed point with the
+/// rest); and a function with a declaration that is not its own reads as
+/// one whose prototype is ([`taken`]); with [`Assumption::EmptyX87`], no
+/// register of the x87 unit is a parameter ([`Convention::x87`]: no
+/// convention passes an argument there); with
+/// [`Assumption::KeptRegisters`], no register a function keeps is.
 fn unread_parameters(
     convention: &Convention,
     found: &BTreeMap<u64, Found>,
-    assume: bool,
+    assume: Assumptions,
 ) -> BTreeMap<u64, Vec<RegisterId>> {
-    let left = if assume {
+    let passed_on = assume.contains(Assumption::PassedOn);
+    let left = if passed_on {
         left_by_calls(found)
     } else {
         BTreeSet::new()
     };
-    let mut reads = Reads::new(found, left, assume);
+    let mut reads = Reads::new(found, left, assume.contains(Assumption::KeptRegisters));
     // For each parameter, the registers of callers that pass their entry
     // value there.
     let mut passers: BTreeMap<Parameter, Vec<Parameter>> = BTreeMap::new();
     for (&entry, function) in found {
-        if let Some(taken) = taken(function, assume) {
+        if let Some(taken) = taken(function, passed_on) {
             for &register in taken {
                 reads.read((entry, register));
             }
@@ -2082,7 +1998,7 @@ fn unread_parameters(
             reads.read((entry, register));
         }
         for &register in &function.opaque {
-            if !assume || !function.forwarded.contains(&register) {
+            if !passed_on || !function.forwarded.contains(&register) {
                 reads.mark((entry, register));
             }
         }
@@ -2101,7 +2017,7 @@ fn unread_parameters(
                         let unstated = interface.is_none_or(|interface| {
                             interface.variadic && interface.format.is_none()
                         });
-                        let found_so = assume
+                        let found_so = passed_on
                             && unstated
                             && !passed.value
                             && passed.entries.iter().all(|&register| register == at);
@@ -2125,7 +2041,7 @@ fn unread_parameters(
                 reads.mark(passer);
             }
         }
-        if !assume {
+        if !passed_on {
             break;
         }
         reads.set_by_calls();
@@ -2134,13 +2050,13 @@ fn unread_parameters(
         }
     }
     let read = reads.read;
-    let x87 = no_arguments(convention, assume);
+    let x87 = no_arguments(convention, assume.contains(Assumption::EmptyX87));
     let mut unread = BTreeMap::new();
     for (&entry, function) in found {
         // A function that leaves for code it does not know has no
         // interface, but its prototype still says what it takes: of
         // the convention's argument registers, what it reads.
-        let registers = match (&function.interface, taken(function, assume)) {
+        let registers = match (&function.interface, taken(function, passed_on)) {
             (Some(interface), _) => registers(interface),
             (None, Some(_)) => convention
                 .arguments
@@ -2174,8 +2090,8 @@ fn unread_parameters(
     unread
 }
 
-/// The registers that hold no argument under `assume`, the reading view's
-/// x87 assumption: the x87 unit's ([`Convention::x87`]); none otherwise.
+/// The registers that hold no argument under [`Assumption::EmptyX87`]
+/// if `assume`: the x87 unit's ([`Convention::x87`]); none otherwise.
 fn no_arguments(convention: &Convention, assume: bool) -> BTreeSet<RegisterId> {
     match &convention.x87 {
         Some(x87) if assume => x87.state().collect(),
@@ -2185,7 +2101,8 @@ fn no_arguments(convention: &Convention, assume: bool) -> BTreeSet<RegisterId> {
 
 /// The registers `function`'s prototype says are all it takes, where
 /// one says so: its own prototype's (debug information's, the user's:
-/// [`Found::own_reads`]), or, with `assume`, those of a declaration that
+/// [`Found::own_reads`]), or, with `assume` ([`Assumption::PassedOn`]),
+/// those of a declaration that
 /// is not its own (the type library's for the name it is exported under,
 /// its mangling's: [`Found::declared_reads`]). Any other register it
 /// only passes on: no parameter, whatever a callee reads or a caller
@@ -2239,25 +2156,26 @@ struct Reads<'a> {
     /// Those read whose consequences are not drawn yet.
     work: Vec<Parameter>,
     /// Those some call of the program leaves undefined
-    /// ([`left_by_calls`]): under the reading view's assumption only.
+    /// ([`left_by_calls`]): under [`Assumption::PassedOn`] only.
     left: BTreeSet<Parameter>,
     /// Those a call of the program sets ([`Self::set_by_calls`]).
     set: BTreeSet<Parameter>,
     /// Those their function only passes on as it found them to code that
     /// states nothing of them (a function with no interface, a variadic
-    /// definition past its named parameters): under the reading view's
-    /// assumption, read only where a call sets them.
+    /// definition past its named parameters): under
+    /// [`Assumption::PassedOn`], read only where a call sets them.
     unstated: BTreeSet<Parameter>,
     /// The callee-saved registers their function keeps ([`Found::kept`]):
-    /// under the reading view's assumption, never read.
+    /// under [`Assumption::KeptRegisters`], never read.
     kept: BTreeSet<Parameter>,
 }
 
 impl<'a> Reads<'a> {
     /// None read yet of the functions `found`, whose calls leave `left`
-    /// undefined; with `assume`, none of their kept registers ever.
-    fn new(found: &'a BTreeMap<u64, Found>, left: BTreeSet<Parameter>, assume: bool) -> Self {
-        let kept = if assume {
+    /// undefined; with `kept` ([`Assumption::KeptRegisters`]), none of
+    /// their kept registers ever.
+    fn new(found: &'a BTreeMap<u64, Found>, left: BTreeSet<Parameter>, kept: bool) -> Self {
+        let kept = if kept {
             found
                 .iter()
                 .flat_map(|(&entry, function)| {
@@ -2280,7 +2198,7 @@ impl<'a> Reads<'a> {
 
     /// `parameter` is read, whatever its callers pass: its function's
     /// body reads it, or its own prototype has it; never a register its
-    /// function keeps, under the reading view's assumption.
+    /// function keeps, under [`Assumption::KeptRegisters`].
     fn read(&mut self, parameter: Parameter) {
         if !self.kept.contains(&parameter) && self.read.insert(parameter) {
             self.work.push(parameter);
@@ -2301,7 +2219,7 @@ impl<'a> Reads<'a> {
     }
 
     /// Whether `parameter` is a register its function's prototype says it
-    /// takes nothing in ([`taken`], under the reading view's assumption):
+    /// takes nothing in ([`taken`], under [`Assumption::PassedOn`]):
     /// whatever a call leaves there is no argument.
     fn untaken(&self, parameter: Parameter) -> bool {
         self.found
@@ -2793,8 +2711,13 @@ mod tests {
         unread_under(found, false)
     }
 
-    /// [`unread_of`], under the reading view's assumption if `assume`.
+    /// [`unread_of`], under every assumption if `assume`.
     fn unread_under(found: &BTreeMap<u64, Found>, assume: bool) -> BTreeMap<u64, Vec<u16>> {
+        let assume = if assume {
+            Assumptions::ALL
+        } else {
+            Assumptions::NONE
+        };
         unread_parameters(&convention(), found, assume)
             .into_iter()
             .map(|(entry, registers)| (entry, registers.iter().map(|r| r.0).collect()))
@@ -2815,7 +2738,7 @@ mod tests {
         let found = BTreeMap::from([(0x100, open_like())]);
         // Sound: the callee may read it.
         assert_eq!(unread_of(&found), BTreeMap::new());
-        // The reading view: no caller sets it.
+        // Assumed: no caller sets it.
         assert_eq!(
             unread_under(&found, true),
             BTreeMap::from([(0x100, vec![2])])
@@ -2957,7 +2880,7 @@ mod tests {
         // Sound: the definition saves every unnamed register and may
         // read the copy.
         assert_eq!(unread_of(&found), BTreeMap::new());
-        // The reading view: no call sets them.
+        // Assumed: no call sets them.
         assert_eq!(
             unread_under(&found, true),
             BTreeMap::from([(0x100, vec![6, 2, 1, 8, 9])])
@@ -2996,7 +2919,7 @@ mod tests {
         let stub = Found::default();
         let found = BTreeMap::from([(0x100, through.clone()), (0x300, stub.clone())]);
         assert_eq!(unread_of(&found), BTreeMap::new());
-        // The reading view: no call sets them.
+        // Assumed: no call sets them.
         assert_eq!(
             unread_under(&found, true),
             BTreeMap::from([(0x100, vec![7, 6, 2])])
@@ -3025,7 +2948,7 @@ mod tests {
         // Sound: the callee may read them, and the declaration may say
         // less than the definition takes.
         assert_eq!(unread_of(&found), BTreeMap::new());
-        // The reading view: the declaration places nothing there.
+        // Assumed: the declaration places nothing there.
         assert_eq!(
             unread_under(&found, true),
             BTreeMap::from([(0x100, vec![6, 2, 1, 8, 9])])
@@ -3064,9 +2987,9 @@ mod tests {
             unread_under(&passing(function(4, &[7])), true),
             BTreeMap::new()
         );
-        // Its own prototype says `outer` takes nothing in `rcx`, in both
-        // views: what it passes on there shows `inner` takes nothing
-        // there either, as the reading view assumes.
+        // Its own prototype says `outer` takes nothing in `rcx`, assumed
+        // or not: what it passes on there shows `inner` takes nothing
+        // there either, as the assumption has it.
         let mut own = function(4, &[7]);
         own.own_reads = Some(BTreeSet::from([RegisterId(7)]));
         let found = passing(own);
@@ -3075,8 +2998,8 @@ mod tests {
             unread_under(&found, true),
             BTreeMap::from([(0x100, vec![6, 2, 1]), (0x200, vec![6, 2, 1])])
         );
-        // A declaration not its own: assumed to say so, in the reading
-        // view only.
+        // A declaration not its own: assumed to say so, under the
+        // assumption only.
         let mut named = function(4, &[7]);
         named.declared_reads = Some(BTreeSet::from([RegisterId(7)]));
         let found = passing(named);
@@ -3191,7 +3114,7 @@ mod tests {
             (0x500, h),
         ]);
         let convention = convention();
-        let unread = unread_parameters(&convention, &found, false);
+        let unread = unread_parameters(&convention, &found, Assumptions::NONE);
         assert_eq!(
             unread,
             BTreeMap::from([

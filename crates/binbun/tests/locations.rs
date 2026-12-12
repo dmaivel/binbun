@@ -53,7 +53,7 @@ use std::fs;
 use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Decompiled, Options, View};
+use binbun::decompile::{Assumptions, Decompiled, Options};
 use binbun::lift::{lift_function_leaving, lift_function_recorded};
 use binbun::locations::{
     FrameSlot, Holder, Location, Locations, Piece, Source, SpTable, stack_operands,
@@ -86,12 +86,12 @@ fn symbol(image: &Image<'_>, name: &str) -> u64 {
         .address
 }
 
-/// Function `name`'s table in the exact view, and its decompilation.
+/// Function `name`'s table under no assumption, and its decompilation.
 fn table(database: &Database<'_>, name: &str) -> (SpTable, Decompiled) {
     let id = database.find_function(name).unwrap();
     let decompiled = database.decompile(id, &Options::default()).result.unwrap();
     let table = database
-        .stack_pointer(id, View::Exact, &[], &decompiled)
+        .stack_pointer(id, Assumptions::NONE, &[], &decompiled)
         .unwrap();
     (table, decompiled)
 }
@@ -300,9 +300,9 @@ fn every_function(name: &str) -> usize {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let mut made = 0;
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         let options = Options {
-            view,
+            assume,
             ..Options::default()
         };
         let ids: Vec<FunctionId> = database.functions().map(|(id, _)| id).collect();
@@ -310,7 +310,10 @@ fn every_function(name: &str) -> usize {
             let Ok(decompiled) = database.decompile(id, &options).result else {
                 continue;
             };
-            if database.stack_pointer(id, view, &[], &decompiled).is_some() {
+            if database
+                .stack_pointer(id, assume, &[], &decompiled)
+                .is_some()
+            {
                 made += 1;
             }
         }
@@ -351,12 +354,12 @@ fn a_recording_changes_nothing_of_the_l1() {
     }
 }
 
-/// Function `name`'s locations in the exact view, and its decompilation.
+/// Function `name`'s locations under no assumption, and its decompilation.
 fn locations(database: &Database<'_>, name: &str) -> (Locations, Decompiled) {
     let id = database.find_function(name).unwrap();
     let decompiled = database.decompile(id, &Options::default()).result.unwrap();
     let locations = database
-        .locations(id, View::Exact, &[], &decompiled)
+        .locations(id, Assumptions::NONE, &[], &decompiled)
         .unwrap();
     (locations, decompiled)
 }
@@ -768,9 +771,9 @@ fn no_place_is_a_save_slot_and_the_rows_are_in_order() {
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
         let mut rows = 0;
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = Options {
-                view,
+                assume,
                 ..Options::default()
             };
             let ids: Vec<FunctionId> = database.functions().map(|(id, _)| id).collect();
@@ -778,7 +781,7 @@ fn no_place_is_a_save_slot_and_the_rows_are_in_order() {
                 let Ok(decompiled) = database.decompile(id, &options).result else {
                     continue;
                 };
-                let Some(locations) = database.locations(id, view, &[], &decompiled) else {
+                let Some(locations) = database.locations(id, assume, &[], &decompiled) else {
                     continue;
                 };
                 let saves = locations.stack_pointer().saves();

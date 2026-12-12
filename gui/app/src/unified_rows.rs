@@ -17,7 +17,7 @@ use binbun_gui_view::layout::PaneId;
 use binbun_gui_view::listing::{LineKind, Overlay as ListingOverlay, Role, Token};
 use binbun_gui_view::session::Session;
 use binbun_gui_view::unified::{ItemKind, Piece, Row, RowKind};
-use binbun_gui_view::{VarId, View};
+use binbun_gui_view::{Assumptions, VarId};
 
 use crate::comment_field::CommentEdit;
 use crate::hex_view::kind_color;
@@ -108,7 +108,7 @@ pub struct RowsCtx<'a> {
     /// The address column's width in digits.
     pub digits: usize,
     /// The C view a function's printed C is read from.
-    pub view: View,
+    pub view: Assumptions,
     /// The linked C (a synced pane's), the instructions behind its cursor
     /// or selection, its hovered token's.
     pub linked: Option<Arc<CDocument>>,

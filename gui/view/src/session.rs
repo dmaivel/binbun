@@ -65,10 +65,10 @@ use binbun_session::talk::{
     Anchor, Evidence, Finding, FindingOp, FindingStatus, Mentioned, Say, Suggestion, Talked, Thread,
 };
 use binbun_session::{
-    Answer, Asked, CError, Change, Conflict, Download, Event as SessionEvent, GlobalTable,
-    GlobalTyped, HistoryEntry, Lineage, Located, MemberEdit, NumberForm, Options, Question,
-    Rechecked, Refused, Stage, StructLayout, SymbolState, Symbols, Synthesised, TypeLayout, Typed,
-    Undone, View,
+    Answer, Asked, Assumptions, CError, Change, Conflict, Download, Event as SessionEvent,
+    GlobalTable, GlobalTyped, HistoryEntry, Lineage, Located, MemberEdit, NumberForm, Options,
+    Question, Rechecked, Refused, Stage, StructLayout, SymbolState, Symbols, Synthesised,
+    TypeLayout, Typed, Undone,
 };
 pub use binbun_session::{Project, project};
 
@@ -129,7 +129,7 @@ pub enum Event {
         /// The function.
         function: FunctionId,
         /// The view.
-        view: View,
+        view: Assumptions,
         /// Its document, or why there is none.
         result: Result<Arc<CDocument>, String>,
     },
@@ -142,7 +142,7 @@ pub enum Event {
         /// The function asked about.
         function: FunctionId,
         /// The view.
-        view: View,
+        view: Assumptions,
         /// The answer.
         answer: Answer,
     },
@@ -184,11 +184,11 @@ pub enum Event {
     },
 }
 
-/// A function in a view, as a key.
-type Key = (FunctionId, bool);
+/// A function under some assumptions, as a key.
+type Key = (FunctionId, Assumptions);
 
-fn key(function: FunctionId, view: View) -> Key {
-    (function, view == View::Reading)
+const fn key(function: FunctionId, view: Assumptions) -> Key {
+    (function, view)
 }
 
 /// The symbol servers and stores, debug information fetched as
@@ -215,7 +215,7 @@ struct Wanted {
     /// Whether the strings are looked for (the references are built).
     referenced: bool,
     /// The view each request without an answer yet asked for.
-    views: HashMap<u64, View>,
+    views: HashMap<u64, Assumptions>,
 }
 
 /// One opened binary.
@@ -351,6 +351,9 @@ impl Session {
                     // The listing's register hovers, frame layouts and
                     // operands lit for a variable.
                     locations: true,
+                    // The C opens under every assumption (`c.assume`):
+                    // the worker finds the interfaces under them first.
+                    assume: Assumptions::ALL,
                     ..Options::default()
                 },
             )
@@ -469,6 +472,12 @@ impl Session {
     /// The database, once the functions are recovered.
     pub fn database(&self) -> Option<&Database<'_>> {
         self.inner.database()
+    }
+
+    /// The assumptions the program's interfaces are found under first
+    /// ([`binbun_session::Session::assume`]): what its global types read.
+    pub fn assume(&self) -> Assumptions {
+        self.inner.assume()
     }
 
     /// How far the session's state has come
@@ -631,13 +640,14 @@ impl Session {
                 }
                 Event::Changed(change) => {
                     for &function in &change.documents {
-                        for view in [View::Exact, View::Reading] {
-                            let k = key(function, view);
-                            if self.documents.contains_key(&k) {
-                                self.stale.insert(k);
-                            }
-                            self.failed.remove(&k);
-                        }
+                        let printed: Vec<Key> = self
+                            .documents
+                            .keys()
+                            .filter(|(of, _)| *of == function)
+                            .copied()
+                            .collect();
+                        self.stale.extend(printed);
+                        self.failed.retain(|(of, _), _| *of != function);
                     }
                     self.overlay = self.inner.overlay();
                     lay = true;
@@ -678,7 +688,7 @@ impl Session {
     /// The overlay's names of the variables stack operands are
     /// ([`Overlay::operands`]) and where each function's variables are
     /// ([`Overlay::variables`]), from the documents kept that are not
-    /// stale: a function's exact view's over its reading view's. Its
+    /// stale: a function's under fewer assumptions over those under more. Its
     /// frames ([`Overlay::frames`]) from those and, where a function has
     /// none, a stale one's (an edit renames a slot's variable, its frame's
     /// lines stay until the C is printed again).
@@ -687,9 +697,11 @@ impl Session {
         let mut variables = BTreeMap::new();
         let mut frames = BTreeMap::new();
         // The later over the earlier.
-        for (stale, reading) in [(true, true), (true, false), (false, true), (false, false)] {
-            for (k, document) in &self.documents {
-                if k.1 != reading || self.stale.contains(k) != stale {
+        let mut ordered: Vec<(&Key, &Arc<CDocument>)> = self.documents.iter().collect();
+        ordered.sort_by_key(|((_, assume), _)| core::cmp::Reverse(assume.len()));
+        for stale in [true, false] {
+            for &(k, document) in &ordered {
+                if self.stale.contains(k) != stale {
                     continue;
                 }
                 if let Some(laid) = &document.variables {
@@ -732,7 +744,7 @@ impl Session {
     fn renumber(&mut self, functions: &HashMap<FunctionId, FunctionId>) {
         self.documents = std::mem::take(&mut self.documents)
             .into_iter()
-            .filter_map(|((function, reading), document)| {
+            .filter_map(|((function, assume), document)| {
                 let now = *functions.get(&function)?;
                 let document = if now == function {
                     document
@@ -741,7 +753,7 @@ impl Session {
                     renumbered.function = now;
                     Arc::new(renumbered)
                 };
-                Some(((now, reading), document))
+                Some(((now, assume), document))
             })
             .collect();
         self.stale.extend(self.documents.keys().copied());
@@ -870,12 +882,17 @@ impl Session {
 
     /// Asks `question` of `function` in `view` (on the session's lanes):
     /// what cancels it; the [`Event::Answer`] with its number answers it.
-    pub fn ask(&self, function: FunctionId, view: View, question: Question) -> Asked {
+    pub fn ask(&self, function: FunctionId, view: Assumptions, question: Question) -> Asked {
         self.inner.ask(function, view, question)
     }
 
     /// The answer kept to `question` of `function` in `view`.
-    pub fn answer(&self, function: FunctionId, view: View, question: &Question) -> Option<Answer> {
+    pub fn answer(
+        &self,
+        function: FunctionId,
+        view: Assumptions,
+        question: &Question,
+    ) -> Option<Answer> {
         self.inner.answer(function, view, question)
     }
 
@@ -892,25 +909,25 @@ impl Session {
 
     /// Function `function`'s document in `view` as last printed (stale if
     /// an edit changed it and the new one has not come yet).
-    pub fn document(&self, function: FunctionId, view: View) -> Option<&Arc<CDocument>> {
+    pub fn document(&self, function: FunctionId, view: Assumptions) -> Option<&Arc<CDocument>> {
         self.documents.get(&key(function, view))
     }
 
     /// Whether a document of `function` in `view` is on its way.
-    pub fn is_pending(&self, function: FunctionId, view: View) -> bool {
+    pub fn is_pending(&self, function: FunctionId, view: Assumptions) -> bool {
         self.pending.contains(&key(function, view))
     }
 
     /// Why `function`'s document in `view` could not be printed, if it
     /// could not (and nothing changed it since).
-    pub fn failure(&self, function: FunctionId, view: View) -> Option<&str> {
+    pub fn failure(&self, function: FunctionId, view: Assumptions) -> Option<&str> {
         self.failed.get(&key(function, view)).map(String::as_str)
     }
 
     /// Asks for `function`'s document in `view` unless it is kept and up to
     /// date, already asked for, or could not be printed and nothing
     /// changed it since; whether it asked.
-    pub fn ensure(&mut self, function: FunctionId, view: View) -> bool {
+    pub fn ensure(&mut self, function: FunctionId, view: Assumptions) -> bool {
         let k = key(function, view);
         if self.pending.contains(&k)
             || self.failed.contains_key(&k)
@@ -920,7 +937,7 @@ impl Session {
         }
         self.pending.insert(k);
         let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        let request = self.inner.request_view(function, view);
+        let request = self.inner.request_under(function, view);
         wanted.views.insert(request, view);
         true
     }
@@ -1072,7 +1089,7 @@ impl Session {
     pub fn search_text(
         &self,
         listing: Option<&Arc<Listing>>,
-        view: View,
+        view: Assumptions,
         matcher: &Arc<Matcher>,
     ) -> Search<TextHit> {
         self.inner
@@ -1087,7 +1104,7 @@ impl Session {
     pub fn search_immediate(
         &self,
         listing: Option<&Arc<Listing>>,
-        view: View,
+        view: Assumptions,
         value: u64,
     ) -> Search<TextHit> {
         self.inner
@@ -1104,7 +1121,7 @@ impl Session {
 
     /// Names the frame slot at `offset` (from the stack pointer on entry)
     /// of the function at `entry` `name` (`None`: its default again): the
-    /// same edit as renaming the exact C's variable that is exactly that
+    /// same edit as renaming the variable of the C under none that is exactly that
     /// slot, where one is; else the slot's own name (the listing's).
     ///
     /// # Errors
@@ -1129,7 +1146,7 @@ impl Session {
             match inner.slot_variable(function, offset).map_err(error)? {
                 Some(var) => {
                     inner
-                        .rename_variable_in(function, View::Exact, var, name.as_deref())
+                        .rename_variable_in(function, Assumptions::NONE, var, name.as_deref())
                         .map_err(error)?;
                 }
                 None => {
@@ -1583,19 +1600,19 @@ impl Session {
             }
             Anchor::Line {
                 function: entry,
-                reading,
+                assume,
                 address,
             } => {
                 let Some(id) = function(*entry) else {
                     return Located::Detached;
                 };
-                let view = if *reading { View::Reading } else { View::Exact };
+                let view = assume.0;
                 let line = self
                     .document(id, view)
                     .and_then(|document| document.lines_of(*address).next());
                 Located::Line {
                     function: id,
-                    view,
+                    assume: view,
                     line,
                 }
             }
@@ -1923,7 +1940,7 @@ fn pump(
                     .views
                     .remove(&request);
                 let view = match &result {
-                    Ok(document) => document.view,
+                    Ok(document) => document.assume,
                     Err(_) => asked.unwrap_or_default(),
                 };
                 Event::Document {
@@ -1943,7 +1960,7 @@ fn pump(
             SessionEvent::Answer {
                 request,
                 function,
-                view,
+                assume: view,
                 answer,
             } => Event::Answer {
                 request,
@@ -2073,7 +2090,7 @@ mod tests {
     use binbun_session::Edits;
     use binbun_session::number::parse;
 
-    use super::{Event, Session, Stage, View, analysis_label, grouped, without_signatures};
+    use super::{Assumptions, Event, Session, Stage, analysis_label, grouped, without_signatures};
     use crate::FunctionId;
     use crate::cdoc::CDocument;
     use crate::comment::CommentField;
@@ -2271,7 +2288,7 @@ mod tests {
         );
         let database = session.database().unwrap();
         let fail = database.function_at(0x11b0).unwrap();
-        assert!(session.ensure(fail, View::Exact));
+        assert!(session.ensure(fail, Assumptions::NONE));
         poll_until(
             &mut session,
             |e| matches!(e, Event::Document { function, .. } if *function == fail),
@@ -2294,7 +2311,7 @@ mod tests {
         let now = database.function_at(0x11b0).unwrap();
         assert_eq!(functions.get(&fail), Some(&now));
         assert_ne!(now, fail);
-        let kept = session.document(now, View::Exact).unwrap();
+        let kept = session.document(now, Assumptions::NONE).unwrap();
         assert_eq!((kept.function, kept.entry), (now, 0x11b0));
         // A listing of the program analysed again (it may come with the
         // swap).
@@ -2384,17 +2401,17 @@ mod tests {
         // cannot print does.
         let none = FunctionId::from_raw(u32::MAX - 1);
         let failed = |e: &Event| matches!(e, Event::Document { function, result: Err(_), .. } if *function == none);
-        assert!(session.ensure(none, View::Exact));
+        assert!(session.ensure(none, Assumptions::NONE));
         poll_until(&mut session, failed);
         assert_eq!(
-            session.failure(none, View::Exact),
+            session.failure(none, Assumptions::NONE),
             Some("not a function of the program")
         );
         // Asked for again on every frame before: not now.
-        assert!(!session.ensure(none, View::Exact));
-        assert!(!session.is_pending(none, View::Exact));
+        assert!(!session.ensure(none, Assumptions::NONE));
+        assert!(!session.is_pending(none, Assumptions::NONE));
         // The other view is its own.
-        assert_eq!(session.failure(none, View::Reading), None);
+        assert_eq!(session.failure(none, Assumptions::ALL), None);
 
         // A change naming it (as an edit's does) may make it print: asked
         // for again, once.
@@ -2407,11 +2424,11 @@ mod tests {
             .send(Event::Changed(Arc::new(change)))
             .unwrap();
         poll_until(&mut session, |e| matches!(e, Event::Changed(_)));
-        assert_eq!(session.failure(none, View::Exact), None);
-        assert!(session.ensure(none, View::Exact));
-        assert!(!session.ensure(none, View::Exact));
+        assert_eq!(session.failure(none, Assumptions::NONE), None);
+        assert!(session.ensure(none, Assumptions::NONE));
+        assert!(!session.ensure(none, Assumptions::NONE));
         poll_until(&mut session, failed);
-        assert!(!session.ensure(none, View::Exact));
+        assert!(!session.ensure(none, Assumptions::NONE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2423,12 +2440,12 @@ mod tests {
 
     /// `function`'s exact document printed anew (asked for, polled).
     fn printed(session: &mut Session, function: FunctionId) -> Arc<CDocument> {
-        session.ensure(function, View::Exact);
+        session.ensure(function, Assumptions::NONE);
         poll_until(
             session,
             |e| matches!(e, Event::Document { function: f, result: Ok(_), .. } if *f == function),
         );
-        Arc::clone(session.document(function, View::Exact).unwrap())
+        Arc::clone(session.document(function, Assumptions::NONE).unwrap())
     }
 
     #[test]
@@ -2675,10 +2692,11 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
-        let hits: Vec<TextHit> = drain(session.search_text(Some(&listing), View::Exact, &matcher))
-            .into_iter()
-            .flat_map(|b| b.items)
-            .collect();
+        let hits: Vec<TextHit> =
+            drain(session.search_text(Some(&listing), Assumptions::NONE, &matcher))
+                .into_iter()
+                .flat_map(|b| b.items)
+                .collect();
         // Each hit's ranges are the word, in its text.
         for hit in &hits {
             assert_ne!(hit.ranges, Vec::<Range<usize>>::new());
@@ -2732,7 +2750,7 @@ mod tests {
             })
             .unwrap();
         let hits: Vec<TextHit> =
-            drain(session.search_immediate(Some(&listing), View::Exact, value))
+            drain(session.search_immediate(Some(&listing), Assumptions::NONE, value))
                 .into_iter()
                 .flat_map(|b| b.items)
                 .collect();
@@ -2774,12 +2792,13 @@ mod tests {
                     .map(|w| (shown, w.bits))
             })
             .unwrap();
-        let pieces: Vec<u64> = drain(session.search_immediate(Some(&listing), View::Exact, value))
-            .into_iter()
-            .flat_map(|b| b.items)
-            .filter(|h| h.source == Source::Listing)
-            .map(|h| h.address)
-            .collect();
+        let pieces: Vec<u64> =
+            drain(session.search_immediate(Some(&listing), Assumptions::NONE, value))
+                .into_iter()
+                .flat_map(|b| b.items)
+                .filter(|h| h.source == Source::Listing)
+                .map(|h| h.address)
+                .collect();
         assert!(pieces.contains(&piece), "{piece:#x}: {pieces:x?}");
 
         // The instruction's bytes, its second a wildcard: found at it,

@@ -21,7 +21,7 @@
 //!   change made and the program resumed, the interrupt never told as a
 //!   stop.
 //! - **Statement steps** ([`Request::StepStatement`]): to another C line's
-//!   entry instruction in a view, or out to the caller, with temporary
+//!   entry instruction under some assumptions, or out to the caller, with temporary
 //!   breakpoints and one continue, not a single step per instruction.
 //! - **Reads** for the panels ([`Read`]): threads, a thread's frames
 //!   (unwound with the analysis's stack offsets where call frame
@@ -55,7 +55,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use binbun::cfg::FunctionId;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 
 #[cfg(target_os = "linux")]
 use crate::debug;
@@ -163,7 +163,7 @@ pub enum Request {
         thread: Option<u64>,
     },
     /// Steps a C statement of the stopped thread: runs until the pc is an
-    /// entry instruction ([`debug::line_entries`] in `view`) of another
+    /// entry instruction ([`debug::line_entries`] under `assume`) of another
     /// line of the stop's function, or the function returns to its caller
     /// (stopped after the call, on the caller's line). Into (`over`
     /// false), a call entering a function of the binary that prints stops
@@ -175,8 +175,8 @@ pub enum Request {
     StepStatement {
         /// Whether calls are run whole.
         over: bool,
-        /// The view whose lines are stepped.
-        view: View,
+        /// The assumptions whose lines are stepped.
+        assume: Assumptions,
         /// The thread stepped (none, the thread that stopped); another
         /// thread reaching its lines is passed.
         thread: Option<u64>,
@@ -205,12 +205,12 @@ pub enum Request {
     /// A breakpoint at the static address in the project's binary.
     AddBreakpoint(u64),
     /// A breakpoint on line `line` (from 0) of `function`'s document in
-    /// `view`, bound to each of the line's entry instructions.
+    /// under `assume`, bound to each of the line's entry instructions.
     AddLineBreakpoint {
         /// The function.
         function: FunctionId,
-        /// The view its document is in.
-        view: View,
+        /// The assumptions its document is under.
+        assume: Assumptions,
         /// The line, from 0.
         line: usize,
     },
@@ -262,14 +262,14 @@ pub enum Read {
     },
     /// The chain of dereferences from `value` ([`Reply::Chain`]), at most
     /// [`binbun_debugger::chain::DEPTH`] links, each place's C line in
-    /// `view`, a stack place named by `thread`'s frames.
+    /// under `assume`, a stack place named by `thread`'s frames.
     Chain {
         /// The thread ([`Thread::id`]); none, the thread that stopped.
         thread: Option<u64>,
         /// The value (a register's, a stack word's).
         value: u64,
-        /// The view a place's C line is told in.
-        view: View,
+        /// The assumptions a place's C line is told under.
+        assume: Assumptions,
     },
     /// Frame `frame`'s variables (from 0, the innermost) of `thread`.
     Variables {
@@ -299,18 +299,18 @@ pub enum Read {
         /// How many words.
         words: usize,
     },
-    /// What the live address is (`xinfo`), its C line in `view`.
+    /// What the live address is (`xinfo`), its C line under `assume`.
     Describe {
         /// The live address.
         address: u64,
-        /// The view its C line is told in.
-        view: View,
+        /// The assumptions its C line is told under.
+        assume: Assumptions,
     },
-    /// The stop's fault, triaged, its C line in `view`; none if the stop
+    /// The stop's fault, triaged, its C line under `assume`; none if the stop
     /// is no signal.
     Triage {
-        /// The view its C line is told in.
-        view: View,
+        /// The assumptions its C line is told under.
+        assume: Assumptions,
     },
 }
 

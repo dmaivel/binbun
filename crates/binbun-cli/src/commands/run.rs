@@ -5,19 +5,19 @@ use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 
 use binbun::analysis::Seeds;
-use binbun::decompile::{Options, View};
+use binbun::decompile::{Assumptions, Options};
 use binbun::profile;
 use binbun::run::{self, ExampleState, How, Occurrence, Recording, show};
 use binbun_ast::ir::StmtId;
 use binbun_print::layout::render_spans;
 use binbun_print::style::{IntSpelling, Naming, Placement, Spacing, Style};
 
-use super::{USAGE, database, int_spelling, load, naming, placement, read, spacing};
+use super::{USAGE, assume_flag, database, int_spelling, load, naming, placement, read, spacing};
 
 /// The column values start at.
 const COLUMN: usize = 56;
 
-/// `run FILE FUNCTION --state STATE [--view reading|exact]
+/// `run FILE FUNCTION --state STATE [--assume LIST] [--no-assume LIST]
 /// [--types fixed|plain] [--declarations scoped|top]
 /// [--names numbered|registers] [--spacing paragraphs|compact] [--depth N]
 /// [--steps N] [--profile NAME|PATH]`: the function's C (its integer
@@ -50,7 +50,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let id = database.find_function(wanted)?;
     let decompiling = Options {
         style: None,
-        view: options.view,
+        assume: options.assume,
         ..Options::default()
     };
     let decompiled = database
@@ -71,7 +71,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         declarations,
         &style,
         database.data(),
-        decompiling.view.opaque(),
+        decompiling.assume.mode(),
     )
     .map_err(|e| format!("{wanted}: cannot print: {e}"))?;
     let (c, spans) = render_spans(&printed.document, &style);
@@ -108,9 +108,9 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     }
     let _ = writeln!(
         out,
-        "\n/* run {:?} ({:?} view, {}): {}; {} statements in {:.3} ms */",
+        "\n/* run {:?} (assuming {}, {}): {}; {} statements in {:.3} ms */",
         state.name,
-        options.view,
+        options.assume,
         profile::label(options.profile.as_deref()),
         result.c.stop,
         result.c.statements.values().map(|t| t.count).sum::<u64>(),
@@ -155,7 +155,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
     let mut positional = Vec::new();
     let mut state = None;
     let mut options = run::Options {
-        view: View::Reading,
+        assume: Assumptions::ALL,
         ..run::Options::default()
     };
     let mut types = IntSpelling::Fixed;
@@ -171,13 +171,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
             "--declarations" => declarations = placement(Some(value()?))?,
             "--names" => names = naming(Some(value()?))?,
             "--spacing" => parted = spacing(Some(value()?))?,
-            "--view" => {
-                options.view = match value()?.as_str() {
-                    "exact" => View::Exact,
-                    "reading" => View::Reading,
-                    _ => return Err(USAGE.to_owned()),
-                };
-            }
+            "--assume" | "--no-assume" => assume_flag(&mut options.assume, arg, Some(value()?))?,
             "--depth" => options.depth = value()?.parse().map_err(|_| USAGE.to_owned())?,
             "--steps" => options.steps = value()?.parse().map_err(|_| USAGE.to_owned())?,
             "--profile" => options.profile = Some(profile::resolve(value()?)?),

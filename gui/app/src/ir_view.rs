@@ -19,7 +19,7 @@ use binbun_gui_view::commands::Command;
 use binbun_gui_view::ir::{self, Role, Row, TokenDiff};
 use binbun_gui_view::layout::{Axis, PaneId};
 use binbun_gui_view::scroll::Wheel;
-use binbun_gui_view::{Asked, FunctionId, Question, View};
+use binbun_gui_view::{Asked, Assumptions, FunctionId, Question};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
@@ -36,12 +36,11 @@ use crate::sidebar::tabular;
 use crate::theme::{Theme, dim, hsla, solid, with_alpha};
 use crate::workspace::{ICON, ICON_BUTTON, TabKind, Workspace, f, rows_in};
 
-/// What stages are kept by: the function and whether it is the reading
-/// view.
-type Key = (FunctionId, bool);
+/// What stages are kept by: the function and its assumptions.
+type Key = (FunctionId, Assumptions);
 
-fn key(function: FunctionId, view: View) -> Key {
-    (function, view == View::Reading)
+const fn key(function: FunctionId, view: Assumptions) -> Key {
+    (function, view)
 }
 
 /// What a stage's rows are kept by: its stages' key, the stage, whether
@@ -512,8 +511,7 @@ impl Workspace {
             if self.ir.stages.contains_key(&k) || self.ir.asked.contains_key(&k) {
                 continue;
             }
-            let view = if k.1 { View::Reading } else { View::Exact };
-            let asked = session.ask(k.0, view, Question::Stages);
+            let asked = session.ask(k.0, k.1, Question::Stages);
             self.ir.asked.insert(k, (asked, Instant::now()));
         }
     }

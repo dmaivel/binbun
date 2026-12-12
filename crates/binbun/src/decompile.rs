@@ -44,7 +44,7 @@ use binbun_decompile::structure::{
 };
 use binbun_decompile::validate::{self, Link};
 use binbun_loader::{CallSite, Catch, Clause, HandlerTable, Image, ScopeAction, TypeInfo};
-use binbun_print::c::{Image as Printing, Opaque, Unknowns};
+use binbun_print::c::{Image as Printing, Mode, Opaque, Unknowns};
 use binbun_print::layout;
 use binbun_print::style::{IntSpelling, Naming, Placement, Spacing, Style};
 use binbun_semantics::Declarations;
@@ -92,7 +92,7 @@ pub fn threads() -> usize {
 /// Whether the L1 and L2 verifiers run after every pass that changes the
 /// function: in debug builds, and where `BINBUN_VERIFY_PASSES` is set;
 /// else once per stage ([`Manager::with_stage_verifier`]: the exact L1's
-/// passes, the reading view's, L2's), which finds the same broken
+/// passes, the assumptions', L2's), which finds the same broken
 /// functions for a fraction of the cost and names the passes of the stage.
 fn verify_each_pass() -> bool {
     static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -121,8 +121,8 @@ pub struct Options {
     pub style: Option<String>,
     /// The passes not run, by name ([`passes`]).
     pub disabled: Vec<String>,
-    /// Which view: exact, or the reading view.
-    pub view: View,
+    /// The assumptions the C is decompiled under (none by default).
+    pub assume: Assumptions,
     /// How the C spells integer types: fixed-width (`int32_t`, the
     /// default) or C's own names for the image's data model (`int`,
     /// `long`).
@@ -139,64 +139,298 @@ pub struct Options {
     pub spacing: Spacing,
 }
 
-/// Which C decompilation makes: the exact C or the reading view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum View {
-    /// What the machine code does, every fault it can take included.
-    #[default]
-    Exact,
-    /// The reading view: a second L1 made under named assumptions
-    /// ([`View::ASSUMPTIONS`]; [`reading_l1`]), lowered and structured
-    /// again, so the checks the assumptions settle and their traps are
-    /// gone and the loops they broke take their shapes. It hides, never
-    /// lies: everything else (wrap-around, undefined values, the faults
-    /// of other kinds) stays. Its structure is checked against the
-    /// assumed L1 ([`Decompiled::l1`]), and it compiles as the exact C
-    /// does but where it has instructions without semantics, which it
-    /// prints as `__asm` blocks ([`Opaque::Asm`]); it differs
-    /// from the exact C only on runs that take a fault the assumptions
-    /// rule out, and in its types: what a pointer points to is C's type
-    /// (`int32_t *`), which asks its alignment of the address, where
-    /// the exact C's is one of alignment 1 (`binbun_i32_u *`).
-    Reading,
+/// An assumption the C may be decompiled under ([`Assumptions`]): each
+/// hides the checks and the arguments it rules out, never lies about the
+/// rest. Without any, the C is what the machine code does, every fault it
+/// can take included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Assumption {
+    /// Every address a function dereferences is canonical and aligned
+    /// ([`AssumeDereferenced`]; pointers to C's own types, which ask
+    /// their alignment of the address, not to alignment-1 ones).
+    Canonical,
+    /// The stack pointer is aligned at entry as the ABI says
+    /// ([`AssumeAligned`]).
+    StackAlignment,
+    /// A return address signed with pointer authentication authenticates
+    /// ([`AssumeAuthenticated`]).
+    ReturnAuthentication,
+    /// Floating-point instructions run under the controls a process
+    /// starts with ([`AssumeFloatControls`]), a NaN is not told from
+    /// another and a float converted to an integer is in its range
+    /// ([`AssumeFloatResults`]; C's comparisons and conversions).
+    FloatDefaults,
+    /// The x87 stack is empty at entry and holds no argument
+    /// ([`AssumeEmptyX87`]; [`callers`]).
+    EmptyX87,
+    /// The stack protector's canary is unchanged when checked
+    /// ([`AssumeStackProtector`]).
+    StackProtector,
+    /// A `futex` operation's command is its constant's
+    /// ([`Context::assume_futex`]).
+    Futex,
+    /// No code steps back from a stack address a function passes on
+    /// ([`Context::assume_forward_reach`]).
+    FrameReach,
+    /// A callee-saved register a function saves and restores holds no
+    /// argument ([`callers`]).
+    KeptRegisters,
+    /// An argument register a function only passes on holds no argument
+    /// unless a call sets it ([`callers`]).
+    PassedOn,
+    /// A call passes its arguments in order, each one set
+    /// ([`Context::assume_arguments_in_order`]).
+    ArgumentsInOrder,
 }
 
-impl View {
-    /// The reading view's assumptions, one each (`binbun --help` lists
-    /// them; its C counts them).
-    pub const ASSUMPTIONS: &'static [&'static str] = &[
-        "every address a function dereferences (loads from, stores to, calls or jumps to) is canonical, and aligned for the type it is read or written as",
-        "the stack pointer is aligned at entry as the ABI says (x86-64: 16-byte aligned at the call, before it pushed the return address)",
-        "a return address signed with pointer authentication authenticates (AArch64)",
-        "floating-point instructions run with the controls a process starts with (to nearest, every exception masked, no flush to zero, denormals as they are) unless the function loads the control register itself, a NaN is not told from another and a float converted to an integer is in its range",
-        "the x87 register stack is empty at a function's entry, TOP 0, and the x87 unit holds no argument (x86-64)",
-        "a function the stack protector guards finds the canary (MSVC: the security cookie) it saved at entry unchanged when it checks it before returning (no write past a buffer reaches it), so it never calls __stack_chk_fail, and MSVC's __security_check_cookie returns having changed only its scratch registers, nothing else reading the saved cookie",
-        "a futex operation made of a constant and another value has the constant's command, the other value giving only its private and clock flags (Linux)",
-        "no code steps back from an address of a function's stack frame that the function passes or stores to the frame's bytes below it (as container_of does), nor past the object there: the bytes up to the next the function accesses itself, unless a declared parameter's type says more",
-        "a register a function must keep, and saves and restores, holds no argument",
-        "an argument register a function only passes on as it found it holds no argument where the function's declaration places no parameter in it, where some call of the program leaves it undefined, or where it goes past a variadic function's named parameters, to an undeclared import, or to a call through a pointer after the last argument that call sets, and no call sets it",
-        "a call passes its arguments in order, each one set, so past the parameters its callee's declaration or interface places it passes nothing at or after the first argument register it leaves undefined or as an earlier call may have left it",
+impl Assumption {
+    /// Every assumption, in the order `binbun --help` states them.
+    pub const ALL: [Self; 11] = [
+        Self::Canonical,
+        Self::StackAlignment,
+        Self::ReturnAuthentication,
+        Self::FloatDefaults,
+        Self::EmptyX87,
+        Self::StackProtector,
+        Self::Futex,
+        Self::FrameReach,
+        Self::KeptRegisters,
+        Self::PassedOn,
+        Self::ArgumentsInOrder,
     ];
 
-    /// Whether the view assumes that an argument register a function
-    /// only passes on as it found it holds no argument where the
-    /// function's declaration places no parameter in it, where a call of
-    /// the program leaves it undefined, or where nothing says the callee
-    /// reads it (as after the last argument a call through a pointer
-    /// sets) and no call sets it (the reading view; [`callers`] states
-    /// the rules): the interfaces of the whole program are then found
-    /// under it.
-    pub const fn assumes_arguments_set(self) -> bool {
-        matches!(self, Self::Reading)
+    /// Its name, as `--assume` and the Python API take it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::StackAlignment => "stack-alignment",
+            Self::ReturnAuthentication => "return-authentication",
+            Self::FloatDefaults => "float-defaults",
+            Self::EmptyX87 => "empty-x87",
+            Self::StackProtector => "stack-protector",
+            Self::Futex => "futex",
+            Self::FrameReach => "frame-reach",
+            Self::KeptRegisters => "kept-registers",
+            Self::PassedOn => "passed-on",
+            Self::ArgumentsInOrder => "arguments-in-order",
+        }
     }
 
-    /// How its C prints instructions without semantics: calls that
-    /// compile (exact), `__asm` blocks (reading).
-    pub const fn opaque(self) -> Opaque {
+    /// The assumption named `name` ([`Self::name`]).
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|assumption| assumption.name() == name)
+    }
+
+    /// What it assumes, as `binbun --help` states it.
+    pub const fn statement(self) -> &'static str {
         match self {
-            Self::Exact => Opaque::Calls,
-            Self::Reading => Opaque::Asm,
+            Self::Canonical => {
+                "every address a function dereferences (loads from, stores to, calls or jumps to) is canonical, and aligned for the type it is read or written as"
+            }
+            Self::StackAlignment => {
+                "the stack pointer is aligned at entry as the ABI says (x86-64: 16-byte aligned at the call, before it pushed the return address)"
+            }
+            Self::ReturnAuthentication => {
+                "a return address signed with pointer authentication authenticates (AArch64)"
+            }
+            Self::FloatDefaults => {
+                "floating-point instructions run with the controls a process starts with (to nearest, every exception masked, no flush to zero, denormals as they are) unless the function loads the control register itself, a NaN is not told from another and a float converted to an integer is in its range"
+            }
+            Self::EmptyX87 => {
+                "the x87 register stack is empty at a function's entry, TOP 0, and the x87 unit holds no argument (x86-64)"
+            }
+            Self::StackProtector => {
+                "a function the stack protector guards finds the canary (MSVC: the security cookie) it saved at entry unchanged when it checks it before returning (no write past a buffer reaches it), so it never calls __stack_chk_fail, and MSVC's __security_check_cookie returns having changed only its scratch registers, nothing else reading the saved cookie"
+            }
+            Self::Futex => {
+                "a futex operation made of a constant and another value has the constant's command, the other value giving only its private and clock flags (Linux)"
+            }
+            Self::FrameReach => {
+                "no code steps back from an address of a function's stack frame that the function passes or stores to the frame's bytes below it (as container_of does), nor past the object there: the bytes up to the next the function accesses itself, unless a declared parameter's type says more"
+            }
+            Self::KeptRegisters => {
+                "a register a function must keep, and saves and restores, holds no argument"
+            }
+            Self::PassedOn => {
+                "an argument register a function only passes on as it found it holds no argument where the function's declaration places no parameter in it, where some call of the program leaves it undefined, or where it goes past a variadic function's named parameters, to an undeclared import, or to a call through a pointer after the last argument that call sets, and no call sets it"
+            }
+            Self::ArgumentsInOrder => {
+                "a call passes its arguments in order, each one set, so past the parameters its callee's declaration or interface places it passes nothing at or after the first argument register it leaves undefined or as an earlier call may have left it"
+            }
         }
+    }
+
+    /// Its bit in [`Assumptions`].
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// The assumptions C is decompiled under, a set of [`Assumption`]s: binbun's
+/// front ends take [`Self::ALL`] unless told otherwise; [`Self::NONE`]
+/// (the default here) gives what the machine code does, every fault it
+/// can take included, in C that compiles as written. Under any, the C is
+/// checked against the L1 those assumptions make ([`assumed_l1`]): it
+/// differs from the C under none only on runs they rule out, and prints
+/// instructions without semantics as `__asm` blocks ([`Opaque::Asm`]),
+/// which no compiler takes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Assumptions(u16);
+
+impl Assumptions {
+    /// None: the C as the machine code does it.
+    pub const NONE: Self = Self(0);
+    /// Every one ([`Assumption::ALL`]).
+    pub const ALL: Self = Self((1 << Assumption::ALL.len()) - 1);
+    /// Those whose L1 passes make the L1 the C is lowered from
+    /// ([`assumed_l1`]).
+    const L1: Self = Self(
+        Assumption::Canonical.bit()
+            | Assumption::StackAlignment.bit()
+            | Assumption::ReturnAuthentication.bit()
+            | Assumption::FloatDefaults.bit()
+            | Assumption::EmptyX87.bit()
+            | Assumption::StackProtector.bit(),
+    );
+    /// Those lowering takes ([`Context`]).
+    const LOWERING: Self = Self(
+        Assumption::Futex.bit() | Assumption::FrameReach.bit() | Assumption::ArgumentsInOrder.bit(),
+    );
+
+    /// Their bits, one per assumption, in [`Assumption::ALL`]'s order
+    /// from the lowest.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Those `bits` stand for ([`Self::bits`]); a bit no assumption has
+    /// counts for nothing.
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// Whether `assumption` is among them.
+    pub const fn contains(self, assumption: Assumption) -> bool {
+        self.0 & assumption.bit() != 0
+    }
+
+    /// These and `assumption`.
+    #[must_use]
+    pub const fn with(self, assumption: Assumption) -> Self {
+        Self(self.0 | assumption.bit())
+    }
+
+    /// These but `assumption`.
+    #[must_use]
+    pub const fn without(self, assumption: Assumption) -> Self {
+        Self(self.0 & !assumption.bit())
+    }
+
+    /// Whether there are none.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// How many there are.
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Each, in [`Assumption::ALL`]'s order.
+    pub fn iter(self) -> impl Iterator<Item = Assumption> {
+        Assumption::ALL
+            .into_iter()
+            .filter(move |&assumption| self.contains(assumption))
+    }
+
+    /// Those of `list`: `all`, `none`, or names ([`Assumption::name`])
+    /// parted by commas.
+    ///
+    /// # Errors
+    ///
+    /// A name no assumption has, with the names there are.
+    pub fn parse(list: &str) -> Result<Self, String> {
+        match list {
+            "all" => Ok(Self::ALL),
+            "none" => Ok(Self::NONE),
+            _ => list
+                .split(',')
+                .map(|name| {
+                    Assumption::named(name.trim()).ok_or_else(|| {
+                        let names: Vec<&str> = Assumption::ALL.iter().map(|a| a.name()).collect();
+                        format!(
+                            "no assumption {name:?}; the assumptions are all, none or {}",
+                            names.join(", ")
+                        )
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether any of them makes the L1 the C is lowered from
+    /// ([`assumed_l1`]): one of [`Assumption::Canonical`] to
+    /// [`Assumption::StackProtector`].
+    pub const fn assumes_l1(self) -> bool {
+        self.0 & Self::L1.0 != 0
+    }
+
+    /// Whether any of them changes how lowering finds a function's
+    /// interface ([`Assumption::Futex`], [`Assumption::FrameReach`],
+    /// [`Assumption::ArgumentsInOrder`]).
+    pub const fn assumes_lowering(self) -> bool {
+        self.0 & Self::LOWERING.0 != 0
+    }
+
+    /// How the C prints under them: instructions without semantics as
+    /// calls that compile under none, else as `__asm` blocks; pointers
+    /// to C's own types under [`Assumption::Canonical`]; floating-point
+    /// comparisons and conversions as C's under
+    /// [`Assumption::FloatDefaults`].
+    pub const fn mode(self) -> Mode {
+        Mode {
+            opaque: if self.is_empty() {
+                Opaque::Calls
+            } else {
+                Opaque::Asm
+            },
+            aligned: self.contains(Assumption::Canonical),
+            float_defaults: self.contains(Assumption::FloatDefaults),
+        }
+    }
+}
+
+impl FromIterator<Assumption> for Assumptions {
+    fn from_iter<I: IntoIterator<Item = Assumption>>(iter: I) -> Self {
+        iter.into_iter().fold(Self::NONE, Self::with)
+    }
+}
+
+/// `all`, `none`, or their names parted by commas ([`Assumptions::parse`]
+/// reads it back).
+impl std::fmt::Display for Assumptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ALL => f.write_str("all"),
+            Self::NONE => f.write_str("none"),
+            _ => {
+                for (at, assumption) in self.iter().enumerate() {
+                    if at > 0 {
+                        f.write_str(",")?;
+                    }
+                    f.write_str(assumption.name())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Assumptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Assumptions({self})")
     }
 }
 
@@ -524,8 +758,8 @@ pub struct C {
     /// ([`binbun_print::c::Counts::unplanned`]): 0 unless the plan is
     /// wrong.
     pub unplanned: usize,
-    /// Its `__asm` blocks (the reading view's instructions without
-    /// semantics, [`Opaque::Asm`]): with
+    /// Its `__asm` blocks (instructions without semantics under
+    /// assumptions, [`Opaque::Asm`]): with
     /// one, it is no C a compiler takes.
     pub asm: usize,
     /// The unknown values it prints, by where they come from: those the
@@ -567,12 +801,12 @@ pub struct Stats {
     pub frames: lowering::Frames,
     /// What became of what debug information states about it.
     pub debug: lowering::DebugCounts,
-    /// The checks the reading view assumed ([`View::Reading`]; none in
-    /// the exact view).
+    /// The checks its assumptions hid ([`Options::assume`]; none under
+    /// none).
     pub assumed: Assumed,
 }
 
-/// The checks the reading view assumed away ([`reading_l1`]).
+/// The checks the assumptions hid ([`assumed_l1`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Assumed {
     /// Each check, one each, in order: the canonical-address checks, the
@@ -919,9 +1153,9 @@ impl Bare {
 /// prototypes and the image's data (of `facts`), then the L2 passes
 /// ([`l2_passes`]), the variables named from evidence ([`names::name`]),
 /// then the check against L1's CFG, both knowing the image's exceptions;
-/// then, under `options`, the C. In the reading view
-/// ([`View::Reading`]) all of it starts from the reading view's L1
-/// ([`reading_l1`]), and the C says how many checks it assumed.
+/// then, under `options`, the C. Under assumptions that make the L1
+/// ([`Assumptions::assumes_l1`]) all of it starts from the L1 they make
+/// ([`assumed_l1`]), and the C says how many checks it assumed.
 ///
 /// # Errors
 ///
@@ -943,21 +1177,26 @@ pub fn decompile(
     } = *facts;
     let environment = ImageEnvironment::new(image, &[]).map_err(|e| e.0)?;
     let declarations = environment.declarations();
-    let (prepared, assumed) = match (options.view, l1) {
-        (View::Exact, l1) => (l1.prepared(image)?, Assumed::default()),
-        (View::Reading, L1::Prepared(prepared)) => {
-            reading_l1(image, data.protector(), &prepared, &options.disabled)?
-        }
-        (View::Reading, L1::Bare(bare)) => {
-            let (reading, assumed, _) = reading_of(
+    let assume = options.assume;
+    let (prepared, assumed) = match l1 {
+        l1 if !assume.assumes_l1() => (l1.prepared(image)?, Assumed::default()),
+        L1::Prepared(prepared) => assumed_l1(
+            image,
+            data.protector(),
+            &prepared,
+            &options.disabled,
+            assume,
+        )?,
+        L1::Bare(bare) => {
+            let (prepared, assumed, _) = assumed_of(
                 image,
                 data.protector(),
-                bare.l1,
-                (bare.passes, bare.analyses),
+                bare,
                 &options.disabled,
+                assume,
                 false,
             )?;
-            (reading, assumed)
+            (prepared, assumed)
         }
     };
     let (mut l2, mapping, lowered) =
@@ -1011,9 +1250,9 @@ pub fn decompile(
                 .with_declarations(options.declarations)
                 .with_naming(options.names)
                 .with_spacing(options.spacing);
-            let mut c = print(&l2, declarations, &style, data, options.view.opaque())?;
-            if options.view == View::Reading && !stats.assumed.is_empty() {
-                c.text.insert_str(0, &reading_comment(&stats.assumed));
+            let mut c = print(&l2, declarations, &style, data, assume.mode())?;
+            if !stats.assumed.is_empty() {
+                c.text.insert_str(0, &assumed_comment(&stats.assumed));
             }
             Some(c)
         }
@@ -1037,9 +1276,9 @@ fn fails(level: &str, broken: &Broken) -> String {
     )
 }
 
-/// The line the reading view's C starts with when it assumed the checks
+/// The line a function's C starts with when it assumed the checks
 /// `assumed` (not empty): how many of each kind, singular for one.
-pub fn reading_comment(assumed: &Assumed) -> String {
+pub fn assumed_comment(assumed: &Assumed) -> String {
     let kinds = [
         ("canonical-address check", "canonical-address checks"),
         ("stack-alignment check", "stack-alignment checks"),
@@ -1068,7 +1307,7 @@ pub fn reading_comment(assumed: &Assumed) -> String {
         .filter(|&(&count, _)| count > 0)
         .map(|(&count, (one, many))| format!("{count} {}", if count == 1 { one } else { many }))
         .collect();
-    format!("/* Reading view: {} assumed. */\n", parts.join(", "))
+    format!("/* Assumed: {}. */\n", parts.join(", "))
 }
 
 /// The personality routines whose exception tables follow the Itanium C++
@@ -1372,16 +1611,16 @@ pub(crate) fn lift_l1(
 }
 
 /// Function `id` of `program` (recovered from `image`) in L1 as its
-/// decompilation in `view` has it ([`decompile_l1`], then
-/// [`reading_l1`] in the reading view, the image's stack protector
-/// `protector`; the passes `disabled`), lifted
+/// decompilation under `assume` has it ([`decompile_l1`], then
+/// [`assumed_l1`], the image's stack protector `protector`; the passes
+/// `disabled`), lifted
 /// with every register recorded ([`lift_function_recorded`]): the same
 /// L1, with its
 /// [`recording`](Function::recording) kept current through the passes.
 ///
 /// # Errors
 ///
-/// As for [`decompile_l1`] and [`reading_l1`].
+/// As for [`decompile_l1`] and [`assumed_l1`].
 pub(crate) fn recorded_l1(
     image: &Image<'_>,
     program: &Program,
@@ -1389,15 +1628,15 @@ pub(crate) fn recorded_l1(
     summaries: &Summaries,
     protector: &Protector,
     disabled: &[String],
-    view: View,
+    assume: Assumptions,
 ) -> Result<Prepared, String> {
     let l1 = lift_function_recorded(image, program, id, summaries, tail_jumps(disabled))
         .map_err(|e| e.0)?;
     let prepared = exact_l1(image, l1, disabled, false)?.0;
-    match view {
-        View::Exact => Ok(prepared),
-        View::Reading => Ok(reading_l1(image, protector, &prepared, disabled)?.0),
+    if !assume.assumes_l1() {
+        return Ok(prepared);
     }
+    Ok(assumed_l1(image, protector, &prepared, disabled, assume)?.0)
 }
 
 /// Whether [`TailJumps`] runs (it isn't among the passes `disabled`).
@@ -1476,157 +1715,180 @@ fn l1_manager<'e>(
     manager
 }
 
-/// The reading view's L1 ([`View::Reading`]) of a function `prepared` (of
-/// `image`, whose stack protector is `protector`, by [`decompile_l1`]),
-/// the passes `disabled`: its L1 under the
-/// reading view's assumptions ([`AssumeDereferenced`]: every branch on a
-/// canonical-address check that guards an access goes the canonical
-/// way; [`AssumeAligned`]: the stack pointer at entry is aligned as the
-/// ABI says (AAPCS64's; x86-64's, past the return address the call
-/// pushed), so the alignment checks of stack addresses pass;
-/// [`AssumeAuthenticated`],
-/// where calls leave the return address in a register: a return address
+/// The L1 of a function `prepared` (of `image`, whose stack protector is
+/// `protector`, by [`decompile_l1`]) under the assumptions `assume` that
+/// make the L1, the passes `disabled`: [`AssumeDereferenced`]
+/// ([`Assumption::Canonical`]: every branch on a canonical-address check
+/// that guards an access goes the canonical way), [`AssumeAligned`]
+/// ([`Assumption::StackAlignment`]: the stack pointer at entry is aligned
+/// as the ABI says (AAPCS64's; x86-64's, past the return address the
+/// call pushed), so the alignment checks of stack addresses pass),
+/// [`AssumeAuthenticated`] ([`Assumption::ReturnAuthentication`], where
+/// calls leave the return address in a register: a return address
 /// signed with pointer authentication authenticates, as the one a call
-/// left; [`AssumeFloatControls`]: the floating-point controls are what a
-/// process starts with wherever the function has not loaded them;
-/// [`AssumeFloatResults`]: a NaN is not told from another and a float
-/// converted to an integer is in its range; [`AssumeEmptyX87`]: the x87
-/// stack is empty at entry with TOP 0; [`AssumeStackProtector`]: a
-/// stack-protector check passes, the canary unchanged), then [`FoldBranches`]
+/// left), [`AssumeFloatControls`] and [`AssumeFloatResults`]
+/// ([`Assumption::FloatDefaults`]: the floating-point controls are what
+/// a process starts with wherever the function has not loaded them; a
+/// NaN is not told from another and a float converted to an integer is
+/// in its range), [`AssumeEmptyX87`] ([`Assumption::EmptyX87`]: the x87
+/// stack is empty at entry with TOP 0) and [`AssumeStackProtector`]
+/// ([`Assumption::StackProtector`]: a stack-protector check passes, the
+/// canary unchanged), each where it is assumed, then [`FoldBranches`]
 /// again, with the facts lowering reads; and the checks it assumed
-/// ([`Assumed`]). The interfaces stay the exact L1's.
+/// ([`Assumed`]). The interfaces stay those found from the L1 under none.
 ///
-/// Every run of the original L1 that takes no fault the first three
-/// rule out and whose canary checks pass runs the same in this L1 (a
-/// folded branch goes where it went). The floating-point ones settle
-/// values too: a run under other
-/// controls, or one that converts a float out of range, computes
-/// something else, and a NaN this L1 gives is the operation's where the
-/// original's is an operand's. L2 that agrees with this L1 agrees with
-/// the original on the runs the assumptions hold for (NaNs alike): the
-/// structure check and the differential compare the reading view with
-/// this L1.
+/// Every run of the original L1 that takes no fault the assumptions rule
+/// out and whose canary checks pass runs the same in this L1 (a folded
+/// branch goes where it went). The floating-point ones settle values
+/// too: a run under other controls, or one that converts a float out of
+/// range, computes something else, and a NaN this L1 gives is the
+/// operation's where the original's is an operand's. L2 that agrees with
+/// this L1 agrees with the original on the runs the assumptions hold for
+/// (NaNs alike): the structure check and the differential compare the C
+/// with this L1.
 ///
 /// # Errors
 ///
 /// A pass leaves L1 failing its verifier.
-pub fn reading_l1(
+pub fn assumed_l1(
     image: &Image<'_>,
     protector: &Protector,
     prepared: &Prepared,
     disabled: &[String],
+    assume: Assumptions,
 ) -> Result<(Prepared, Assumed), String> {
-    let (reading, assumed, _) = reading_l1_recorded(image, protector, prepared, disabled, false)?;
-    Ok((reading, assumed))
+    let (assumed_l1, assumed, _) =
+        assumed_l1_recorded(image, protector, prepared, disabled, assume, false)?;
+    Ok((assumed_l1, assumed))
 }
 
-/// [`reading_l1`], with what each pass that changed the L1 left if
+/// [`assumed_l1`], with what each pass that changed the L1 left if
 /// `record` ([`Manager::record`]).
 ///
 /// # Errors
 ///
-/// As for [`reading_l1`].
-pub(crate) fn reading_l1_recorded(
+/// As for [`assumed_l1`].
+pub(crate) fn assumed_l1_recorded(
     image: &Image<'_>,
     protector: &Protector,
     prepared: &Prepared,
     disabled: &[String],
+    assume: Assumptions,
     record: bool,
 ) -> Result<(Prepared, Assumed, Recorded<Function>), String> {
-    reading_of(
+    assumed_of(
         image,
         protector,
-        prepared.l1.clone(),
-        (prepared.passes.clone(), prepared.analyses.clone()),
+        Bare::of(prepared.clone()),
         disabled,
+        assume,
         record,
     )
 }
 
-/// A function's L1 after the L1 passes, `l1`, with the counts of those
-/// passes and of the analyses they computed (`counts`), in the reading
-/// view ([`reading_l1_recorded`]).
+/// `pass` run on `l1` under `manager` ([`assumed_of`]).
+fn run_l1<'e>(
+    manager: &mut Manager<Function, L1Env<'e>>,
+    env: &L1Env<'e>,
+    pass: &mut dyn Pass<Function, L1Env<'e>>,
+    l1: &mut Function,
+) -> Result<(), String> {
+    manager
+        .run(pass, l1, env)
+        .map(drop)
+        .map_err(|broken| fails("L1", &broken))
+}
+
+/// A function's L1 after the L1 passes, `bare`, under the assumptions
+/// `assume` ([`assumed_l1_recorded`]): where they change nothing, what
+/// lowering found of it before reading its context is kept.
 ///
 /// # Errors
 ///
-/// As for [`reading_l1`].
-fn reading_of(
+/// As for [`assumed_l1`].
+fn assumed_of(
     image: &Image<'_>,
     protector: &Protector,
-    mut l1: Function,
-    counts: Counted,
+    bare: Bare,
     disabled: &[String],
+    assume: Assumptions,
     record: bool,
 ) -> Result<(Prepared, Assumed, Recorded<Function>), String> {
-    let (passes, analyses) = counts;
+    let Bare {
+        mut l1,
+        passes,
+        analyses,
+        started,
+    } = bare;
     let setting = L1Setting::new(image, l1.entry)?;
     let env = setting.env();
     let mut manager = l1_manager(&l1, disabled, record);
-    let mut assume = AssumeDereferenced::default();
-    manager
-        .run(&mut assume, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    let mut aligned = AssumeAligned::default();
-    manager
-        .run(&mut aligned, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    let mut authenticated: Vec<u64> = Vec::new();
-    if let Some(link) = setting.link {
-        let mut authenticate = AssumeAuthenticated::new(link);
-        manager
-            .run(&mut authenticate, &mut l1, &env)
-            .map_err(|broken| fails("L1", &broken))?;
-        authenticated = authenticate.folded().to_vec();
+    let mut groups: [Vec<u64>; 7] = Default::default();
+    let [
+        canonical,
+        aligned,
+        authenticated,
+        controls,
+        results,
+        x87,
+        protected,
+    ] = &mut groups;
+    if assume.contains(Assumption::Canonical) {
+        let mut pass = AssumeDereferenced::default();
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *canonical = pass.folded().to_vec();
     }
-    let mut controls = AssumeFloatControls::new(setting.float_control.clone());
-    manager
-        .run(&mut controls, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    let mut results = AssumeFloatResults::default();
-    manager
-        .run(&mut results, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    let mut x87 = AssumeEmptyX87::new(setting.x87.clone());
-    manager
-        .run(&mut x87, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    let mut protected = AssumeStackProtector::new(protector);
-    manager
-        .run(&mut protected, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
-    manager
-        .run(&mut FoldBranches, &mut l1, &env)
-        .map_err(|broken| fails("L1", &broken))?;
+    if assume.contains(Assumption::StackAlignment) {
+        let mut pass = AssumeAligned::default();
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *aligned = pass.folded().to_vec();
+    }
+    if assume.contains(Assumption::ReturnAuthentication)
+        && let Some(link) = setting.link
+    {
+        let mut pass = AssumeAuthenticated::new(link);
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *authenticated = pass.folded().to_vec();
+    }
+    if assume.contains(Assumption::FloatDefaults) {
+        let mut pass = AssumeFloatControls::new(setting.float_control.clone());
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *controls = pass.folded().to_vec();
+        let mut pass = AssumeFloatResults::default();
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *results = pass.folded().to_vec();
+    }
+    if assume.contains(Assumption::EmptyX87) {
+        let mut pass = AssumeEmptyX87::new(setting.x87.clone());
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *x87 = pass.folded().to_vec();
+    }
+    if assume.contains(Assumption::StackProtector) {
+        let mut pass = AssumeStackProtector::new(protector);
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
+        *protected = pass.folded().to_vec();
+    }
+    run_l1(&mut manager, &env, &mut FoldBranches, &mut l1)?;
     manager
         .check(&l1, &env)
         .map_err(|broken| fails("L1", &broken))?;
-    let facts = Facts::of(&mut manager, &l1, &env);
+    let mut facts = Facts::of(&mut manager, &l1, &env);
+    if manager.stats().all(|(_, stats)| stats.changed == 0) {
+        facts = facts.with_started(started);
+    }
     let recorded = Recorded::of(&mut manager);
-    let reading = Prepared {
+    let prepared = Prepared {
         l1,
         facts,
         passes: passes.into_iter().chain(manager.stats()).collect(),
         analyses: analyses.into_iter().chain(manager.computed()).collect(),
     };
-    let groups = [
-        assume.folded(),
-        aligned.folded(),
-        &authenticated,
-        controls.folded(),
-        results.folded(),
-        x87.folded(),
-        protected.folded(),
-    ];
     let assumed = Assumed {
+        kinds: groups.each_ref().map(Vec::len),
         sites: groups.concat(),
-        kinds: groups.map(<[u64]>::len),
     };
-    Ok((reading, assumed, recorded))
+    Ok((prepared, assumed, recorded))
 }
-
-/// The counts of a function's L1 passes and of the analyses they
-/// computed, by name ([`Prepared::passes`], [`Prepared::analyses`]).
-type Counted = (Vec<(&'static str, PassStats)>, Vec<(&'static str, usize)>);
 
 /// What the L1 passes of a function read of its image ([`L1Env`]).
 struct L1Setting<'a> {
@@ -1746,12 +2008,13 @@ pub(crate) fn with_context<T>(
 }
 
 /// [`with_context`], the interfaces of the functions it may call from
-/// `read`, the rest from `interfaces`. Under the reading view's
-/// interfaces, a function whose interface returns nothing returns nothing
-/// in its own lowering too: the interface is found from the exact L1,
-/// and the reading view's L1 may leave a value at an exit where the exact
-/// one leaves the stack protector's scratch (the check's difference, 0
-/// once the check is assumed).
+/// `read`, the rest from `interfaces`, lowering under the assumptions
+/// they were found under ([`Callers::assume`]). Under assumptions that
+/// make the L1 ([`Assumptions::assumes_l1`]), a function whose interface
+/// returns nothing returns nothing in its own lowering too: the interface
+/// is found from the L1 under none, and the assumed L1 may leave a value
+/// at an exit where that one leaves the stack protector's scratch (the
+/// check's difference, 0 once the check is assumed).
 pub(crate) fn with_context_reading<T>(
     image: &Image<'_>,
     entry: u64,
@@ -1763,8 +2026,9 @@ pub(crate) fn with_context_reading<T>(
 ) -> Result<T, String> {
     let setup = setup(image, entry)?;
     let convention = convention(image, setup.declarations);
+    let assume = interfaces.callers.assume;
     let unread = interfaces.callers.result_unread(entry)
-        || (interfaces.callers.assume
+        || (assume.assumes_l1()
             && interfaces
                 .interfaces
                 .get(&entry)
@@ -1781,9 +2045,9 @@ pub(crate) fn with_context_reading<T>(
         schemes: &interfaces.callers.schemes,
         specialised: interfaces.callers.specialised(entry),
         specialisations: &interfaces.callers.specialised,
-        assume_futex: interfaces.callers.assume,
-        assume_forward_reach: interfaces.callers.assume,
-        assume_arguments_in_order: interfaces.callers.assume,
+        assume_futex: assume.contains(Assumption::Futex),
+        assume_forward_reach: assume.contains(Assumption::FrameReach),
+        assume_arguments_in_order: assume.contains(Assumption::ArgumentsInOrder),
         ..Context::new(
             setup.declarations,
             setup.stack_pointer,
@@ -1796,7 +2060,7 @@ pub(crate) fn with_context_reading<T>(
 
 /// `l2` as a C file under `style`, functions and globals named,
 /// and read-only data and instructions without semantics read, from
-/// `image`; those instructions as `opaque` says.
+/// `image`, as `mode` says.
 ///
 /// # Errors
 ///
@@ -1806,9 +2070,9 @@ fn print(
     declarations: &Declarations,
     style: &Style,
     image: &dyn Printing,
-    opaque: Opaque,
+    mode: Mode,
 ) -> Result<C, String> {
-    let printed = binbun_print::c::function(l2, declarations, style, image, opaque)
+    let printed = binbun_print::c::function(l2, declarations, style, image, mode)
         .map_err(|error| format!("cannot print: {error}"))?;
     Ok(C {
         text: layout::render(&printed.document, style),

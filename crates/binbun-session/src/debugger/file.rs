@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_debuginfo::symbols::Identity;
 
 use crate::{Session, project};
@@ -147,17 +147,19 @@ pub struct LineRef {
     /// Its function's entry (static).
     #[serde(with = "hex")]
     pub function: u64,
-    /// The view of the function's document the line is in (`"exact"` or
-    /// `"reading"`; a file without it, the reading view).
-    #[serde(with = "view", default = "reading")]
-    pub view: View,
-    /// The line in the function's document in [`Self::view`], from 0
+    /// The assumptions of the function's document the line is in
+    /// (`"all"`, `"none"`, or their names parted by commas; a file without
+    /// them, every one; an older file's `view`: `"exact"` none,
+    /// `"reading"` every one).
+    #[serde(with = "assumptions", default = "every", alias = "view")]
+    pub assume: Assumptions,
+    /// The line in the function's document under [`Self::assume`], from 0
     /// (`Document::lines`).
     pub line: usize,
 }
 
-fn reading() -> View {
-    View::Reading
+const fn every() -> Assumptions {
+    Assumptions::ALL
 }
 
 /// A breakpoint as kept: its module, its static addresses (a C line's
@@ -345,31 +347,31 @@ mod hexes {
     }
 }
 
-/// A view as text: `"exact"`, `"reading"`.
-mod view {
-    use binbun::decompile::View;
+/// Assumptions as text: `"all"`, `"none"`, or their names parted by
+/// commas ([`Assumptions::parse`]); an older file's `"exact"` (none) and
+/// `"reading"` (every one) read too.
+mod assumptions {
+    use binbun::decompile::Assumptions;
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `with` calls"
     )]
-    pub(super) fn serialize<S: Serializer>(view: &View, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match view {
-            View::Exact => "exact",
-            View::Reading => "reading",
-        })
+    pub(super) fn serialize<S: Serializer>(
+        assume: &Assumptions,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(assume)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<View, D::Error> {
+    ) -> Result<Assumptions, D::Error> {
         match String::deserialize(deserializer)?.as_str() {
-            "exact" => Ok(View::Exact),
-            "reading" => Ok(View::Reading),
-            other => Err(serde::de::Error::custom(format!(
-                "{other:?} is not a view (\"exact\" or \"reading\")"
-            ))),
+            "exact" => Ok(Assumptions::NONE),
+            "reading" => Ok(Assumptions::ALL),
+            other => Assumptions::parse(other).map_err(serde::de::Error::custom),
         }
     }
 }
@@ -396,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lines_view_is_kept_and_defaults_to_the_reading_view() {
+    fn a_lines_assumptions_are_kept_and_default_to_every_one() {
         let file = DebuggerFile::parse(
             "format = 1\n[[breakpoint]]\nmodule = { name = \"a\" }\naddresses = [\"0x10\"]\n\
              line = { function = \"0x8\", line = 3 }\n",
@@ -404,18 +406,28 @@ mod tests {
         .unwrap();
         let line = LineRef {
             function: 8,
-            view: View::Reading,
+            assume: Assumptions::ALL,
             line: 3,
         };
         assert_eq!(file.breakpoints[0].line, Some(line));
-        let mut exact = file;
-        exact.breakpoints[0].line = Some(LineRef {
-            view: View::Exact,
+        let mut none = file;
+        none.breakpoints[0].line = Some(LineRef {
+            assume: Assumptions::NONE,
             ..line
         });
-        let text = exact.to_toml().unwrap();
-        assert!(text.contains("view = \"exact\""), "{text}");
-        assert_eq!(DebuggerFile::parse(&text).unwrap(), exact);
+        let text = none.to_toml().unwrap();
+        assert!(text.contains("assume = \"none\""), "{text}");
+        assert_eq!(DebuggerFile::parse(&text).unwrap(), none);
+        // An older file's view.
+        let older = DebuggerFile::parse(
+            "format = 1\n[[breakpoint]]\nmodule = { name = \"a\" }\naddresses = []\n\
+             line = { function = \"0x8\", view = \"exact\", line = 3 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            older.breakpoints[0].line.map(|line| line.assume),
+            Some(Assumptions::NONE)
+        );
         assert!(
             DebuggerFile::parse(
                 "format = 1\n[[breakpoint]]\nmodule = { name = \"a\" }\naddresses = []\n\

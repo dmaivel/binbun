@@ -136,7 +136,7 @@ def test_every_class_is_documented() -> None:
 
 def test_versions_and_names() -> None:
     assert binbun.__version__ == binbun._native.__version__
-    assert binbun.API_VERSION == (0, 1)
+    assert binbun.API_VERSION == (0, 2)
     assert issubclass(binbun.InvalidAddressError, LookupError)
     assert issubclass(binbun.OpenError, OSError)
     assert issubclass(binbun.TimeoutError, TimeoutError)

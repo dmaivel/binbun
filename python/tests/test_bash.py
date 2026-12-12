@@ -43,14 +43,14 @@ def sample(items: list, count: int) -> list:
 
 @pytest.fixture(scope="module")
 def documents(bash_db: binbun.Database) -> dict[int, binbun.CDocument | binbun.DecompileError]:
-    """Every function's exact C (or why not) by entry, through
-    decompile_all: the CLI's reading view starts with a line of its own
-    (its assumptions counted), exact C with none."""
-    return {f.entry: doc for f, doc in bash_db.decompile_all(view="exact", workers=8)}
+    """Every function's C under no assumption (or why not) by entry,
+    through decompile_all: the CLI's C under assumptions starts with a
+    line of its own (those on), under none with none."""
+    return {f.entry: doc for f, doc in bash_db.decompile_all(assume="none", workers=8)}
 
 
 def as_the_cli_prints(db: binbun.Database, documents: dict) -> str:
-    """The whole-program output of `binbun decompile FILE --view exact`,
+    """The whole-program output of `binbun decompile FILE --assume none`,
     from the API."""
     out = []
     for entry, doc in documents.items():
@@ -75,7 +75,7 @@ def test_every_functions_c_is_the_clis_whole_program(
     bash_db: binbun.Database, bash_path: Path, documents: dict
 ) -> None:
     assert list(documents) == bash_db.functions.entries()
-    expected = cli("decompile", str(bash_path), "--view", "exact")
+    expected = cli("decompile", str(bash_path), "--assume", "none")
     assert as_the_cli_prints(bash_db, documents) == expected
 
 
@@ -88,7 +88,7 @@ def test_a_sample_asked_alone_is_the_clis(
     runs = [chosen] + [[entry] for entry in sample(chosen, ALONE)]
 
     def printed(entries: list[int]) -> str:
-        return cli("decompile", str(bash_path), "--view", "exact", *(f"{entry:#x}" for entry in entries))
+        return cli("decompile", str(bash_path), "--assume", "none", *(f"{entry:#x}" for entry in entries))
 
     with ThreadPoolExecutor(max_workers=len(runs)) as pool:
         outputs = list(pool.map(printed, runs))
@@ -98,7 +98,7 @@ def test_a_sample_asked_alone_is_the_clis(
         # the next starts is unknown.
         at = 0
         for entry in entries:
-            text = bash_db.decompile(entry, view="exact").text
+            text = bash_db.decompile(entry, assume="none").text
             expected = (text if text.endswith("\n") else text + "\n") + "\n"
             if not output.startswith(expected, at):
                 differing.append(hex(entry))

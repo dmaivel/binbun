@@ -7,8 +7,8 @@
 //! unbound. A click goes to its place in the listing and the C; Remove is
 //! among the row's actions. With none, the key that sets one.
 
+use binbun_gui_view::Assumptions;
 use binbun_gui_view::FunctionId;
-use binbun_gui_view::View;
 use binbun_gui_view::commands::{self, Command};
 use binbun_gui_view::debug_breakpoints::{self, BreakpointRow, BreakpointsBody, Kind};
 use gpui_kit::assets::IconName;
@@ -214,7 +214,7 @@ impl Workspace {
     /// Asks for the C of each breakpoint's function.
     fn ensure_breakpoints_code(&mut self) {
         let preferred = self.c_view_setting();
-        let wanted: Vec<(FunctionId, View)> = self
+        let wanted: Vec<(FunctionId, Assumptions)> = self
             .debug
             .breakpoints
             .iter()

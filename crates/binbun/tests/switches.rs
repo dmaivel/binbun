@@ -5,7 +5,7 @@ use std::fs;
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Options, View};
+use binbun::decompile::{Assumptions, Options};
 use binbun::queries::verify::{self, Verdict};
 use binbun_loader::Image;
 
@@ -25,10 +25,10 @@ fn a_case_falls_into_the_next_only_past_the_copies_of_its_dispatch() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function("dispatch").unwrap();
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         let options = Options {
             style: Some("kr".to_owned()),
-            view,
+            assume,
             ..Options::default()
         };
         let c = database.decompile(id, &options).result.unwrap().c.unwrap();
@@ -36,13 +36,13 @@ fn a_case_falls_into_the_next_only_past_the_copies_of_its_dispatch() {
         assert!(c.contains("result=a2+shared;"), "{c}");
         assert!(!c.contains("fallthrough));case1:result=a2;"), "{c}");
         let options = verify::Options {
-            view,
+            assume,
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
         assert!(
             matches!(verdict, Verdict::Agreed(_)),
-            "{view:?}: {verdict:?}"
+            "{assume}: {verdict:?}"
         );
     }
 }

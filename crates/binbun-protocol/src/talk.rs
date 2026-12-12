@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use binbun_session::journal::talk::{Proposal, SuggestionState};
+use binbun_session::journal::talk::{AssumeSet, Proposal, SuggestionState};
 use binbun_session::journal::{ChainId, ChangeId, Hlc, Key, OpId, Origin, PublicKey, Value};
 use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceItem, EvidenceRef, Mention, Mentioned, Post, Suggestion,
@@ -28,7 +28,7 @@ use crate::findings;
 use crate::hex;
 use crate::host::{Host, Owner};
 use crate::messages::CommitResult;
-use crate::types::{AuthorData, Viewed};
+use crate::types::{AssumeData, AuthorData};
 use crate::write::Write;
 
 /// The methods, by name.
@@ -225,9 +225,9 @@ pub enum AnchorData {
         /// The function's entry.
         #[serde(with = "hex")]
         function: u64,
-        /// The view.
+        /// The assumptions (every one by default).
         #[serde(default)]
-        view: Viewed,
+        assume: AssumeData,
         /// The line's first instruction.
         #[serde(with = "hex")]
         address: u64,
@@ -258,11 +258,11 @@ impl AnchorData {
             Anchor::Data(address) => Self::Data { address: *address },
             Anchor::Line {
                 function,
-                reading,
+                assume,
                 address,
             } => Self::Line {
                 function: *function,
-                view: viewed(*reading),
+                assume: AssumeData(assume.0),
                 address: *address,
             },
             Anchor::Variable(variable) => Self::Variable {
@@ -295,26 +295,17 @@ impl AnchorData {
             }
             Self::Line {
                 function,
-                view,
+                assume,
                 address,
             } => Anchor::Line {
                 function: *function,
-                reading: *view == Viewed::Reading,
+                assume: AssumeSet(assume.0),
                 address: *address,
             },
             Self::Variable { variable } => Anchor::Variable(variable.identity()),
             Self::Type { key } => Anchor::Type(key.clone()),
             Self::Suggestion { id } => Anchor::Suggestion(parse_id(id)?),
         })
-    }
-}
-
-/// The view `reading` names.
-const fn viewed(reading: bool) -> Viewed {
-    if reading {
-        Viewed::Reading
-    } else {
-        Viewed::Exact
     }
 }
 
@@ -361,9 +352,9 @@ pub enum EvidenceRefData {
         /// The function's entry.
         #[serde(with = "hex")]
         function: u64,
-        /// The view.
+        /// The assumptions (every one by default).
         #[serde(default)]
-        view: Viewed,
+        assume: AssumeData,
         /// The lines.
         lines: Vec<u32>,
     },
@@ -372,15 +363,15 @@ pub enum EvidenceRefData {
         /// The function's entry.
         #[serde(with = "hex")]
         function: u64,
-        /// The view.
+        /// The assumptions (every one by default).
         #[serde(default)]
-        view: Viewed,
+        assume: AssumeData,
     },
     /// Why a variable has its name and type.
     Why {
-        /// The view.
+        /// The assumptions (every one by default).
         #[serde(default)]
-        view: Viewed,
+        assume: AssumeData,
         /// The variable (its function's entry with it).
         variable: VariableData,
     },
@@ -412,9 +403,9 @@ pub enum EvidenceRefData {
         /// The function's entry.
         #[serde(with = "hex")]
         function: u64,
-        /// The view.
+        /// The assumptions (every one by default).
         #[serde(default)]
-        view: Viewed,
+        assume: AssumeData,
         /// The line's first instruction.
         #[serde(with = "hex")]
         address: u64,
@@ -427,21 +418,21 @@ impl EvidenceRefData {
         match reference {
             EvidenceRef::Lines {
                 function,
-                reading,
+                assume,
                 lines,
             } => Self::Lines {
                 function: *function,
-                view: viewed(*reading),
+                assume: AssumeData(assume.0),
                 lines: lines.clone(),
             },
-            EvidenceRef::Verification { function, reading } => Self::Verification {
+            EvidenceRef::Verification { function, assume } => Self::Verification {
                 function: *function,
-                view: viewed(*reading),
+                assume: AssumeData(assume.0),
             },
             EvidenceRef::Why {
-                reading, variable, ..
+                assume, variable, ..
             } => Self::Why {
-                view: viewed(*reading),
+                assume: AssumeData(assume.0),
                 variable: VariableData::of(variable),
             },
             EvidenceRef::Xrefs { to } => Self::XrefsTo { to: *to },
@@ -450,11 +441,11 @@ impl EvidenceRefData {
             EvidenceRef::Text(text) => Self::Text { text: text.clone() },
             EvidenceRef::Line {
                 function,
-                reading,
+                assume,
                 address,
             } => Self::Line {
                 function: *function,
-                view: viewed(*reading),
+                assume: AssumeData(assume.0),
                 address: *address,
             },
         }
@@ -465,20 +456,20 @@ impl EvidenceRefData {
         match self {
             Self::Lines {
                 function,
-                view,
+                assume,
                 lines,
             } => EvidenceRef::Lines {
                 function: *function,
-                reading: *view == Viewed::Reading,
+                assume: AssumeSet(assume.0),
                 lines: lines.clone(),
             },
-            Self::Verification { function, view } => EvidenceRef::Verification {
+            Self::Verification { function, assume } => EvidenceRef::Verification {
                 function: *function,
-                reading: *view == Viewed::Reading,
+                assume: AssumeSet(assume.0),
             },
-            Self::Why { view, variable } => EvidenceRef::Why {
+            Self::Why { assume, variable } => EvidenceRef::Why {
                 function: variable.function,
-                reading: *view == Viewed::Reading,
+                assume: AssumeSet(assume.0),
                 variable: variable.identity(),
             },
             Self::XrefsTo { to } => EvidenceRef::Xrefs { to: *to },
@@ -487,11 +478,11 @@ impl EvidenceRefData {
             Self::Text { text } => EvidenceRef::Text(text.clone()),
             Self::Line {
                 function,
-                view,
+                assume,
                 address,
             } => EvidenceRef::Line {
                 function: *function,
-                reading: *view == Viewed::Reading,
+                assume: AssumeSet(assume.0),
                 address: *address,
             },
         }

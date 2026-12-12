@@ -10,7 +10,7 @@ use binbun_ast::types::{Signature, Type, Types};
 use binbun_decompile::prototype::{Prototype, Prototypes};
 use binbun_print::document::TokenKind;
 use binbun_semantics::core::Id as _;
-use binbun_session::View;
+use binbun_session::Assumptions;
 use binbun_ssa::ir::Function as L1;
 
 use super::{Inlay, Parameters, calls, drawn, drawn_end, drawn_ranges, text_column};
@@ -131,7 +131,7 @@ fn document(text: &str, callees: &[(&str, &[Option<&str>])]) -> CDocument {
     let mut doc = CDocument::from_parts(
         FunctionId::from_raw(0),
         0,
-        View::Reading,
+        Assumptions::ALL,
         text.to_owned(),
         lex(text, &names),
         BTreeMap::new(),

@@ -16,12 +16,13 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{Key, Origin};
 use binbun_session::talk::{
     Anchor, Closing, Evidence, EvidenceItem, EvidenceRef, FindingKind, FindingOp, FindingStatus,
     Severity,
 };
-use binbun_session::{NewFinding, Options, Session, Stage, View};
+use binbun_session::{Assumptions, NewFinding, Options, Session, Stage};
 use common::Scratch;
 
 /// `tests/fixtures/program-x86_64.elf` (`classify` called by `checked`,
@@ -202,7 +203,7 @@ fn review_marks_are_each_reviewers_and_the_history_says_what_edits_the_program_a
     let renamed = session.history()[0].id;
     // A comment on an instruction of `checked` past its entry.
     let function = session.database().unwrap().function_at(checked).unwrap();
-    let document = session.document_view(function, View::Exact).unwrap();
+    let document = session.document_under(function, Assumptions::NONE).unwrap();
     let inside = document
         .lines()
         .iter()
@@ -242,7 +243,7 @@ fn a_renames_c_before_and_after_differ_by_it_alone_and_a_mark_has_none() {
     // Renamed again since: the first rename's C still shows its own.
     session.rename_function(classify, Some("later")).unwrap();
     let (before, after) = session
-        .change_documents(function, View::Exact, renamed)
+        .change_documents(function, Assumptions::NONE, renamed)
         .unwrap()
         .unwrap();
     assert!(before.text.contains("classify(") && !before.text.contains("sign("));
@@ -252,7 +253,7 @@ fn a_renames_c_before_and_after_differ_by_it_alone_and_a_mark_has_none() {
     let marked = session.history()[0].id;
     assert!(
         session
-            .change_documents(function, View::Exact, marked)
+            .change_documents(function, Assumptions::NONE, marked)
             .unwrap()
             .is_none()
     );
@@ -265,13 +266,13 @@ fn evidence_cites_a_c_line_by_its_first_instruction() {
     let session = open(&dir);
     let checked = entry(&session, "checked");
     let function = session.database().unwrap().function_at(checked).unwrap();
-    let document = session.document_view(function, View::Exact).unwrap();
+    let document = session.document_under(function, Assumptions::NONE).unwrap();
     let (line, address) = (0..document.lines().len())
         .find_map(|n| Some((n, *document.lines()[n].addresses.first()?)))
         .unwrap();
     let reference = EvidenceRef::Line {
         function: checked,
-        reading: false,
+        assume: AssumeSet(Assumptions::NONE),
         address,
     };
     let quoted = session
@@ -281,7 +282,7 @@ fn evidence_cites_a_c_line_by_its_first_instruction() {
     // Where the instruction prints no more, it is gone, not changed.
     let gone = EvidenceRef::Line {
         function: checked,
-        reading: false,
+        assume: AssumeSet(Assumptions::NONE),
         address: 0,
     };
     assert!(session.quote(&gone, Some(Duration::from_secs(60))).is_err());

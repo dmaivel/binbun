@@ -878,7 +878,7 @@ fn word_role(level: Level, word: &str, next: Option<char>, mnemonic: &mut bool) 
 
 #[cfg(test)]
 mod tests {
-    use binbun::decompile::View;
+    use binbun::decompile::Assumptions;
     use binbun::stages::{Change, Key, Line, Removed, Stage, Stages};
 
     use super::{
@@ -976,7 +976,7 @@ mod tests {
         };
         Stages {
             entry: 0x10,
-            view: View::Exact,
+            assume: Assumptions::NONE,
             stages: vec![machine, lifting, fold],
             passes: Vec::new(),
         }

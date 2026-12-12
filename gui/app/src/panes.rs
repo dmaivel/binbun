@@ -18,7 +18,7 @@ use binbun_gui_view::layout::{Axis, Node, PaneId, Tab, TabDrop};
 use binbun_gui_view::log::Level;
 use binbun_gui_view::map::{Group, Kind};
 use binbun_gui_view::session::{Session, analysis_label};
-use binbun_gui_view::{Stage, View};
+use binbun_gui_view::{Assumption, Assumptions, Stage};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::prelude::*;
@@ -64,8 +64,6 @@ enum ViewChoice {
     Hex,
     Calls,
     C,
-    Reading,
-    Exact,
     Ir,
 }
 
@@ -79,22 +77,13 @@ impl ViewChoice {
             Self::Hex => "Hex",
             Self::Calls => "Calls",
             Self::C => "C",
-            Self::Reading => "Reading",
-            Self::Exact => "Exact",
             Self::Ir => "IR",
         }
     }
 
-    /// What the view button and its menu call it: the reading view is the
-    /// C, the exact view the exact C.
+    /// What the view button and its menu call it.
     const fn menu_label(self) -> &'static str {
-        match self {
-            Self::Exact => "Exact C",
-            Self::Reading | Self::C => "C",
-            Self::Listing | Self::Unified | Self::Graph | Self::Hex | Self::Calls | Self::Ir => {
-                self.label()
-            }
-        }
+        self.label()
     }
 
     /// The command whose keys choose it (its tooltip names them).
@@ -105,13 +94,70 @@ impl ViewChoice {
             Self::Graph => Command::ToggleGraph,
             Self::Hex => Command::ToggleHex,
             Self::Calls => Command::ToggleCalls,
-            Self::Reading | Self::Exact => Command::ToggleReadingView,
             Self::Ir => Command::ShowInIr,
         }
     }
 }
 
+/// What a C tab and the view button call C under `assume`: `C` under
+/// every assumption, else how many it takes.
+fn c_label(assume: Assumptions) -> String {
+    match assume.len() {
+        _ if assume == Assumptions::ALL => "C".to_owned(),
+        0 => "C, no assumption".to_owned(),
+        1 => "C, 1 assumption".to_owned(),
+        n => format!("C, {n} assumptions"),
+    }
+}
+
+/// The view menu's assumptions of pane `id`, whose C is under `assume`
+/// (or opens so): every one and none (with the keys `toggle` that switch
+/// between them), then each a checkbox, its statement in the window's
+/// help; each choice shows the pane's C under the assumptions it makes.
+fn assumption_items(id: PaneId, assume: Assumptions, toggle: Option<&String>) -> Vec<OwnItem> {
+    let mut items = Vec::new();
+    for (label, to) in [("Every one", Assumptions::ALL), ("None", Assumptions::NONE)] {
+        let mut item = OwnItem::new(label, move |this, window, cx| {
+            this.assume_in(id, to, window, cx);
+        });
+        item.checked = assume == to;
+        item.key = toggle.cloned();
+        items.push(item);
+    }
+    items.push(OwnItem::separator());
+    for assumption in Assumption::ALL {
+        let on = assume.contains(assumption);
+        let to = if on {
+            assume.without(assumption)
+        } else {
+            assume.with(assumption)
+        };
+        let mut item = OwnItem::new(assumption.name(), move |this, window, cx| {
+            this.assume_in(id, to, window, cx);
+        });
+        item.checked = on;
+        items.push(item);
+    }
+    items
+}
+
 impl Workspace {
+    /// Pane `id` shows its C under `assume` (a listing pane its function's
+    /// C first), the cursor kept on its instruction.
+    fn assume_in(
+        &mut self,
+        id: PaneId,
+        assume: Assumptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.c_view_of(id).is_none() {
+            self.choose_view(id, ViewChoice::C, window, cx);
+        }
+        self.set_view(id, assume);
+        cx.notify();
+    }
+
     /// The pane tree under `node`, the split at `path` (child indices from
     /// the root): its children by their sizes, a divider between each two
     /// (a hairline, or the islands' frames, with a 4 px hit area over it)
@@ -596,11 +642,7 @@ impl Workspace {
                 "Xrefs to {}",
                 named(*of).unwrap_or_else(|| format!("{of:X}"))
             ),
-            TabKind::C { view, .. } => match view {
-                View::Reading => "C",
-                View::Exact => "Exact C",
-            }
-            .to_owned(),
+            TabKind::C { view, .. } => c_label(*view),
             TabKind::Struct(target) => self.struct_tab_label(target),
             TabKind::Found(n) => self.results_label(*n),
             TabKind::Folder(key) => self
@@ -1108,7 +1150,7 @@ impl Workspace {
     }
 
     /// Pane `id`'s view selector: one button naming what it shows
-    /// (`Listing`, `Graph`, `Hex`, `Calls`, `C`, `Exact C`, `IR`),
+    /// (`Listing`, `Graph`, `Hex`, `Calls`, `C`, `IR`; the assumptions a submenu),
     /// opening a menu of every view with its keys, the one shown checked.
     /// What a pane shows changes only here (or by these commands' keys),
     /// never by a navigation.
@@ -1116,6 +1158,8 @@ impl Workspace {
         let theme = self.theme;
         let listing = matches!(self.layout.active(id), Some(TabKind::Listing));
         let c = self.c_view_of(id);
+        let assume = c.unwrap_or_else(|| self.default_view());
+        let toggle_key = commands::key_label(&self.keymap, Command::ToggleAssumptions);
         let unified = listing && self.shows_unified(id);
         let hex = listing && !unified && self.shows_hex(id);
         let calls = listing && self.shows_calls(id);
@@ -1127,8 +1171,7 @@ impl Workspace {
             .is_some();
         let shown = match c {
             Some(_) if ir => ViewChoice::Ir,
-            Some(View::Reading) => ViewChoice::Reading,
-            Some(View::Exact) => ViewChoice::Exact,
+            Some(_) => ViewChoice::C,
             None if unified => ViewChoice::Unified,
             None if hex => ViewChoice::Hex,
             None if calls => ViewChoice::Calls,
@@ -1142,8 +1185,7 @@ impl Workspace {
             (ViewChoice::Graph, in_function || graph),
             (ViewChoice::Hex, self.hex_image().is_some() || hex),
             (ViewChoice::Calls, in_function || calls),
-            (ViewChoice::Reading, true),
-            (ViewChoice::Exact, true),
+            (ViewChoice::C, true),
             (ViewChoice::Ir, true),
         ]
         .map(|(choice, enabled)| {
@@ -1173,7 +1215,7 @@ impl Workspace {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.layout.focus(id);
-                    let items = choices
+                    let mut items: Vec<OwnItem> = choices
                         .iter()
                         .map(|(choice, enabled, key)| {
                             let choice = *choice;
@@ -1187,10 +1229,18 @@ impl Workspace {
                             item
                         })
                         .collect();
+                    items.push(OwnItem::separator());
+                    items.push(OwnItem::submenu(
+                        "Assumptions",
+                        assumption_items(id, assume, toggle_key.as_ref()),
+                    ));
                     this.toggle_own_menu(format!("view {}", id.0), e.position, items, window, cx);
                 }),
             )
-            .child(shown.menu_label())
+            .child(match c {
+                Some(assume) if shown == ViewChoice::C => c_label(assume),
+                Some(_) | None => shown.menu_label().to_owned(),
+            })
             .child(icon(
                 IconName::ChevronDown,
                 self.z(ICON),
@@ -1208,11 +1258,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let of_c = matches!(
-            choice,
-            ViewChoice::Reading | ViewChoice::Exact | ViewChoice::Ir
-        );
-        if of_c && self.c_view_of(id).is_none() {
+        if choice == ViewChoice::Ir && self.c_view_of(id).is_none() {
             self.choose_view(id, ViewChoice::C, window, cx);
         }
         // The IR is a toggle: only on when it is not shown.
@@ -1252,6 +1298,12 @@ impl Workspace {
                 self.focus_pane(id, window, cx);
                 self.show_calls(id, window, cx);
             }
+            ViewChoice::C if self.c_view_of(id).is_some() => {
+                if let Some(state) = self.panes.get_mut(&id) {
+                    state.ir.on = false;
+                    state.ir.dropdown = false;
+                }
+            }
             ViewChoice::C => {
                 let view = self.default_view();
                 self.set_code_view(
@@ -1261,19 +1313,6 @@ impl Workspace {
                         view,
                     },
                 );
-            }
-            ViewChoice::Reading | ViewChoice::Exact => {
-                if let Some(state) = self.panes.get_mut(&id) {
-                    state.ir.on = false;
-                    state.ir.dropdown = false;
-                }
-                let view = if choice == ViewChoice::Reading {
-                    View::Reading
-                } else {
-                    View::Exact
-                };
-                self.set_view(id, view);
-                self.ensure_documents();
             }
             ViewChoice::Ir => {
                 self.layout.focus(id);

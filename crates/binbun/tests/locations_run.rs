@@ -27,8 +27,8 @@
 //! Frame variables (memory holding its own value) are not checked.
 //!
 //! The fixtures: the debugger's program at `-O2` and `-O0` and
-//! `program-x86_64.elf` in the exact view, every function from random
-//! states (imports stubbed); in the reading view, `floats-x86_64.elf` and
+//! `program-x86_64.elf` under no assumption, every function from random
+//! states (imports stubbed); in the C under assumptions, `floats-x86_64.elf` and
 //! `floats-aarch64.elf`, where the float folds replace values (on AArch64
 //! ones a whole register holds: `root`'s `fsqrt d1, d0`). No
 //! fixture function that decompiles reaches `AssumeAuthenticated` or
@@ -44,7 +44,7 @@ use std::sync::atomic::AtomicBool;
 use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Decompiled, Options as Decompiling, View};
+use binbun::decompile::{Assumptions, Decompiled, Options as Decompiling};
 use binbun::lift::lift_function_recorded;
 use binbun::locations::{Locations, Piece, Source};
 use binbun::run::state::{Stub, format_value, parse_value};
@@ -538,7 +538,7 @@ fn defined_between(
         .collect()
 }
 
-/// Runs function `id` (named `function`) of `database` in `view` from
+/// Runs function `id` (named `function`) of `database` under `assume` from
 /// `state` on its machine code and its L1, checking its rows at every
 /// instruction both reach in step ([the module](self)).
 #[expect(
@@ -550,23 +550,23 @@ fn check(
     fixture: &str,
     function: &str,
     id: FunctionId,
-    view: View,
+    assume: Assumptions,
     state: &ExampleState,
     report: &mut Report,
 ) {
     let decompiling = Decompiling {
         style: None,
-        view,
+        assume,
         ..Decompiling::default()
     };
     let Ok(kept) = database.decompile(id, &decompiling).result else {
         return;
     };
-    let Some(locations) = database.locations(id, view, &[], &kept) else {
+    let Some(locations) = database.locations(id, assume, &[], &kept) else {
         return;
     };
     let options = Options {
-        view,
+        assume,
         steps: 20_000,
         depth: 3,
         path: true,
@@ -758,7 +758,7 @@ fn check(
 /// stack pointer and the fixed ones) are aligned addresses in the lower
 /// half, so the code's loads through them read the hashed memory rather
 /// than fault; the floating-point controls and the x87 unit as a process
-/// starts with them (`convention`'s), as the reading view assumes.
+/// starts with them (`convention`'s), as the assumptions take.
 fn random_state(setup: &Setup<'_>, convention: &Convention, seed: u64) -> ExampleState {
     let mut state = ExampleState::random(setup, seed, "random");
     let name = |id: RegisterId| {
@@ -809,10 +809,10 @@ fn random_state(setup: &Setup<'_>, convention: &Convention, seed: u64) -> Exampl
     state
 }
 
-/// Every function of fixture `name` in `view`, from `seeds` random states
+/// Every function of fixture `name` under `assume`, from `seeds` random states
 /// ([`random_state`]) with every import stubbed (returning its first
 /// argument).
-fn every_function(name: &str, view: View, seeds: u64, report: &mut Report) {
+fn every_function(name: &str, assume: Assumptions, seeds: u64, report: &mut Report) {
     let data = fixture(name);
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
@@ -844,7 +844,7 @@ fn every_function(name: &str, view: View, seeds: u64, report: &mut Report) {
         for seed in 0..seeds {
             let mut state = random_state(&setup, &convention, seed + 1);
             state.stubs.clone_from(&stubs);
-            check(&database, name, &label, id, view, &state, report);
+            check(&database, name, &label, id, assume, &state, report);
         }
     }
 }
@@ -869,7 +869,7 @@ fn summary(report: &Report) -> String {
 #[test]
 fn every_row_holds_its_variables_value_in_runs_of_the_debuggee() {
     let mut report = Report::default();
-    every_function("debuggee-x86_64.elf", View::Exact, 2, &mut report);
+    every_function("debuggee-x86_64.elf", Assumptions::NONE, 2, &mut report);
     eprintln!("debuggee -O2: {}", summary(&report));
     assert!(report.failures.is_empty(), "{}", summary(&report));
     assert!(
@@ -878,7 +878,7 @@ fn every_row_holds_its_variables_value_in_runs_of_the_debuggee() {
         summary(&report)
     );
     let mut report = Report::default();
-    every_function("debuggee-O0-x86_64.elf", View::Exact, 2, &mut report);
+    every_function("debuggee-O0-x86_64.elf", Assumptions::NONE, 2, &mut report);
     eprintln!("debuggee -O0: {}", summary(&report));
     assert!(report.failures.is_empty(), "{}", summary(&report));
     assert!(report.stack > 1500, "{}", summary(&report));
@@ -887,7 +887,7 @@ fn every_row_holds_its_variables_value_in_runs_of_the_debuggee() {
 #[test]
 fn every_row_holds_its_variables_value_in_runs_of_the_program() {
     let mut report = Report::default();
-    every_function("program-x86_64.elf", View::Exact, 2, &mut report);
+    every_function("program-x86_64.elf", Assumptions::NONE, 2, &mut report);
     eprintln!("program: {}", summary(&report));
     assert!(report.failures.is_empty(), "{}", summary(&report));
     assert!(report.registers > 200, "{}", summary(&report));
@@ -897,7 +897,7 @@ fn every_row_holds_its_variables_value_in_runs_of_the_program() {
 fn every_row_holds_its_variables_value_where_values_were_replaced() {
     for name in ["floats-x86_64.elf", "floats-aarch64.elf"] {
         let mut report = Report::default();
-        every_function(name, View::Reading, 2, &mut report);
+        every_function(name, Assumptions::ALL, 2, &mut report);
         eprintln!("{name}: {}", summary(&report));
         assert!(report.failures.is_empty(), "{}", summary(&report));
         assert!(report.registers > 0, "{}", summary(&report));

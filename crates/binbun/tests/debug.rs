@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Decompiled, Options, View};
+use binbun::decompile::{Assumptions, Decompiled, Options};
 use binbun::queries::verify::{self, Verdict};
 use binbun_ast::ir::{Function as Ast, NameOrigin, VarKind};
 use binbun_ast::types::{Evidence, Type};
@@ -316,10 +316,10 @@ fn wide_stores_into_a_declared_array_store_its_elements() {
     let image = Image::parse(&data).unwrap();
     let database = Database::with_debug(&image, Seeds::ALL, Some(model)).unwrap();
     let id = database.find_function("fill").unwrap();
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         let options = Options {
             style: Some("kr".to_owned()),
-            view,
+            assume,
             ..Options::default()
         };
         let c = database.decompile(id, &options).result.unwrap().c.unwrap();
@@ -331,17 +331,17 @@ fn wide_stores_into_a_declared_array_store_its_elements() {
             "(u32x4){0,1,3,1}",
             "(u32x2){2,3}",
         ] {
-            assert!(c.contains(lanes), "{view:?} {lanes}: {c}");
+            assert!(c.contains(lanes), "{assume} {lanes}: {c}");
         }
-        assert!(!c.contains("binbun_u128_u"), "{view:?}: {c}");
+        assert!(!c.contains("binbun_u128_u"), "{assume}: {c}");
         let options = verify::Options {
-            view,
+            assume,
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
         assert!(
             matches!(verdict, Verdict::Agreed(_)),
-            "{view:?}: {verdict:?}"
+            "{assume}: {verdict:?}"
         );
     }
 }

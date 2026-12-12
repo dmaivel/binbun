@@ -16,7 +16,7 @@ use std::path::Path;
 
 use binbun::Database;
 use binbun::analysis::{Seeds, analyse, type_library};
-use binbun::decompile::{Decompiled, Options, View};
+use binbun::decompile::{Assumptions, Decompiled, Options};
 use binbun::lift::{ImageEnvironment, Kind, decode_and_lift, lift_function};
 use binbun::memory::ImageMemory;
 use binbun::summary::summaries;
@@ -114,16 +114,16 @@ fn a_saved_link_register_is_no_parameter() {
     }
 }
 
-/// The C of function `name` of fixture `file` in `view`, and its count of
+/// The C of function `name` of fixture `file` under `assume`, and its count of
 /// `__asm` blocks.
-fn c(file: &str, name: &str, view: View) -> (String, usize) {
+fn c(file: &str, name: &str, assume: Assumptions) -> (String, usize) {
     let data = fixture(file);
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function(name).unwrap();
     let options = Options {
         style: Some("kr".to_owned()),
-        view,
+        assume,
         ..Options::default()
     };
     let c = database.decompile(id, &options).result.unwrap().c.unwrap();
@@ -133,11 +133,11 @@ fn c(file: &str, name: &str, view: View) -> (String, usize) {
 /// glibc's `__memcmp_evex_movbe`: `vpcmpnequb` sets k1, `kmovd eax, k1`
 /// copies it, `test eax, eax; jne` branches on it. The branch must test
 /// what `kmovd` left (it printed as `if (0 == 0)` when AVX-512's state was
-/// not L0's): in the exact view a variable `unlifted_u32` gives, in the
-/// reading view `_EAX` after the three instructions' `__asm` block.
+/// not L0's): under no assumption a variable `unlifted_u32` gives, in the
+/// C under assumptions `_EAX` after the three instructions' `__asm` block.
 #[test]
 fn a_branch_reads_what_an_instruction_without_semantics_leaves() {
-    let (exact, asm) = c("opaque-x86_64.elf", "first_difference", View::Exact);
+    let (exact, asm) = c("opaque-x86_64.elf", "first_difference", Assumptions::NONE);
     assert_eq!(asm, 0, "{exact}");
     let lines: Vec<&str> = exact.lines().map(str::trim).collect();
     let kmovd = lines
@@ -163,7 +163,7 @@ fn a_branch_reads_what_an_instruction_without_semantics_leaves() {
         "{exact}"
     );
 
-    let (reading, asm) = c("opaque-x86_64.elf", "first_difference", View::Reading);
+    let (reading, asm) = c("opaque-x86_64.elf", "first_difference", Assumptions::ALL);
     assert_eq!(asm, 1, "{reading}");
     let lines: Vec<&str> = reading
         .lines()
@@ -334,9 +334,9 @@ fn values_of_instructions_without_semantics_are_never_folded() {
         let data = fs::read(path).unwrap();
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = Options {
-                view,
+                assume,
                 ..Options::default()
             };
             let mut failures = Vec::new();
@@ -361,10 +361,10 @@ fn values_of_instructions_without_semantics_are_never_folded() {
             );
             assert!(
                 failures.is_empty(),
-                "{path} {view:?}:\n{}",
+                "{path} {assume}:\n{}",
                 failures.join("\n")
             );
-            assert!(checked > 1000, "{path} {view:?}: {checked} decompiled");
+            assert!(checked > 1000, "{path} {assume}: {checked} decompiled");
         }
     }
 }

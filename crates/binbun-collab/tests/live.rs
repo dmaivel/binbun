@@ -29,7 +29,9 @@ use binbun_collab::membership::Role;
 use binbun_collab::ticket::{Card, JoinTicket, PeerAddr};
 use binbun_collab::transport::{BoxFuture, Lane, Link, RecvStream, SendStream, Transport};
 use binbun_collab::{Config, Error, Peer};
+use binbun_session::Assumptions;
 use binbun_session::identity::Identity;
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{EngineVersion, PublicKey};
 use binbun_session::{Options, Session, Stage};
 
@@ -375,7 +377,7 @@ async fn a_third_peer_sees_the_others_through_the_host_and_chat_reaches_everyone
     let spot = Cursor {
         place: Place::C {
             function: 0x1130,
-            reading: true,
+            assume: AssumeSet(Assumptions::ALL),
             line: 7,
         },
         address: 0x1139,

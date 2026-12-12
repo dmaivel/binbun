@@ -42,7 +42,7 @@ use binbun_typeinfer::{Atom, Format};
 use super::{Lowered, calls_through, constant, defined_at, lower as lower_function, values_of};
 use crate::Database;
 use crate::cfg::FunctionId;
-use crate::decompile::{Interfaces, View, with_context};
+use crate::decompile::{Assumptions, Interfaces, with_context};
 use crate::user::UserTypes;
 
 /// Where a variable is.
@@ -184,8 +184,8 @@ pub struct Item {
 pub struct Explanation {
     /// The function's entry.
     pub entry: u64,
-    /// The view.
-    pub view: View,
+    /// The assumptions it was decompiled under.
+    pub assume: Assumptions,
     /// The variables in the order the C declares them (parameters,
     /// locals, globals), then the return value if any.
     pub items: Vec<Item>,
@@ -201,15 +201,19 @@ impl Explanation {
 /// The most clues listed per item.
 const CLUES: usize = 12;
 
-/// Why function `id` of `database`, decompiled in `view`, types and
+/// Why function `id` of `database`, decompiled under `assume`, types and
 /// names its variables as the C (in the K&R preset) prints them.
 ///
 /// # Errors
 ///
 /// The function cannot be decompiled or printed.
-pub fn explain(database: &Database<'_>, id: FunctionId, view: View) -> Result<Explanation, String> {
-    let (lowered, interfaces) = lower_function(database, id, view, &[])?;
-    explain_lowered(database, &lowered, &interfaces, view)
+pub fn explain(
+    database: &Database<'_>,
+    id: FunctionId,
+    assume: Assumptions,
+) -> Result<Explanation, String> {
+    let (lowered, interfaces) = lower_function(database, id, assume, &[])?;
+    explain_lowered(database, &lowered, &interfaces, assume)
 }
 
 /// [`explain`] of `lowered`, with its callees' `interfaces`.
@@ -221,7 +225,7 @@ pub fn explain_lowered(
     database: &Database<'_>,
     lowered: &Lowered,
     interfaces: &Interfaces,
-    view: View,
+    assume: Assumptions,
 ) -> Result<Explanation, String> {
     let l1 = &lowered.prepared.l1;
     let l2 = &lowered.l2;
@@ -229,7 +233,7 @@ pub fn explain_lowered(
         .declarations()
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
     let style = Style::preset("kr").ok_or_else(|| "no K&R preset".to_owned())?;
-    let printed = c::function(l2, declarations, &style, database.data(), view.opaque())
+    let printed = c::function(l2, declarations, &style, database.data(), assume.mode())
         .map_err(|error| format!("cannot print: {error}"))?;
     let segments = segments(&printed.document);
     let values: Vec<Value> = l2
@@ -280,7 +284,7 @@ pub fn explain_lowered(
     }
     Ok(Explanation {
         entry: lowered.entry,
-        view,
+        assume,
         items,
     })
 }

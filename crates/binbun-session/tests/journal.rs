@@ -17,7 +17,7 @@ use std::time::Duration;
 use binbun::cfg::FunctionId;
 use binbun_session::journal::{Key, Origin, Value};
 use binbun_session::{
-    Bounds, Change, Corrections, Event, Lineage, Options, Session, Stage, Typed, View,
+    Assumptions, Bounds, Change, Corrections, Event, Lineage, Options, Session, Stage, Typed,
 };
 
 /// `tests/fixtures/{name}`.
@@ -326,7 +326,7 @@ fn an_edit_made_while_the_debug_information_is_taken_survives_the_swap() {
     }
     // In the C of the session swapped in, and in the project it saves.
     let text = now
-        .document_view(scale_now, View::Exact)
+        .document_under(scale_now, Assumptions::NONE)
         .unwrap()
         .text
         .clone();

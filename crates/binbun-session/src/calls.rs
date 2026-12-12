@@ -15,7 +15,7 @@ use binbun::Database;
 use binbun::calls::Call;
 use binbun::calls::sites::{Known, Site, sites};
 use binbun::cfg::FunctionId;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_ast::ir::Node;
 
 use crate::document::Document;
@@ -38,12 +38,12 @@ pub struct CallSite {
 }
 
 /// `calls` (sorted by caller) with their callers' C lines and arguments
-/// in `view`; `None` if `cancel` was set.
+/// under `assume`; `None` if `cancel` was set.
 pub(crate) fn call_sites(
     shared: &Shared,
     database: &Database<'_>,
     calls: &[Call],
-    view: View,
+    assume: Assumptions,
     cancel: &AtomicBool,
 ) -> Option<Vec<CallSite>> {
     let mut by_caller: BTreeMap<FunctionId, Vec<Call>> = BTreeMap::new();
@@ -68,7 +68,7 @@ pub(crate) fn call_sites(
                     if cancel.load(Ordering::Relaxed) || shared.cancelled() {
                         return;
                     }
-                    let made = of_caller(shared, database, group, view);
+                    let made = of_caller(shared, database, group, assume);
                     done.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push((index, made));
@@ -89,12 +89,12 @@ fn of_caller(
     shared: &Shared,
     database: &Database<'_>,
     group: &[Call],
-    view: View,
+    assume: Assumptions,
 ) -> Vec<CallSite> {
     let Some(caller) = group.first().map(|call| call.caller) else {
         return Vec::new();
     };
-    let printed = document(shared, database, caller, view);
+    let printed = document(shared, database, caller, assume);
     let found = printed.as_ref().ok().map(|document| {
         let at: Vec<u64> = group.iter().map(|call| call.site).collect();
         sites(&document.decompiled.l2, &at)

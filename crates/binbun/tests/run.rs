@@ -7,7 +7,7 @@
 //! Running functions from example states (`binbun::run`): values per C
 //! statement and loop iteration, stubs and the stops that ask for them,
 //! the machine code's run agreeing with the C, the state file, and the
-//! reading view agreeing with the exact view on the statements both have.
+//! C under assumptions agreeing with the C under no assumption on the statements both have.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Decompiled, Options as Decompiling, View};
+use binbun::decompile::{Assumptions, Decompiled, Options as Decompiling};
 use binbun::run::memory::{FaultKind, Fill, Memory};
 use binbun::run::state::{format_value, parse_value};
 use binbun::run::{
@@ -49,11 +49,11 @@ fn with_database(path: &str, f: impl FnOnce(&Database<'_>)) {
     f(&database);
 }
 
-fn decompiled(database: &Database<'_>, name: &str, view: View) -> Decompiled {
+fn decompiled(database: &Database<'_>, name: &str, assume: Assumptions) -> Decompiled {
     let id = database.find_function(name).unwrap();
     let options = Decompiling {
         style: None,
-        view,
+        assume,
         ..Decompiling::default()
     };
     database.decompile(id, &options).result.unwrap()
@@ -63,11 +63,11 @@ fn run_named(
     database: &Database<'_>,
     name: &str,
     state: &ExampleState,
-    view: View,
+    assume: Assumptions,
 ) -> (Decompiled, run::Run) {
-    let decompiled = decompiled(database, name, view);
+    let decompiled = decompiled(database, name, assume);
     let options = Options {
-        view,
+        assume,
         ..Options::default()
     };
     let run = run::run_decompiled(
@@ -126,8 +126,8 @@ fn loop_counter(l2: &Ast, recording: &Recording) -> Vec<(u64, u64)> {
 #[test]
 fn assignments_in_conditions_show_their_values_in_both_views() {
     // set_posix_options copies a byte of its argument to each variable a
-    // null-terminated table of pointers lists: the exact view tests
-    // `if ((v = table[i]) == 0) return i;` in a loop, the reading view
+    // null-terminated table of pointers lists: the C under no assumption tests
+    // `if ((v = table[i]) == 0) return i;` in a loop, the C under assumptions
     // `do … while ((v = table[i]) != 0);`. Each decision's occurrence shows
     // the pointer its condition assigned, the table's 0 last.
     let state = ExampleState::parse(
@@ -144,10 +144,10 @@ values = ["u64:0x0101010101010101", "u64:0x0101010101010101"]
     .unwrap();
     with_database(BASH, |database| {
         let mut shown = Vec::new();
-        for view in [View::Exact, View::Reading] {
-            let (decompiled, run) = run_named(database, "set_posix_options", &state, view);
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
+            let (decompiled, run) = run_named(database, "set_posix_options", &state, assume);
             let Stop::Returned(Some(count)) = &run.c.stop else {
-                panic!("{view:?}: {}", run.c.stop);
+                panic!("{assume}: {}", run.c.stop);
             };
             let l2 = &decompiled.l2;
             let deciding: Vec<StmtId> = run
@@ -158,7 +158,7 @@ values = ["u64:0x0101010101010101", "u64:0x0101010101010101"]
                 .filter(|&id| assigns_in_condition(l2, id))
                 .collect();
             let [decision] = deciding.as_slice() else {
-                panic!("{view:?}: {deciding:?}");
+                panic!("{assume}: {deciding:?}");
             };
             let values: Vec<u64> = run.c.statements[decision]
                 .shown
@@ -166,11 +166,11 @@ values = ["u64:0x0101010101010101", "u64:0x0101010101010101"]
                 .filter_map(|occurrence| occurrence.values.first().map(number))
                 .collect();
             // One pointer per variable set, then the terminator.
-            assert_eq!(values.len() as u64, number(count), "{view:?}: {values:x?}");
-            assert_eq!(values.last(), Some(&0), "{view:?}: {values:x?}");
+            assert_eq!(values.len() as u64, number(count), "{assume}: {values:x?}");
+            assert_eq!(values.last(), Some(&0), "{assume}: {values:x?}");
             assert!(
                 values[..values.len() - 1].iter().all(|&v| v != 0),
-                "{view:?}: {values:x?}"
+                "{assume}: {values:x?}"
             );
             shown.push(values);
         }
@@ -206,10 +206,10 @@ fn assigns_in_condition(l2: &Ast, id: StmtId) -> bool {
 fn strvec_len_counts_a_three_element_vector_in_both_views() {
     with_database(BASH, |database| {
         let state = ExampleState::parse(STRVEC).unwrap();
-        for view in [View::Exact, View::Reading] {
-            let (decompiled, run) = run_named(database, "strvec_len", &state, view);
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
+            let (decompiled, run) = run_named(database, "strvec_len", &state, assume);
             let Stop::Returned(Some(value)) = &run.c.stop else {
-                panic!("{view:?}: {}", run.c.stop);
+                panic!("{assume}: {}", run.c.stop);
             };
             assert_eq!(number(value), 3);
             // The counter's statement: 1, 2, 3 in iterations 1, 2, 3.
@@ -219,8 +219,8 @@ fn strvec_len_counts_a_three_element_vector_in_both_views() {
             );
             assert_eq!(run.c.iterations.values().copied().collect::<Vec<_>>(), [3]);
             let machine = run.machine.as_ref().unwrap();
-            assert_eq!(machine.stop, Stop::Returned(None), "{view:?}");
-            assert_eq!(run.agree, Some(true), "{view:?}");
+            assert_eq!(machine.stop, Stop::Returned(None), "{assume}");
+            assert_eq!(run.agree, Some(true), "{assume}");
             // `add rax, 1` ran three times, writing rax 1, 2, 3 (and flags).
             let rax = database.declarations().unwrap().find("rax").unwrap();
             let add = &machine.traces[&0xe29a0];
@@ -244,7 +244,7 @@ fn a_call_needing_a_stub_stops_and_runs_with_one() {
              [[region]]\naddress = \"0x30000\"\nstring = \"hello\"\n",
         )
         .unwrap();
-        let (_, run) = run_named(database, "__strdup", &state, View::Exact);
+        let (_, run) = run_named(database, "__strdup", &state, Assumptions::NONE);
         let Stop::NeedsStub { callee, need } = &run.c.stop else {
             panic!("{}", run.c.stop);
         };
@@ -258,7 +258,7 @@ fn a_call_needing_a_stub_stops_and_runs_with_one() {
             "[[stub]]\ntarget = \"{strlen}\"\nreturns = \"5\"\n\
              [[stub]]\ntarget = \"malloc\"\nreturns = \"0\"\n"
         ));
-        let (_, run) = run_named(database, "__strdup", &state, View::Exact);
+        let (_, run) = run_named(database, "__strdup", &state, Assumptions::NONE);
         assert_eq!(
             run.c.stop,
             Stop::Returned(Some(Value::defined(Bits::from_u64(64, 0))))
@@ -272,7 +272,7 @@ fn a_call_needing_a_stub_stops_and_runs_with_one() {
         assert_eq!(run.agree, Some(true));
 
         // The state for malloc from that call site: its argument recorded.
-        let caller = decompiled(database, "__strdup", View::Exact);
+        let caller = decompiled(database, "__strdup", Assumptions::NONE);
         let call = malloc.unwrap();
         let provenance = &caller.l2.provenance;
         let origins = match call.at {
@@ -427,7 +427,7 @@ struct Tally {
 
 #[test]
 #[ignore = "decompiles 200 of bash's functions in both views and runs each from a random state"]
-fn the_reading_view_agrees_with_the_exact_view_on_shared_statements() {
+fn every_assumption_agrees_with_none_on_shared_statements() {
     with_database(BASH, |database| {
         let mut functions: Vec<_> = database
             .functions()
@@ -469,21 +469,22 @@ fn the_reading_view_agrees_with_the_exact_view_on_shared_statements() {
 
 /// Runs function `id` (at `entry`) in both views from its random state.
 fn pair(database: &Database<'_>, entry: u64, id: binbun::cfg::FunctionId, tally: &mut Tally) {
-    let decompile = |view| {
+    let decompile = |assume| {
         let options = Decompiling {
             style: None,
-            view,
+            assume,
             ..Decompiling::default()
         };
         database.decompile(id, &options).result.ok()
     };
-    let (Some(exact), Some(reading)) = (decompile(View::Exact), decompile(View::Reading)) else {
+    let (Some(exact), Some(reading)) = (decompile(Assumptions::NONE), decompile(Assumptions::ALL))
+    else {
         return;
     };
     let setup = setup(database.image(), entry).unwrap();
     let state = ExampleState::random(&setup, entry, "random");
-    let options = |view| Options {
-        view,
+    let options = |assume| Options {
+        assume,
         steps: 20_000,
         depth: 2,
         instructions: false,
@@ -491,16 +492,26 @@ fn pair(database: &Database<'_>, entry: u64, id: binbun::cfg::FunctionId, tally:
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
-    let Ok(a) = run::run_decompiled(database, &exact, &state, &options(View::Exact), &cancel)
-    else {
+    let Ok(a) = run::run_decompiled(
+        database,
+        &exact,
+        &state,
+        &options(Assumptions::NONE),
+        &cancel,
+    ) else {
         return;
     };
     tally.times.push((
         start.elapsed(),
         a.c.statements.values().map(|t| t.count).sum(),
     ));
-    let Ok(b) = run::run_decompiled(database, &reading, &state, &options(View::Reading), &cancel)
-    else {
+    let Ok(b) = run::run_decompiled(
+        database,
+        &reading,
+        &state,
+        &options(Assumptions::ALL),
+        &cancel,
+    ) else {
         return;
     };
     tally.pairs += 1;
@@ -529,7 +540,7 @@ fn pair(database: &Database<'_>, entry: u64, id: binbun::cfg::FunctionId, tally:
 
 /// Whether the views' values of a statement agree: on the bits both
 /// define, over the narrower width where the views type it at different
-/// widths (the reading view's `int i` where the exact view keeps the
+/// widths (the assumptions' `int i` where the C under no assumption keeps the
 /// 64-bit register the counter lives in).
 fn agree(a: Value, b: Value) -> bool {
     let width = a.width().min(b.width());
