@@ -33,8 +33,8 @@ use crate::corrections::{self, Bounds, Corrections, Item};
 use crate::data::ImageData;
 use crate::debug::DebugInfo;
 use crate::decompile::{
-    self, Callers, ImageFacts, Interfaces, Lifted, Lowerer, Options, Output, Pool, Prepared, View,
-    callers_for, callers_on, decompile_l1, exceptions, stream_kept, stream_on,
+    self, Callers, ImageFacts, Interfaces, L1, Lifted, Lowerer, Options, Output, Pool, Prepared,
+    View, callers_for, callers_on, decompile_l1, exceptions, stream_kept, stream_on,
 };
 use crate::funclets;
 use crate::lift::ImageEnvironment;
@@ -527,15 +527,15 @@ impl<'a> Database<'a> {
 
     /// [`Self::callers_with`] of each of `views`, in its order: those not
     /// kept are found together, in one pass ([`callers_for`]), and kept;
-    /// `on` a pool, keeping each function's L1 where given
-    /// ([`callers_on`]).
+    /// `on` a pool, keeping each function's L1 where given, as the view
+    /// given decompiles it ([`callers_on`]).
     fn callers_of<'s>(
         &'s self,
         version: u64,
         prototypes: &'s UserPrototypes<'_>,
         disabled: &'s [String],
         views: &[View],
-        on: Option<(&Pool<'s>, &'s Lifted)>,
+        on: Option<(&Pool<'s>, &'s Lifted, View)>,
     ) -> Vec<Arc<Callers>> {
         let keys: Vec<CacheKey> = views
             .iter()
@@ -570,7 +570,7 @@ impl<'a> Database<'a> {
         };
         let references = self.references();
         let found = match on {
-            Some((pool, lifted)) => {
+            Some((pool, lifted, view)) => {
                 let lowerer = Lowerer {
                     image: self.image,
                     program: &self.program,
@@ -581,6 +581,7 @@ impl<'a> Database<'a> {
                     threads: decompile::threads(),
                     progress: &self.progress,
                     lifted,
+                    reading: (view == View::Reading).then(|| self.data.protector()),
                 };
                 callers_on(pool, lowerer, references, &missing)
             }
@@ -750,7 +751,13 @@ impl<'a> Database<'a> {
         let (version, prototypes) = self.versioned();
         let (prepared, interfaces) =
             self.prepare_with(version, &prototypes, id, &options.disabled, options.view);
-        self.output(id, prepared, &interfaces, &prototypes, options)
+        self.output(
+            id,
+            prepared.map(L1::Exact),
+            &interfaces,
+            &prototypes,
+            options,
+        )
     }
 
     /// Function `id` in L1 as decompilation starts from it (the passes
@@ -838,7 +845,7 @@ impl<'a> Database<'a> {
         let (version, prototypes) = self.versioned();
         let built_in = funclets::built_in(self.image, &self.program);
         let lifted = Lifted::default();
-        let work = |id: FunctionId, prepared: Result<Prepared, String>, interfaces: &Interfaces| {
+        let work = |id: FunctionId, prepared: Result<L1, String>, interfaces: &Interfaces| {
             let entry = self.function(id).map_or(0, |function| function.entry);
             (!built_in.contains(&entry))
                 .then(|| work(self.output(id, prepared, interfaces, &prototypes, options)))
@@ -857,7 +864,7 @@ impl<'a> Database<'a> {
                     &prototypes,
                     disabled,
                     &[options.view],
-                    Some((pool, &lifted)),
+                    Some((pool, &lifted, options.view)),
                 )
                 .pop()
                 .unwrap_or_default();
@@ -890,12 +897,12 @@ impl<'a> Database<'a> {
         });
     }
 
-    /// Function `id`, `prepared` in L1 with its callees' `interfaces`,
-    /// decompiled ([`decompile::decompile`]).
+    /// Function `id`, in `l1` with its callees' `interfaces`, decompiled
+    /// ([`decompile::decompile`]).
     fn output(
         &self,
         id: FunctionId,
-        prepared: Result<Prepared, String>,
+        l1: Result<L1, String>,
         interfaces: &Interfaces,
         prototypes: &UserPrototypes<'_>,
         options: &Options,
@@ -907,15 +914,8 @@ impl<'a> Database<'a> {
             data: &self.data,
             exceptions: &self.exceptions,
         };
-        let result = prepared.and_then(|prepared| {
-            decompile::decompile(
-                self.image,
-                prepared,
-                name.as_deref(),
-                interfaces,
-                &facts,
-                options,
-            )
+        let result = l1.and_then(|l1| {
+            decompile::decompile(self.image, l1, name.as_deref(), interfaces, &facts, options)
         });
         Output {
             id,

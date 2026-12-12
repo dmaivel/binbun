@@ -806,14 +806,36 @@ impl std::fmt::Debug for ImageFacts<'_> {
     }
 }
 
-/// The pipeline for a function `prepared` in L1 (of `image`, named
+/// A function's L1 as decompilation starts from it: as [`decompile_l1`]
+/// gives it, or already the reading view's ([`reading_l1`]) with the
+/// checks it assumed.
+#[derive(Clone, Debug)]
+pub enum L1 {
+    /// As [`decompile_l1`] gives it.
+    Exact(Prepared),
+    /// The reading view's of it.
+    Reading(Prepared, Assumed),
+}
+
+impl L1 {
+    /// Its [`Prepared`] L1, whichever it is (where a whole-program pass
+    /// keeps no view's, as [`decompile_l1`] gives it).
+    pub(crate) fn into_prepared(self) -> Prepared {
+        match self {
+            Self::Exact(prepared) | Self::Reading(prepared, _) => prepared,
+        }
+    }
+}
+
+/// The pipeline for a function `l1` (of `image`, named
 /// `name`), its callees' `interfaces` final: lowering with the declared
 /// prototypes and the image's data (of `facts`), then the L2 passes
 /// ([`l2_passes`]), the variables named from evidence ([`names::name`]),
 /// then the check against L1's CFG, both knowing the image's exceptions;
 /// then, under `options`, the C. In the reading view
 /// ([`View::Reading`]) all of it starts from the reading view's L1
-/// ([`reading_l1`]), and the C says how many checks it assumed.
+/// ([`reading_l1`], unless `l1` is it already), and the C says how many
+/// checks it assumed.
 ///
 /// # Errors
 ///
@@ -822,7 +844,7 @@ impl std::fmt::Debug for ImageFacts<'_> {
 /// preset, or the printer refuses the function).
 pub fn decompile(
     image: &Image<'_>,
-    prepared: Prepared,
+    l1: L1,
     name: Option<&str>,
     interfaces: &Interfaces,
     facts: &ImageFacts<'_>,
@@ -835,9 +857,12 @@ pub fn decompile(
     } = *facts;
     let environment = ImageEnvironment::new(image, &[]).map_err(|e| e.0)?;
     let declarations = environment.declarations();
-    let (prepared, assumed) = match options.view {
-        View::Exact => (prepared, Assumed::default()),
-        View::Reading => reading_l1(image, data.protector(), &prepared, &options.disabled)?,
+    let (prepared, assumed) = match (options.view, l1) {
+        (View::Exact, L1::Exact(prepared)) => (prepared, Assumed::default()),
+        (View::Reading, L1::Exact(prepared)) => {
+            reading_l1(image, data.protector(), &prepared, &options.disabled)?
+        }
+        (_, L1::Reading(prepared, assumed)) => (prepared, assumed),
     };
     let (mut l2, mapping, lowered) =
         lower_function(image, &prepared, interfaces, prototypes, data)?;

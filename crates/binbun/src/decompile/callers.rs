@@ -239,10 +239,11 @@ use binbun_decompile::prototype::{AllocSize, Prototypes};
 use binbun_decompile::typing::{Argument, Class, FunctionTypes, Schemes, Summary};
 use binbun_loader::{Image, SymbolSource};
 use binbun_semantics::ir::RegisterId;
+use binbun_ssa::stack::Protector;
 
 use super::pool::Pool;
 use super::stream::{Lifted, Moved, interface, lower_ahead, round_ahead};
-use super::{Interfaces, Prepared, decompile_l1, with_context, with_context_reading};
+use super::{Interfaces, Prepared, decompile_l1, reading_l1, with_context, with_context_reading};
 use crate::analysis::names;
 use crate::cfg::{Destination, Exit, FunctionId, Program};
 use crate::classes::classes;
@@ -396,6 +397,7 @@ pub fn callers_for(
         threads,
         progress,
         lifted: &lifted,
+        reading: None,
     };
     Pool::scope(threads, |pool| {
         callers_on(pool, lowerer, references, assume)
@@ -763,6 +765,23 @@ impl Round {
             .collect()
     }
 
+    /// Whether function `at`, found in the first round, is found in no
+    /// later one, but where a callee of a callee changes: none of the
+    /// interfaces it may read is of itself or of a function after it in
+    /// the order (no change of one can come after its reading it).
+    fn settled(&self, at: usize) -> bool {
+        let place = self.places.get(at).copied().unwrap_or_default();
+        self.swept.is_some()
+            && self.reads.get(at).is_some_and(|reads| {
+                reads.iter().all(|entry| {
+                    self.index
+                        .get(entry)
+                        .and_then(|&callee| self.places.get(callee))
+                        .is_some_and(|&p| p < place)
+                })
+            })
+    }
+
     /// Function `at` waits for those of `callees` before it in the order
     /// and not found yet.
     fn wait(&mut self, at: usize, callees: &BTreeSet<u64>) {
@@ -951,7 +970,8 @@ struct RoundTasks {
 /// What [`callers_on`] lowers with: the program (recovered from `image`,
 /// with its `summaries`), what lowering reads, the passes `disabled`, how
 /// many threads lift and lower, the progress, shared by those threads,
-/// and where each function's L1 is kept from one pass to the next.
+/// where each function's L1 is kept from one pass to the next, and in
+/// which view it is decompiled next.
 #[derive(Clone, Copy)]
 pub(crate) struct Lowerer<'a> {
     pub(crate) image: &'a Image<'a>,
@@ -963,6 +983,10 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) threads: usize,
     pub(crate) progress: &'a Progress,
     pub(crate) lifted: &'a Lifted,
+    /// Where the reading view decompiles the functions next, the image's
+    /// stack protector: each function's L1 is kept as that view's once no
+    /// round is to find it again ([`Lowerer::read`]).
+    pub(crate) reading: Option<&'a Protector>,
 }
 
 impl<'s> Lowerer<'s> {
@@ -1388,6 +1412,43 @@ impl<'s> Lowerer<'s> {
         finding
     }
 
+    /// Queues on `pool`, after everything else, keeping function `id`'s
+    /// L1 as the reading view's where that view decompiles it next
+    /// ([`Self::reading`]): the reading view's L1 ([`reading_l1`]), what
+    /// its lowering finds before reading its context found too. Where
+    /// that fails, its L1 stays, and the view finds why again.
+    fn read(self, pool: &Pool<'s>, id: FunctionId) {
+        let Some(protector) = self.reading else {
+            return;
+        };
+        pool.spawn(usize::MAX, move |_| {
+            let Some(moved) = self.lifted.take_lifted(id) else {
+                return;
+            };
+            let prepared = moved.prepared();
+            match reading_l1(self.image, protector, &prepared, self.disabled) {
+                Ok((reading, assumed)) => {
+                    // Why it fails, if it does, lowering finds again.
+                    let _ = with_context(
+                        self.image,
+                        reading.l1.entry,
+                        &Interfaces::default(),
+                        self.prototypes,
+                        self.data,
+                        |context| {
+                            reading
+                                .facts
+                                .prepare(&reading.l1, context)
+                                .map_err(|error| error.to_string())
+                        },
+                    );
+                    self.lifted.keep_reading(id, reading, assumed);
+                }
+                Err(_) => self.lifted.keep(id, Ok(prepared)),
+            }
+        });
+    }
+
     /// Queues on `pool` finding function `at` of the round `tasks` share:
     /// its interface in each view that finds it again, with what it reads
     /// ([`Round::reading`]), the callees before it not found yet as they
@@ -1448,7 +1509,15 @@ impl<'s> Lowerer<'s> {
                     continue;
                 }
                 let (found, again) = round.found(at, finding, &tasks.views);
+                let settled: Vec<FunctionId> = found
+                    .iter()
+                    .filter(|&&at| round.settled(at))
+                    .filter_map(|&at| round.ids.get(at).copied())
+                    .collect();
                 drop(round);
+                for id in settled {
+                    self.read(pool, id);
+                }
                 for waiter in again {
                     self.find(pool, &tasks, waiter);
                 }

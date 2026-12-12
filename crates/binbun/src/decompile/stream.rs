@@ -17,7 +17,7 @@ use binbun_ssa::ir::Function;
 
 use super::callers::Callers;
 use super::pool::Pool;
-use super::{Prepared, decompile_l1, with_context, with_context_reading};
+use super::{Assumed, L1, Prepared, decompile_l1, with_context, with_context_reading};
 use crate::cfg::{FunctionId, Program};
 use crate::summary::{Summaries, callees_first};
 
@@ -59,11 +59,19 @@ pub fn stream(
     summaries: &Summaries,
     read: &Callers,
     disabled: &[String],
-    ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
+    mut ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
 ) {
     let known = Interfaces::of(program, read);
     let lifted = Lifted::default();
-    stream_kept(image, program, summaries, &known, disabled, &lifted, ready);
+    stream_kept(
+        image,
+        program,
+        summaries,
+        &known,
+        disabled,
+        &lifted,
+        |id, l1, known| ready(id, l1.map(L1::into_prepared), known),
+    );
 }
 
 /// [`stream`] with the interfaces `known`, each function's L1 taken from
@@ -75,11 +83,11 @@ pub(crate) fn stream_kept(
     known: &Interfaces,
     disabled: &[String],
     lifted: &Lifted,
-    mut ready: impl FnMut(FunctionId, Result<Prepared, String>, &Interfaces),
+    mut ready: impl FnMut(FunctionId, Result<L1, String>, &Interfaces),
 ) {
     for id in callees_first(program) {
-        let prepared = lifted.lift(image, program, id, summaries, disabled);
-        ready(id, prepared, known);
+        let l1 = lifted.l1(image, program, id, summaries, disabled);
+        ready(id, l1, known);
     }
 }
 
@@ -116,6 +124,8 @@ pub fn stream_parallel<T: Send>(
         );
         return;
     }
+    let work =
+        |id, l1: Result<L1, String>, known: &Interfaces| work(id, l1.map(L1::into_prepared), known);
     let lifted = Lifted::default();
     Pool::scope(threads, |pool| {
         stream_on(
@@ -148,7 +158,7 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
     known: &Arc<Interfaces>,
     disabled: &'s [String],
     lifted: &'s Lifted,
-    work: &'s (impl Fn(FunctionId, Result<Prepared, String>, &Interfaces) -> T + Sync),
+    work: &'s (impl Fn(FunctionId, Result<L1, String>, &Interfaces) -> T + Sync),
     mut ready: impl FnMut(T),
 ) {
     let order = callees_first(program);
@@ -169,8 +179,8 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
         };
         let (done, known) = (done.clone(), Arc::clone(known));
         pool.spawn(rank, move |pool| {
-            let prepared = lifted.lift(image, program, id, summaries, disabled);
-            pool.post(&done, (at, work(id, prepared, &known)));
+            let l1 = lifted.l1(image, program, id, summaries, disabled);
+            pool.post(&done, (at, work(id, l1, &known)));
         });
     }
     drop(done);
@@ -186,16 +196,25 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
 
 /// The functions' L1 ([`Prepared`]) one whole-program pass keeps for the
 /// next ([`Self::lift`]), by function: each function is lifted once,
-/// whatever finds its interface and then decompiles it. Taken from any
-/// thread.
+/// whatever finds its interface and then decompiles it; where the reading
+/// view decompiles it, its L1 may be kept as that view's ([`L1::Reading`])
+/// once its interface is found. Taken from any thread.
 #[derive(Default)]
 pub(crate) struct Lifted {
-    kept: Mutex<BTreeMap<FunctionId, Result<Moved, String>>>,
+    kept: Mutex<BTreeMap<FunctionId, Kept>>,
+}
+
+/// A function's L1 as [`Lifted`] keeps it.
+enum Kept {
+    /// As [`decompile_l1`] gives it, or why there is none.
+    Exact(Result<Moved, String>),
+    /// The reading view's of it, with the checks that view assumed.
+    Reading(Moved, Assumed),
 }
 
 impl Lifted {
     /// The kept L1s, whatever thread panicked holding them.
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<FunctionId, Result<Moved, String>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<FunctionId, Kept>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -206,17 +225,44 @@ impl Lifted {
 
     /// Keeps function `id`'s L1 as it moves (or why it has none).
     pub(super) fn keep_moved(&self, id: FunctionId, moved: Result<Moved, String>) {
-        self.lock().insert(id, moved);
+        self.lock().insert(id, Kept::Exact(moved));
     }
 
-    /// Function `id`'s L1 as it moves, taken out, if kept.
+    /// Keeps function `id`'s reading view's L1 `prepared`, which assumed
+    /// `assumed`.
+    pub(super) fn keep_reading(&self, id: FunctionId, prepared: Prepared, assumed: Assumed) {
+        self.lock()
+            .insert(id, Kept::Reading(Moved::new(prepared), assumed));
+    }
+
+    /// Function `id`'s L1 as it moves (or why it has none), taken out, if
+    /// kept as [`decompile_l1`] gives it.
     pub(super) fn take(&self, id: FunctionId) -> Option<Result<Moved, String>> {
-        self.lock().remove(&id)
+        let mut kept = self.lock();
+        match kept.remove(&id)? {
+            Kept::Exact(moved) => Some(moved),
+            // Lifted again: few functions are found again once their
+            // L1 is the reading view's.
+            Kept::Reading(..) => None,
+        }
+    }
+
+    /// Function `id`'s L1 as it moves, taken out, if kept as
+    /// [`decompile_l1`] gives it (else left as it is).
+    pub(super) fn take_lifted(&self, id: FunctionId) -> Option<Moved> {
+        let mut kept = self.lock();
+        match kept.remove(&id)? {
+            Kept::Exact(Ok(moved)) => Some(moved),
+            other @ (Kept::Exact(Err(_)) | Kept::Reading(..)) => {
+                kept.insert(id, other);
+                None
+            }
+        }
     }
 
     /// Function `id` of `program` (recovered from `image`, with
-    /// `summaries`) in L1, the passes `disabled`: taken out if kept, else
-    /// lifted ([`decompile_l1`]).
+    /// `summaries`) in L1, the passes `disabled`: taken out if kept as
+    /// [`decompile_l1`] gives it, else lifted.
     pub(super) fn lift(
         &self,
         image: &Image<'_>,
@@ -228,6 +274,23 @@ impl Lifted {
         match self.take(id) {
             Some(moved) => moved.map(Moved::prepared),
             None => decompile_l1(image, program, id, summaries, disabled),
+        }
+    }
+
+    /// [`Self::lift`], or the reading view's L1 where kept so.
+    fn l1(
+        &self,
+        image: &Image<'_>,
+        program: &Program,
+        id: FunctionId,
+        summaries: &Summaries,
+        disabled: &[String],
+    ) -> Result<L1, String> {
+        let kept = self.lock().remove(&id);
+        match kept {
+            Some(Kept::Reading(moved, assumed)) => Ok(L1::Reading(moved.prepared(), assumed)),
+            Some(Kept::Exact(moved)) => moved.map(|moved| L1::Exact(moved.prepared())),
+            None => decompile_l1(image, program, id, summaries, disabled).map(L1::Exact),
         }
     }
 }
