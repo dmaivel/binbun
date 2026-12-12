@@ -256,16 +256,16 @@ def test_an_agents_local_copy_names_as_the_window_does_and_keeps_its_renames(tmp
                 def names(doc: binbun.CDocument) -> list[str]:
                     return [v.name for v in doc.variables if v.kind in ("parameter", "local")]
 
-                shown = names(db.decompile(classify.entry, view="exact"))
+                shown = names(db.decompile(classify.entry, assume="none"))
                 assert "arg1" in shown
-                copy = local.decompile(classify, view="exact")
+                copy = local.decompile(classify, assume="none")
                 assert names(copy) == shown
                 with local.transaction("Name classify's variables"):
                     for i, variable in enumerate(v for v in copy.variables if v.kind in ("parameter", "local")):
                         variable.rename(f"named_{i}")
                 renamed = [f"named_{i}" for i in range(len(shown))]
-                assert names(db.decompile(classify.entry, view="exact")) == renamed
-                assert names(local.decompile(classify, view="exact")) == renamed
+                assert names(db.decompile(classify.entry, assume="none")) == renamed
+                assert names(local.decompile(classify, assume="none")) == renamed
             finally:
                 local.close()
 

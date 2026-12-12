@@ -11,7 +11,11 @@ use crate::types::RevisionData;
 
 /// The protocol's version (an integer major: within one, servers only add
 /// capabilities).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The oldest version the server speaks: 2 names a document's
+/// assumptions (`assume`) where 1 named a view.
+pub const OLDEST_VERSION: u32 = 2;
 
 /// The capabilities, by name: each gates methods, and a client checks the
 /// one a call needs before sending it.
@@ -183,7 +187,7 @@ pub struct Initialized {
 }
 
 /// The version both speak: the highest of the client's range that the
-/// server's (`1..=PROTOCOL_VERSION`) has.
+/// server's (`OLDEST_VERSION..=PROTOCOL_VERSION`) has.
 ///
 /// # Errors
 ///
@@ -191,11 +195,11 @@ pub struct Initialized {
 pub fn negotiate(client: [u32; 2]) -> Result<u32, Fault> {
     let [low, high] = client;
     let chosen = high.min(PROTOCOL_VERSION);
-    if low > high || chosen < low || chosen == 0 {
+    if low > high || chosen < low || chosen < OLDEST_VERSION {
         return Err(Fault::new(
             FaultKind::Version,
             format!(
-                "no common protocol version: the client speaks {low}..={high}, the server 1..={PROTOCOL_VERSION}"
+                "no common protocol version: the client speaks {low}..={high}, the server {OLDEST_VERSION}..={PROTOCOL_VERSION}"
             ),
         ));
     }
@@ -204,14 +208,17 @@ pub fn negotiate(client: [u32; 2]) -> Result<u32, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROTOCOL_VERSION, negotiate};
+    use super::{OLDEST_VERSION, PROTOCOL_VERSION, negotiate};
     use crate::fault::FaultKind;
 
     #[test]
     fn the_highest_common_version_is_chosen_or_none_is() {
-        assert_eq!(negotiate([1, 1]).unwrap(), 1);
+        assert_eq!(
+            negotiate([OLDEST_VERSION, OLDEST_VERSION]).unwrap(),
+            OLDEST_VERSION
+        );
         assert_eq!(negotiate([1, 9]).unwrap(), PROTOCOL_VERSION);
-        for refused in [[2, 2], [0, 0], [3, 1]] {
+        for refused in [[1, 1], [3, 3], [0, 0], [3, 1]] {
             assert_eq!(negotiate(refused).unwrap_err().kind, FaultKind::Version);
         }
     }

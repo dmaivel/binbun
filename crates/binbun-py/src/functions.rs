@@ -12,10 +12,10 @@ use binbun::cfg::{
     Block as EngineBlock, BlockId, EdgeKind, Exit, Function as EngineFunction, FunctionId,
 };
 use binbun_protocol::{Correction, Write};
-use binbun_session::{Session, Typed, Unit, View};
+use binbun_session::{Session, Typed, Unit};
 use pyo3::prelude::*;
 
-use crate::database::{Address, Db, Entry, decompile, touch, view_of};
+use crate::database::{Address, Db, Entry, assume_of, decompile, touch};
 use crate::document::CDocument;
 use crate::errors::{Raise, named};
 use crate::facts::{self, Explanation, Origins, Run, Stages, Verification};
@@ -555,43 +555,43 @@ impl Function {
             .collect())
     }
 
-    /// Its C in `view` (default: as opened): a `CDocument`.
-    #[pyo3(signature = (*, view = None, timeout = None))]
+    /// Its C under `assume` (default: as opened): a `CDocument`.
+    #[pyo3(signature = (*, assume = None, timeout = None))]
     fn decompile(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<CDocument> {
-        let view = view_of(view, self.db.view)?;
-        decompile(py, &self.db, self.entry, view, timeout)
+        let assume = assume_of(assume, self.db.assume)?;
+        decompile(py, &self.db, self.entry, assume, timeout)
     }
 
-    /// Unstable: its L2 in `view`, as `decompile(view=view).l2` (a
+    /// Unstable: its L2 under `assume`, as `decompile(assume=assume).l2` (a
     /// `binbun.ir.L2`).
-    #[pyo3(signature = (*, view = None, timeout = None))]
+    #[pyo3(signature = (*, assume = None, timeout = None))]
     fn l2(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        let document = Bound::new(py, self.decompile(py, view, timeout)?)?;
+        let document = Bound::new(py, self.decompile(py, assume, timeout)?)?;
         Ok(document.getattr("l2")?.unbind())
     }
 
     /// Unstable: its variables live on arrival at the instruction holding
-    /// `ea` in `view`, each with where it is: `l2(view=view).locations.at(ea)`
+    /// `ea` under `assume`, each with where it is: `l2(assume=assume).locations.at(ea)`
     /// (a tuple of `binbun.ir.Location`).
-    #[pyo3(signature = (ea, *, view = None, timeout = None))]
+    #[pyo3(signature = (ea, *, assume = None, timeout = None))]
     fn variables_at(
         &self,
         py: Python<'_>,
         ea: Address,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        let l2 = self.l2(py, view, timeout)?;
+        let l2 = self.l2(py, assume, timeout)?;
         Ok(l2
             .bind(py)
             .getattr("locations")?
@@ -600,54 +600,60 @@ impl Function {
     }
 
     /// Whether its C does what its machine code does (`binbun verify`,
-    /// the interactive check's fuel): a `Verification`, of its exact C
-    /// unless `view` says (the check that rests on no assumption,
-    /// whatever view the database was opened in). On a processor's
+    /// the interactive check's fuel): a `Verification`, of its C under
+    /// `assume` (default: as opened; `"none"`: the strict check, which
+    /// rests on no assumption). On a processor's
     /// `profile` (a shipped profile's name or a file) if given.
-    #[pyo3(signature = (*, view = None, profile = None, timeout = None))]
+    #[pyo3(signature = (*, assume = None, profile = None, timeout = None))]
     fn verify(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         profile: Option<&str>,
         timeout: Option<f64>,
     ) -> PyResult<Verification> {
-        facts::verify(py, self, view_of(view, View::Exact)?, profile, timeout)
+        facts::verify(
+            py,
+            self,
+            assume_of(assume, self.db.assume)?,
+            profile,
+            timeout,
+        )
     }
 
     /// Why each variable has its type and name (`binbun why`).
-    #[pyo3(signature = (*, view = None, timeout = None))]
+    #[pyo3(signature = (*, assume = None, timeout = None))]
     fn why(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Explanation> {
-        facts::why(py, self, view_of(view, self.db.view)?, timeout)
+        facts::why(py, self, assume_of(assume, self.db.assume)?, timeout)
     }
 
     /// Where a value comes from and goes (`binbun origin`): of a
     /// `CVariable`, or a `CToken`'s node.
-    #[pyo3(signature = (of, *, view = None, timeout = None))]
+    #[pyo3(signature = (of, *, assume = None, timeout = None))]
     fn origins(
         &self,
         py: Python<'_>,
         of: &Bound<'_, PyAny>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Origins> {
-        facts::origins(py, self, of, view_of(view, self.db.view)?, timeout)
+        facts::origins(py, self, of, assume_of(assume, self.db.assume)?, timeout)
     }
 
     /// Its C and its machine code run from an example state (`binbun
     /// run`): the state as TOML (`None`: a scratch state); on a
     /// processor's `profile` (a shipped profile's name or a file) if given.
-    #[pyo3(signature = (state = None, *, view = None, profile = None, timeout = None))]
+    #[pyo3(signature = (state = None, *, assume = None, profile = None, timeout = None))]
     fn run(
         &self,
         py: Python<'_>,
         state: Option<&str>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         profile: Option<&str>,
         timeout: Option<f64>,
     ) -> PyResult<Run> {
@@ -655,7 +661,7 @@ impl Function {
             py,
             self,
             state,
-            view_of(view, self.db.view)?,
+            assume_of(assume, self.db.assume)?,
             profile,
             timeout,
         )
@@ -663,14 +669,14 @@ impl Function {
 
     /// It through every stage of decompilation, as text (`binbun
     /// stages`): a `binbun.ir.Stages`. Unstable.
-    #[pyo3(signature = (*, view = None, timeout = None))]
+    #[pyo3(signature = (*, assume = None, timeout = None))]
     fn stages(
         &self,
         py: Python<'_>,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Stages> {
-        facts::stages(py, self, view_of(view, self.db.view)?, timeout)
+        facts::stages(py, self, assume_of(assume, self.db.assume)?, timeout)
     }
 }
 

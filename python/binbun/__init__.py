@@ -31,6 +31,7 @@ from typing import TypeAlias, Union
 from binbun._enums import (
     Access,
     Arch,
+    Assumption,
     BranchKind,
     Format,
     Machine,
@@ -41,7 +42,6 @@ from binbun._enums import (
     TextOptions,
     TokenKind,
     Unit,
-    View,
     XrefKind,
 )
 from binbun._errors import (
@@ -202,10 +202,10 @@ from binbun._talk import (
     Threads,
 )
 
-API_VERSION: tuple[int, int] = (0, 1)
+API_VERSION: tuple[int, int] = (0, 2)
 """The Python surface's own version: (major, minor); ``binbun.ir`` aside."""
 
-PROTOCOL_VERSION: int = 1
+PROTOCOL_VERSION: int = 2
 """The session protocol's major version (``binbun.connect``)."""
 
 Address: TypeAlias = int
@@ -285,6 +285,7 @@ __all__ = [
     "Address",
     "AddressLike",
     "Arch",
+    "Assumption",
     "BinbunError",
     "Block",
     "Bookmarks",
@@ -392,7 +393,6 @@ __all__ = [
     "UnsupportedError",
     "Use",
     "Verification",
-    "View",
     "Xref",
     "XrefKind",
     "XrefTable",

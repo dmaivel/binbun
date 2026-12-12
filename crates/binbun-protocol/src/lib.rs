@@ -40,5 +40,5 @@ pub mod write;
 
 pub use fault::{Fault, FaultKind};
 pub use host::{Committed, Host, Owner, USER};
-pub use types::{AuthorData, HistoryItem, RevisionData, Viewed, stage_number};
+pub use types::{AssumeData, AuthorData, HistoryItem, RevisionData, stage_number};
 pub use write::{Applied, Correction, Member, VariableRef, Write};

@@ -84,7 +84,7 @@ fn a_float_control_register_is_read_once_at_entry() {
         &MXCSR,
         &Style::kr(),
         &FloatControl,
-        binbun_print::c::Opaque::Calls,
+        binbun_print::c::Mode::default(),
     )
     .unwrap();
     let text = binbun_print::layout::render(&printed.document, &Style::kr());

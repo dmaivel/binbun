@@ -19,11 +19,11 @@ use std::sync::Arc;
 use binbun::Database;
 use binbun::cfg::FunctionId;
 use binbun::data::ImageData;
-use binbun::decompile::{Assumed, Decompiled, View, reading_comment};
+use binbun::decompile::{Assumed, Assumptions, Decompiled, assumed_comment};
 use binbun::locations::{Locations, stack_operands};
 use binbun_ast::ir::{Function as Ast, Name, NameOrigin, Node, VarId, VarKind};
 use binbun_ast::types::{Enumeration, TypeId};
-use binbun_print::c::{self, Counts, Image as Printing, Opaque, ThreadPointer, Unlifted, comment};
+use binbun_print::c::{self, Counts, Image as Printing, Mode, ThreadPointer, Unlifted, comment};
 use binbun_print::document::TokenKind;
 use binbun_print::layout::{Span, render_items, render_spans};
 use binbun_print::style::Style;
@@ -43,8 +43,8 @@ use crate::variables::{self, Naming, Variables};
 pub struct Document {
     /// The function.
     pub function: FunctionId,
-    /// The view it is decompiled in.
-    pub view: View,
+    /// The assumptions it is decompiled under.
+    pub assume: Assumptions,
     /// Its entry.
     pub entry: u64,
     /// The C file, as `binbun decompile` prints the function when the
@@ -67,7 +67,7 @@ pub struct Document {
     pub unresolved: Vec<Unresolved>,
     /// Each variable's name as the printer chooses it without the user's
     /// own rename of it (with the names the user gave it otherwise: its
-    /// slot's, its frame struct member's, a rename made in the other view
+    /// slot's, its frame struct member's, a rename made under other assumptions
     /// of what it is made from, [`crate::ranked`]; the function's and
     /// other globals' names as the user set them; a global's without the
     /// user's name of it): what renaming it to nothing prints.
@@ -205,7 +205,7 @@ fn number(text: &str, spans: &[Span], s: usize) -> Option<(usize, Written)> {
 pub(crate) fn print(
     database: &Database<'_>,
     function: FunctionId,
-    view: View,
+    assume: Assumptions,
     decompiled: &Arc<Decompiled>,
     edits: &Edits,
     style: &Style,
@@ -236,7 +236,7 @@ pub(crate) fn print(
         own: &BTreeSet::new(),
     };
     let print = |l2: &Ast| {
-        let printed = c::function(l2, declarations, style, &names, view.opaque())
+        let printed = c::function(l2, declarations, style, &names, assume.mode())
             .map_err(|error| format!("cannot print: {error}"))?;
         let (text, spans, items) = render_items(&printed.document, style);
         Ok::<_, String>((printed.counts, text, spans, items))
@@ -264,7 +264,7 @@ pub(crate) fn print(
     match &unnamed {
         None if !ranked.taken.is_empty() => defaults = variable_names(&text, &spans),
         Some(unnamed) if !ranked.taken.is_empty() => {
-            defaults = printed_names(unnamed, declarations, style, &names, view.opaque())?;
+            defaults = printed_names(unnamed, declarations, style, &names, assume.mode())?;
         }
         None | Some(_) => {}
     }
@@ -285,14 +285,14 @@ pub(crate) fn print(
             ..names
         };
         let unnamed = unnamed.as_ref().unwrap_or(&l2);
-        for (var, name) in printed_names(unnamed, declarations, style, &own, view.opaque())? {
+        for (var, name) in printed_names(unnamed, declarations, style, &own, assume.mode())? {
             if matches!(unnamed.var(var).map(|v| v.kind), Some(VarKind::Global(_))) {
                 defaults.insert(var, name);
             }
         }
     }
     let unheaded = text.len();
-    let (text, spans) = with_header(text, spans, view, &decompiled.stats.assumed);
+    let (text, spans) = with_header(text, spans, &decompiled.stats.assumed);
     definition += text
         .get(..text.len() - unheaded)
         .map_or(0, |header| header.matches('\n').count());
@@ -315,7 +315,7 @@ pub(crate) fn print(
     });
     Ok(Document {
         function,
-        view,
+        assume,
         entry,
         text,
         definition,
@@ -383,33 +383,28 @@ pub(crate) fn variable_names(text: &str, spans: &[Span]) -> BTreeMap<VarId, Stri
 }
 
 /// Each variable's name as function `l2` prints (registers named by
-/// `declarations`) under `style`, the image read through `names`.
+/// `declarations`) under `style` and `mode`, the image read through `names`.
 fn printed_names(
     l2: &Ast,
     declarations: &Declarations,
     style: &Style,
     names: &Named<'_>,
-    opaque: Opaque,
+    mode: Mode,
 ) -> Result<BTreeMap<VarId, String>, String> {
-    let printed = c::function(l2, declarations, style, names, opaque)
+    let printed = c::function(l2, declarations, style, names, mode)
         .map_err(|error| format!("cannot print: {error}"))?;
     let (text, spans) = render_spans(&printed.document, style);
     Ok(variable_names(&text, &spans))
 }
 
-/// `text` and its `spans` with the reading view's header line in front,
-/// as `binbun decompile --view reading` prints it, when the view assumed
-/// the checks `assumed` away.
-fn with_header(
-    text: String,
-    spans: Vec<Span>,
-    view: View,
-    assumed: &Assumed,
-) -> (String, Vec<Span>) {
-    if view != View::Reading || assumed.is_empty() {
+/// `text` and its `spans` with the line saying which checks the
+/// assumptions hid in front, as `binbun decompile` prints it, when they
+/// hid some (`assumed`).
+fn with_header(text: String, spans: Vec<Span>, assumed: &Assumed) -> (String, Vec<Span>) {
+    if assumed.is_empty() {
         return (text, spans);
     }
-    let header = reading_comment(assumed);
+    let header = assumed_comment(assumed);
     let shift = header.len();
     let spans = spans
         .into_iter()

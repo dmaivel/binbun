@@ -25,7 +25,7 @@ use binbun_ast::types::Type;
 use binbun_semantics::Declarations;
 
 use super::convert::{Ask, Class, Conversion, Form, Operands, Refusal};
-use super::{Image, Opaque, PrintError, Printed, Printer};
+use super::{Image, PrintError, Printed, Printer};
 use crate::document::{Doc, TokenKind};
 use crate::style::Style;
 
@@ -383,14 +383,14 @@ impl<'a> Planner<'a> {
         declarations: &'a Declarations,
         style: &'a Style,
         image: &'a dyn Image,
-        opaque: Opaque,
+        mode: super::Mode,
     ) -> Result<Self, PrintError> {
         let mut printer = Printer::started(
             function,
             declarations,
             style,
             image,
-            opaque,
+            mode,
             Ledger::making(Plan::default()),
         )?;
         printer.block(&function.body)?;
@@ -472,7 +472,7 @@ pub fn planned(
     declarations: &Declarations,
     style: &Style,
     image: &dyn Image,
-    opaque: Opaque,
+    mode: super::Mode,
     plan: Plan,
 ) -> Result<Printed, PrintError> {
     Printer::started(
@@ -480,7 +480,7 @@ pub fn planned(
         declarations,
         style,
         image,
-        opaque,
+        mode,
         Ledger::following(plan),
     )?
     .finish()

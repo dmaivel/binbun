@@ -18,9 +18,15 @@ use binbun_semantics::ir::{Binary, LaneOp};
 use common::{Builder, DECLARATIONS, print};
 
 fn refusal(f: &binbun_ast::ir::Function) -> String {
-    c::function(f, &DECLARATIONS, &Style::kr(), &|_| None, c::Opaque::Calls)
-        .unwrap_err()
-        .message
+    c::function(
+        f,
+        &DECLARATIONS,
+        &Style::kr(),
+        &|_| None,
+        c::Mode::default(),
+    )
+    .unwrap_err()
+    .message
 }
 
 #[test]

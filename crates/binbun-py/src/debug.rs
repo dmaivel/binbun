@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_debugger::frames::{Frame, FrameRegisters, How, NAMES, REGISTERS, dwarf_number};
 use binbun_debugger::target::Target;
 use binbun_session::Session;
@@ -90,7 +90,7 @@ impl NativeValue {
         self.value.name()
     }
 
-    /// Its type's id in the L2 of the exact view.
+    /// Its type's id in the L2 under no assumption.
     #[getter]
     const fn type_id(&self) -> u32 {
         self.value.type_id().0
@@ -331,10 +331,10 @@ fn info_dict<'py>(py: Python<'py>, info: &AddressInfo) -> PyResult<Bound<'py, Py
     Ok(out)
 }
 
-/// The view `db`'s documents are asked in without one (exact without a
-/// database).
-fn view_of(db: Option<&Arc<Db>>) -> View {
-    db.map_or(View::Exact, |db| db.view)
+/// The assumptions `db`'s documents are asked under without any (none
+/// without a database).
+fn assumed_by(db: Option<&Arc<Db>>) -> Assumptions {
+    db.map_or(Assumptions::NONE, |db| db.assume)
 }
 
 /// A describer of `target`'s addresses at its current stop, the
@@ -348,7 +348,7 @@ pub(crate) fn _describer(
     let db = db.map(|database| Arc::clone(&database.db));
     NativeDescriber {
         target,
-        describer: Mutex::new(Describer::new(view_of(db.as_ref()))),
+        describer: Mutex::new(Describer::new(assumed_by(db.as_ref()))),
         db,
     }
 }
@@ -418,9 +418,9 @@ pub(crate) fn _triage(
 ) -> PyResult<Option<NativeTriage>> {
     let db = db.map(|database| Arc::clone(&database.db));
     let session = session_of(py, db.as_ref())?;
-    let view = view_of(db.as_ref());
+    let assume = assumed_by(db.as_ref());
     let found = on(py, target.get(), |live| {
-        debug::triage(session.as_deref(), live, view)
+        debug::triage(session.as_deref(), live, assume)
     })?;
     Ok(found.map(|triage| NativeTriage { triage }))
 }

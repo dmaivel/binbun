@@ -180,7 +180,7 @@ def test_corrections_are_analysed_anew_once_and_swapped_in_at_commit(
     assert main.name == "main" and "main" in main.decompile().text
     # The corrections saved are those above: the CLI verifies the binary
     # recovered with them as it did.
-    printed = cli("verify", str(bash_path), "--view", "reading", "--project", str(db.project_dir))
+    printed = cli("verify", str(bash_path), "--assume", "all", "--project", str(db.project_dir))
     # Which functions are conclusive at the fuel given depends on the random
     # states; what the corrections decide is the function count and that
     # nothing differs.
@@ -329,7 +329,7 @@ def test_variables_types_and_number_forms(fixture_writable: binbun.Database) -> 
     text = loop_sum.decompile().text
     # The counter is declared in its `for`'s header (scoped declarations).
     assert "int32_t loop_sum(int32_t limit)" in text and "for (uint32_t i = 0; " in text, text
-    assert any(v.name == "limit" for v in loop_sum.decompile(view=binbun.View.READING).variables)
+    assert any(v.name == "limit" for v in loop_sum.decompile(assume="all").variables)
     assert db.history[0].edits == 2
     with pytest.raises(binbun.CDeclarationError):
         db.types.check(counter, "char[16]")

@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_debugger::frames::Frame;
 use binbun_debugger::stop::StopKind;
 use binbun_debugger::target::Target;
@@ -431,7 +431,7 @@ fn operand_text(operand: &Operand, address: u64) -> String {
 }
 
 /// The facts of the signal the program stopped on ([the module](self)),
-/// the C line of the documents in `view`, the database's facts with
+/// the C line of the documents under `assume`, the database's facts with
 /// `session`; none if the stop is no signal's.
 ///
 /// # Errors
@@ -442,7 +442,7 @@ fn operand_text(operand: &Operand, address: u64) -> String {
 pub fn triage(
     session: Option<&Session>,
     target: &mut Target,
-    view: View,
+    assume: Assumptions,
 ) -> Result<Option<Triage>, Error> {
     let Some(stop) = target.stop().cloned() else {
         return Err(Error::Target(binbun_debugger::Error::Running));
@@ -559,8 +559,8 @@ pub fn triage(
     let line = session
         .zip(address)
         .zip(function.as_ref())
-        .and_then(|((session, at), function)| line_of(session, function.id, view, at));
-    let mut describer = Describer::new(view);
+        .and_then(|((session, at), function)| line_of(session, function.id, assume, at));
+    let mut describer = Describer::new(assume);
     let about = match fault_address {
         Some(fault) => Some(describer.describe(session, target, fault)?),
         None => None,

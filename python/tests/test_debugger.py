@@ -639,7 +639,7 @@ def test_variables_in_registers_are_read_where_they_live(tmp_path: Path) -> None
             [held] = [row.variable for row in f.variables_at(address) if row.place == register]
             [named] = [
                 v
-                for v in f.decompile(view="exact").variables
+                for v in f.decompile(assume="none").variables
                 if tuple(v.origins) == held.identity and v.ordinal == held.ordinal
             ]
             named.rename(name)
@@ -648,7 +648,7 @@ def test_variables_in_registers_are_read_where_they_live(tmp_path: Path) -> None
         count = function(db, "count_request")
         rename(count, count.entry + 0x22, "r14", "total")
         keeps = function(db, "keeps_rbx")
-        [x] = [v for v in keeps.decompile(view="exact").variables if v.kind == "parameter"]
+        [x] = [v for v in keeps.decompile(assume="none").variables if v.kind == "parameter"]
         x.rename("x")
         dynamic = function(db, "dynamic_frame")
         # `call dynamic_leaf`: the values' pointer in rdi, which the call

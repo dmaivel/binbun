@@ -86,7 +86,7 @@ use binbun_ssa::locations::{self as l1, SAVES};
 
 use crate::cfg::FunctionId;
 use crate::database::Database;
-use crate::decompile::{self, Decompiled, Prepared, View};
+use crate::decompile::{self, Assumptions, Decompiled, Prepared};
 use crate::lift::ImageEnvironment;
 
 /// A function's stack pointer per machine instruction, with its save
@@ -143,36 +143,36 @@ impl SpTable {
 }
 
 impl Database<'_> {
-    /// Function `id`'s stack pointer per machine instruction in `view`
-    /// (the L1 passes `disabled`), with the save slots of `kept`, its
-    /// decompilation in that view under those passes: the function lifted
+    /// Function `id`'s stack pointer per machine instruction under the
+    /// assumptions `assume` (the L1 passes `disabled`), with the save
+    /// slots of `kept`, its decompilation under them and those passes: the function lifted
     /// again with every register recorded, through the passes `kept`'s L1
     /// went through (the same L1: a debug build checks it). `None` if it
     /// does not lift, or its architecture has no L1.
     pub fn stack_pointer(
         &self,
         id: FunctionId,
-        view: View,
+        assume: Assumptions,
         disabled: &[String],
         kept: &Decompiled,
     ) -> Option<SpTable> {
-        self.recorded(id, view, disabled, kept)
+        self.recorded(id, assume, disabled, kept)
             .map(|(_, table)| table)
     }
 
-    /// Function `id`'s [`Locations`] in `view` (the L1 passes
-    /// `disabled`), of `kept`, its decompilation in that view under those
+    /// Function `id`'s [`Locations`] under `assume` (the L1 passes
+    /// `disabled`), of `kept`, its decompilation under them and those
     /// passes: its stack pointer table ([`Self::stack_pointer`]), the
     /// rows of its L2's variables and its stack accesses. `None` where
     /// [`Self::stack_pointer`] is.
     pub fn locations(
         &self,
         id: FunctionId,
-        view: View,
+        assume: Assumptions,
         disabled: &[String],
         kept: &Decompiled,
     ) -> Option<Locations> {
-        let (prepared, sp) = self.recorded(id, view, disabled, kept)?;
+        let (prepared, sp) = self.recorded(id, assume, disabled, kept)?;
         let (rows, written) = rows(&prepared.l1, &sp, kept);
         Some(Locations {
             sp,
@@ -187,7 +187,7 @@ impl Database<'_> {
     fn recorded(
         &self,
         id: FunctionId,
-        view: View,
+        assume: Assumptions,
         disabled: &[String],
         kept: &Decompiled,
     ) -> Option<(Prepared, SpTable)> {
@@ -198,7 +198,7 @@ impl Database<'_> {
             self.summaries(),
             self.data().protector(),
             disabled,
-            view,
+            assume,
         )
         .ok()?;
         debug_assert!(

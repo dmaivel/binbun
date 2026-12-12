@@ -52,7 +52,7 @@ use binbun_semantics::ir::{IntrinsicId, RegisterId, SiteId, Trap};
 
 use crate::Database;
 use crate::cfg::{Destination, Exit, FunctionId};
-use crate::decompile::{Decompiled, Options as Decompiling, View};
+use crate::decompile::{Assumptions, Decompiled, Options as Decompiling};
 use crate::profile::{Profile, fits};
 use crate::target::{Abi, convention, setup};
 pub use machine::{Arrived, Instructions};
@@ -62,9 +62,9 @@ pub use state::{Entry, ExampleState};
 /// How a run goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The view whose L2 runs (the callees stepped into decompiled in it
-    /// too).
-    pub view: View,
+    /// The assumptions whose L2 runs (the callees stepped into decompiled
+    /// under them too).
+    pub assume: Assumptions,
     /// Steps at most: L2 statements, and machine instructions, each run
     /// (callees' included).
     pub steps: u64,
@@ -91,7 +91,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            view: View::Exact,
+            assume: Assumptions::NONE,
             steps: 100_000,
             depth: 4,
             cap: 64,
@@ -523,7 +523,7 @@ pub(crate) struct Context<'d, 'a> {
     stubs: Vec<Stub>,
     /// Steps L2 has taken, callees' included.
     steps: Cell<u64>,
-    /// The callees decompiled, in the run's view.
+    /// The callees decompiled, under the run's assumptions.
     decompiled: RefCell<BTreeMap<FunctionId, Option<Arc<Decompiled>>>>,
     /// The function and statement running, which a store is of.
     at: Cell<(u64, Option<StmtId>)>,
@@ -590,7 +590,7 @@ impl Context<'_, '_> {
         self.stubs.iter().find(|stub| stub.matches(callee))
     }
 
-    /// Function `id` decompiled in the run's view, kept.
+    /// Function `id` decompiled under the run's assumptions, kept.
     fn decompiled(&self, id: FunctionId) -> Option<Arc<Decompiled>> {
         let mut cache = self.decompiled.borrow_mut();
         cache
@@ -598,7 +598,7 @@ impl Context<'_, '_> {
             .or_insert_with(|| {
                 let options = Decompiling {
                     style: None,
-                    view: self.options.view,
+                    assume: self.options.assume,
                     ..Decompiling::default()
                 };
                 self.database
@@ -1108,7 +1108,7 @@ fn arguments(
         .collect()
 }
 
-/// Runs function `id` of `database`, decompiled in `options.view`, from
+/// Runs function `id` of `database`, decompiled under `options.assume`, from
 /// `state` ([`run_decompiled`]).
 ///
 /// # Errors
@@ -1123,14 +1123,14 @@ pub fn run(
 ) -> Result<Run, String> {
     let decompiling = Decompiling {
         style: None,
-        view: options.view,
+        assume: options.assume,
         ..Decompiling::default()
     };
     let decompiled = database.decompile(id, &decompiling).result?;
     run_decompiled(database, &decompiled, state, options, cancel)
 }
 
-/// Runs `decompiled` (a function of `database`, in `options.view`) from
+/// Runs `decompiled` (a function of `database`, under `options.assume`) from
 /// `state`: its L2, and, if [`Options::instructions`] or on a profile, its
 /// machine code first (see the module documentation). `cancel` stops it
 /// at the next step.

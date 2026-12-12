@@ -235,7 +235,7 @@ impl Builder {
 /// every conversion printed as planned.
 pub fn print_with(f: &Function, style: &Style, image: &dyn Image) -> (String, Counts) {
     let printed =
-        c::function(f, &DECLARATIONS, style, image, c::Opaque::Calls).unwrap_or_else(|e| {
+        c::function(f, &DECLARATIONS, style, image, c::Mode::default()).unwrap_or_else(|e| {
             panic!(
                 "{}: {e}\n{}",
                 f.name.as_deref().unwrap_or("?"),

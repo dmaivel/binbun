@@ -40,7 +40,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::listing::Listing;
 use crate::number::{parse, same};
-use crate::{Document, Session, View, Wake};
+use crate::{Assumptions, Document, Session, Wake};
 
 /// What a search looks for, as typed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -824,14 +824,14 @@ impl Session {
     }
 
     /// Searches the whole `listing` (if given) and every function's C in
-    /// `view` (if given) for `matcher` on threads of their own (the GUI's
+    /// `assume` (if given) for `matcher` on threads of their own (the GUI's
     /// `Alt+T`, Zed's project search): the listing first, then the
     /// functions, each decompiled as it is reached if it is not yet;
     /// `wake` called after each chunk.
     pub fn search_text(
         self: &Arc<Self>,
         listing: Option<&Arc<Listing>>,
-        view: Option<View>,
+        assume: Option<Assumptions>,
         matcher: &Arc<Matcher>,
         wake: &Wake,
     ) -> Search<TextHit> {
@@ -839,7 +839,7 @@ impl Session {
         let in_c = Arc::clone(matcher);
         self.everywhere(
             listing,
-            view,
+            assume,
             wake,
             move |rendered| {
                 let (text, start) = listing_text(rendered);
@@ -851,19 +851,19 @@ impl Session {
     }
 
     /// Searches the listing's instructions (if given) for an operand that
-    /// is `value` and every function's C in `view` (if given) for a
+    /// is `value` and every function's C under `assume` (if given) for a
     /// literal that is (across widths: [`is_immediate`]; the GUI's `Alt+I`),
     /// as [`Self::search_text`] searches.
     pub fn search_immediate(
         self: &Arc<Self>,
         listing: Option<&Arc<Listing>>,
-        view: Option<View>,
+        assume: Option<Assumptions>,
         value: u64,
         wake: &Wake,
     ) -> Search<TextHit> {
         self.everywhere(
             listing,
-            view,
+            assume,
             wake,
             move |rendered| {
                 let (text, start) = listing_text(rendered);
@@ -875,12 +875,12 @@ impl Session {
 
     /// The listing's lines (instructions and data; `line` gives a line's
     /// text, where it starts after the prefix, and its matches) and every
-    /// function's C in `view` (`c` gives a document's hits), searched on
+    /// function's C under `assume` (`c` gives a document's hits), searched on
     /// threads of their own.
     fn everywhere(
         self: &Arc<Self>,
         listing: Option<&Arc<Listing>>,
-        view: Option<View>,
+        assume: Option<Assumptions>,
         wake: &Wake,
         line: impl Fn(&Rendered) -> (String, usize, Vec<Range<usize>>) + Send + Sync + 'static,
         c: impl Fn(&Document) -> Vec<TextHit> + Send + Sync + 'static,
@@ -892,7 +892,7 @@ impl Session {
         let listed = if lines == 0 { 0 } else { plan.segments() };
         let mut functions: Vec<FunctionId> = self
             .database()
-            .filter(|_| view.is_some())
+            .filter(|_| assume.is_some())
             .map(|db| db.functions().map(|(id, _)| id).collect())
             .unwrap_or_default();
         functions.sort_unstable();
@@ -948,14 +948,14 @@ impl Session {
                     return hits;
                 }
                 let first = (segment - listed) * FUNCTION_CHUNK;
-                let Some(view) = view else {
+                let Some(assume) = assume else {
                     return hits;
                 };
                 for &function in functions.iter().skip(first).take(FUNCTION_CHUNK) {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(document) = session.document_here(function, view) {
+                    if let Ok(document) = session.document_here(function, assume) {
                         hits.extend(c(&document));
                     }
                 }

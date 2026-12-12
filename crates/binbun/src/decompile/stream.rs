@@ -17,7 +17,9 @@ use binbun_ssa::ir::Function;
 
 use super::callers::Callers;
 use super::pool::Pool;
-use super::{Bare, L1, Prepared, decompile_l1, with_context, with_context_reading};
+use super::{
+    Assumption, Assumptions, Bare, L1, Prepared, decompile_l1, with_context, with_context_reading,
+};
 use crate::cfg::{FunctionId, Program};
 use crate::summary::{Summaries, callees_first};
 
@@ -354,11 +356,12 @@ pub(super) fn interface(
 /// [`interface`], and the function's scheme ([`lowering::summarise`])
 /// up to solving its types ([`lowering::lower_ahead`]), with the
 /// interfaces of its callees `read` (the rest of `known`); where it makes
-/// a `futex` call its code does not settle, or its frame is all memory
-/// only because a stack address may step back from where it points, its
-/// interface under the reading view's assumptions too
-/// ([`Found::assumed`](lowering::Found::assumed)). To finish with
-/// [`lowering::solve_ahead`] and [`round_ahead`].
+/// a `futex` call its code does not settle, its frame is all memory only
+/// because a stack address may step back from where it points, or its
+/// calls leave a gap in their arguments, and `assume` has the assumption
+/// that settles that, its interface under the assumptions of `assume`
+/// lowering takes too ([`Found::assumed`](lowering::Found::assumed)). To
+/// finish with [`lowering::solve_ahead`] and [`round_ahead`].
 ///
 /// # Errors
 ///
@@ -370,6 +373,7 @@ pub(super) fn lower_ahead(
     data: &dyn Data,
     read: &BTreeMap<u64, Interface>,
     known: &Interfaces,
+    assume: Assumptions,
 ) -> Result<lowering::Ahead, String> {
     with_context_reading(
         image,
@@ -382,14 +386,17 @@ pub(super) fn lower_ahead(
             let mut ahead = lowering::lower_ahead(&prepared.l1, &prepared.facts, context)
                 .map_err(|e| e.to_string())?;
             let found = &mut ahead.found;
-            let reading = context.assume_futex
-                && context.assume_forward_reach
-                && context.assume_arguments_in_order;
-            if (found.unsettled_futex || found.steps_back || found.gapped_arguments) && !reading {
+            let futex = assume.contains(Assumption::Futex);
+            let reach = assume.contains(Assumption::FrameReach);
+            let in_order = assume.contains(Assumption::ArgumentsInOrder);
+            let changes = (found.unsettled_futex && futex && !context.assume_futex)
+                || (found.steps_back && reach && !context.assume_forward_reach)
+                || (found.gapped_arguments && in_order && !context.assume_arguments_in_order);
+            if changes {
                 let assumed = Context {
-                    assume_futex: true,
-                    assume_forward_reach: true,
-                    assume_arguments_in_order: true,
+                    assume_futex: futex,
+                    assume_forward_reach: reach,
+                    assume_arguments_in_order: in_order,
                     ..*context
                 };
                 found.assumed = lowering::interface(&prepared.l1, &prepared.facts, &assumed)

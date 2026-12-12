@@ -23,7 +23,7 @@ use binbun::analysis::Seeds;
 use binbun::cfg::BlockId;
 use binbun::cfg::FunctionId;
 use binbun::corrections::{Bounds, Item};
-use binbun::decompile::{Decompiled, Options as DecompileOptions, View};
+use binbun::decompile::{Assumptions, Decompiled, Options as DecompileOptions};
 use binbun::locations::Locations;
 use binbun::summary::callees_first;
 use binbun_debuginfo::info::DebugModel;
@@ -50,16 +50,8 @@ use crate::{Change, DebugSource, Event, Stage, Waited, types};
 /// listens (a channel's receiver not dropped).
 pub(crate) type Callback = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
 
-/// A function in a view: what the caches are keyed by.
-pub(crate) type Key = (FunctionId, u8);
-
-/// `view` as part of a cache key.
-pub(crate) fn slot(view: View) -> u8 {
-    match view {
-        View::Exact => 0,
-        View::Reading => 1,
-    }
-}
+/// A function under some assumptions: what the caches are keyed by.
+pub(crate) type Key = (FunctionId, Assumptions);
 
 /// What the session and its worker share.
 pub(crate) struct Shared {
@@ -74,6 +66,10 @@ pub(crate) struct Shared {
     style: Mutex<Style>,
     /// Whether the worker warms every function's interfaces once idle.
     pub(crate) warm: bool,
+    /// The assumptions the worker finds the interfaces under ahead of
+    /// requests, and warms them under: the session's
+    /// ([`crate::Options::assume`]).
+    pub(crate) assume: Assumptions,
     /// Whether documents carry where their variables are
     /// ([`crate::Options::locations`]).
     pub(crate) locations: AtomicBool,
@@ -208,11 +204,12 @@ pub(crate) struct State {
     /// Counts the user's types taken by the database, so a function
     /// decompiled while they change is decompiled again.
     pub(crate) retyped: u64,
-    /// Each function decompiled in each view asked for, or why it is not.
+    /// Each function decompiled under each set of assumptions asked for,
+    /// or why it is not.
     pub(crate) decompiled: BTreeMap<Key, Result<Arc<Decompiled>, String>>,
-    /// Each function printed with the edits, per view.
+    /// Each function printed with the edits, per set of assumptions.
     pub(crate) documents: BTreeMap<Key, Arc<Document>>,
-    /// Each function's locations per view, with the decompilation they
+    /// Each function's locations per set of assumptions, with the decompilation they
     /// are of (made again for another), where documents carry them
     /// ([`Shared::locations`]).
     pub(crate) located: BTreeMap<Key, (Arc<Decompiled>, Option<Arc<Locations>>)>,
@@ -225,12 +222,12 @@ pub(crate) struct State {
 
 /// What the session asks of the worker.
 pub(crate) enum Request {
-    /// Function `function`'s document in `view`, to `reply`.
+    /// Function `function`'s document under `assume`, to `reply`.
     Document {
         /// The function.
         function: FunctionId,
-        /// The view.
-        view: View,
+        /// The assumptions.
+        assume: Assumptions,
         /// Where the answer goes.
         reply: Reply,
     },
@@ -247,12 +244,13 @@ pub(crate) enum Reply {
 impl Shared {
     /// Nothing loaded yet of the file at `path`, its project where `place`
     /// says, `journal` (and `edits`, its projection) until the project's
-    /// are loaded, its debug information where `debug` says.
+    /// are loaded, its debug information where `debug` says; whether it
+    /// warms, under the assumptions `assume`.
     pub(crate) fn new(
         path: PathBuf,
         place: Place,
         style: Style,
-        warm: bool,
+        (warm, assume): (bool, Assumptions),
         (edits, journal): (Edits, Journal),
         autosave: bool,
         debug: DebugInput,
@@ -267,6 +265,7 @@ impl Shared {
             project,
             style: Mutex::new(style),
             warm,
+            assume,
             locations: AtomicBool::new(false),
             debug: debug.source,
             symbols: debug.symbols,
@@ -606,7 +605,7 @@ pub(crate) fn run(shared: &Arc<Shared>, requests: &Receiver<Request>) {
                     return;
                 }
             }
-            database.warm(function, &[]);
+            database.warm(function, shared.assume, &[]);
             warmed += 1;
             continue;
         }
@@ -686,9 +685,9 @@ fn analyse(shared: &Arc<Shared>) -> Option<&Database<'_>> {
     if shared.cancelled() {
         return None;
     }
-    // Both views' at once: the C shown first reads the reading view's,
-    // and documents and global types the exact view's.
-    let _ = database.callers_both(&[]);
+    // Under the assumptions the C is shown under first, which global
+    // types read too.
+    let _ = database.callers_under(shared.assume, &[]);
     shared.emit(&Event::Stage(Stage::Callers));
     (!shared.cancelled()).then_some(database)
 }
@@ -984,10 +983,10 @@ pub(crate) fn resolve(database: &Database<'_>, edits: &Edits) -> Vec<Unresolved>
 fn serve(shared: &Shared, database: &Database<'_>, request: Request) {
     let Request::Document {
         function,
-        view,
+        assume,
         reply,
     } = request;
-    let result = document(shared, database, function, view);
+    let result = document(shared, database, function, assume);
     match reply {
         Reply::Event(request) => shared.emit(&Event::Document {
             request,
@@ -1000,15 +999,15 @@ fn serve(shared: &Shared, database: &Database<'_>, request: Request) {
     }
 }
 
-/// Function `function`'s document in `view`: as printed, unless an edit
+/// Function `function`'s document under `assume`: as printed, unless an edit
 /// changed it since; else its kept L2 printed again; else decompiled first.
 pub(crate) fn document(
     shared: &Shared,
     database: &Database<'_>,
     function: FunctionId,
-    view: View,
+    assume: Assumptions,
 ) -> Result<Arc<Document>, String> {
-    let key = (function, slot(view));
+    let key = (function, assume);
     loop {
         let (decompiled, edits, generation, retyped, style) = {
             let state = shared.state();
@@ -1030,7 +1029,7 @@ pub(crate) fn document(
         } else {
             let options = DecompileOptions {
                 style: None,
-                view,
+                assume,
                 ..DecompileOptions::default()
             };
             let decompiled = database.decompile(function, &options).result.map(Arc::new);
@@ -1043,11 +1042,11 @@ pub(crate) fn document(
             drop(state);
             decompiled
         }?;
-        let located = located(shared, database, function, view, &decompiled);
+        let located = located(shared, database, function, assume, &decompiled);
         let printed = Arc::new(document::print(
             database,
             function,
-            view,
+            assume,
             &decompiled,
             &edits,
             &style,
@@ -1067,11 +1066,11 @@ pub(crate) fn document(
     }
 }
 
-/// Of the renames that reach no variable of `printed`'s view, those that
-/// reach none in the other view either, where it is decompiled: a rename
-/// made in one view of what the other does not have (a register the
-/// reading view drops) is no failure. The other view, unprinted, counts
-/// every variable it keeps.
+/// Of the renames that reach no variable of `printed`, those that reach
+/// none in its function decompiled under other assumptions either, where
+/// it is: a rename made under some assumptions of what others do not
+/// have (a register an assumption drops) is no failure. Those
+/// decompilations, unprinted, count every variable they keep.
 fn unresolved_anywhere(
     shared: &Shared,
     database: &Database<'_>,
@@ -1081,59 +1080,58 @@ fn unresolved_anywhere(
     if printed.unresolved.is_empty() {
         return Vec::new();
     }
-    let other = match printed.view {
-        View::Exact => View::Reading,
-        View::Reading => View::Exact,
-    };
-    let decompiled = shared
+    let others: Vec<Arc<Decompiled>> = shared
         .state()
         .decompiled
-        .get(&(printed.function, slot(other)))
-        .and_then(|decompiled| decompiled.clone().ok());
-    let (Some(decompiled), Some(declarations)) = (decompiled, database.declarations()) else {
+        .iter()
+        .filter(|((function, assume), _)| {
+            *function == printed.function && *assume != printed.assume
+        })
+        .filter_map(|(_, decompiled)| decompiled.clone().ok())
+        .collect();
+    let Some(declarations) = database.declarations() else {
         return printed.unresolved.clone();
     };
     let frames = types::frame_structs(database, edits, printed.entry);
-    let every = ranked::every(&decompiled.l2);
-    let there: Vec<Edit> = ranked::ranked(&decompiled.l2, edits, declarations, &frames, &every)
-        .unresolved
-        .into_iter()
-        .map(|unresolved| unresolved.edit)
-        .collect();
-    printed
-        .unresolved
-        .iter()
-        .filter(|unresolved| there.contains(&unresolved.edit))
-        .cloned()
-        .collect()
+    let mut unresolved = printed.unresolved.clone();
+    for decompiled in others {
+        let every = ranked::every(&decompiled.l2);
+        let there: Vec<Edit> = ranked::ranked(&decompiled.l2, edits, declarations, &frames, &every)
+            .unresolved
+            .into_iter()
+            .map(|unresolved| unresolved.edit)
+            .collect();
+        unresolved.retain(|unresolved| there.contains(&unresolved.edit));
+    }
+    unresolved
 }
 
-/// Function `function`'s C in `view` printed with `edits` from its kept
+/// Function `function`'s C under `assume` printed with `edits` from its kept
 /// decompilation (decompiled first if it is not yet, as [`document`]),
 /// kept nowhere.
 ///
 /// # Errors
 ///
-/// The function does not decompile or print in `view`.
+/// The function does not decompile or print under `assume`.
 pub(crate) fn print_with(
     shared: &Shared,
     database: &Database<'_>,
     function: FunctionId,
-    view: View,
+    assume: Assumptions,
     edits: &Edits,
 ) -> Result<Document, String> {
-    document(shared, database, function, view)?;
+    document(shared, database, function, assume)?;
     let decompiled = shared
         .state()
         .decompiled
-        .get(&(function, slot(view)))
+        .get(&(function, assume))
         .cloned()
         .ok_or_else(|| "the function is being analysed again".to_owned())??;
-    let located = located(shared, database, function, view, &decompiled);
+    let located = located(shared, database, function, assume, &decompiled);
     document::print(
         database,
         function,
-        view,
+        assume,
         &decompiled,
         edits,
         &shared.style(),
@@ -1141,23 +1139,23 @@ pub(crate) fn print_with(
     )
 }
 
-/// The locations of `decompiled` (function `function` in `view`) where
+/// The locations of `decompiled` (function `function` under `assume`) where
 /// documents carry them ([`Shared::locations`]): made once per
 /// decompilation, `None` where the function does not lift again.
 fn located(
     shared: &Shared,
     database: &Database<'_>,
     function: FunctionId,
-    view: View,
+    assume: Assumptions,
     decompiled: &Arc<Decompiled>,
 ) -> Option<Arc<Locations>> {
     if !shared.locations.load(Ordering::Relaxed) {
         return None;
     }
-    locations(shared, database, function, view, decompiled)
+    locations(shared, database, function, assume, decompiled)
 }
 
-/// The locations of `decompiled` (function `function` in `view`), whatever
+/// The locations of `decompiled` (function `function` under `assume`), whatever
 /// the options say (a debugger's frame asks for them): made once per
 /// decompilation and kept as documents keep them, `None` where the
 /// function does not lift again.
@@ -1165,17 +1163,17 @@ pub(crate) fn locations(
     shared: &Shared,
     database: &Database<'_>,
     function: FunctionId,
-    view: View,
+    assume: Assumptions,
     decompiled: &Arc<Decompiled>,
 ) -> Option<Arc<Locations>> {
-    let key = (function, slot(view));
+    let key = (function, assume);
     if let Some((of, located)) = shared.state().located.get(&key)
         && Arc::ptr_eq(of, decompiled)
     {
         return located.clone();
     }
     let located = database
-        .locations(function, view, &[], decompiled)
+        .locations(function, assume, &[], decompiled)
         .map(Arc::new);
     shared
         .state()

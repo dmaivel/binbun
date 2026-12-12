@@ -1,10 +1,10 @@
-//! Values the protocol carries besides writes: the view, the revision, a
-//! history entry, a change's edits.
+//! Values the protocol carries besides writes: the assumptions, the
+//! revision, a history entry, a change's edits.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use binbun_session::journal::{ChangeId, HistoryEntry, PublicKey, Skipped};
-use binbun_session::{Revision, Session, Stage, View};
+use binbun_session::{Assumptions, Revision, Session, Stage};
 use serde::{Deserialize, Serialize};
 
 use crate::hex;
@@ -24,32 +24,29 @@ pub const fn stage_number(stage: Stage) -> u8 {
     }
 }
 
-/// The view a document is printed in (`binbun_session::View`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Viewed {
-    /// What the machine code does (`binbun decompile`'s default).
-    #[default]
-    Exact,
-    /// For reading.
-    Reading,
+/// The assumptions a document is decompiled under
+/// (`binbun_session::Assumptions`), sent as text: `"all"` (the default),
+/// `"none"`, or their names parted by commas (`"canonical,futex"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AssumeData(pub Assumptions);
+
+impl Default for AssumeData {
+    fn default() -> Self {
+        Self(Assumptions::ALL)
+    }
 }
 
-impl Viewed {
-    /// The session's view.
-    pub const fn view(self) -> View {
-        match self {
-            Self::Exact => View::Exact,
-            Self::Reading => View::Reading,
-        }
+impl Serialize for AssumeData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
     }
+}
 
-    /// `view` as this.
-    pub const fn of(view: View) -> Self {
-        match view {
-            View::Exact => Self::Exact,
-            View::Reading => Self::Reading,
-        }
+impl<'de> Deserialize<'de> for AssumeData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Assumptions::parse(&String::deserialize(deserializer)?)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 

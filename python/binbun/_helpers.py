@@ -265,7 +265,7 @@ class _Look:
         return None if db is None or entry is None else db.functions.get_at(entry)
 
     def line(self, function: Function, number: int) -> CLine | None:
-        """Line ``number`` of ``function``'s C (the database's view),
+        """Line ``number`` of ``function``'s C (under the database's assumptions),
         decompiled once per call."""
         if function.entry not in self.decompiled:
             try:

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use binbun::calls::{Kind as CallKind, Node};
 use binbun::cfg::{Exit, FunctionId};
 use binbun::corrections::instruction_length;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_loader::Image;
 use binbun_x86::{Mode, RegisterClass, Value};
 
@@ -27,20 +27,24 @@ pub(super) struct Statement {
     pub(super) calls: Vec<u64>,
 }
 
-/// A statement step from the static `address`, its lines `view`'s.
+/// A statement step from the static `address`, its lines `assume`'s.
 ///
 /// # Errors
 ///
 /// No function of the analysis holds it, or the function does not print.
-pub(super) fn statement(session: &Session, view: View, address: u64) -> Result<Statement, String> {
+pub(super) fn statement(
+    session: &Session,
+    assume: Assumptions,
+    address: u64,
+) -> Result<Statement, String> {
     let function = debug::function_holding(session, address)
         .ok_or_else(|| format!("no function of the analysis holds {address:#x}"))?;
-    let document = session.document_here(function.id, view)?;
+    let document = session.document_here(function.id, assume)?;
     let here: HashSet<usize> = document.lines_of(address).collect();
     let returns = exits(session, function.id, |exit| matches!(exit, Exit::Return));
     let entries = (0..document.lines().len())
         .filter(|line| !here.contains(line))
-        .flat_map(|line| debug::line_entries(session, function.id, view, line))
+        .flat_map(|line| debug::line_entries(session, function.id, assume, line))
         .filter(|entry| !returns.contains(entry))
         .collect();
     Ok(Statement {
@@ -53,11 +57,15 @@ pub(super) fn statement(session: &Session, view: View, address: u64) -> Result<S
 
 /// Where a step into the function holding the static `address` (its entry,
 /// a call's target) stops: the entry instructions of its lines past the
-/// signature (where its prologue's are), in `view`. None if no function
+/// signature (where its prologue's are), under `assume`. None if no function
 /// holds it, it is an import's thunk (a PLT stub, its C only the jump to
 /// the import), or it has no C there (it does not print, no line is
 /// entered).
-pub(super) fn callee(session: &Session, view: View, address: u64) -> Option<BTreeSet<u64>> {
+pub(super) fn callee(
+    session: &Session,
+    assume: Assumptions,
+    address: u64,
+) -> Option<BTreeSet<u64>> {
     let function = debug::function_holding(session, address)?;
     let thunk = session
         .database()?
@@ -68,10 +76,10 @@ pub(super) fn callee(session: &Session, view: View, address: u64) -> Option<BTre
     if thunk {
         return None;
     }
-    let document = session.document_here(function.id, view).ok()?;
+    let document = session.document_here(function.id, assume).ok()?;
     let entries: BTreeSet<u64> = (0..document.lines().len())
         .filter(|&line| line != document.definition)
-        .flat_map(|line| debug::line_entries(session, function.id, view, line))
+        .flat_map(|line| debug::line_entries(session, function.id, assume, line))
         .collect();
     (!entries.is_empty()).then_some(entries)
 }

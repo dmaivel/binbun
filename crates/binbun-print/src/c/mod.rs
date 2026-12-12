@@ -139,12 +139,12 @@
 //!
 //! A value the architecture leaves undefined (SHRD's OF), which
 //! processors set differently, is never a constant: a `binbun_defs.h` helper
-//! no compiler folds (`binbun_undefined_bool()`), or in the reading view
+//! no compiler folds (`binbun_undefined_bool()`), or with `__asm` blocks
 //! ([`Opaque::Asm`]) a register-style name declared from it
 //! (`_OF_undefined`), with a comment naming the instruction
 //! ([`Counts::unknowns`]). What a call leaves in a register, an entry
 //! value no parameter holds and lowering's fallback are named in both
-//! views (`_RDX_clobbered`, `_RCX_entry`, `_unknown`); the reading view
+//! modes (`_RDX_clobbered`, `_RCX_entry`, `_unknown`); [`Opaque::Asm`]
 //! leaves a local merged from several paths unassigned on a path that
 //! would give it one. Values at a landing pad or read before any write
 //! print as `0`, counted.
@@ -169,7 +169,7 @@ pub use memory::string_literal;
 pub use plan::{Cost, Plan, Planner, planned};
 pub use thread::ThreadPointer;
 pub use unknown::Unknowns;
-pub use unlifted::{Opaque, Unlifted};
+pub use unlifted::{Mode, Opaque, Unlifted};
 
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -388,7 +388,7 @@ impl Image for Unnamed {
 /// `function` as a C translation unit, under `style`'s presentation
 /// options, with intrinsic names from `declarations` and the names of
 /// functions and globals at addresses, and the read-only data, from
-/// `image`; its instructions without semantics as `opaque` says. Its
+/// `image`, as `mode` says. Its
 /// conversions are planned first ([`Planner`]), each local's signedness
 /// chosen on the plan where L2 leaves it free
 /// ([`Planner::choose_signs`]) and each local byte or `void` pointer's
@@ -404,10 +404,10 @@ pub fn function(
     declarations: &Declarations,
     style: &Style,
     image: &dyn Image,
-    opaque: Opaque,
+    mode: Mode,
 ) -> Result<Printed, PrintError> {
-    let function = shown(function, opaque);
-    let mut planner = Planner::new(&function, declarations, style, image, opaque)?;
+    let function = shown(function, mode.opaque);
+    let mut planner = Planner::new(&function, declarations, style, image, mode)?;
     planner.choose_signs()?;
     planner.choose_pointees()?;
     planned(
@@ -415,14 +415,14 @@ pub fn function(
         declarations,
         style,
         image,
-        opaque,
+        mode,
         planner.into_plan(),
     )
 }
 
-/// `function` as view `opaque` prints it: the reading view leaves a
-/// merged local unassigned on the paths where it would be given a named
-/// unknown value.
+/// `function` as `opaque` prints it: [`Opaque::Asm`] leaves a merged
+/// local unassigned on the paths where it would be given a named unknown
+/// value.
 pub fn shown(function: &Function, opaque: Opaque) -> Cow<'_, Function> {
     match opaque {
         Opaque::Asm => {
@@ -485,7 +485,7 @@ pub fn definitions(
 ) -> Result<Document, PrintError> {
     let function = Function::new(0, types.clone());
     let image = Unnamed(long_width);
-    let mut printer = Printer::new(&function, declarations, style, &image, Opaque::Calls)?;
+    let mut printer = Printer::new(&function, declarations, style, &image, Mode::default())?;
     for &id in ids {
         printer.aggregate_specifier(id)?;
     }
@@ -511,7 +511,7 @@ pub fn declaration(
 ) -> Result<Document, PrintError> {
     let function = Function::new(0, types.clone());
     let image = Unnamed(long_width);
-    let mut printer = Printer::new(&function, declarations, style, &image, Opaque::Calls)?;
+    let mut printer = Printer::new(&function, declarations, style, &image, Mode::default())?;
     let mut line = printer.declare(ty, vec![Doc::name(TokenKind::Global, name, false, None)])?;
     line.push(Doc::punct(";", None));
     Ok(Document {
@@ -535,7 +535,7 @@ pub fn type_names(
 ) -> Result<Vec<Option<Document>>, PrintError> {
     let function = Function::new(0, types.clone());
     let image = Unnamed(long_width);
-    let mut printer = Printer::new(&function, declarations, style, &image, Opaque::Calls)?;
+    let mut printer = Printer::new(&function, declarations, style, &image, Mode::default())?;
     Ok(types
         .iter()
         .map(|(id, _)| {
@@ -839,6 +839,9 @@ struct Printer<'a> {
     image: &'a dyn Image,
     /// How instructions without semantics print.
     opaque: Opaque,
+    /// Whether floating-point operations run in the default environment
+    /// ([`Mode::float_defaults`]).
+    float_defaults: bool,
     /// The variables the printed code reads (not only instructions
     /// without semantics: [`unlifted::printed_reads`]).
     printed_reads: BTreeSet<VarId>,
@@ -884,8 +887,9 @@ struct Printer<'a> {
     /// `frame_<function>`, and laid out without C's tail padding counting.
     frame_types: BTreeSet<TypeId>,
     /// Whether what a pointer points to is spelled as a type of
-    /// alignment 1 ([`Printer::declare_target`]): the exact output's
-    /// accesses are the machine's, which ask no alignment.
+    /// alignment 1 ([`Printer::declare_target`]): unless the C assumes
+    /// aligned accesses ([`Mode::aligned`]), its accesses are the
+    /// machine's, which ask no alignment.
     unaligned: bool,
     /// The typedefs of alignment 1 made for pointer and enumeration
     /// types pointed to, in the order made: the type, the name, the
@@ -939,7 +943,7 @@ impl<'a> Printer<'a> {
         declarations: &'a Declarations,
         style: &'a Style,
         image: &'a dyn Image,
-        opaque: Opaque,
+        mode: Mode,
     ) -> Result<Self, PrintError> {
         let mut widths = Vec::with_capacity(f.exprs.len());
         for (index, expr) in (0..).zip(&f.exprs) {
@@ -960,7 +964,7 @@ impl<'a> Printer<'a> {
             vars: printed_reads,
             unprinted,
         } = unlifted::printed_reads(f, declarations);
-        let register_vars = match opaque {
+        let register_vars = match mode.opaque {
             Opaque::Asm => unlifted::register_names(f, declarations, image, &printed_reads),
             Opaque::Calls => BTreeMap::new(),
         };
@@ -973,7 +977,8 @@ impl<'a> Printer<'a> {
             declarations,
             style,
             image,
-            opaque,
+            opaque: mode.opaque,
+            float_defaults: mode.float_defaults,
             printed_reads,
             unprinted,
             scoped,
@@ -1033,11 +1038,11 @@ impl<'a> Printer<'a> {
         declarations: &'a Declarations,
         style: &'a Style,
         image: &'a dyn Image,
-        opaque: Opaque,
+        mode: Mode,
         ledger: plan::Ledger,
     ) -> Result<Self, PrintError> {
-        let mut printer = Self::new(f, declarations, style, image, opaque)?;
-        printer.unaligned = opaque == Opaque::Calls;
+        let mut printer = Self::new(f, declarations, style, image, mode)?;
+        printer.unaligned = !mode.aligned;
         for (&var, ty) in ledger.types() {
             let id = printer.types.intern(ty.clone());
             printer.var_types.insert(var, id);

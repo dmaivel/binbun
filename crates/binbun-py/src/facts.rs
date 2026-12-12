@@ -1,5 +1,5 @@
 //! What binbun answers about a function, each a question the session's
-//! lanes answer (kept per function, view and question): verification,
+//! lanes answer (kept per function, assumptions and question): verification,
 //! why its variables are as they are, origins, a run, the stages of its
 //! decompilation. Waited for with the GIL released; Ctrl-C cancels the
 //! question.
@@ -15,14 +15,14 @@ use binbun::queries::verify::{Difference, Verdict};
 use binbun::run::{self, ExampleState, Stop};
 use binbun::stages::Level;
 use binbun_ast::ir::Node;
-use binbun_protocol::Viewed;
+use binbun_protocol::AssumeData;
 use binbun_protocol::talk::{EvidenceRefData, VariableData};
-use binbun_session::{Answer, Question, Unanswered, View};
+use binbun_session::{Answer, Assumptions, Question, Unanswered};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 
-use crate::database::{decompile, view_object};
+use crate::database::{assume_object, decompile};
 use crate::document::{CDocument, CToken, CVariable};
 use crate::errors::{Raise, named};
 use crate::functions::Function;
@@ -30,7 +30,7 @@ use crate::ir;
 use crate::remote::cited;
 use crate::wait::wait_for;
 
-/// Asks `question` of `function` in `view` and waits for the answer.
+/// Asks `question` of `function` under `assume` and waits for the answer.
 ///
 /// # Errors
 ///
@@ -39,12 +39,12 @@ use crate::wait::wait_for;
 fn ask(
     py: Python<'_>,
     function: &Function,
-    view: View,
+    assume: Assumptions,
     question: Question,
     timeout: Option<f64>,
 ) -> PyResult<Answer> {
     let (session, id) = function.resolve(py)?;
-    let asked = session.ask(id, view, question);
+    let asked = session.ask(id, assume, question);
     let waited = wait_for(
         py,
         timeout,
@@ -71,14 +71,14 @@ fn mismatched(py: Python<'_>) -> PyErr {
 
 /// Whether a function's C does what its machine code does: the
 /// differential check's verdict (`binbun verify`). As evidence
-/// (`evidence=[...]`): the verdict of its function in its view.
+/// (`evidence=[...]`): the verdict of its function under its assumptions.
 #[pyclass(frozen, module = "binbun._native")]
 #[derive(Debug)]
 pub(crate) struct Verification {
     /// The function.
     #[pyo3(get)]
     function: Function,
-    view: View,
+    assume: Assumptions,
     /// `agreed`, `differs` or `not_checkable`.
     #[pyo3(get)]
     verdict: &'static str,
@@ -135,40 +135,40 @@ impl Verification {
         }
     }
 
-    /// The view checked.
+    /// The assumptions checked under.
     #[getter]
-    fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        view_object(py, self.view)
+    fn assume<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        assume_object(py, self.assume)
     }
 
-    /// What it is cited as: its function's verdict in its view.
+    /// What it is cited as: its function's verdict under its assumptions.
     fn _cite(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         cited(
             py,
             &EvidenceRefData::Verification {
                 function: self.function.entry,
-                view: Viewed::of(self.view),
+                assume: AssumeData(self.assume),
             },
         )
     }
 }
 
-/// `function` checked in `view`.
+/// `function` checked under `assume`.
 pub(crate) fn verify(
     py: Python<'_>,
     function: &Function,
-    view: View,
+    assume: Assumptions,
     profile: Option<&str>,
     timeout: Option<f64>,
 ) -> PyResult<Verification> {
     let profile = processor(profile)?;
     let label = profile.as_ref().map(|profile| profile.label());
-    let Answer::Verified(v) = ask(py, function, view, Question::Verify(profile), timeout)? else {
+    let Answer::Verified(v) = ask(py, function, assume, Question::Verify(profile), timeout)? else {
         return Err(mismatched(py));
     };
     let mut out = Verification {
         function: Function::new(&function.db, v.entry),
-        view: v.view,
+        assume: v.assume,
         verdict: "agreed",
         states: 0,
         agreed: 0,
@@ -225,7 +225,7 @@ pub(crate) struct Explanation {
 }
 
 /// Why one variable has its type and name. As evidence (`evidence=[...]`):
-/// why its variable has them, in the view asked (the return value's item
+/// why its variable has them, under the assumptions asked (the return value's item
 /// names no variable: not cited).
 #[pyclass(frozen, module = "binbun._native")]
 #[derive(Clone, Debug)]
@@ -233,8 +233,8 @@ pub(crate) struct ExplanationItem {
     /// Its function.
     #[pyo3(get)]
     function: Function,
-    /// The view asked.
-    view: View,
+    /// The assumptions asked under.
+    assume: Assumptions,
     /// The L2 variable, if it is one (not the return value).
     #[pyo3(get)]
     var: Option<u32>,
@@ -274,10 +274,10 @@ impl ExplanationItem {
         )
     }
 
-    /// The view asked: a `View`.
+    /// The assumptions asked under: a `frozenset` of `Assumption`s.
     #[getter]
-    fn view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        view_object(py, self.view)
+    fn assume<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        assume_object(py, self.assume)
     }
 
     /// What it is cited as: why its variable has its type and name.
@@ -292,7 +292,7 @@ impl ExplanationItem {
         cited(
             py,
             &EvidenceRefData::Why {
-                view: Viewed::of(self.view),
+                assume: AssumeData(self.assume),
                 variable: VariableData {
                     function: self.function.entry,
                     origins: origins.clone(),
@@ -334,21 +334,22 @@ const fn type_source(source: &Source) -> &'static str {
     }
 }
 
-/// Why `function`'s variables in `view` are as they are.
+/// Why `function`'s variables under `assume` are as they are.
 pub(crate) fn why(
     py: Python<'_>,
     function: &Function,
-    view: View,
+    assume: Assumptions,
     timeout: Option<f64>,
 ) -> PyResult<Explanation> {
-    let Answer::Explained(explained) = ask(py, function, view, Question::Explain, timeout)? else {
+    let Answer::Explained(explained) = ask(py, function, assume, Question::Explain, timeout)?
+    else {
         return Err(mismatched(py));
     };
     let explanation = explained.map_err(|message| Raise::Decompile.err(py, message))?;
     let (session, id) = function.resolve(py)?;
     // Its variables' identities are read from the decompilation its
     // document is printed from.
-    let documented = py.detach(|| session.document_view(id, view)).is_ok();
+    let documented = py.detach(|| session.document_under(id, assume)).is_ok();
     let of = Function::new(&function.db, explanation.entry);
     Ok(Explanation {
         function: of.clone(),
@@ -357,12 +358,12 @@ pub(crate) fn why(
             .iter()
             .map(|item| ExplanationItem {
                 function: of.clone(),
-                view,
+                assume,
                 var: item.var.map(|v| v.0),
                 identity: item
                     .var
                     .filter(|_| documented)
-                    .and_then(|var| session.variable(id, view, var).ok())
+                    .and_then(|var| session.variable(id, assume, var).ok())
                     .map(|variable| (variable.origins, variable.ordinal)),
                 name: item.name.clone(),
                 name_source: name_source(item.name_source),
@@ -468,12 +469,12 @@ fn origin_step(step: &Step) -> OriginStep {
 }
 
 /// Where the value `of` (a `CVariable`, or a `CToken`'s node) of
-/// `function` in `view` comes from.
+/// `function` under `assume` comes from.
 pub(crate) fn origins(
     py: Python<'_>,
     function: &Function,
     of: &Bound<'_, PyAny>,
-    view: View,
+    assume: Assumptions,
     timeout: Option<f64>,
 ) -> PyResult<Origins> {
     let start = if let Ok(variable) = of.cast::<CVariable>() {
@@ -487,7 +488,8 @@ pub(crate) fn origins(
     } else {
         return Err(PyTypeError::new_err("origins of a CVariable or a CToken"));
     };
-    let Answer::Origins(found) = ask(py, function, view, Question::Origins(start), timeout)? else {
+    let Answer::Origins(found) = ask(py, function, assume, Question::Origins(start), timeout)?
+    else {
         return Err(mismatched(py));
     };
     let found = found.map_err(|message| Raise::Decompile.err(py, message))?;
@@ -602,13 +604,13 @@ pub(crate) const fn stop_word(stop: &Stop) -> &'static str {
     }
 }
 
-/// `function` run in `view` from the example state `state` (TOML;
+/// `function` run under `assume` from the example state `state` (TOML;
 /// `None`: a scratch state).
 pub(crate) fn run(
     py: Python<'_>,
     function: &Function,
     state: Option<&str>,
-    view: View,
+    assume: Assumptions,
     profile: Option<&str>,
     timeout: Option<f64>,
 ) -> PyResult<Run> {
@@ -620,13 +622,13 @@ pub(crate) fn run(
     let label = profile.as_ref().map(|profile| profile.label());
     // The run is of the session's kept decompilation; the one printed
     // before and after it, held meanwhile, is that one if it is the same.
-    let before = decompile(py, &function.db, function.entry, view, timeout)?;
+    let before = decompile(py, &function.db, function.entry, assume, timeout)?;
     let question = Question::Run(Arc::new(state), profile);
-    let Answer::Ran(ran) = ask(py, function, view, question, timeout)? else {
+    let Answer::Ran(ran) = ask(py, function, assume, question, timeout)? else {
         return Err(mismatched(py));
     };
     let ran = ran.map_err(|message| Raise::Decompile.err(py, message))?;
-    let after = decompile(py, &function.db, function.entry, view, timeout)?;
+    let after = decompile(py, &function.db, function.entry, assume, timeout)?;
     let document = Arc::ptr_eq(&before.document.decompiled, &after.document.decompiled)
         .then(|| Py::new(py, after))
         .transpose()?;
@@ -723,14 +725,14 @@ const fn level_name(level: Level) -> &'static str {
     }
 }
 
-/// `function`'s stages in `view`.
+/// `function`'s stages under `assume`.
 pub(crate) fn stages(
     py: Python<'_>,
     function: &Function,
-    view: View,
+    assume: Assumptions,
     timeout: Option<f64>,
 ) -> PyResult<Stages> {
-    let Answer::Staged(staged) = ask(py, function, view, Question::Stages, timeout)? else {
+    let Answer::Staged(staged) = ask(py, function, assume, Question::Stages, timeout)? else {
         return Err(mismatched(py));
     };
     let staged = staged.map_err(|message| Raise::Decompile.err(py, message))?;

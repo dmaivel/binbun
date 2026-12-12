@@ -28,10 +28,12 @@ pub use crate::journal::talk::{
     Mention, Mentioned, Post, Proposal, Proposed, Rejection, Severity, Suggestion, SuggestionState,
     Talked, Thread,
 };
-use crate::journal::talk::{Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp};
+use crate::journal::talk::{
+    Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp, Under,
+};
 use crate::journal::{HistoryEntry, Journal, Key, OpId, Origin, PublicKey, Value};
 use crate::worker::State;
-use crate::{Answer, Edits, Error, Event, Question, Session, Variable, View};
+use crate::{Answer, Assumptions, Edits, Error, Event, Question, Session, Variable};
 
 /// A post to make ([`Session::post`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,8 +73,8 @@ pub enum Located {
     Line {
         /// The function.
         function: FunctionId,
-        /// The view.
-        view: View,
+        /// The assumptions.
+        assume: Assumptions,
         /// The line, from 0.
         line: Option<usize>,
     },
@@ -134,11 +136,6 @@ fn bounded(what: &str, text: &str, most: usize) -> Result<(), Error> {
 /// A conversation refusal.
 fn refuse(why: impl Into<String>) -> Error {
     Error::Conversation(why.into())
-}
-
-/// The view `reading` names.
-const fn view_of(reading: bool) -> View {
-    if reading { View::Reading } else { View::Exact }
 }
 
 impl Session {
@@ -799,7 +796,7 @@ impl Session {
     }
 
     /// Where `anchor` is now: its function by entry (decompiled first, in
-    /// the view a line names, to find the line printing its address).
+    /// the assumptions a line names, to find the line printing its address).
     /// [`Located::Detached`] if the function it names is gone, or before
     /// the functions are recovered.
     pub fn locate(&self, anchor: &Anchor) -> Located {
@@ -813,20 +810,20 @@ impl Session {
             }
             Anchor::Line {
                 function: entry,
-                reading,
+                assume: Under(assume),
                 address,
             } => {
                 let Some(id) = function(*entry) else {
                     return Located::Detached;
                 };
-                let view = view_of(*reading);
+                let assume = *assume;
                 let line = self
-                    .document_view(id, view)
+                    .document_under(id, assume)
                     .ok()
                     .and_then(|document| document.lines_of(*address).next());
                 Located::Line {
                     function: id,
-                    view,
+                    assume,
                     line,
                 }
             }
@@ -851,7 +848,7 @@ impl Session {
         }
     }
 
-    /// The function at `entry`, decompiled in the view `reading` names.
+    /// The function at `entry`.
     fn function_in(&self, entry: u64) -> Result<FunctionId, String> {
         self.database()
             .ok_or_else(|| "the functions are not recovered yet".to_owned())?
@@ -872,11 +869,10 @@ impl Session {
         reference: &EvidenceRef,
         timeout: Option<Duration>,
     ) -> Result<String, String> {
-        let asked = |entry: u64, reading: bool, question: Question| {
+        let asked = |entry: u64, assume: Assumptions, question: Question| {
             let id = self.function_in(entry)?;
-            let view = view_of(reading);
-            self.answers.forget(id, view, &question);
-            self.ask(id, view, question)
+            self.answers.forget(id, assume, &question);
+            self.ask(id, assume, question)
                 .wait(timeout)
                 .map_err(|why| format!("{why:?}"))
                 .map(|answer| (id, answer))
@@ -885,11 +881,11 @@ impl Session {
             EvidenceRef::Text(text) => Ok(text.clone()),
             EvidenceRef::Lines {
                 function,
-                reading,
+                assume: Under(assume),
                 lines,
             } => {
                 let id = self.function_in(*function)?;
-                let document = self.document_view(id, view_of(*reading))?;
+                let document = self.document_under(id, *assume)?;
                 let mut out = String::new();
                 for &line in lines {
                     let n = usize::try_from(line).map_err(|e| e.to_string())?;
@@ -900,10 +896,13 @@ impl Session {
                 }
                 Ok(out)
             }
-            EvidenceRef::Verification { function, reading } => {
+            EvidenceRef::Verification {
+                function,
+                assume: Under(assume),
+            } => {
                 // On the architecture: evidence others read is no one's
                 // processor setting.
-                let (_, answer) = asked(*function, *reading, Question::Verify(None))?;
+                let (_, answer) = asked(*function, *assume, Question::Verify(None))?;
                 let Answer::Verified(verification) = answer else {
                     return Err(format!("not a verification: {answer:?}"));
                 };
@@ -911,9 +910,9 @@ impl Session {
             }
             EvidenceRef::Why {
                 function,
-                reading,
+                assume: Under(assume),
                 variable,
-            } => self.why(*function, *reading, variable, &asked),
+            } => self.why(*function, *assume, variable, &asked),
             EvidenceRef::Xrefs { to } => {
                 let database = self
                     .database()
@@ -935,11 +934,11 @@ impl Session {
             EvidenceRef::Call { site } => self.call_line(*site, timeout),
             EvidenceRef::Line {
                 function,
-                reading,
+                assume: Under(assume),
                 address,
             } => {
                 let id = self.function_in(*function)?;
-                let document = self.document_view(id, view_of(*reading))?;
+                let document = self.document_under(id, *assume)?;
                 let line = document
                     .lines_of(*address)
                     .next()
@@ -953,15 +952,14 @@ impl Session {
     fn why(
         &self,
         entry: u64,
-        reading: bool,
+        assume: Assumptions,
         variable: &Variable,
-        asked: &dyn Fn(u64, bool, Question) -> Result<(FunctionId, Answer), String>,
+        asked: &dyn Fn(u64, Assumptions, Question) -> Result<(FunctionId, Answer), String>,
     ) -> Result<String, String> {
-        let view = view_of(reading);
         let id = self.function_in(entry)?;
         // Its variables are known once its document is.
-        self.document_view(id, view)?;
-        let (_, answer) = asked(entry, reading, Question::Explain)?;
+        self.document_under(id, assume)?;
+        let (_, answer) = asked(entry, assume, Question::Explain)?;
         let Answer::Explained(explained) = answer else {
             return Err(format!("not an explanation: {answer:?}"));
         };
@@ -971,7 +969,7 @@ impl Session {
             .iter()
             .find(|item| {
                 item.var
-                    .and_then(|var| self.variable(id, view, var).ok())
+                    .and_then(|var| self.variable(id, assume, var).ok())
                     .is_some_and(|found| found == *variable)
             })
             .ok_or_else(|| "no such variable now".to_owned())?;
@@ -992,9 +990,9 @@ impl Session {
         let id = *callers
             .first()
             .ok_or_else(|| format!("no function holds {site:#x}"))?;
-        let view = self.view;
+        let assume = self.assume;
         let answer = self
-            .ask(id, view, Question::Callees)
+            .ask(id, assume, Question::Callees)
             .wait(timeout)
             .map_err(|why| format!("{why:?}"))?;
         let Answer::Calls(calls) = answer else {

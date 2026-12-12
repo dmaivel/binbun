@@ -17,7 +17,7 @@ mod common;
 
 use binbun_ast::ir::{Callee, Function, Stmt};
 use binbun_ast::types::{Enumeration, Type};
-use binbun_print::c::{self, Opaque};
+use binbun_print::c::{self, Mode, Opaque};
 use binbun_print::layout;
 use binbun_print::style::Style;
 use binbun_semantics::ir::Binary;
@@ -189,10 +189,11 @@ fn function() -> Function {
     b.done(body)
 }
 
-/// `f` printed in the view `opaque` stands for, `open` the callee's name.
+/// `f` printed with `opaque`, aligned and in the default floating-point
+/// environment where that is `__asm` blocks (as under every assumption), `open` the callee's name.
 fn printed(f: &Function, opaque: Opaque) -> String {
     let image = |address: u64| (address == 0x2000).then(|| "open".to_owned());
-    let printed = c::function(f, &DECLARATIONS, &Style::kr(), &image, opaque).unwrap();
+    let printed = c::function(f, &DECLARATIONS, &Style::kr(), &image, mode(opaque)).unwrap();
     assert_eq!(printed.counts.unplanned, 0);
     layout::render(&printed.document, &Style::kr())
 }
@@ -319,5 +320,16 @@ fn values_of_an_enumeration_are_declared_with_its_tag() {
         let text = printed(&typed_only("ACCESS_MASK"), opaque);
         assert!(!text.contains("enum "), "{text}");
         assert!(text.contains("uint32_t ACCESS_MASK(uint32_t a1)"), "{text}");
+    }
+}
+
+/// The mode printing with `opaque`, as every assumption has it where that
+/// is `__asm` blocks.
+fn mode(opaque: Opaque) -> Mode {
+    let assumed = opaque == Opaque::Asm;
+    Mode {
+        opaque,
+        aligned: assumed,
+        float_defaults: assumed,
     }
 }

@@ -35,10 +35,31 @@ pub enum Opaque {
     /// instruction a line, and what later code reads of them as variables
     /// named after the register as the code reads it (`_EAX`, `_K1`,
     /// `_ZMM17`), declared as the other locals are. No
-    /// compiler takes it. The reading view's: a local merged from several
-    /// paths is also left unassigned where it would take what a call left
+    /// compiler takes it. A local merged from several paths is also left
+    /// unassigned where it would take what a call left
     /// (`unknown::unassigned`).
     Asm,
+}
+
+/// How a function prints ([`function`](super::function)): what the C
+/// takes for granted, and how it says what C cannot. The default: nothing
+/// taken for granted, C that compiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Mode {
+    /// How instructions without semantics and the values the
+    /// architecture leaves undefined print.
+    pub opaque: Opaque,
+    /// Whether what a pointer points to is C's own type (`int32_t *`),
+    /// which asks its alignment of the address, the accesses assumed
+    /// aligned; else a type of alignment 1 (`binbun_i32_u *`).
+    pub aligned: bool,
+    /// Whether floating-point operations are assumed to run in the
+    /// default environment (every exception masked, to nearest) with a
+    /// float converted to an integer in its range: comparisons with C's
+    /// operators and conversions as casts or `lrint`; else
+    /// `binbun_defs.h`'s and the compiler's helpers that do what the
+    /// machine does in any.
+    pub float_defaults: bool,
 }
 
 /// An instruction without semantics, as the listing shows it.

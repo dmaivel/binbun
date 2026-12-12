@@ -21,7 +21,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::database::{Address, Db, view_of};
+use crate::database::{Address, Db, assume_of};
 use crate::errors::{Raise, named};
 use crate::functions::{Function, engine};
 use crate::remote::cited;
@@ -419,9 +419,9 @@ impl Bytes {
 
     /// The lines with `text` (a regular expression if `regex`; its case
     /// ignored unless `case`): of the listing as shown (`where="listing"`)
-    /// or of every function's C in `view` (`where="c"`, decompiling every
+    /// or of every function's C under `assume` (`where="c"`, decompiling every
     /// function not yet).
-    #[pyo3(signature = (text, *, r#where = "listing", regex = false, case = false, view = None))]
+    #[pyo3(signature = (text, *, r#where = "listing", regex = false, case = false, assume = None))]
     fn find_text(
         &self,
         py: Python<'_>,
@@ -429,7 +429,7 @@ impl Bytes {
         r#where: &str,
         regex: bool,
         case: bool,
-        view: Option<&Bound<'_, PyAny>>,
+        assume: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<TextHit>> {
         let matcher = Matcher::new(&Query {
             text: text.to_owned(),
@@ -449,8 +449,8 @@ impl Bytes {
                 session.search_text(Some(&listing), None, &matcher, &quiet())
             }
             "c" => {
-                let view = view_of(view, self.db.view)?;
-                session.search_text(None, Some(view), &matcher, &quiet())
+                let assume = assume_of(assume, self.db.assume)?;
+                session.search_text(None, Some(assume), &matcher, &quiet())
             }
             other => {
                 return Err(PyValueError::new_err(format!(

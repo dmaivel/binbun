@@ -17,11 +17,24 @@ class Stage(enum.IntEnum):
     WARMED = 6
 
 
-class View(enum.Enum):
-    """Which C: the exact C, or the reading view (checks assumed away)."""
+class Assumption(enum.Enum):
+    """An assumption C may be decompiled under (``binbun --help`` states
+    each). A ``frozenset`` of them is a document's ``assume``; ``assume=``
+    takes ``"all"`` (every one, the default), ``"none"`` (the C as the
+    machine code does it, every fault included), names parted by commas,
+    one of these, or an iterable of them."""
 
-    EXACT = "exact"
-    READING = "reading"
+    CANONICAL = "canonical"
+    STACK_ALIGNMENT = "stack-alignment"
+    RETURN_AUTHENTICATION = "return-authentication"
+    FLOAT_DEFAULTS = "float-defaults"
+    EMPTY_X87 = "empty-x87"
+    STACK_PROTECTOR = "stack-protector"
+    FUTEX = "futex"
+    FRAME_REACH = "frame-reach"
+    KEPT_REGISTERS = "kept-registers"
+    PASSED_ON = "passed-on"
+    ARGUMENTS_IN_ORDER = "arguments-in-order"
 
 
 class Format(enum.Enum):

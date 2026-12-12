@@ -35,14 +35,14 @@ use binbun_ssa::stack::Stack;
 use super::{Lowered, constant, defined_at, lower, values_of};
 use crate::Database;
 use crate::cfg::FunctionId;
-use crate::decompile::View;
+use crate::decompile::Assumptions;
 use crate::references::Kind as Reference;
 
 /// How far a query goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Query {
-    /// The view the function is decompiled in.
-    pub view: View,
+    /// The assumptions the function is decompiled under.
+    pub assume: Assumptions,
     /// How many functions away the chains go (0: this function only).
     pub depth: usize,
     /// The most steps of all the chains of one query, other functions'
@@ -53,7 +53,7 @@ pub struct Query {
 impl Default for Query {
     fn default() -> Self {
         Self {
-            view: View::Exact,
+            assume: Assumptions::NONE,
             depth: 1,
             steps: 128,
         }
@@ -239,14 +239,14 @@ const NESTING: usize = 32;
 ///
 /// # Errors
 ///
-/// The function cannot be decompiled in the view.
+/// The function cannot be decompiled under the assumptions.
 pub fn origins(
     database: &Database<'_>,
     id: FunctionId,
     start: Start,
     query: &Query,
 ) -> Result<Origins, String> {
-    let (lowered, _) = lower(database, id, query.view, &[])?;
+    let (lowered, _) = lower(database, id, query.assume, &[])?;
     let mut budget = query.steps;
     Ok(origins_lowered(
         database,
@@ -701,7 +701,7 @@ impl<'a> Tracer<'a> {
         if *budget == 0 {
             return None;
         }
-        let (lowered, _) = lower(self.database, id, self.query.view, &[]).ok()?;
+        let (lowered, _) = lower(self.database, id, self.query.assume, &[]).ok()?;
         let tracer = Tracer::new(self.database, &lowered, self.query, self.depth - 1);
         let value = pick(&tracer)?;
         Some(Box::new(tracer.backward(value, 0, budget)))

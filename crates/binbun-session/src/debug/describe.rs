@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_debugger::frames::Frame;
 use binbun_debugger::memory::{Kind, Mapping};
 use binbun_debugger::target::Target;
@@ -200,15 +200,18 @@ pub(crate) fn permissions(mapping: &Mapping) -> String {
 /// share one). The mappings are the target's own, kept per stop.
 #[derive(Debug)]
 pub struct Describer {
-    view: View,
+    assume: Assumptions,
     /// The frames, once read, with the generation they are of.
     frames: Option<(u64, Vec<Frame>)>,
 }
 
 impl Describer {
-    /// A describer whose C lines are of the documents in `view`.
-    pub const fn new(view: View) -> Self {
-        Self { view, frames: None }
+    /// A describer whose C lines are of the documents under `assume`.
+    pub const fn new(assume: Assumptions) -> Self {
+        Self {
+            assume,
+            frames: None,
+        }
     }
 
     /// The frames of the thread that stopped, read once per stop.
@@ -322,7 +325,7 @@ impl Describer {
                     .as_ref()
                     .is_none_or(|(mapping, _)| mapping.permissions.execute);
                 if code {
-                    line = line_of(session, found.id, self.view, at);
+                    line = line_of(session, found.id, self.assume, at);
                 }
             } else if let Some((there, label)) = name_at(session, at)
                 && holder.as_ref().is_none_or(|(_, start)| *start <= there)
@@ -428,7 +431,7 @@ fn name_at(session: &Session, address: u64) -> Option<(u64, String)> {
 }
 
 /// What the live `address` is ([the module](self)), the C line of the
-/// documents in `view`; the database's facts with `session`.
+/// documents under `assume`; the database's facts with `session`.
 ///
 /// # Errors
 ///
@@ -436,8 +439,8 @@ fn name_at(session: &Session, address: u64) -> Option<(u64, String)> {
 pub fn describe(
     session: Option<&Session>,
     target: &mut Target,
-    view: View,
+    assume: Assumptions,
     address: u64,
 ) -> Result<AddressInfo, Error> {
-    Describer::new(view).describe(session, target, address)
+    Describer::new(assume).describe(session, target, address)
 }

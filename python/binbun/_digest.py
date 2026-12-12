@@ -49,29 +49,32 @@ Idioms:
   with db.suggestion("Name parse_args", rationale="walks argv, sets flags",
                      evidence=[db.xrefs.to_ea(f), f.verify()]):
       db.functions.set_name(f, "parse_args")    # recorded, not written: a suggestion to review
-  l2 = f.l2(view="reading")                     # its L2 as records (binbun.ir), for what the C does not say
+  l2 = f.l2()                                   # its L2 as records (binbun.ir), for what the C does not say
   [(a.points_to, a.index) for a in l2.accesses() if a.kind == "store"]  # each store's object, its index
 
 Functions: db.functions (len, iterate, [entry]) .get_at(ea) \
 .get_containing(ea) .get_by_name(name) .entries() .set_name(f, name) \
 .set_prototype(f, c) .create(ea) .remove(f). A Function: .entry .name \
 .user_name .name_source .prototype .ranges .blocks .callers() .callees() \
-.xrefs_to() .xrefs_from() .decompile(view="exact"|"reading") .why() \
+.xrefs_to() .xrefs_from() .decompile(assume=...) .why() \
 .verify() .stages().
-C: doc = f.decompile(), the reading view the user sees; for memory safety \
-and faults read and verify the exact C, f.decompile(view="exact") and \
-f.verify(view="exact"): the reading view assumes every address canonical \
-and the stack canary intact, so it hides those faults. doc.text, doc.lines (CLine: .number .text \
+C: doc = f.decompile(), the C the user sees, under every assumption \
+(binbun.Assumption; doc.assume); for memory safety and faults read and \
+verify the C under none, f.decompile(assume="none") and \
+f.verify(assume="none"): the assumptions take every address canonical \
+and the stack canary intact, so they hide those faults; assume= also \
+takes names, "canonical,stack-protector", or an iterable of \
+binbun.Assumption. doc.text, doc.lines (CLine: .number .text \
 .addresses .function), doc.variables (CVariable: .name .type .kind \
 .other_names), doc.variable("v1").rename("count"), .set_type("size_t") \
-(names as the window shows them; rename in the reading view the user sees: \
-an exact-view name reaches it only where it is unambiguous, else lands in \
+(names as the window shows them; rename in the C the user sees: a name \
+given under no assumption reaches it only where it is unambiguous, else lands in \
 .other_names), \
 doc.lines_of(ea) (the CLines made from ea).
 Why and checks: f.why().items (ExplanationItem: .name .type .source .clues), \
 f.verify().verdict ("agreed", "differs", "not_checkable").
 IR (binbun.ir, unstable: it changes with the engine): l2 = doc.l2, or \
-f.l2(view=...). l2.walk() .statements() .expressions(); match nodes on \
+f.l2(assume=...). l2.walk() .statements() .expressions(); match nodes on \
 their classes (ir.Assign, ir.If, ir.Load, ir.CallExpr, ...); a node's .kind \
 .parent .addresses .c_lines .text; an expression's .constant .points_to \
 (PointsTo: .variable .offset .room) .string; l2.node(token) is a CToken's \

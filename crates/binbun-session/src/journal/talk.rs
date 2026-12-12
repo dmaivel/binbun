@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use binbun::corrections::{Bounds, Item};
+use binbun::decompile::Assumptions;
 use serde::{Deserialize, Serialize};
 
 use super::register::{Entry, Register};
@@ -51,6 +52,34 @@ use crate::number::canonical;
 
 /// The most characters of a thread's quote.
 pub const MAX_QUOTE: usize = 200;
+
+/// The assumptions a function's C was decompiled under, as the log keeps
+/// them where it cites that C: a number, 0 for none and 1 for every one
+/// (what a log of an older binbun held as `false` and `true`), else one
+/// more than their bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Under(pub Assumptions);
+
+impl Serialize for Under {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let number = match self.0 {
+            Assumptions::NONE => 0,
+            Assumptions::ALL => 1,
+            other => other.bits() + 1,
+        };
+        serializer.serialize_u16(number)
+    }
+}
+
+impl<'de> Deserialize<'de> for Under {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(match u16::deserialize(deserializer)? {
+            0 => Assumptions::NONE,
+            1 => Assumptions::ALL,
+            number => Assumptions::from_bits(number - 1),
+        }))
+    }
+}
 
 /// The most bytes of a post's body, a suggestion's rationale, an
 /// evidence's text or quote.
@@ -79,8 +108,8 @@ pub enum Anchor {
     Line {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions it was decompiled under.
+        assume: Under,
         /// The line's first instruction.
         address: u64,
     },
@@ -529,8 +558,8 @@ pub enum EvidenceRef {
     Lines {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions it was decompiled under.
+        assume: Under,
         /// The lines.
         #[serde(deserialize_with = "wire::list::<_, u32, { wire::LIST }>")]
         lines: Vec<u32>,
@@ -539,15 +568,15 @@ pub enum EvidenceRef {
     Verification {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions it was decompiled under.
+        assume: Under,
     },
     /// Why a variable has its name and type (`binbun why`).
     Why {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions it was decompiled under.
+        assume: Under,
         /// The variable.
         variable: Variable,
     },
@@ -574,8 +603,8 @@ pub enum EvidenceRef {
     Line {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions it was decompiled under.
+        assume: Under,
         /// The line's first instruction.
         address: u64,
     },

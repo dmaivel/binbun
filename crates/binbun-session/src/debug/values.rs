@@ -124,7 +124,7 @@ impl Kind {
 }
 
 /// What a frame's values are read against: its function's document in
-/// the exact view (whose L2 has the types), and each type's C name.
+/// the C under no assumption (whose L2 has the types), and each type's C name.
 #[derive(Debug)]
 struct Scope {
     document: Arc<Document>,
@@ -164,7 +164,7 @@ pub enum VariableKind {
 /// is the function's, and its value at the frame.
 #[derive(Clone, Debug)]
 pub struct Variable {
-    /// The variable, of the exact view's L2.
+    /// The variable, of the L2 under no assumption.
     pub id: VarId,
     /// How it is the function's.
     pub kind: VariableKind,
@@ -246,7 +246,7 @@ impl Value {
         &self.name
     }
 
-    /// Its type, of the exact view's L2 of the frame's function.
+    /// Its type, of the L2 under no assumption of the frame's function.
     pub const fn type_id(&self) -> TypeId {
         self.ty
     }
@@ -1058,7 +1058,7 @@ fn type_names(session: &Session, document: &Document) -> Vec<Option<String>> {
 }
 
 /// Every variable of the function holding `frame`'s pc (its parameters,
-/// then its locals and frame objects, as the exact view's C names them),
+/// then its locals and frame objects, as the C under no assumption names them),
 /// each read where the location table says it is at the frame's pc: the
 /// first frame's pc on arrival (`How::Registers`), a caller's call (its
 /// return address less one). A variable no place is known to hold there
@@ -1093,7 +1093,7 @@ pub fn variables(
         ))
     })?;
     let document = session
-        .document_here(function.id, binbun::decompile::View::Exact)
+        .document_here(function.id, binbun::decompile::Assumptions::NONE)
         .map_err(Error::Scope)?;
     let scope = Arc::new(Scope {
         names: type_names(session, &document),

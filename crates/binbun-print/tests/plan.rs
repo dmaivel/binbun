@@ -13,7 +13,7 @@ mod common;
 
 use binbun_ast::ir::{Function, StmtId, VarId};
 use binbun_ast::types::Type;
-use binbun_print::c::{self, Opaque, Planner};
+use binbun_print::c::{self, Mode, Planner};
 use binbun_print::layout::render;
 use binbun_print::style::Style;
 use binbun_semantics::ir::Binary;
@@ -44,7 +44,7 @@ fn signed_compare() -> (Function, VarId, StmtId, StmtId) {
 /// `f` printed following `plan`, and its unplanned conversions.
 fn printed(f: &Function, plan: c::Plan) -> (String, usize) {
     let style = Style::kr();
-    let printed = c::planned(f, &DECLARATIONS, &style, &|_| None, Opaque::Calls, plan).unwrap();
+    let printed = c::planned(f, &DECLARATIONS, &style, &|_| None, Mode::default(), plan).unwrap();
     (render(&printed.document, &style), printed.counts.unplanned)
 }
 
@@ -52,7 +52,7 @@ fn printed(f: &Function, plan: c::Plan) -> (String, usize) {
 fn a_statement_costs_the_casts_it_prints() {
     let (f, _, set, branch) = signed_compare();
     let style = Style::kr();
-    let planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Opaque::Calls).unwrap();
+    let planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Mode::default()).unwrap();
     let plan = planner.into_plan();
     assert_eq!(plan.statement(set).casts, 0);
     assert_eq!(plan.statement(branch).casts, 1);
@@ -66,7 +66,7 @@ fn a_statement_costs_the_casts_it_prints() {
 fn a_local_planned_again_as_signed_needs_no_cast() {
     let (f, x, set, branch) = signed_compare();
     let style = Style::kr();
-    let mut planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Opaque::Calls).unwrap();
+    let mut planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Mode::default()).unwrap();
     planner.retype(x, Some(Type::Int(32)));
     planner.replan(&[set, branch]).unwrap();
     let plan = planner.into_plan();
@@ -81,12 +81,12 @@ fn a_local_planned_again_as_signed_needs_no_cast() {
 fn a_plan_that_does_not_hold_is_repaired_and_counted() {
     let (f, x, set, branch) = signed_compare();
     let style = Style::kr();
-    let mut outdated = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Opaque::Calls).unwrap();
+    let mut outdated = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Mode::default()).unwrap();
     // Retyped, its statements not planned again.
     outdated.retype(x, Some(Type::Int(32)));
     let (repaired, unplanned) = printed(&f, outdated.into_plan());
     assert!(unplanned > 0, "{repaired}");
-    let mut planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Opaque::Calls).unwrap();
+    let mut planner = Planner::new(&f, &DECLARATIONS, &style, &|_| None, Mode::default()).unwrap();
     planner.retype(x, Some(Type::Int(32)));
     planner.replan(&[set, branch]).unwrap();
     let (c, unplanned) = printed(&f, planner.into_plan());

@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::fault::{Fault, FaultKind};
 use crate::hex;
-use crate::types::Viewed;
+use crate::types::AssumeData;
 
 /// A variable as a client names it: its identity
 /// ([`binbun_session::Variable`]: what it was made from, which survives
-/// re-analysis) and the view whose document it was read from.
+/// re-analysis) and the assumptions of the document it was read from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariableRef {
     /// Its function's entry.
@@ -23,8 +23,8 @@ pub struct VariableRef {
     pub origins: Vec<String>,
     /// Its place among the function's variables made from the same.
     pub ordinal: usize,
-    /// The view it was read in.
-    pub view: Viewed,
+    /// The assumptions it was read under.
+    pub assume: AssumeData,
 }
 
 impl VariableRef {
@@ -483,7 +483,8 @@ fn function(session: &Session, entry: u64) -> Result<FunctionId, Fault> {
     })
 }
 
-/// Names `variable` `name`: found in its function's document of its view
+/// Names `variable` `name`: found in its function's document under its
+/// assumptions
 /// (decompiled first if it is not).
 fn rename_variable(
     session: &Session,
@@ -491,9 +492,9 @@ fn rename_variable(
     name: Option<&str>,
 ) -> Result<(), Fault> {
     let id = function(session, variable.function)?;
-    let view = variable.view.view();
+    let assume = variable.assume.0;
     let document = session
-        .document_view(id, view)
+        .document_under(id, assume)
         .map_err(|message| Fault::new(FaultKind::Decompile, message))?;
     let declarations = session
         .database()
@@ -504,7 +505,7 @@ fn rename_variable(
         .resolve(&document.decompiled.l2, declarations)
         .map_err(|why| Fault::new(FaultKind::NoVariable, why))?;
     session
-        .rename_variable_in(id, view, var, name)
+        .rename_variable_in(id, assume, var, name)
         .map_err(|error| Fault::session(&error, None))?;
     Ok(())
 }

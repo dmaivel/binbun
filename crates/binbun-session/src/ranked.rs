@@ -1,13 +1,13 @@
 //! The names the user's edits give the variables of a function's L2 in
-//! one view ([`ranked`]). A variable has candidates, in rank:
+//! one set of assumptions ([`ranked`]). A variable has candidates, in rank:
 //!
 //! 1. its own rename: an edit of its identity ([`Variable`]);
 //! 2. if it is one frame slot, the slot's only variable here: the rename
-//!    of a variable that is that slot, made in the other view;
+//!    of a variable that is that slot, made under other assumptions;
 //! 3. that slot's own name (the listing's);
 //! 4. the member at that slot of the frame struct the user typed the
 //!    frame as (the exact C's `struct main_frame`);
-//! 5. the renames, made in the other view, of variables made from a
+//! 5. the renames, made under other assumptions, of variables made from a
 //!    value, an instruction or a register this one is made from too.
 //!
 //! It prints its own rename, else the name of the best rank whose
@@ -15,10 +15,10 @@
 //! next rank does); below these come the decompilation's own names (debug
 //! information, a prototype's, a callee's parameter) and its default. The
 //! candidates it does not print are its other names, best first, for a
-//! front end to offer. A rename reaching no variable of the view by any
+//! front end to offer. A rename reaching no variable under the assumptions by any
 //! rank does not resolve there.
 //!
-//! An edit made of this view's variables (one of the same origins is
+//! An edit made of these assumptions' variables (one of the same origins is
 //! here, whatever its place among them) names its own variable or none:
 //! it never reaches another by its slot or by what it shares. A slot that
 //! holds several variables here (reuses) is named by none of the slot's
@@ -44,7 +44,7 @@ const RANKS: usize = 4;
 /// A variable's candidates, by rank below its own rename.
 type Candidates = [Vec<String>; RANKS];
 
-/// What the user's edits name a function's variables in one view.
+/// What the user's edits name a function's variables under one set of assumptions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ranked {
     /// Each variable's own rename.
@@ -59,7 +59,7 @@ pub(crate) struct Ranked {
     pub unresolved: Vec<Unresolved>,
 }
 
-/// Whether variables made from `origin` in two views hold the same: a
+/// Whether variables made from `origin` under two sets of assumptions hold the same: a
 /// value, an instruction or a register (a slot is ranked apart; a block
 /// or a proof says nothing of what is held).
 fn shared(origin: &str) -> bool {
@@ -134,7 +134,7 @@ pub(crate) fn ranked(
             continue;
         }
         let mut reached = BTreeSet::new();
-        // An edit of this view's variables names its own or none; a frame
+        // An edit of these assumptions' variables names its own or none; a frame
         // struct's own rename names the frame, not the slot it starts at
         // (its first member's).
         let elsewhere = !here.contains(variable.origins.as_slice());
@@ -299,11 +299,11 @@ mod tests {
         super::ranked(l2, edits, declarations, frames, &super::every(l2))
     }
 
-    /// The reading view's slot -136 keeps what the exact view's
-    /// temporaries held, each renamed there: it takes the frame struct's
+    /// The slot -136 under every assumption keeps what the temporaries
+    /// under none held, each renamed there: it takes the frame struct's
     /// member over the slot, the renames its other names; a local made
     /// from a renamed value and another takes that rename; a rename of a
-    /// register the view has no variable of reaches nothing.
+    /// register the assumptions leave no variable of reaches nothing.
     #[test]
     fn a_slot_takes_its_frame_member_over_the_renames_of_what_it_held() {
         let reading = function(&[
@@ -407,7 +407,7 @@ mod tests {
     }
 
     /// A slot holding two variables here (reuses): a rename of a variable
-    /// that is the slot, made in the other view, names neither; a rename
+    /// that is the slot, made under other assumptions, names neither; a rename
     /// of a third reuse here names none and does not resolve.
     #[test]
     fn a_slot_of_reuses_is_named_by_none_of_the_slots_ranks() {
@@ -431,7 +431,7 @@ mod tests {
     }
 
     /// The decompiler keeps a variable for a value it promoted into its
-    /// slot, unprinted: the value's rename, made in the other view, names
+    /// slot, unprinted: the value's rename, made under other assumptions, names
     /// the printed slot variable that holds it, and is not unresolved.
     #[test]
     fn a_rename_of_a_variable_kept_but_not_printed_names_the_printed_one() {

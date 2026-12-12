@@ -1,13 +1,14 @@
-//! A function checked against its L1 on demand, in a view: the structure
+//! A function checked against its L1 on demand, under its assumptions:
+//! the structure
 //! check ([`structure`]), then L1 and L2 run from random states
 //! and from states shaped by the function's types ([`shaped_states`]:
 //! terminated strings and vectors, objects of a struct's size, small
 //! counts) ([`differential`]) on the image's memory ([`ImageOracle`]),
 //! with a fuel ([`Options::fuel`]; the interactive check's is
-//! [`INTERACTIVE_FUEL`]). Exact: the
-//! exact L1; the reading view: against the assumed L1 it is made from
-//! (`binbun::decompile::reading_l1`), the sound comparison the corpus
-//! test makes. The states come from a seed (the function's entry unless
+//! [`INTERACTIVE_FUEL`]). Under no assumption: against the L1 as lifted
+//! and simplified; under assumptions that make the L1: against the
+//! assumed L1 the C is made from (`binbun::decompile::assumed_l1`), the
+//! sound comparison the corpus test makes. The states come from a seed (the function's entry unless
 //! given), so a run is reproducible; a difference comes with its state,
 //! which [`replay`] runs again, and where the runs part ([`localize`]).
 //! On a processor's profile ([`Options::profile`]), both runs take its
@@ -32,7 +33,7 @@ use binbun_ssa::ir::{Definition, Function};
 use super::{Lowered, lower, lower_prepared};
 use crate::Database;
 use crate::cfg::FunctionId;
-use crate::decompile::{Interfaces, Prepared, View, stream_parallel};
+use crate::decompile::{Assumptions, Interfaces, Prepared, stream_parallel};
 use crate::memory::ImageOracle;
 use crate::profile::{Profile, fits};
 use crate::target::setup;
@@ -55,8 +56,9 @@ pub const INTERACTIVE_FUEL: u64 = 1_000;
 /// How to verify.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The view checked.
-    pub view: View,
+    /// The assumptions the C is checked under (none by default: the
+    /// strict check).
+    pub assume: Assumptions,
     /// How many random states.
     pub states: usize,
     /// How many states shaped by the function's types, besides the random
@@ -78,7 +80,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            view: View::Exact,
+            assume: Assumptions::NONE,
             states: STATES,
             shaped: SHAPED,
             seed: None,
@@ -90,11 +92,11 @@ impl Default for Options {
 }
 
 impl Options {
-    /// The check the GUI runs while the user waits on `view`: the default
-    /// states with [`INTERACTIVE_FUEL`].
-    pub fn interactive(view: View) -> Self {
+    /// The check the GUI runs while the user waits on C under `assume`:
+    /// the default states with [`INTERACTIVE_FUEL`].
+    pub fn interactive(assume: Assumptions) -> Self {
         Self {
-            view,
+            assume,
             fuel: Some(INTERACTIVE_FUEL),
             ..Self::default()
         }
@@ -106,8 +108,8 @@ impl Options {
 pub struct Verification {
     /// The function's entry.
     pub entry: u64,
-    /// The view checked.
-    pub view: View,
+    /// The assumptions checked under.
+    pub assume: Assumptions,
     /// What the checks found.
     pub verdict: Verdict,
     /// The fuel the runs had (blocks L1 may enter per run).
@@ -200,7 +202,7 @@ pub fn verify_cancellable(
 ) -> Option<Verification> {
     let entry = database.function(id).map_or(0, |function| function.entry);
     let start = Instant::now();
-    let lowered = lower(database, id, options.view, &options.disabled);
+    let lowered = lower(database, id, options.assume, &options.disabled);
     let lowering = start.elapsed();
     let (lowered, _) = match lowered {
         Ok(lowered) => lowered,
@@ -222,7 +224,7 @@ pub fn verify_all(
     threads: usize,
     ready: impl FnMut(Verification),
 ) {
-    let callers = database.callers_in(options.view, &options.disabled);
+    let callers = database.callers_under(options.assume, &options.disabled);
     stream_parallel(
         database.image(),
         database.program(),
@@ -250,7 +252,7 @@ fn verify_prepared(
             database,
             prepared,
             interfaces,
-            options.view,
+            options.assume,
             &options.disabled,
         )
     });
@@ -271,7 +273,7 @@ fn not_checkable(
 ) -> Verification {
     Verification {
         entry,
-        view: options.view,
+        assume: options.assume,
         verdict: Verdict::NotCheckable(message),
         fuel: options.fuel.unwrap_or_default(),
         lowering,
@@ -332,7 +334,7 @@ fn verify_lowered(
     };
     Some(Verification {
         entry,
-        view: options.view,
+        assume: options.assume,
         verdict,
         fuel,
         lowering,

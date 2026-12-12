@@ -9,8 +9,9 @@
 //!    lifter gives them ([`binbun_semantics::text::print`]), under it;
 //! 3. `lifting`: L1 as built ([`binbun_ssa::text::print`]);
 //! 4. L1 after each L1 pass that changed it (`assume-canonical`,
-//!    `fold-branches`, `fold-implied-branches`; in the reading view then
-//!    `assume-dereferenced-canonical` and `fold-branches` again);
+//!    `fold-branches`, `fold-implied-branches`; under assumptions that
+//!    make the L1 then their passes, `assume-dereferenced-canonical` to
+//!    `assume-stack-protector`, and `fold-branches` again);
 //! 5. `lowering`: L2 as lowered ([`binbun_ast::text::print`]);
 //! 6. L2 after each L2 pass that changed it, in the pass manager's order
 //!    ([`l2_passes`](crate::decompile::l2_passes));
@@ -55,16 +56,17 @@ use binbun_ssa::text::print as print_l1;
 use crate::Database;
 use crate::cfg::FunctionId;
 use crate::decompile::{
-    Assumed, Passed, View, exact_l1, l2_passes_recorded, lift_l1, lower_function, reading_comment,
-    reading_l1_recorded,
+    Assumed, Assumptions, Passed, assumed_comment, assumed_l1_recorded, exact_l1,
+    l2_passes_recorded, lift_l1, lower_function,
 };
 use crate::lift::{Kind, decode_and_lift, disassemble};
 
 /// How a function's stages are made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// Which view: the reading view's stages start from its assumed L1.
-    pub view: View,
+    /// The assumptions: those that make the L1 start the stages after
+    /// L1's from the assumed L1.
+    pub assume: Assumptions,
     /// The passes not run, by name.
     pub disabled: Vec<String>,
     /// The style preset the C is laid out in.
@@ -84,7 +86,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            view: View::Exact,
+            assume: Assumptions::NONE,
             disabled: Vec::new(),
             style: "kr".to_owned(),
             types: IntSpelling::Fixed,
@@ -311,8 +313,8 @@ pub struct PassCount {
 pub struct Stages {
     /// The function's entry.
     pub entry: u64,
-    /// The view.
-    pub view: View,
+    /// The assumptions.
+    pub assume: Assumptions,
     /// The stages, in order.
     pub stages: Vec<Stage>,
     /// Each pass's counts, the L1 passes' then the L2 passes'.
@@ -461,7 +463,7 @@ impl Maker<'_, '_> {
             machine(&instructions),
             semantics(image, &instructions, declarations),
         ];
-        let (_, interfaces) = database.prepare_in(id, self.options.view, disabled);
+        let (_, interfaces) = database.prepare_under(id, self.options.assume, disabled);
         if self.cancelled() {
             return Ok(None);
         }
@@ -482,18 +484,19 @@ impl Maker<'_, '_> {
                 .map(|(name, l1)| l1_stage(name, l1, declarations)),
         );
         let mut assumed = Assumed::default();
-        if self.options.view == View::Reading {
-            let (reading, folded, recorded) = reading_l1_recorded(
+        if self.options.assume.assumes_l1() {
+            let (assumed_l1, folded, recorded) = assumed_l1_recorded(
                 image,
                 database.data().protector(),
                 &prepared,
                 disabled,
+                self.options.assume,
                 true,
             )?;
             let exact = prepared.passes.len();
             pass_counts.extend(counts(
                 Level::L1,
-                reading.passes.get(exact..).unwrap_or_default(),
+                assumed_l1.passes.get(exact..).unwrap_or_default(),
                 &recorded.refusals,
             ));
             raw.extend(
@@ -502,7 +505,7 @@ impl Maker<'_, '_> {
                     .iter()
                     .map(|(name, l1)| l1_stage(name, l1, declarations)),
             );
-            prepared = reading;
+            prepared = assumed_l1;
             assumed = folded;
         }
         if self.cancelled() {
@@ -556,19 +559,19 @@ impl Maker<'_, '_> {
             declarations,
             &style,
             database.data(),
-            self.options.view.opaque(),
+            self.options.assume.mode(),
         )
         .map_err(|error| format!("cannot print: {error}"))?;
         let (text, spans) = render_spans(&printed.document, &style);
-        let prefix = if self.options.view == View::Reading && !assumed.is_empty() {
-            reading_comment(&assumed)
-        } else {
+        let prefix = if assumed.is_empty() {
             String::new()
+        } else {
+            assumed_comment(&assumed)
         };
         raw.push(c_stage(&prefix, &text, &spans, &l2, l1));
         Ok(Some(Stages {
             entry,
-            view: self.options.view,
+            assume: self.options.assume,
             stages: compare(raw),
             passes: pass_counts,
         }))
@@ -1152,25 +1155,25 @@ fn l1_reason(pass: &str) -> Option<&'static str> {
             "under the ABI's assumption that the stack and return address are canonical, the check cannot fail",
         ),
         "assume-dereferenced-canonical" => Some(
-            "the reading view's assumption: the address dereferenced is canonical, the check's trap is gone",
+            "assumed (canonical): the address dereferenced is canonical, the check's trap is gone",
         ),
         "assume-aligned-stack" => Some(
-            "the reading view's assumption: the stack pointer is aligned at entry as the ABI says, the check's trap is gone",
+            "assumed (stack-alignment): the stack pointer is aligned at entry as the ABI says, the check's trap is gone",
         ),
         "assume-authenticated-returns" => Some(
-            "the reading view's assumption: the signed return address authenticates, the check's trap is gone",
+            "assumed (return-authentication): the signed return address authenticates, the check's trap is gone",
         ),
         "assume-default-float-controls" => Some(
-            "the reading view's assumption: the floating-point controls are what a process starts with",
+            "assumed (float-defaults): the floating-point controls are what a process starts with",
         ),
         "assume-float-results" => Some(
-            "the reading view's assumption: a NaN is not told from another, a float converted to an integer is in its range",
+            "assumed (float-defaults): a NaN is not told from another, a float converted to an integer is in its range",
         ),
         "assume-empty-x87-stack" => {
-            Some("the reading view's assumption: the x87 stack is empty at entry, TOP 0")
+            Some("assumed (empty-x87): the x87 stack is empty at entry, TOP 0")
         }
         "assume-stack-protector" => Some(
-            "the reading view's assumption: the stack protector's canary is unchanged, the check passes",
+            "assumed (stack-protector): the stack protector's canary is unchanged, the check passes",
         ),
         "fold-branches" => Some("the condition is constant: the branch goes one way"),
         "fold-implied-branches" => {

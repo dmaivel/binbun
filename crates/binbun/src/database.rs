@@ -33,8 +33,8 @@ use crate::corrections::{self, Bounds, Corrections, Item};
 use crate::data::ImageData;
 use crate::debug::DebugInfo;
 use crate::decompile::{
-    self, Callers, ImageFacts, Interfaces, L1, Lifted, Lowerer, Options, Output, Pool, Prepared,
-    View, callers_for, callers_on, decompile_l1, exceptions, stream_kept, stream_on,
+    self, Assumptions, Callers, ImageFacts, Interfaces, L1, Lifted, Lowerer, Options, Output, Pool,
+    Prepared, callers_for, callers_on, decompile_l1, exceptions, stream_kept, stream_on,
 };
 use crate::funclets;
 use crate::lift::ImageEnvironment;
@@ -47,9 +47,8 @@ use crate::summary::{Summaries, summaries};
 use crate::user::{UserPrototypes, UserTypes, data_model};
 
 /// What the whole-program caches are keyed by: the user's types' version,
-/// the passes disabled, and whether under the reading view's assumption
-/// about registers only passed on ([`View::assumes_arguments_set`]).
-type CacheKey = (u64, Vec<String>, bool);
+/// the passes disabled, and the assumptions ([`Callers::assume`]).
+type CacheKey = (u64, Vec<String>, Assumptions);
 
 /// Why an image cannot be made a [`Database`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,48 +455,26 @@ impl<'a> Database<'a> {
     }
 
     /// What the callers of each function read of it ([`callers`]), the
-    /// passes `disabled`: computed once for the whole program (with the
-    /// summaries and references, lifting on [`decompile::threads`]
-    /// threads), so one function decompiled alone reads the same as in
-    /// the whole program.
+    /// passes `disabled`, under no assumption: computed once for the whole
+    /// program (with the summaries and references, lifting on
+    /// [`decompile::threads`] threads), so one function decompiled alone
+    /// reads the same as in the whole program.
     pub fn callers(&self, disabled: &[String]) -> Arc<Callers> {
-        self.callers_in(View::Exact, disabled)
+        self.callers_under(Assumptions::NONE, disabled)
     }
 
-    /// [`Self::callers`] as `view` reads them: the reading view's under
-    /// its assumption that a register a function only passes on holds no
-    /// argument ([`callers`](decompile::callers)), kept apart from the
-    /// exact ones.
-    pub fn callers_in(&self, view: View, disabled: &[String]) -> Arc<Callers> {
+    /// [`Self::callers`] under the assumptions `assume`
+    /// ([`callers`](decompile::callers)), each set kept apart.
+    pub fn callers_under(&self, assume: Assumptions, disabled: &[String]) -> Arc<Callers> {
         let (version, prototypes) = self.versioned();
-        self.callers_with(version, &prototypes, disabled, view)
+        self.callers_with(version, &prototypes, disabled, assume, None)
     }
 
-    /// [`Self::callers_in`] of both views, the exact one's first: found
-    /// together where neither is kept ([`callers_for`]), for little more
-    /// than one costs.
-    pub fn callers_both(&self, disabled: &[String]) -> [Arc<Callers>; 2] {
-        let (version, prototypes) = self.versioned();
-        let mut found = self
-            .callers_of(
-                version,
-                &prototypes,
-                disabled,
-                &[View::Exact, View::Reading],
-                None,
-            )
-            .into_iter();
-        [
-            found.next().unwrap_or_default(),
-            found.next().unwrap_or_default(),
-        ]
-    }
-
-    /// What [`Self::callers`] found with the passes `disabled` under the
-    /// latest user's types it has computed for, without computing or
-    /// waiting for a computation: `None` if none is kept, or one is in
-    /// progress.
-    pub fn known_callers(&self, disabled: &[String]) -> Option<Arc<Callers>> {
+    /// What [`Self::callers_under`] found under `assume` with the passes
+    /// `disabled` and the latest user's types it has computed for,
+    /// without computing or waiting for a computation: `None` if none is
+    /// kept, or one is in progress.
+    pub fn known_callers(&self, assume: Assumptions, disabled: &[String]) -> Option<Arc<Callers>> {
         // One in progress: not looked up meanwhile (it may be for newer
         // user types). Another thread looking one up does not count.
         if matches!(self.computing.try_lock(), Err(TryLockError::WouldBlock)) {
@@ -506,48 +483,28 @@ impl<'a> Database<'a> {
         let cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .iter()
-            .filter(|((_, other, assumed), _)| other.as_slice() == disabled && !assumed)
+            .filter(|((_, other, under), _)| other.as_slice() == disabled && *under == assume)
             .max_by_key(|((version, ..), _)| *version)
             .map(|(_, callers)| Arc::clone(callers))
     }
 
-    /// [`Self::callers_in`] under the user's types of `version`,
-    /// `prototypes`.
-    fn callers_with(
-        &self,
-        version: u64,
-        prototypes: &UserPrototypes<'_>,
-        disabled: &[String],
-        view: View,
-    ) -> Arc<Callers> {
-        self.callers_of(version, prototypes, disabled, &[view], None)
-            .pop()
-            .unwrap_or_default()
-    }
-
-    /// [`Self::callers_with`] of each of `views`, in its order: those not
-    /// kept are found together, in one pass ([`callers_for`]), and kept;
-    /// `on` a pool, keeping each function's L1 where given
-    /// ([`callers_on`]).
-    fn callers_of<'s>(
+    /// [`Self::callers_under`] under the user's types of `version`,
+    /// `prototypes`: kept, else found ([`callers_for`]) and kept; `on` a
+    /// pool, keeping each function's L1 where given ([`callers_on`]).
+    fn callers_with<'s>(
         &'s self,
         version: u64,
         prototypes: &'s UserPrototypes<'_>,
         disabled: &'s [String],
-        views: &[View],
+        assume: Assumptions,
         on: Option<(&Pool<'s>, &'s Lifted)>,
-    ) -> Vec<Arc<Callers>> {
-        let keys: Vec<CacheKey> = views
-            .iter()
-            .map(|view| (version, disabled.to_vec(), view.assumes_arguments_set()))
-            .collect();
-        let kept = |keys: &[CacheKey]| -> Option<Vec<Arc<Callers>>> {
+    ) -> Arc<Callers> {
+        let key: CacheKey = (version, disabled.to_vec(), assume);
+        let kept = || {
             let cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-            keys.iter()
-                .map(|key| cache.get(key).map(Arc::clone))
-                .collect()
+            cache.get(&key).map(Arc::clone)
         };
-        if let Some(callers) = kept(&keys) {
+        if let Some(callers) = kept() {
             return callers;
         }
         let _computing = self
@@ -555,19 +512,9 @@ impl<'a> Database<'a> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // Another thread may have computed them while this one waited.
-        if let Some(callers) = kept(&keys) {
+        if let Some(callers) = kept() {
             return callers;
         }
-        let missing: Vec<bool> = {
-            let cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut missing: Vec<bool> = keys
-                .iter()
-                .filter(|key| !cache.contains_key(*key))
-                .map(|(.., assume)| *assume)
-                .collect();
-            missing.dedup();
-            missing
-        };
         let references = self.references();
         let found = match on {
             Some((pool, lifted)) => {
@@ -581,8 +528,9 @@ impl<'a> Database<'a> {
                     threads: decompile::threads(),
                     progress: &self.progress,
                     lifted,
+                    assume,
                 };
-                callers_on(pool, lowerer, references, &missing)
+                callers_on(pool, lowerer, references)
             }
             None => callers_for(
                 self.image,
@@ -593,19 +541,16 @@ impl<'a> Database<'a> {
                 &self.data,
                 disabled,
                 decompile::threads(),
-                &missing,
+                assume,
                 &self.progress,
             ),
         };
+        let found = Arc::new(found);
         let mut cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
         // What older user types found is never asked for again.
         cache.retain(|(other, ..), _| *other >= version);
-        for (assume, callers) in missing.into_iter().zip(found) {
-            cache.insert((version, disabled.to_vec(), assume), Arc::new(callers));
-        }
-        keys.iter()
-            .filter_map(|key| cache.get(key).map(Arc::clone))
-            .collect()
+        cache.insert(key, Arc::clone(&found));
+        found
     }
 
     /// The bytes of the data object (a data symbol with a size, an
@@ -762,7 +707,7 @@ impl<'a> Database<'a> {
         }
         let (version, prototypes) = self.versioned();
         let (prepared, interfaces) =
-            self.prepare_with(version, &prototypes, id, &options.disabled, options.view);
+            self.prepare_with(version, &prototypes, id, &options.disabled, options.assume);
         self.output(
             id,
             prepared.map(L1::Prepared),
@@ -773,29 +718,29 @@ impl<'a> Database<'a> {
     }
 
     /// Function `id` in L1 as decompilation starts from it (the passes
-    /// `disabled`), with the interfaces of the program's functions: what
-    /// [`Self::decompile`] lowers.
+    /// `disabled`), with the interfaces of the program's functions under
+    /// no assumption: what [`Self::decompile`] lowers.
     pub fn prepare(
         &self,
         id: FunctionId,
         disabled: &[String],
     ) -> (Result<Prepared, String>, Interfaces) {
-        self.prepare_in(id, View::Exact, disabled)
+        self.prepare_under(id, Assumptions::NONE, disabled)
     }
 
-    /// [`Self::prepare`], with the interfaces as `view` reads them
-    /// ([`Self::callers_in`]).
-    pub fn prepare_in(
+    /// [`Self::prepare`], with the interfaces found under the assumptions
+    /// `assume` ([`Self::callers_under`]).
+    pub fn prepare_under(
         &self,
         id: FunctionId,
-        view: View,
+        assume: Assumptions,
         disabled: &[String],
     ) -> (Result<Prepared, String>, Interfaces) {
         let (version, prototypes) = self.versioned();
-        self.prepare_with(version, &prototypes, id, disabled, view)
+        self.prepare_with(version, &prototypes, id, disabled, assume)
     }
 
-    /// [`Self::prepare_in`] under the user's types of `version`,
+    /// [`Self::prepare_under`] under the user's types of `version`,
     /// `prototypes`.
     fn prepare_with(
         &self,
@@ -803,21 +748,22 @@ impl<'a> Database<'a> {
         prototypes: &UserPrototypes<'_>,
         id: FunctionId,
         disabled: &[String],
-        view: View,
+        assume: Assumptions,
     ) -> (Result<Prepared, String>, Interfaces) {
-        let callers = self.callers_with(version, prototypes, disabled, view);
+        let callers = self.callers_with(version, prototypes, disabled, assume, None);
         let prepared = decompile_l1(self.image, &self.program, id, self.summaries(), disabled);
         (prepared, Interfaces::of(&self.program, &callers))
     }
 
     /// Computes and keeps what decompiling function `id` (the passes
-    /// `disabled`) reads of other functions ([`Self::decompile`]): the
-    /// whole program's interfaces in both views ([`Self::callers_both`]),
-    /// once for every function, so a later decompilation in either costs
-    /// only its own work; the output is the same warmed or not.
-    pub fn warm(&self, id: FunctionId, disabled: &[String]) {
+    /// `disabled`) under the assumptions `assume` reads of other functions
+    /// ([`Self::decompile`]): the whole program's interfaces under them
+    /// ([`Self::callers_under`]), once for every function, so a later
+    /// decompilation costs only its own work; the output is the same
+    /// warmed or not.
+    pub fn warm(&self, id: FunctionId, assume: Assumptions, disabled: &[String]) {
         if self.function(id).is_some() {
-            self.callers_both(disabled);
+            self.callers_under(assume, disabled);
         }
     }
 
@@ -870,16 +816,13 @@ impl<'a> Database<'a> {
         };
         let disabled = options.disabled.as_slice();
         Pool::scope(threads, |pool| {
-            let callers = self
-                .callers_of(
-                    version,
-                    &prototypes,
-                    disabled,
-                    &[options.view],
-                    Some((pool, &lifted)),
-                )
-                .pop()
-                .unwrap_or_default();
+            let callers = self.callers_with(
+                version,
+                &prototypes,
+                disabled,
+                options.assume,
+                Some((pool, &lifted)),
+            );
             let known = Interfaces::of(&self.program, &callers);
             let summaries = self.summaries();
             if threads <= 1 {

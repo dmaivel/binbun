@@ -1179,7 +1179,7 @@ fn c_text(session: &Session, text: Text) -> Result<String, Fault> {
         )
     })?;
     session
-        .document_view(id, text.view.view())
+        .document_under(id, text.assume.0)
         .map(|document| document.text.clone())
         .map_err(|message| Fault::new(FaultKind::Decompile, message))
 }

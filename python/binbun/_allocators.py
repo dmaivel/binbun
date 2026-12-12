@@ -404,7 +404,7 @@ def _wrapping(function: Function) -> Wrapper | None:
     from binbun import ir
 
     try:
-        l2 = function.decompile(view="exact").l2
+        l2 = function.decompile(assume="none").l2
     except BinbunError:
         return None
     calls: list[tuple[ir.CallInfo, ir.Node]] = []

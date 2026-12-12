@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_debugger::Error as TargetError;
 use binbun_debugger::breakpoints::{BreakpointId, BreakpointKind};
 use binbun_debugger::chain::{self, Content};
@@ -175,7 +175,7 @@ struct Run {
 #[derive(Debug)]
 struct Statement {
     over: bool,
-    view: View,
+    assume: Assumptions,
     /// The thread stepped: another thread's hits are passed.
     thread: ThreadId,
     /// The stop's frame's canonical frame address.
@@ -319,9 +319,15 @@ impl Actor {
             Request::StepInto { thread } => self.resume(Resume::Step(thread)),
             Request::StepOver { thread } => self.resume(Resume::Over(thread)),
             Request::StepOut { thread } => self.resume(Resume::Out(thread)),
-            Request::StepStatement { over, view, thread } => {
-                self.resume(Resume::Statement { over, view, thread })
-            }
+            Request::StepStatement {
+                over,
+                assume,
+                thread,
+            } => self.resume(Resume::Statement {
+                over,
+                assume,
+                thread,
+            }),
             Request::RunToCursor { address, thread } => self.resume(Resume::To { address, thread }),
             Request::Pause => self.pause(),
             Request::Terminate => self.terminate(),
@@ -330,7 +336,7 @@ impl Actor {
             Request::AddBreakpoint(address) => self.add(vec![address], None),
             Request::AddLineBreakpoint {
                 function,
-                view,
+                assume,
                 line,
             } => {
                 let entry = self
@@ -339,12 +345,12 @@ impl Actor {
                     .and_then(|database| database.function(function))
                     .map(|function| function.entry)
                     .ok_or("the function is not in the binary's analysis")?;
-                let addresses = debug::line_entries(&self.session, function, view, line);
+                let addresses = debug::line_entries(&self.session, function, assume, line);
                 self.add(
                     addresses,
                     Some(LineRef {
                         function: entry,
-                        view,
+                        assume,
                         line,
                     }),
                 )
@@ -1139,7 +1145,7 @@ enum Resume {
     Out(Option<u64>),
     Statement {
         over: bool,
-        view: View,
+        assume: Assumptions,
         thread: Option<u64>,
     },
     To {
@@ -1285,8 +1291,12 @@ impl Run {
                 let run = self.target.begin_run_to(caller.pc, Some(frame.cfa))?;
                 Ok(run_to(run, ReasonOf::Step, number))
             }
-            Resume::Statement { over, view, thread } => {
-                self.begin_statement(session, over, view, thread)?;
+            Resume::Statement {
+                over,
+                assume,
+                thread,
+            } => {
+                self.begin_statement(session, over, assume, thread)?;
                 Ok(Going::Statement)
             }
             Resume::To { address, thread } => {
@@ -1314,7 +1324,7 @@ impl Run {
         &mut self,
         session: &Session,
         over: bool,
-        view: View,
+        assume: Assumptions,
         thread: Option<u64>,
     ) -> Result<(), Failure> {
         let Located::At { slide, .. } = self.located else {
@@ -1334,7 +1344,7 @@ impl Run {
         let address = self.static_of(session, pc).ok_or_else(|| {
             Failure::Said("the pc is outside the binary: no C line to step".to_owned())
         })?;
-        let lines = code::statement(session, view, address).map_err(Failure::Said)?;
+        let lines = code::statement(session, assume, address).map_err(Failure::Said)?;
         let mut marks: HashMap<u64, Mark> = HashMap::new();
         for entry in lines.entries {
             marks.entry(entry.wrapping_add(slide)).or_default().line = true;
@@ -1349,7 +1359,7 @@ impl Run {
         }
         let mut statement = Statement {
             over,
-            view,
+            assume,
             thread: id,
             cfa,
             slide,
@@ -1513,7 +1523,7 @@ impl Run {
         }
         let callee = self
             .static_of(session, pc)
-            .and_then(|address| Some((address, code::callee(session, statement.view, address)?)));
+            .and_then(|address| Some((address, code::callee(session, statement.assume, address)?)));
         if let Some((address, entries)) = callee {
             if entries.contains(&address) {
                 statement.arrived = true;
@@ -1635,11 +1645,11 @@ impl Run {
             Read::Chain {
                 thread,
                 value,
-                view,
+                assume,
             } => {
                 let other = self.other_thread(thread)?;
                 let chain =
-                    self.on_thread(other, |target| Self::chain(target, session, value, view))?;
+                    self.on_thread(other, |target| Self::chain(target, session, value, assume))?;
                 Ok(Reply::Chain(Arc::new(chain)))
             }
             Read::Variables { thread, frame } => {
@@ -1699,14 +1709,14 @@ impl Run {
                 let frame = self.frame(session, thread, frame)?;
                 self.stack(&frame, words).map(Reply::Stack)
             }
-            Read::Describe { address, view } => Ok(Reply::Address(Arc::new(debug::describe(
+            Read::Describe { address, assume } => Ok(Reply::Address(Arc::new(debug::describe(
                 Some(session),
                 &mut self.target,
-                view,
+                assume,
                 address,
             )?))),
-            Read::Triage { view } => Ok(Reply::Triage(
-                debug::triage(Some(session), &mut self.target, view)?.map(Arc::new),
+            Read::Triage { assume } => Ok(Reply::Triage(
+                debug::triage(Some(session), &mut self.target, assume)?.map(Arc::new),
             )),
         }
     }
@@ -1828,16 +1838,16 @@ impl Run {
     }
 
     /// The chain of dereferences from `value`, each place described with
-    /// its C line in `view` (a stack place by the frames of the thread
+    /// its C line under `assume` (a stack place by the frames of the thread
     /// `target` reads).
     fn chain(
         target: &mut Target,
         session: &Session,
         value: u64,
-        view: View,
+        assume: Assumptions,
     ) -> Result<Chain, Failure> {
         let found = target.chain(value, chain::DEPTH)?;
-        let mut describer = debug::Describer::new(view);
+        let mut describer = debug::Describer::new(assume);
         let mut links = Vec::with_capacity(found.links.len());
         for link in found.links {
             let place = describer

@@ -13,21 +13,26 @@ use std::collections::{HashMap, HashSet};
 
 use binbun::cfg::{FunctionId, Program};
 use binbun::corrections::instruction_length;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun_loader::Image;
 
 use crate::Session;
 use crate::provenance::Provenance;
 
 /// The static addresses of line `line` (from 0) of `function`'s C in
-/// `view` that control enters the line at ([the module](self)), in order.
+/// under `assume` that control enters the line at ([the module](self)), in order.
 /// Empty if the function does not print, the line has no instructions, or
 /// none of them is reached from outside the line.
-pub fn line_entries(session: &Session, function: FunctionId, view: View, line: usize) -> Vec<u64> {
+pub fn line_entries(
+    session: &Session,
+    function: FunctionId,
+    assume: Assumptions,
+    line: usize,
+) -> Vec<u64> {
     let Some(database) = session.database() else {
         return Vec::new();
     };
-    let Ok(document) = session.document_here(function, view) else {
+    let Ok(document) = session.document_here(function, assume) else {
         return Vec::new();
     };
     let Some(recovered) = database.function(function) else {

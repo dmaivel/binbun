@@ -1,10 +1,10 @@
-//! What the reading view shows beside a decompiled function's C, each a
+//! What binbun shows beside a decompiled function's C, each a
 //! query on the [`Database`] for one function: synchronous, framework
 //! free and cancel-safe (each returns owned data and keeps nothing but
 //! what the database caches), so a session can run them on its worker.
 //!
-//! - [`verify`]: the function checked against its L1 on demand, in a
-//!   view: the structure check and the differential from random states,
+//! - [`verify`]: the function checked against its L1 on demand, under
+//!   its assumptions: the structure check and the differential from random states,
 //!   with a counterexample where they differ.
 //! - [`evidence`]: why each variable, parameter, global and the return
 //!   value has its printed type and name.
@@ -13,8 +13,8 @@
 //! - [`compare`]: whether the function behaves differently on different
 //!   processors (their profiles), and which site decides.
 //!
-//! All start from the function as decompilation makes it in the view
-//! asked for ([`lower`]; the comparison, the exact view's): the same L1,
+//! All start from the function as decompilation makes it under the
+//! assumptions asked for ([`lower`]; the comparison, under none): the same L1,
 //! lowering and L2 passes, so what they say is about the C the user
 //! reads.
 
@@ -32,17 +32,17 @@ use binbun_ssa::ir::{Definition, Function, Op, Terminator, Value};
 use crate::Database;
 use crate::cfg::FunctionId;
 use crate::decompile::{
-    Interfaces, Prepared, View, l2_passes, lower_function, reading_l1, stream_parallel,
+    Assumptions, Interfaces, Prepared, assumed_l1, l2_passes, lower_function, stream_parallel,
 };
 
 /// A function lowered and through the L2 passes as decompilation makes
-/// it in a view ([`lower`]).
+/// it under some assumptions ([`lower`]).
 #[derive(Debug)]
 pub struct Lowered {
     /// Its entry.
     pub entry: u64,
-    /// The L1 it is lowered from: in the reading view, the assumed L1
-    /// ([`reading_l1`]).
+    /// The L1 it is lowered from: under assumptions that make it, the
+    /// assumed L1 ([`assumed_l1`]).
     pub prepared: Prepared,
     /// Its L2, after the L2 passes, named as decompilation names it.
     pub l2: Ast,
@@ -50,7 +50,7 @@ pub struct Lowered {
     pub mapping: Mapping,
 }
 
-/// Function `id` of `database` as decompilation makes it in `view`
+/// Function `id` of `database` as decompilation makes it under `assume`
 /// ([`Database::decompile`]: the same preparation, lowering and passes,
 /// those `disabled` not run), with the interfaces of its callees.
 ///
@@ -61,11 +61,11 @@ pub struct Lowered {
 pub fn lower(
     database: &Database<'_>,
     id: FunctionId,
-    view: View,
+    assume: Assumptions,
     disabled: &[String],
 ) -> Result<(Lowered, Interfaces), String> {
-    let (prepared, interfaces) = database.prepare_in(id, view, disabled);
-    let lowered = lower_prepared(database, prepared?, &interfaces, view, disabled)?;
+    let (prepared, interfaces) = database.prepare_under(id, assume, disabled);
+    let lowered = lower_prepared(database, prepared?, &interfaces, assume, disabled)?;
     Ok((lowered, interfaces))
 }
 
@@ -79,16 +79,24 @@ pub fn lower_prepared(
     database: &Database<'_>,
     prepared: Prepared,
     interfaces: &Interfaces,
-    view: View,
+    assume: Assumptions,
     disabled: &[String],
 ) -> Result<Lowered, String> {
     let image = database.image();
     let declarations = database
         .declarations()
         .ok_or_else(|| "the image's code is not lifted".to_owned())?;
-    let prepared = match view {
-        View::Exact => prepared,
-        View::Reading => reading_l1(image, database.data().protector(), &prepared, disabled)?.0,
+    let prepared = if assume.assumes_l1() {
+        assumed_l1(
+            image,
+            database.data().protector(),
+            &prepared,
+            disabled,
+            assume,
+        )?
+        .0
+    } else {
+        prepared
     };
     let entry = prepared.l1.entry;
     let prototypes = database.prototypes();
@@ -111,7 +119,7 @@ pub fn lower_prepared(
     })
 }
 
-/// Every function of `database` as decompilation makes it in `view` (the
+/// Every function of `database` as decompilation makes it under `assume` (the
 /// passes `disabled`), with its callees' interfaces, given to `work` on
 /// `threads` threads, what it makes of each handed to `ready` callees
 /// first as the stream hands them over ([`stream_parallel`]): each is
@@ -119,13 +127,13 @@ pub fn lower_prepared(
 /// the threads.
 pub fn each<T: Send>(
     database: &Database<'_>,
-    view: View,
+    assume: Assumptions,
     disabled: &[String],
     threads: usize,
     work: impl Fn(FunctionId, Result<Lowered, String>, &Interfaces) -> T + Sync,
     ready: impl FnMut(T),
 ) {
-    let callers = database.callers_in(view, disabled);
+    let callers = database.callers_under(assume, disabled);
     stream_parallel(
         database.image(),
         database.program(),
@@ -135,7 +143,7 @@ pub fn each<T: Send>(
         threads,
         |id, prepared, interfaces| {
             let lowered = prepared.and_then(|prepared| {
-                lower_prepared(database, prepared, interfaces, view, disabled)
+                lower_prepared(database, prepared, interfaces, assume, disabled)
             });
             work(id, lowered, interfaces)
         },

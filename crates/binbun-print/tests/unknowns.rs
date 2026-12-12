@@ -15,7 +15,7 @@
 mod common;
 
 use binbun_ast::ir::{Callee, Expr, ExprId, Function, Origin, Stmt};
-use binbun_print::c::{self, Opaque, Unknowns};
+use binbun_print::c::{self, Mode, Opaque, Unknowns};
 use binbun_print::layout;
 use binbun_print::style::Style;
 use binbun_semantics::ir::{Binary, RegisterId};
@@ -24,9 +24,11 @@ use common::{Builder, DECLARATIONS, Scratch, compilers, warnings};
 
 const RDI: RegisterId = RegisterId(0);
 
-/// `f` printed in the view `opaque` stands for, and its unknowns.
+/// `f` printed with `opaque`, aligned and in the default floating-point
+/// environment where that is `__asm` blocks (as under every assumption), and its unknowns.
 fn printed(f: &Function, opaque: Opaque) -> (String, Unknowns) {
-    let printed = c::function(f, &DECLARATIONS, &Style::kr(), &|_: u64| None, opaque).unwrap();
+    let printed =
+        c::function(f, &DECLARATIONS, &Style::kr(), &|_: u64| None, mode(opaque)).unwrap();
     assert_eq!(printed.counts.unplanned, 0);
     (
         layout::render(&printed.document, &Style::kr()),
@@ -385,5 +387,16 @@ fn named_unknowns_compile_without_warnings() {
                 }
             }
         }
+    }
+}
+
+/// The mode printing with `opaque`, as every assumption has it where that
+/// is `__asm` blocks.
+fn mode(opaque: Opaque) -> Mode {
+    let assumed = opaque == Opaque::Asm;
+    Mode {
+        opaque,
+        aligned: assumed,
+        float_defaults: assumed,
     }
 }
