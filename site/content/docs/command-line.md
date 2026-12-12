@@ -24,7 +24,7 @@ binbun decompile /usr/bin/bash main
 
 C goes to standard output. Diagnostics can go to standard error. A function that cannot be decompiled says why; whole-program output can contain failure comments among the functions that succeeded. Do not silently discard those comments when processing a report.
 
-The command line defaults to the [reading view](@/docs/decompiler.md#exact-c-and-reading-view); `--view exact` requests exact C. `verify` is the exception: it checks exact C unless given `--view reading`. `--debug` supplies a separate debug file; `--debug none` suppresses automatic debug information. For PE images, the CLI also looks for a matching PDB at the recorded path or beside the executable and checks its GUID and age.
+The command line decompiles under every [assumption](@/docs/decompiler.md#assumptions); `--assume none` gives the C as the machine code does it, and `--assume LIST` or `--no-assume LIST` choose them one by one (`--no-assume stack-protector`). `verify` checks the C under the same assumptions, `--assume none` being the strict check. `--debug` supplies a separate debug file; `--debug none` suppresses automatic debug information. For PE images, the CLI also looks for a matching PDB at the recorded path or beside the executable and checks its GUID and age.
 
 The CLI does not fetch symbols unless asked. `--symbols` permits fetching from symbol servers and caching the result. A symbol request tells the server which binary you are analysing. Local DWARF, PDB and dSYM files avoid that network request.
 

@@ -1,4 +1,4 @@
-//! The reading view's floating-point assumptions.
+//! The assumptions' floating-point assumptions.
 //!
 //! An architecture's floating-point instruction is an IEEE operation
 //! ([`Op::Float`]) inside the architecture's own rules, which L0 states
@@ -26,7 +26,7 @@
 //!   integer's range (C11 6.3.1.4: undefined otherwise), so the
 //!   conversion never raises invalid and its operand is no NaN.
 //!
-//! Unlike the reading view's other assumptions these settle values, not
+//! Unlike the assumptions' other assumptions these settle values, not
 //! only traps: a run under other controls, one that looks at a NaN's
 //! payload, or one that converts out of range, computes something else.
 
@@ -56,7 +56,7 @@ pub struct Control {
     pub default: u64,
 }
 
-/// The pass `assume-default-float-controls`, the reading view's
+/// The pass `assume-default-float-controls`, the assumptions'
 /// assumption that a floating-point control register's controls are at
 /// entry what a process starts with (x86-64's MXCSR: to nearest, every
 /// exception masked, neither flush-to-zero nor denormals-are-zeros),
@@ -216,7 +216,7 @@ fn keeps(
     }
 }
 
-/// The pass `assume-empty-x87-stack`, the reading view's assumption that
+/// The pass `assume-empty-x87-stack`, the assumption that
 /// the x87 register stack is empty at a function's entry with TOP 0: no
 /// convention passes an argument there (System V x86-64 §3.2.3: an
 /// argument of the X87 classes is passed in memory; Microsoft x64: "The
@@ -351,7 +351,7 @@ const fn computes(op: &Op) -> bool {
     !matches!(op, Op::Call { .. } | Op::SystemCall { .. })
 }
 
-/// The pass `assume-float-results`, the reading view's assumptions about
+/// The pass `assume-float-results`, the assumptions about
 /// what floating-point operations give where C does not say:
 ///
 /// - A NaN is not told from another. A choice, lane by lane, of a NaN

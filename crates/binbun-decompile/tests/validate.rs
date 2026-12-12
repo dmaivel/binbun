@@ -1282,7 +1282,7 @@ enum Duplicate {
     /// test, crossed.
     Complement,
     /// Its true edge passes block 9 on the way to block 6, whose only
-    /// instructions check a constant jump target (as the exact view's
+    /// instructions check a constant jump target (as the no-assumption C's
     /// canonical-address check does, its trap branch folded): nothing.
     Inert,
 }
@@ -1383,7 +1383,7 @@ fn joined_l1(duplicate: Duplicate) -> Function {
 }
 
 /// Makes `block` (of parameters `input`) check that the constant jump
-/// target 0x5241f is canonical, as the exact view's L1 does, its trap
+/// target 0x5241f is canonical, as the no-assumption C's L1 does, its trap
 /// branch folded: values nothing reads; then go on to `next`.
 fn constant_target_check(l1: &mut L1, block: BlockId, next: BlockId, input: &[ir::Value]) {
     l1.current = block;
@@ -1714,7 +1714,7 @@ const LINKED: Declarations = Declarations {
 };
 
 /// The link register stays the return address in shaped states even
-/// where L2 takes it as an integer parameter (AArch64's exact view keeps
+/// where L2 takes it as an integer parameter (AArch64's C under no assumption keeps
 /// x30 for the checks of a signed return address): the state is a call
 /// that returns where L2's `return` goes, not one returning to a small
 /// count. The other integer parameter is shaped.

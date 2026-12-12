@@ -2,7 +2,7 @@
 //! fixtures: the last stages are what decompilation prints (recording
 //! changes nothing), each compared stage accounts for every line of the
 //! one before, the reasons the passes record reach their lines, the
-//! reading view's folded checks show, and a cursor follows a line
+//! C under assumptions's folded checks show, and a cursor follows a line
 //! through the levels.
 
 #![allow(
@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Options as DecompileOptions, View};
+use binbun::decompile::{Assumptions, Options as DecompileOptions};
 use binbun::stages::{Change, Key, Level, Options, Part, Stages, stages, stages_cancellable};
 use binbun_loader::Image;
 
@@ -24,9 +24,9 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-fn options(view: View) -> Options {
+fn options(assume: Assumptions) -> Options {
     Options {
-        view,
+        assume,
         ..Options::default()
     }
 }
@@ -85,19 +85,19 @@ fn the_last_stages_are_what_decompilation_prints_in_both_views() {
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
         let declarations = database.declarations().unwrap();
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let decompile = DecompileOptions {
                 style: Some("kr".to_owned()),
-                view,
+                assume,
                 ..DecompileOptions::default()
             };
             for (id, function) in database.functions() {
                 let output = database.decompile(id, &decompile);
                 let Ok(decompiled) = output.result else {
-                    assert!(stages(&database, id, &options(view)).is_err());
+                    assert!(stages(&database, id, &options(assume)).is_err());
                     continue;
                 };
-                let made = stages(&database, id, &options(view)).unwrap();
+                let made = stages(&database, id, &options(assume)).unwrap();
                 assert_eq!(made.entry, function.entry);
                 let at = |level| made.stages.iter().rposition(|s| s.level == level).unwrap();
                 let names: Vec<&str> = made.stages.iter().map(|s| s.name).collect();
@@ -136,7 +136,7 @@ fn loop_rules_give_their_reasons_and_a_cursor_follows_the_loop() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function("loop_sum").unwrap();
-    let made = stages(&database, id, &options(View::Exact)).unwrap();
+    let made = stages(&database, id, &options(Assumptions::NONE)).unwrap();
     let loops = made.find("loops").unwrap();
     let stage = &made.stages[loops];
     // The rotated `do`-`while` became a `for`: the same statement, changed,
@@ -178,14 +178,14 @@ fn loop_rules_give_their_reasons_and_a_cursor_follows_the_loop() {
 }
 
 #[test]
-fn the_reading_view_shows_each_check_it_assumed() {
+fn every_assumption_shows_each_check_it_assumed() {
     let mut found = 0;
     for name in ["program-x86_64.elf", "rodata-x86_64.elf"] {
         let data = fixture(name);
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
         let decompile = DecompileOptions {
-            view: View::Reading,
+            assume: Assumptions::ALL,
             ..DecompileOptions::default()
         };
         for (id, _) in database.functions() {
@@ -195,7 +195,7 @@ fn the_reading_view_shows_each_check_it_assumed() {
             // x86: canonical-address checks, and floating-point ones.
             let [assumed, aligned, authenticated, ..] = decompiled.stats.assumed.kinds;
             assert_eq!([aligned, authenticated], [0, 0]);
-            let made = stages(&database, id, &options(View::Reading)).unwrap();
+            let made = stages(&database, id, &options(Assumptions::ALL)).unwrap();
             let Some(index) = made.find("assume-dereferenced-canonical") else {
                 assert_eq!(assumed, 0);
                 continue;
@@ -208,7 +208,7 @@ fn the_reading_view_shows_each_check_it_assumed() {
                 .filter(|l| l.change.is_some())
                 .map(|l| {
                     assert!(matches!(l.key, Some(Key::Terminator(_))));
-                    assert!(l.reason.as_deref().unwrap().contains("reading view"));
+                    assert!(l.reason.as_deref().unwrap().contains("assumed (canonical)"));
                     &stage.text[l.range.clone()]
                 })
                 .collect();
@@ -222,8 +222,8 @@ fn the_reading_view_shows_each_check_it_assumed() {
                     .iter()
                     .all(|text| text.trim_start().starts_with("jump "))
             );
-            // The exact view has no such stage.
-            let exact = stages(&database, id, &options(View::Exact)).unwrap();
+            // The C under no assumption has no such stage.
+            let exact = stages(&database, id, &options(Assumptions::NONE)).unwrap();
             assert_eq!(exact.find("assume-dereferenced-canonical"), None);
         }
     }

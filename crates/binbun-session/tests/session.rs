@@ -27,7 +27,7 @@ use binbun::analysis::Seeds;
 use binbun::calls::sites::Known;
 use binbun::calls::{Node as Callee, PathQuery};
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Options as DecompileOptions, View};
+use binbun::decompile::{Assumptions, Options as DecompileOptions};
 use binbun::queries::lower;
 use binbun::queries::origin::{Query, Start, origins};
 use binbun::queries::verify::{self, Verdict};
@@ -286,11 +286,11 @@ fn fixed_import_slots_print_as_the_cli() {
         .map(|debug| binbun_debuginfo::info::locate::open(debug, path, &data).unwrap());
     let image = Image::parse(&data).unwrap();
     let database = Database::with_debug(&image, Seeds::ALL, model).unwrap();
-    let expected = |name: &str, view| {
+    let expected = |name: &str, assume| {
         let function = database.find_function(name).unwrap();
         let options = DecompileOptions {
             style: Some("kr".to_owned()),
-            view,
+            assume,
             ..DecompileOptions::default()
         };
         database
@@ -298,16 +298,16 @@ fn fixed_import_slots_print_as_the_cli() {
             .result
             .map(|decompiled| decompiled.c.unwrap().text)
     };
-    for (name, view) in [
-        ("xtrace_init", View::Exact),
-        ("xtrace_init", View::Reading),
-        ("main", View::Reading),
+    for (name, assume) in [
+        ("xtrace_init", Assumptions::NONE),
+        ("xtrace_init", Assumptions::ALL),
+        ("main", Assumptions::ALL),
     ] {
         let id = session.database().unwrap().find_function(name).unwrap();
         let text = session
-            .document_view(id, view)
+            .document_under(id, assume)
             .map(|document| document.text.clone());
-        assert_eq!(text, expected(name, view), "{name} {view:?}");
+        assert_eq!(text, expected(name, assume), "{name} {assume}");
     }
     session.close();
 }
@@ -352,7 +352,7 @@ fn a_globals_table_names_its_type_as_its_declaration_does() {
     }
     let starts: Vec<u64> = {
         let database = session.database().unwrap();
-        let callers = database.known_callers(&[]).unwrap();
+        let callers = database.known_callers(Assumptions::NONE, &[]).unwrap();
         callers.schemes.globals().iter().map(|(at, _)| at).collect()
     };
     // The fixture's: pointers to code and data, a byte.
@@ -378,23 +378,23 @@ fn each_view_is_kept_apart_and_defaults_are_the_unnamed_print() {
         wait_for(&events, Stage::Analysed);
         function(&session, "loop_sum")
     };
-    let exact = session.document_view(sum, View::Exact).unwrap();
-    let reading = session.document_view(sum, View::Reading).unwrap();
+    let exact = session.document_under(sum, Assumptions::NONE).unwrap();
+    let reading = session.document_under(sum, Assumptions::ALL).unwrap();
     assert_eq!(exact.text, session.document(sum).unwrap().text);
     assert!(!Arc::ptr_eq(&exact.decompiled, &reading.decompiled));
-    // Renamed in the reading view: both views print the name (it names what
+    // Renamed in the C under assumptions: both views print the name (it names what
     // the variable was made from), the defaults stay the printer's.
     let var = a_variable(&reading);
     let default = reading.default_name(var).unwrap().to_owned();
     let change = session
-        .rename_variable_in(sum, View::Reading, var, Some("total"))
+        .rename_variable_in(sum, Assumptions::ALL, var, Some("total"))
         .unwrap();
     assert_eq!(change.documents, vec![sum]);
-    let renamed = session.document_view(sum, View::Reading).unwrap();
+    let renamed = session.document_under(sum, Assumptions::ALL).unwrap();
     assert!(renamed.text.contains("total"), "{}", renamed.text);
     assert_eq!(renamed.default_name(var), Some(default.as_str()));
     assert!(Arc::ptr_eq(&renamed.decompiled, &reading.decompiled));
-    let exact_after = session.document_view(sum, View::Exact).unwrap();
+    let exact_after = session.document_under(sum, Assumptions::NONE).unwrap();
     assert!(exact_after.text.contains("total"), "{}", exact_after.text);
     assert!(Arc::ptr_eq(&exact_after.decompiled, &exact.decompiled));
     session.close();
@@ -578,7 +578,7 @@ fn a_prototype_typed_decompiles_its_function_and_callers_again_and_is_saved() {
         assert!(Arc::ptr_eq(&session.document(sum).unwrap(), &unrelated));
         // A local of loop_sum typed: a declared bound, printed so.
         let result = named(&unrelated, "result");
-        let variable = session.variable(sum, View::Exact, result).unwrap();
+        let variable = session.variable(sum, Assumptions::NONE, result).unwrap();
         // A type of another width would be dropped by decompilation:
         // refused, naming both sizes.
         let refused = session
@@ -598,7 +598,7 @@ fn a_prototype_typed_decompiles_its_function_and_callers_again_and_is_saved() {
         assert_eq!(change.documents, vec![sum]);
         let typed = session.document(sum).unwrap().text.clone();
         assert!(typed.contains("uint32_t result = 0;"), "{typed}");
-        let why = session.ask(sum, View::Exact, Question::Explain);
+        let why = session.ask(sum, Assumptions::NONE, Question::Explain);
         let Answer::Explained(Ok(explanation)) = answer_to(&events, why.request) else {
             panic!("no explanation");
         };
@@ -694,9 +694,9 @@ fn a_document_made_on_the_calling_thread_is_the_workers() {
     let events = session.subscribe(None);
     wait_for(&events, Stage::Analysed);
     let sum = function(&session, "loop_sum");
-    let here = session.document_here(sum, View::Exact).unwrap();
+    let here = session.document_here(sum, Assumptions::NONE).unwrap();
     // Kept: the worker answers with the same document.
-    let asked = session.document_view(sum, View::Exact).unwrap();
+    let asked = session.document_under(sum, Assumptions::NONE).unwrap();
     assert!(Arc::ptr_eq(&here, &asked));
     session.close();
 }
@@ -1244,7 +1244,7 @@ fn comments_print_at_the_end_of_their_lines_and_survive_renames_and_retypes() {
     assert!(renamed.text.contains("total"), "{}", renamed.text);
     assert!(renamed.text.contains("/* one */"), "{}", renamed.text);
     assert_eq!(renamed.comments.len(), 3);
-    let variable = session.variable(sum, View::Exact, result).unwrap();
+    let variable = session.variable(sum, Assumptions::NONE, result).unwrap();
     session
         .set_type(Typed::Variable(variable), Some("unsigned int"))
         .unwrap();
@@ -1260,8 +1260,8 @@ fn comments_print_at_the_end_of_their_lines_and_survive_renames_and_retypes() {
             &(second, "then".to_owned()),
         ]
     );
-    // The reading view prints them too.
-    let reading = session.document_view(sum, View::Reading).unwrap();
+    // The C under assumptions prints them too.
+    let reading = session.document_under(sum, Assumptions::ALL).unwrap();
     assert!(reading.text.contains("/* then */"), "{}", reading.text);
     session.close();
     // Saved, and printed so on reopening.
@@ -1276,7 +1276,7 @@ fn comments_print_at_the_end_of_their_lines_and_survive_renames_and_retypes() {
     let removed = session.document(sum).unwrap();
     assert!(removed.comments.is_empty());
     let total = named(&removed, "total");
-    let variable = session.variable(sum, View::Exact, total).unwrap();
+    let variable = session.variable(sum, Assumptions::NONE, total).unwrap();
     session.rename_variable(sum, total, None).unwrap();
     session.set_type(Typed::Variable(variable), None).unwrap();
     assert_eq!(session.document(sum).unwrap().text, before.text);
@@ -1672,18 +1672,18 @@ fn questions_are_answered_as_the_engine_answers_them_and_kept() {
     let events = session.subscribe(None);
     wait_for(&events, Stage::Callers);
     let id = function(&session, "loop_sum");
-    let document = session.document_view(id, View::Exact).unwrap();
+    let document = session.document_under(id, Assumptions::NONE).unwrap();
     let database = session.database().unwrap();
 
     // Verify: the engine's verdict; asked again, the kept answer at once.
-    let asked = session.ask(id, View::Exact, Question::Verify(None));
+    let asked = session.ask(id, Assumptions::NONE, Question::Verify(None));
     let Answer::Verified(verification) = answer_to(&events, asked.request) else {
         panic!("not a verification");
     };
     let direct = verify::verify(database, id, &verify::Options::default());
     assert_eq!(verification.verdict, direct.verdict);
     assert!(matches!(verification.verdict, Verdict::Agreed(_)));
-    let again = session.ask(id, View::Exact, Question::Verify(None));
+    let again = session.ask(id, Assumptions::NONE, Question::Verify(None));
     let kept = events.try_iter().find_map(|event| {
         if let Event::Answer {
             request,
@@ -1702,15 +1702,15 @@ fn questions_are_answered_as_the_engine_answers_them_and_kept() {
     // Why and origin: about the document's own L2 (the lowering they
     // start from is the one the document printed), so their variables
     // and nodes are the document's.
-    let (lowered, _) = lower(database, id, View::Exact, &[]).unwrap();
+    let (lowered, _) = lower(database, id, Assumptions::NONE, &[]).unwrap();
     assert_eq!(lowered.l2, document.decompiled.l2);
     let var = a_variable(&document);
-    let asked = session.ask(id, View::Exact, Question::Explain);
+    let asked = session.ask(id, Assumptions::NONE, Question::Explain);
     let Answer::Explained(Ok(explanation)) = answer_to(&events, asked.request) else {
         panic!("no explanation");
     };
     assert!(explanation.items.iter().any(|item| item.var == Some(var)));
-    let asked = session.ask(id, View::Exact, Question::Origins(Start::Var(var)));
+    let asked = session.ask(id, Assumptions::NONE, Question::Origins(Start::Var(var)));
     let Answer::Origins(Ok(answered)) = answer_to(&events, asked.request) else {
         panic!("no origins");
     };
@@ -1721,7 +1721,11 @@ fn questions_are_answered_as_the_engine_answers_them_and_kept() {
     // Run: the engine's run of the document's own L2, its statements
     // the printed ones; kept by its state.
     let state = Arc::new(ExampleState::scratch("scratch"));
-    let asked = session.ask(id, View::Exact, Question::Run(Arc::clone(&state), None));
+    let asked = session.ask(
+        id,
+        Assumptions::NONE,
+        Question::Run(Arc::clone(&state), None),
+    );
     let Answer::Ran(Ok(ran)) = answer_to(&events, asked.request) else {
         panic!("no run");
     };
@@ -1749,25 +1753,29 @@ fn questions_are_answered_as_the_engine_answers_them_and_kept() {
         binbun::profile::embedded().first().cloned(),
     );
     assert!(
-        matches!(session.answer(id, View::Exact, &kept), Some(Answer::Ran(Ok(r))) if Arc::ptr_eq(&r, &ran))
+        matches!(session.answer(id, Assumptions::NONE, &kept), Some(Answer::Ran(Ok(r))) if Arc::ptr_eq(&r, &ran))
     );
-    assert!(session.answer(id, View::Exact, &other).is_none());
-    assert!(session.answer(id, View::Exact, &on).is_none());
+    assert!(session.answer(id, Assumptions::NONE, &other).is_none());
+    assert!(session.answer(id, Assumptions::NONE, &on).is_none());
 
     // Stages: the engine's, kept per view.
-    let asked = session.ask(id, View::Reading, Question::Stages);
+    let asked = session.ask(id, Assumptions::ALL, Question::Stages);
     let Answer::Staged(Ok(staged)) = answer_to(&events, asked.request) else {
         panic!("no stages");
     };
     let reading = stages::Options {
-        view: View::Reading,
+        assume: Assumptions::ALL,
         ..stages::Options::default()
     };
     assert_eq!(*staged, stages(database, id, &reading).unwrap());
     assert!(
-        matches!(session.answer(id, View::Reading, &Question::Stages), Some(Answer::Staged(Ok(s))) if Arc::ptr_eq(&s, &staged))
+        matches!(session.answer(id, Assumptions::ALL, &Question::Stages), Some(Answer::Staged(Ok(s))) if Arc::ptr_eq(&s, &staged))
     );
-    assert!(session.answer(id, View::Exact, &Question::Stages).is_none());
+    assert!(
+        session
+            .answer(id, Assumptions::NONE, &Question::Stages)
+            .is_none()
+    );
     session.close();
 }
 
@@ -1780,7 +1788,7 @@ fn call_sites_print_their_callers_lines_with_the_users_names() {
     let classify = function(&session, "classify");
     let checked = function(&session, "checked");
     let sites = |id: FunctionId, question: Question| {
-        let asked = session.ask(id, View::Exact, question);
+        let asked = session.ask(id, Assumptions::NONE, question);
         let Answer::Calls(sites) = answer_to(&events, asked.request) else {
             panic!("no call sites");
         };
@@ -1823,17 +1831,17 @@ fn call_sites_print_their_callers_lines_with_the_users_names() {
         query: query.clone(),
         data: None,
     }));
-    let asked = session.ask(main, View::Exact, by_calls.clone());
+    let asked = session.ask(main, Assumptions::NONE, by_calls.clone());
     let Answer::Paths(found) = answer_to(&events, asked.request) else {
         panic!("no paths");
     };
     assert_eq!(found.shortest, Some(3));
-    assert!(session.answer(main, View::Exact, &by_calls).is_some());
+    assert!(session.answer(main, Assumptions::NONE, &by_calls).is_some());
     let by_data = Question::Paths(Arc::new(PathRequest {
         query,
         data: Some(0),
     }));
-    let asked = session.ask(main, View::Exact, by_data);
+    let asked = session.ask(main, Assumptions::NONE, by_data);
     let Answer::Paths(found) = answer_to(&events, asked.request) else {
         panic!("no paths");
     };
@@ -1916,7 +1924,7 @@ fn a_frame_slot_is_its_one_variable_else_named_as_a_slot_and_saved() {
                 if !printed(var) {
                     return None;
                 }
-                let slot = session.variable(id, View::Exact, var).ok()?.slot()?;
+                let slot = session.variable(id, Assumptions::NONE, var).ok()?.slot()?;
                 Some((var, slot))
             })
             .collect();

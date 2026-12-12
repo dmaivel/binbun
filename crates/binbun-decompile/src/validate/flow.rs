@@ -86,7 +86,7 @@
 //!   when every instruction of it computes a value alone (no load,
 //!   store, call, system call, intrinsic or landing) and none of those
 //!   values is used anywhere else (no other block's instruction, no
-//!   decision, no argument passed on, no exit state): the exact view's
+//!   decision, no argument passed on, no exit state): the no-assumption C's
 //!   check that a constant jump target is canonical, its trap branch
 //!   folded, which each duplicated path has a copy of; a block with no
 //!   instructions. A block that loads, stores, calls, or decides on a
@@ -472,7 +472,7 @@ impl L1<'_> {
     /// by no other block's instruction, no terminator (its own included:
     /// no decision on them, no argument passed on) and no exit state. What
     /// such a block computes reaches nothing, whichever way it is passed
-    /// (the exact view's check that a constant jump target is canonical,
+    /// (the no-assumption C's check that a constant jump target is canonical,
     /// its trap branch folded; a block of no instructions).
     fn inert(&self, id: BlockId) -> bool {
         let l1 = self.function;

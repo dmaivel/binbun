@@ -440,7 +440,7 @@ impl Printer<'_> {
         let ty = self.types.intern(Type::UInt(width));
         let helper = helper(width)
             .ok_or_else(|| self.unsupported(self.node, "unknown values over 128 bits"))?;
-        let mut value = if unknown.architectural() && self.opaque == Opaque::Calls {
+        let mut value = if unknown.architectural() && self.mode.opaque == Opaque::Calls {
             let (doc, _) = self.call_doc(vec![self.helper_name(&helper)], Vec::new(), 0);
             let mut value = self.named(String::new(), ty)?;
             value.doc = doc;

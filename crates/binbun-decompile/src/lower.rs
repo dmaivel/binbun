@@ -57,7 +57,7 @@
 //!    (an enclosing object's `container_of`), but where the function's own
 //!    code does not (what it computes from such an address and accesses,
 //!    stores, passes or joins in a block parameter adds only constants
-//!    that are not negative to it) and the reading view assumes that no
+//!    that are not negative to it) and the assumptions take that no
 //!    code it is passed or stored to does
 //!    ([`Context::assume_forward_reach`]): there it reaches only the bytes
 //!    above it. A slot no such address reaches is
@@ -468,7 +468,7 @@ pub struct FloatControl {
     /// How many of its low bits are status flags, which floating-point
     /// operations set; the bits above are its controls.
     pub status_bits: u16,
-    /// Its value when a process starts: what the reading view takes its
+    /// Its value when a process starts: what the C under assumptions takes its
     /// controls to be at a function's entry
     /// ([`AssumeFloatControls`](binbun_ssa::float::AssumeFloatControls)).
     pub default: u64,
@@ -805,7 +805,7 @@ pub struct Context<'a> {
     /// parameters (at the same strength as the callee's own solve), so
     /// the call passes the parameter as the callee's C declares it.
     pub specialisations: &'a BTreeMap<u64, Vec<(Source, Class)>>,
-    /// The reading view's assumption that a `futex` operation made of a
+    /// The assumption that a `futex` operation made of a
     /// constant and another value has the constant's command, the other
     /// value giving only its private and clock flags (Linux defines the
     /// operation as a command with flags or-ed in): taken where the
@@ -813,7 +813,7 @@ pub struct Context<'a> {
     /// other value's private flag over (`x ^ 0x80`); not for a value with
     /// a flag or-ed in alone (`x | 0x80`, maybe an operation passed in).
     pub assume_futex: bool,
-    /// The reading view's assumption that no code steps back from a stack
+    /// The assumption that no code steps back from a stack
     /// address the function passes to a call or stores to the bytes below
     /// it (an enclosing object's `container_of`): such an address reaches
     /// only bytes at or above it, so where the function's own code does
@@ -825,7 +825,7 @@ pub struct Context<'a> {
     /// that the memory above it is variables of its own too, not one frame
     /// struct.
     pub assume_forward_reach: bool,
-    /// The reading view's assumption that a call passes its arguments in
+    /// The assumption that a call passes its arguments in
     /// order, each one set (C evaluates and passes every argument, by
     /// position): a call passes nothing in an argument register its
     /// callee's declaration or interface does not place a parameter in,
@@ -1226,7 +1226,7 @@ pub struct Found {
     /// call's argument from or passes to a call in another register. The
     /// others of its interface it only passes on as it found them: sound
     /// lowering keeps them (such a declaration may say less than the
-    /// definition takes, as `main`'s of `envp`), the reading view assumes
+    /// definition takes, as `main`'s of `envp`), the assumptions take
     /// the declaration says all the function takes there (`callers` in
     /// `binbun::decompile`).
     pub declared_reads: Option<BTreeSet<RegisterId>>,
@@ -1260,12 +1260,12 @@ pub struct Found {
     /// [`Context::assume_forward_reach`] and
     /// [`Context::assume_arguments_in_order`], where that may differ
     /// ([`Self::unsettled_futex`], [`Self::steps_back`] or
-    /// [`Self::gapped_arguments`] without them): the reading view's.
+    /// [`Self::gapped_arguments`] without them): the assumptions'.
     pub assumed: Option<Box<Found>>,
     /// The callee-saved registers it keeps as its convention says: each
     /// saved in a stack slot that holds nothing else, and holding its
     /// entry value (as found, or loaded back) wherever it returns. The
-    /// reading view assumes these hold no argument (`callers` in
+    /// C under assumptions assumes these hold no argument (`callers` in
     /// `binbun::decompile`): what else the function reads of their entry
     /// value is its own variable before a path assigns it.
     pub kept: BTreeSet<RegisterId>,

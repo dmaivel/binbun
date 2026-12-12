@@ -110,8 +110,10 @@ fn runs_take_the_profiles_values_and_the_c_does_not_change() {
     // OF 0 on both.
     for (input, expected) in [(0x8f, [1, 2]), (0x47_8000_0000, [2, 2])] {
         let state = state(&dir, &format!("jo-{input:x}"), &[input]);
-        for view in ["exact", "reading"] {
-            let none = binbun(&["run", &path, "shrd_jo", "--state", &state, "--view", view]);
+        for assume in ["none", "all"] {
+            let none = binbun(&[
+                "run", &path, "shrd_jo", "--state", &state, "--assume", assume,
+            ]);
             assert!(
                 none.contains("architecture (any processor)): undetermined"),
                 "{none}"
@@ -123,8 +125,8 @@ fn runs_take_the_profiles_values_and_the_c_does_not_change() {
                     "shrd_jo",
                     "--state",
                     &state,
-                    "--view",
-                    view,
+                    "--assume",
+                    assume,
                     "--profile",
                     profile,
                 ]);
@@ -132,7 +134,7 @@ fn runs_take_the_profiles_values_and_the_c_does_not_change() {
                 assert!(out.contains(&format!("{profile} r2): returned")), "{out}");
                 // The decision the profile's value made is marked.
                 assert!(out.contains(&format!("[{profile}]")), "{out}");
-                assert_eq!(c_of(&out), c_of(&none), "{profile}, {view}");
+                assert_eq!(c_of(&out), c_of(&none), "{profile}, {assume}");
             }
         }
     }
@@ -151,8 +153,16 @@ fn verify_on_a_profile_checks_what_depends_on_the_sites() {
     exits(&["verify", &path, "no_such_function"], 2);
     for name in ["shrd_jo", "shrd_seto", "shrd_lahf", "two_shrds"] {
         for profile in PROFILES {
-            for view in ["exact", "reading"] {
-                let out = binbun(&["verify", &path, name, "--profile", profile, "--view", view]);
+            for assume in ["none", "all"] {
+                let out = binbun(&[
+                    "verify",
+                    &path,
+                    name,
+                    "--profile",
+                    profile,
+                    "--assume",
+                    assume,
+                ]);
                 assert!(
                     out.contains(&format!(
                         "on {profile} r2: agreed on 24 of 24 sampled states\n"

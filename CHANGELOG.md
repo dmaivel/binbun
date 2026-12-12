@@ -37,6 +37,39 @@ always read by later versions.
 
 ### Changed
 
+- **Breaking:** the exact and reading views are replaced by one C whose
+  assumptions each switch on and off. Every assumption is on by default
+  (what the reading view was); `binbun --help` names and states each
+  (`canonical`, `stack-alignment`, `stack-protector`, `futex`, ...).
+  - CLI: `--view exact` is now `--assume none`; `--view reading` is the
+    default (`--assume all`). `--assume canonical,stack-alignment` takes
+    only those, `--no-assume stack-protector` takes one away. This holds
+    for `decompile`, `run`, `why`, `origin`, `stages` and `verify`.
+  - `binbun verify` now checks the C under the same assumptions as
+    `decompile` (every one by default); `--assume none` is the strict
+    check `verify` used to make by default.
+  - The C's first comments read `/* Assumptions: all 11 ... */` and, per
+    function, `/* Assumed: 3 stack-protector checks. */` (were
+    `/* Reading view: ... */`).
+  - Python: `view=` is now `assume=` on `open`, `decompile`,
+    `decompile_all`, `l2`, `verify`, `why`, `run`, `stages` and the rest
+    (`assume="none"` for `view="exact"`; also names, `"canonical,futex"`,
+    a `binbun.Assumption` or an iterable of them); `binbun.View` is
+    replaced by `binbun.Assumption`, and documents, lines, variables,
+    verifications and `binbun.ir.L2` have `.assume` (a frozenset of
+    `Assumption`s) instead of `.view`. `binbun.API_VERSION` is (0, 2).
+  - `binbun.connect` and `db.serve()` speak protocol version 2 (a
+    document's `assume` instead of its `view`); version 1 clients are
+    refused.
+  - The app: a C pane's view menu has an **Assumptions** submenu, a
+    checkbox for each, with **Every one** and **None**, where **C** and
+    **Exact C** were; the **Default assumptions** setting (`c.assume`,
+    `all` or `none`) replaces **Default view** (`c.view`); the command
+    **Reading View** is **Every Assumption** (`view.assumptions`, still
+    `Ctrl+K R`).
+  - Projects, layouts and debugger files from earlier versions still
+    read: a thread or breakpoint on the reading view's C is on the C
+    under every assumption, one on exact C under none.
 - Decompiled C is shorter: under the default `kr` style a body of one
   statement stays on its `if`, `else` or loop line where it fits
   (`if (n < 0) return -1;`); a call's arguments, a function's
@@ -46,7 +79,7 @@ always read by later versions.
 - A parameter the machine code copied to another register to keep it
   across calls reads as the parameter (no more `int32_t v5 = a3;`), and
   `result = -1; return result;` reads `return -1;`.
-- The reading view prints a function's stack slots as ordinary locals
+- Under every assumption the C prints a function's stack slots as ordinary locals
   named by their offset (`uint8_t var_69; zreadc(fd, &var_69);`) and
   buffers as arrays (`uint8_t buf_418[1024]`), where a `struct frame_*`
   held them all; a frame struct is left only for slots the function's

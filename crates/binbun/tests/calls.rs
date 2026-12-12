@@ -19,7 +19,7 @@ use binbun::analysis::Seeds;
 use binbun::calls::sites::{Known, sites};
 use binbun::calls::{Kind, Node, PathQuery, data};
 use binbun::cfg::FunctionId;
-use binbun::decompile::{Options, View};
+use binbun::decompile::{Assumptions, Options};
 use binbun_ast::ir::Node as L2Node;
 use binbun_loader::Image;
 
@@ -177,7 +177,7 @@ fn call_sites_know_ranges_and_constants() {
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let checked = function(&database, "checked");
     let options = Options {
-        view: View::Reading,
+        assume: Assumptions::ALL,
         ..Options::default()
     };
     let decompiled = database.decompile(checked, &options).result.unwrap();

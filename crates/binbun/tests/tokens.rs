@@ -42,7 +42,7 @@ fn tokens(name: &str, function: &str) -> Vec<Printed> {
         declarations,
         &style,
         database.data(),
-        c::Opaque::Calls,
+        c::Mode::default(),
     )
     .unwrap();
     let (text, spans) = render_spans(&printed.document, &style);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Options, View};
+use binbun::decompile::{Assumptions, Options};
 use binbun_loader::Image;
 
 fn resident_mib() -> u64 {
@@ -84,8 +84,8 @@ fn main() {
         });
         let _ = database.references();
         lap("references", &mut since);
-        let _ = database.callers_both(&[]);
-        lap("callers (both views)", &mut since);
+        let _ = database.callers_under(Assumptions::ALL, &[]);
+        lap("callers (every assumption)", &mut since);
         done.store(true, Ordering::Relaxed);
     });
     if golden.as_deref() == Some("--callers") {
@@ -93,10 +93,10 @@ fn main() {
     }
     let ids: Vec<_> = database.functions().map(|(id, _)| id).collect();
     let mut out = String::new();
-    for view in [View::Reading, View::Exact] {
+    for assume in [Assumptions::ALL, Assumptions::NONE] {
         let options = Options {
             style: Some("kr".to_owned()),
-            view,
+            assume,
             ..Options::default()
         };
         let mut failed = 0;
@@ -106,18 +106,18 @@ fn main() {
                 Ok(decompiled) => {
                     if golden.is_some() {
                         let c = decompiled.c.as_ref().map_or("", |c| c.text.as_str());
-                        let _ = writeln!(out, "// {view:?} {:#x}\n{c}", output.entry);
+                        let _ = writeln!(out, "// {assume} {:#x}\n{c}", output.entry);
                     }
                 }
                 Err(why) => {
                     failed += 1;
                     if golden.is_some() {
-                        let _ = writeln!(out, "// {view:?} {:#x} failed: {why}", output.entry);
+                        let _ = writeln!(out, "// {assume} {:#x} failed: {why}", output.entry);
                     }
                 }
             }
         }
-        lap(&format!("decompile all ({view:?})"), &mut since);
+        lap(&format!("decompile all ({assume})"), &mut since);
         eprintln!("  {failed} failed");
     }
     if let Some(golden) = golden {

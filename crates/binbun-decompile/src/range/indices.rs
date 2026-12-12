@@ -85,7 +85,7 @@ fn proved(function: &Function, ranges: &Ranges) -> BTreeMap<ExprId, (i128, i128)
             Some(&Expr::Load { address, .. }) => Some(address),
             Some(_) | None => None,
         });
-        // An address computed apart (the exact view checks it before the
+        // An address computed apart (the C under no assumption checks it before the
         // access: `q = p + k + i * s;`) is a sum of its own.
         let sums = owned
             .iter()

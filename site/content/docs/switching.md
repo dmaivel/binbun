@@ -31,6 +31,6 @@ Struct members can be edited in their printed definition or at a use. Layout-cha
 
 ## What differs
 
-The C has [exact and reading views](@/docs/decompiler.md). Neither silently chooses a processor's value for architecturally undefined flags. **Verify Function** compares the recovered representation with lifted machine code on sample states; it is not a proof of the original program.
+The C is decompiled under [assumptions you can switch off](@/docs/decompiler.md#assumptions). Neither silently chooses a processor's value for architecturally undefined flags. **Verify Function** compares the recovered representation with lifted machine code on sample states; it is not a proof of the original program.
 
 A project lives outside the binary, found by its contents. Export and import use binbun's `.binbun` format, not another tool's database. Python scripts need to be ported to the [binbun API](@/docs/python.md): there is no compatibility layer for another tool's. The debugger runs Linux x86-64 programs under gdbserver; other platforms come later.

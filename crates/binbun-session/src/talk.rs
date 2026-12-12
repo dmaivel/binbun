@@ -29,7 +29,7 @@ pub use crate::journal::talk::{
     Talked, Thread,
 };
 use crate::journal::talk::{
-    Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp, Under,
+    AssumeSet, Filing, Opening, PostOp, Posting, Suggest, SuggestionOp, ThreadOp,
 };
 use crate::journal::{HistoryEntry, Journal, Key, OpId, Origin, PublicKey, Value};
 use crate::worker::State;
@@ -810,7 +810,7 @@ impl Session {
             }
             Anchor::Line {
                 function: entry,
-                assume: Under(assume),
+                assume: AssumeSet(assume),
                 address,
             } => {
                 let Some(id) = function(*entry) else {
@@ -881,7 +881,7 @@ impl Session {
             EvidenceRef::Text(text) => Ok(text.clone()),
             EvidenceRef::Lines {
                 function,
-                assume: Under(assume),
+                assume: AssumeSet(assume),
                 lines,
             } => {
                 let id = self.function_in(*function)?;
@@ -898,7 +898,7 @@ impl Session {
             }
             EvidenceRef::Verification {
                 function,
-                assume: Under(assume),
+                assume: AssumeSet(assume),
             } => {
                 // On the architecture: evidence others read is no one's
                 // processor setting.
@@ -910,7 +910,7 @@ impl Session {
             }
             EvidenceRef::Why {
                 function,
-                assume: Under(assume),
+                assume: AssumeSet(assume),
                 variable,
             } => self.why(*function, *assume, variable, &asked),
             EvidenceRef::Xrefs { to } => {
@@ -934,7 +934,7 @@ impl Session {
             EvidenceRef::Call { site } => self.call_line(*site, timeout),
             EvidenceRef::Line {
                 function,
-                assume: Under(assume),
+                assume: AssumeSet(assume),
                 address,
             } => {
                 let id = self.function_in(*function)?;

@@ -2,7 +2,8 @@
 //! other than 1, which AMD, Intel's P-cores and its E-cores set
 //! differently) in `binbun decompile --stats`'s C, on
 //! `tests/fixtures/undefined-x86_64.s`: never a constant, never folded;
-//! the exact view's helpers compile, the reading view names them, and the
+//! the C under no assumption calls helpers that compile, under assumptions it
+//! names them, and the
 //! stats count them. A count of 1 defines OF: that one is computed.
 //! `binbun stages` shows each undefined value's site and its inputs: all
 //! of them in L1, those lowering knows as constants in L2.
@@ -17,14 +18,14 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 /// Each function's stats line and C, as `binbun decompile --stats` prints
-/// the fixture in `view`.
-fn decompiled(view: &str) -> BTreeMap<String, (String, String)> {
+/// the fixture under the assumptions `assume`.
+fn decompiled(assume: &str) -> BTreeMap<String, (String, String)> {
     let path = format!(
         "{}/../../tests/fixtures/undefined-x86_64.elf",
         env!("CARGO_MANIFEST_DIR")
     );
     let output = Command::new(env!("CARGO_BIN_EXE_binbun"))
-        .args(["decompile", &path, "--stats", "--view", view])
+        .args(["decompile", &path, "--stats", "--assume", assume])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -93,8 +94,8 @@ fn compiled(functions: &BTreeMap<String, (String, String)>) {
 }
 
 #[test]
-fn the_exact_view_calls_helpers_compilers_cannot_fold() {
-    let functions = decompiled("exact");
+fn under_no_assumption_the_c_calls_helpers_compilers_cannot_fold() {
+    let functions = decompiled("none");
     compiled(&functions);
 
     // `shrd rdx, rdx, 0x1d; jo`: the branch tests the unknown, both arms
@@ -102,7 +103,7 @@ fn the_exact_view_calls_helpers_compilers_cannot_fold() {
     let (stats, c) = function(&functions, "shrd_jo");
     assert_eq!(processor_dependent(stats), 1, "{stats}");
     assert!(
-        c.contains("if (!binbun_undefined_bool())\nreturn 2;\nreturn 1;\n"),
+        c.contains("if (!binbun_undefined_bool()) return 2;\nreturn 1;\n"),
         "{c}"
     );
 
@@ -133,14 +134,14 @@ fn the_exact_view_calls_helpers_compilers_cannot_fold() {
     let (stats, c) = function(&functions, "shrd_jo_known");
     assert_eq!(processor_dependent(stats), 1, "{stats}");
     assert!(
-        c.contains("if (!binbun_undefined_bool())\nreturn 2;\nreturn 1;\n"),
+        c.contains("if (!binbun_undefined_bool()) return 2;\nreturn 1;\n"),
         "{c}"
     );
 }
 
 #[test]
-fn the_reading_view_names_what_the_instruction_leaves_undefined() {
-    let functions = decompiled("reading");
+fn under_assumptions_the_c_names_what_the_instruction_leaves_undefined() {
+    let functions = decompiled("all");
     compiled(&functions);
 
     let (stats, c) = function(&functions, "shrd_jo");
@@ -152,7 +153,7 @@ fn the_reading_view_names_what_the_instruction_leaves_undefined() {
         "{c}"
     );
     assert!(
-        c.contains("if (!_OF_undefined)\nreturn 2;\nreturn 1;\n"),
+        c.contains("if (!_OF_undefined) return 2;\nreturn 1;\n"),
         "{c}"
     );
 
@@ -195,7 +196,7 @@ fn the_reading_view_names_what_the_instruction_leaves_undefined() {
         "{c}"
     );
     assert!(
-        c.contains("if (!_OF_undefined)\nreturn 2;\nreturn 1;\n"),
+        c.contains("if (!_OF_undefined) return 2;\nreturn 1;\n"),
         "{c}"
     );
 }

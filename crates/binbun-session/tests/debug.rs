@@ -27,7 +27,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use binbun::decompile::View;
+    use binbun::decompile::Assumptions;
     use binbun_debugger::breakpoints::BreakpointKind;
     use binbun_debugger::helper::Helper;
     use binbun_debugger::launch::{Launch, Stdio};
@@ -96,7 +96,7 @@ mod linux {
     /// view) holding `text`, with its instructions.
     fn line(session: &Session, name: &str, text: &str) -> (usize, Vec<u64>) {
         let (id, _) = function(session, name);
-        let document = session.document_view(id, View::Exact).unwrap();
+        let document = session.document_under(id, Assumptions::NONE).unwrap();
         let number = (document.definition..document.lines().len())
             .find(|&n| document.line_text(n).contains(text))
             .unwrap_or_else(|| panic!("no line with {text:?} in:\n{}", document.text));
@@ -157,7 +157,7 @@ mod linux {
         let entries = debug::line_entries(
             &session,
             function(&session, "count_request").0,
-            View::Exact,
+            Assumptions::NONE,
             number,
         );
         // Entered at its top only: the call returns into it.
@@ -210,7 +210,8 @@ mod linux {
 
         // A stack slot: the frame's variable there.
         let slot = total.address().unwrap();
-        let info = debug::describe(Some(&session), &mut target, View::Exact, slot + 2).unwrap();
+        let info =
+            debug::describe(Some(&session), &mut target, Assumptions::NONE, slot + 2).unwrap();
         assert_eq!(
             info.kind,
             AddressKind::Mapped(binbun_debugger::memory::Kind::Stack)
@@ -224,7 +225,8 @@ mod linux {
         // A string: the request's buffer, the database's `buffer`.
         let buf = req.member(&mut target, "buf").unwrap();
         let address = u64::try_from(buf.integer(&mut target).unwrap()).unwrap();
-        let info = debug::describe(Some(&session), &mut target, View::Exact, address).unwrap();
+        let info =
+            debug::describe(Some(&session), &mut target, Assumptions::NONE, address).unwrap();
         assert_eq!(
             info.kind,
             AddressKind::Mapped(binbun_debugger::memory::Kind::Image)
@@ -263,13 +265,13 @@ mod linux {
         let session = open(&binary);
         let (id, _) = function(&session, "count_request");
         let (number, addresses) = line(&session, "count_request", "for (");
-        let entries = debug::line_entries(&session, id, View::Exact, number);
+        let entries = debug::line_entries(&session, id, Assumptions::NONE, number);
         assert_eq!(entries.len(), 2, "{entries:#x?} of {addresses:#x?}");
         // The top: the counter's first store; the bottom: its increment,
         // after the body (the call to weigh is between them).
         assert_eq!(entries[0], addresses[0]);
         let (call, _) = line(&session, "count_request", "weigh(");
-        let body = session.document_view(id, View::Exact).unwrap();
+        let body = session.document_under(id, Assumptions::NONE).unwrap();
         let body = body.provenance.addresses_of(call);
         assert!(entries[0] < body[0] && body[body.len() - 1] < entries[1]);
         // Run: the top once, then the bottom after each pass.
@@ -284,14 +286,14 @@ mod linux {
         let session = open(&binary);
         let mut target = launch(&session, &binary, "crash");
         assert!(
-            debug::triage(Some(&session), &mut target, View::Exact)
+            debug::triage(Some(&session), &mut target, Assumptions::NONE)
                 .unwrap()
                 .is_none()
         );
         target.cont().unwrap();
         let stop = target.wait(LONG).unwrap().unwrap();
         assert!(matches!(stop.kind, StopKind::Signal { .. }), "{stop:?}");
-        let found = debug::triage(Some(&session), &mut target, View::Exact)
+        let found = debug::triage(Some(&session), &mut target, Assumptions::NONE)
             .unwrap()
             .unwrap();
         assert_eq!(found.signal, "SIGSEGV");

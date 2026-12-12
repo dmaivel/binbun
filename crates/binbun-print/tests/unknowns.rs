@@ -316,7 +316,7 @@ fn a_landing_pads_value_still_prints_as_zero_and_is_counted() {
 }
 
 #[test]
-fn the_reading_view_leaves_a_merged_local_unassigned_where_nothing_reaches() {
+fn every_assumption_leaves_a_merged_local_unassigned_where_nothing_reaches() {
     let (text, unknowns) = printed(&merged(), Opaque::Asm);
     let lines = lines(&text);
     // `v` not assigned on the path the call at 0x4010 left `rdi`, nor `u`
@@ -348,7 +348,7 @@ fn the_reading_view_leaves_a_merged_local_unassigned_where_nothing_reaches() {
             ..Unknowns::default()
         }
     );
-    // The exact view keeps every assignment.
+    // The C under no assumption keeps every assignment.
     let (text, unknowns) = printed(&merged(), Opaque::Calls);
     for kept in ["0x4010", "0x4050", "a1 == 3"] {
         assert!(text.contains(kept), "{kept} in\n{text}");
@@ -373,7 +373,7 @@ fn named_unknowns_compile_without_warnings() {
     let scratch = Scratch::new("unknowns");
     for f in [widened(), leftovers(), landing(), merged(), under()] {
         for opaque in [Opaque::Calls, Opaque::Asm] {
-            // The reading view's merged local is unassigned on a path, which
+            // The assumptions' merged local is unassigned on a path, which
             // compilers warn of.
             let unassigned = opaque == Opaque::Asm && f.address == 0x4000;
             let (text, _) = printed(&f, opaque);

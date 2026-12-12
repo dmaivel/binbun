@@ -58,9 +58,9 @@ pub const MAX_QUOTE: usize = 200;
 /// (what a log of an older binbun held as `false` and `true`), else one
 /// more than their bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Under(pub Assumptions);
+pub struct AssumeSet(pub Assumptions);
 
-impl Serialize for Under {
+impl Serialize for AssumeSet {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let number = match self.0 {
             Assumptions::NONE => 0,
@@ -71,7 +71,7 @@ impl Serialize for Under {
     }
 }
 
-impl<'de> Deserialize<'de> for Under {
+impl<'de> Deserialize<'de> for AssumeSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Self(match u16::deserialize(deserializer)? {
             0 => Assumptions::NONE,
@@ -109,7 +109,7 @@ pub enum Anchor {
         /// The function's entry.
         function: u64,
         /// The assumptions it was decompiled under.
-        assume: Under,
+        assume: AssumeSet,
         /// The line's first instruction.
         address: u64,
     },
@@ -559,7 +559,7 @@ pub enum EvidenceRef {
         /// The function's entry.
         function: u64,
         /// The assumptions it was decompiled under.
-        assume: Under,
+        assume: AssumeSet,
         /// The lines.
         #[serde(deserialize_with = "wire::list::<_, u32, { wire::LIST }>")]
         lines: Vec<u32>,
@@ -569,14 +569,14 @@ pub enum EvidenceRef {
         /// The function's entry.
         function: u64,
         /// The assumptions it was decompiled under.
-        assume: Under,
+        assume: AssumeSet,
     },
     /// Why a variable has its name and type (`binbun why`).
     Why {
         /// The function's entry.
         function: u64,
         /// The assumptions it was decompiled under.
-        assume: Under,
+        assume: AssumeSet,
         /// The variable.
         variable: Variable,
     },
@@ -604,7 +604,7 @@ pub enum EvidenceRef {
         /// The function's entry.
         function: u64,
         /// The assumptions it was decompiled under.
-        assume: Under,
+        assume: AssumeSet,
         /// The line's first instruction.
         address: u64,
     },

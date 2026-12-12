@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
-use binbun::decompile::View;
+use binbun::decompile::Assumptions;
 use binbun::memory::ImageOracle;
 use binbun::queries::evidence::{Source, Subject, explain};
 use binbun::queries::origin::{Kind, Query, Start, Step, Trivial, origins, origins_lowered};
@@ -50,9 +50,9 @@ fn every_fixture_function_verifies_in_both_views() {
         let data = fixture(name);
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = Options {
-                view,
+                assume,
                 ..Options::default()
             };
             let mut agreed = 0;
@@ -105,15 +105,15 @@ fn a_cancellable_verification_gives_the_same_verdict_and_stops_when_cancelled() 
     let cancelled = AtomicBool::new(true);
     for name in ["loop_sum", "classify"] {
         let id = function(&database, name);
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = Options {
-                view,
+                assume,
                 seed: Some(3),
                 ..Options::default()
             };
             let plain = verify::verify(&database, id, &options);
             let cancellable = verify::verify_cancellable(&database, id, &options, &never).unwrap();
-            assert_eq!(plain.verdict, cancellable.verdict, "{name} {view:?}");
+            assert_eq!(plain.verdict, cancellable.verdict, "{name} {assume}");
             assert!(matches!(plain.verdict, Verdict::Agreed(_)), "{name}");
             assert_eq!(
                 verify::verify_cancellable(&database, id, &options, &cancelled),
@@ -129,7 +129,7 @@ fn a_forced_difference_is_a_counterexample_that_reproduces() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = function(&database, "classify");
-    let (lowered, _) = lower(&database, id, View::Exact, &[]).unwrap();
+    let (lowered, _) = lower(&database, id, Assumptions::NONE, &[]).unwrap();
     let setup = setup(&image, lowered.entry).unwrap();
     let oracle = ImageOracle::new(&image);
     let checks = Checks {
@@ -201,7 +201,7 @@ fn a_forced_wrong_assignment_is_located_at_its_statement() {
     let mut located = 0;
     for name in ["main", "loop_sum", "checked"] {
         let id = function(&database, name);
-        let (lowered, _) = lower(&database, id, View::Exact, &[]).unwrap();
+        let (lowered, _) = lower(&database, id, Assumptions::NONE, &[]).unwrap();
         let setup = setup(&image, lowered.entry).unwrap();
         let oracle = ImageOracle::new(&image);
         let checks = Checks {
@@ -276,7 +276,7 @@ fn a_parameter_typed_by_a_callees_prototype_says_which() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = function(&database, "fail");
-    let explanation = explain(&database, id, View::Exact).unwrap();
+    let explanation = explain(&database, id, Assumptions::NONE).unwrap();
     let parameter = explanation
         .items
         .iter()
@@ -301,8 +301,8 @@ fn every_printed_variable_is_explained_once() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = function(&database, "main");
-    let explanation = explain(&database, id, View::Exact).unwrap();
-    let (lowered, _) = lower(&database, id, View::Exact, &[]).unwrap();
+    let explanation = explain(&database, id, Assumptions::NONE).unwrap();
+    let (lowered, _) = lower(&database, id, Assumptions::NONE, &[]).unwrap();
     let vars: Vec<VarId> = explanation
         .items
         .iter()
@@ -335,7 +335,7 @@ fn an_origin_chain_folds_a_spill() {
     let mut found = 0;
     each(
         &database,
-        View::Exact,
+        Assumptions::NONE,
         &[],
         1,
         |_, lowered, _| {
@@ -382,7 +382,7 @@ fn a_parameters_origin_reaches_its_call_sites() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = function(&database, "loop_sum");
-    let (lowered, _) = lower(&database, id, View::Exact, &[]).unwrap();
+    let (lowered, _) = lower(&database, id, Assumptions::NONE, &[]).unwrap();
     let parameter = lowered.l2.parameters[0];
     assert_eq!(lowered.l2.var(parameter).unwrap().kind, VarKind::Parameter);
     let found = origins(&database, id, Start::Var(parameter), &Query::default()).unwrap();

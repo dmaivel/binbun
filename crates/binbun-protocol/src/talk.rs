@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use binbun_session::journal::talk::{Proposal, SuggestionState, Under};
+use binbun_session::journal::talk::{AssumeSet, Proposal, SuggestionState};
 use binbun_session::journal::{ChainId, ChangeId, Hlc, Key, OpId, Origin, PublicKey, Value};
 use binbun_session::talk::{
     Anchor, Author, Evidence, EvidenceItem, EvidenceRef, Mention, Mentioned, Post, Suggestion,
@@ -299,7 +299,7 @@ impl AnchorData {
                 address,
             } => Anchor::Line {
                 function: *function,
-                assume: Under(assume.0),
+                assume: AssumeSet(assume.0),
                 address: *address,
             },
             Self::Variable { variable } => Anchor::Variable(variable.identity()),
@@ -460,16 +460,16 @@ impl EvidenceRefData {
                 lines,
             } => EvidenceRef::Lines {
                 function: *function,
-                assume: Under(assume.0),
+                assume: AssumeSet(assume.0),
                 lines: lines.clone(),
             },
             Self::Verification { function, assume } => EvidenceRef::Verification {
                 function: *function,
-                assume: Under(assume.0),
+                assume: AssumeSet(assume.0),
             },
             Self::Why { assume, variable } => EvidenceRef::Why {
                 function: variable.function,
-                assume: Under(assume.0),
+                assume: AssumeSet(assume.0),
                 variable: variable.identity(),
             },
             Self::XrefsTo { to } => EvidenceRef::Xrefs { to: *to },
@@ -482,7 +482,7 @@ impl EvidenceRefData {
                 address,
             } => EvidenceRef::Line {
                 function: *function,
-                assume: Under(assume.0),
+                assume: AssumeSet(assume.0),
                 address: *address,
             },
         }

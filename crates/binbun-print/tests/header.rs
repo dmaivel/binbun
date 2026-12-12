@@ -860,7 +860,7 @@ fn float_operations_under_a_rounding_give_l0s_values_and_exceptions() {
 }
 
 /// Every helper for instructions without semantics as the printer calls
-/// them (exact view): none, one or several outputs, each width; a value
+/// them (C under no assumption): none, one or several outputs, each width; a value
 /// stored before one is reloaded after it (memory may change), the
 /// output of one is used in a condition.
 const UNLIFTED: &str = r#"

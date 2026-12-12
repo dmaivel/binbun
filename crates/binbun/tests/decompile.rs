@@ -20,7 +20,7 @@ use binbun::Database;
 use binbun::analysis::Seeds;
 use binbun::cfg::FunctionId;
 use binbun::decompile::{
-    Options, Output, View, callers, callers_for, count, gotos, stream, threads,
+    Assumption, Assumptions, Options, Output, callers, callers_for, count, gotos, stream, threads,
 };
 use binbun::progress::Progress;
 use binbun::queries::verify::{self, Verdict};
@@ -257,7 +257,7 @@ fn the_whole_program_analyses_are_the_same_on_any_number_of_threads() {
                 database.data(),
                 &[],
                 threads,
-                false,
+                Assumptions::NONE,
             )
         };
         let one = read(1);
@@ -272,33 +272,19 @@ fn the_whole_program_analyses_are_the_same_on_any_number_of_threads() {
     }
 }
 
-/// Both views' callers found in one pass (the sweeps once, each settle
-/// round lifting a function once for both) are each what that view's
-/// pass alone finds; on `forwarded-x86_64`, where the reading view's
-/// assumption drops a parameter, the two differ.
+/// On `forwarded-x86_64` the assumption about registers only passed on,
+/// alone, drops a parameter: the callers under it differ from those under
+/// none.
 #[test]
-fn both_views_found_together_are_each_as_found_alone() {
-    for name in PROGRAMS.iter().copied().chain(["forwarded-x86_64.elf"]) {
-        let data = fixture(name);
-        let image = Image::parse(&data).unwrap();
-        let database = Database::new(&image, Seeds::ALL).unwrap();
-        let program = database.program();
-        let (references, summaries) = References::build(&image, program, 1, &Progress::default());
-        let prototypes = database.prototypes();
-        let alone = |assume| {
-            callers(
-                &image,
-                program,
-                &summaries,
-                &references,
-                &prototypes,
-                database.data(),
-                &[],
-                2,
-                assume,
-            )
-        };
-        let together = callers_for(
+fn one_assumption_alone_changes_the_callers_it_rules_on() {
+    let data = fixture("forwarded-x86_64.elf");
+    let image = Image::parse(&data).unwrap();
+    let database = Database::new(&image, Seeds::ALL).unwrap();
+    let program = database.program();
+    let (references, summaries) = References::build(&image, program, 1, &Progress::default());
+    let prototypes = database.prototypes();
+    let found = |assume| {
+        callers_for(
             &image,
             program,
             &summaries,
@@ -307,17 +293,16 @@ fn both_views_found_together_are_each_as_found_alone() {
             database.data(),
             &[],
             2,
-            &[false, true],
+            assume,
             &Progress::default(),
-        );
-        let [exact, reading] = [alone(false), alone(true)];
-        assert!(together.len() == 2, "{name}");
-        assert!(together[0] == exact, "{name}: the exact view differs");
-        assert!(together[1] == reading, "{name}: the reading view differs");
-        if name == "forwarded-x86_64.elf" {
-            assert!(exact != reading, "{name}: the views agree");
-        }
-    }
+        )
+    };
+    let none = found(Assumptions::NONE);
+    let passed_on = found(Assumptions::NONE.with(Assumption::PassedOn));
+    assert!(
+        none.dropped != passed_on.dropped,
+        "the assumption drops nothing"
+    );
 }
 
 /// Whether one block dominates another, as the dominator tree answers it
@@ -375,7 +360,7 @@ fn whole_program_passes_count_every_function_through() {
     let _ = database.references();
     let functions = database.program().functions.len();
     assert_eq!(database.progress().get(), Some((functions, functions)));
-    let _ = database.callers_both(&[]);
+    let _ = database.callers_under(Assumptions::ALL, &[]);
     let (done, total) = database.progress().get().unwrap();
     assert!(total > 0 && done == total, "{done} of {total}");
 }
@@ -447,10 +432,10 @@ fn results_no_caller_reads_are_dropped() {
 #[test]
 fn the_stack_protectors_scratch_is_no_return_value() {
     let data = fixture("guarded-x86_64.so");
-    for view in [View::Exact, View::Reading] {
-        let greet = bare_c_in(&data, "greet", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let greet = bare_c_in(&data, "greet", assume);
         assert!(greet.contains("voidgreet(char*a1)"), "{greet}");
-        let measure = bare_c_in(&data, "measure", view);
+        let measure = bare_c_in(&data, "measure", assume);
         assert!(measure.contains("uint64_tmeasure(char*a1)"), "{measure}");
     }
 }
@@ -463,11 +448,11 @@ fn the_stack_protectors_scratch_is_no_return_value() {
 #[test]
 fn a_register_a_call_changed_on_some_path_is_no_argument_nor_result() {
     let data = fixture("killed-x86_64.so");
-    for view in [View::Exact, View::Reading] {
-        let walk = bare_c_in(&data, "walk", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let walk = bare_c_in(&data, "walk", assume);
         assert!(!walk.contains("_clobbered"), "{walk}");
         assert!(walk.contains("(*a2)(int64_t))"), "{walk}");
-        let start = bare_c_in(&data, "start", view);
+        let start = bare_c_in(&data, "start", assume);
         assert!(start.contains("voidstart(void)"), "{start}");
         assert!(!start.contains("_clobbered"), "{start}");
     }
@@ -483,19 +468,19 @@ fn a_float_returned_in_an_integer_register_is_returned_as_its_bits() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function("bits2").unwrap();
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "bits2", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "bits2", assume);
         assert!(c.contains("int32_tbits2(floata1,floata2)"), "{c}");
-        let caller = bare_c_in(&data, "caller", view);
+        let caller = bare_c_in(&data, "caller", assume);
         assert!(caller.contains("int32_tbits2(float,float);"), "{caller}");
         let options = verify::Options {
-            view,
+            assume,
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
         assert!(
             matches!(verdict, Verdict::Agreed(_)),
-            "{view:?}: {verdict:?}"
+            "{assume}: {verdict:?}"
         );
     }
 }
@@ -512,17 +497,17 @@ fn an_address_computed_from_the_program_counter_returns_whole() {
     let database = Database::new(&image, Seeds::ALL).unwrap();
     for function in ["one", "untranslate"] {
         let id = database.find_function(function).unwrap();
-        for view in [View::Exact, View::Reading] {
-            let c = bare_c_in(&data, function, view);
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
+            let c = bare_c_in(&data, function, assume);
             assert!(!c.contains(&format!("int32_t{function}(")), "{c}");
             let options = verify::Options {
-                view,
+                assume,
                 ..verify::Options::default()
             };
             let verdict = verify::verify(&database, id, &options).verdict;
             assert!(
                 matches!(verdict, Verdict::Agreed(_)),
-                "{function} {view:?}: {verdict:?}"
+                "{function} {assume}: {verdict:?}"
             );
         }
     }
@@ -537,19 +522,19 @@ fn a_named_array_takes_the_type_of_what_is_stored_in_it() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function("enlist").unwrap();
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "enlist", view);
-        // Pointers (`binbun_i32_u *` in the exact view: alignment 1).
-        assert!(c.contains("*devices[8];"), "{view:?}: {c}");
-        assert!(!c.contains("(uint64_t)a1"), "{view:?}: {c}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "enlist", assume);
+        // Pointers (`binbun_i32_u *` under no assumption: alignment 1).
+        assert!(c.contains("*devices[8];"), "{assume}: {c}");
+        assert!(!c.contains("(uint64_t)a1"), "{assume}: {c}");
         let options = verify::Options {
-            view,
+            assume,
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
         assert!(
             matches!(verdict, Verdict::Agreed(_)),
-            "{view:?}: {verdict:?}"
+            "{assume}: {verdict:?}"
         );
     }
 }
@@ -577,14 +562,14 @@ fn an_address_passed_through_an_unknown_pointer_stays_one() {
     ];
     for (function, code) in codes {
         let id = database.find_function(function).unwrap();
-        for view in [View::Exact, View::Reading] {
-            let c = bare_c_in(&data, function, view);
-            // The reading view's code types (the exact one's pass every
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
+            let c = bare_c_in(&data, function, assume);
+            // The assumptions' code types (the exact one's pass every
             // argument register).
-            if matches!(view, View::Reading) {
+            if matches!(assume, Assumptions::ALL) {
                 assert!(c.contains(code), "{function}: {c}");
             }
-            // No address passed is cast to a number (the exact view's
+            // No address passed is cast to a number (the no-assumption C's
             // alignment checks cast the frame's: no argument).
             let casts = [
                 ",(uint64_t)&",
@@ -594,16 +579,16 @@ fn an_address_passed_through_an_unknown_pointer_stays_one() {
             ];
             assert!(
                 casts.iter().all(|cast| !c.contains(cast)),
-                "{function} {view:?}: {c}"
+                "{function} {assume}: {c}"
             );
             let options = verify::Options {
-                view,
+                assume,
                 ..verify::Options::default()
             };
             let verdict = verify::verify(&database, id, &options).verdict;
             assert!(
                 matches!(verdict, Verdict::Agreed(_)),
-                "{function} {view:?}: {verdict:?}"
+                "{function} {assume}: {verdict:?}"
             );
         }
     }
@@ -633,19 +618,19 @@ fn bits_an_and_masks_off_make_no_parameter() {
 /// x86-64's ABI has the stack pointer 16-byte aligned at a call, before
 /// the return address is pushed. `fill` (`tests/fixtures/lanes.c`) stores
 /// to its frame with `movaps`, which faults on an address that is not:
-/// the exact view checks each address, the reading view, assuming the
+/// the C under no assumption checks each address, the C under assumptions, assuming the
 /// ABI's alignment, none, and agrees with its L1.
 #[test]
-fn the_reading_view_takes_x86_64_frame_addresses_as_aligned() {
+fn every_assumption_takes_x86_64_frame_addresses_as_aligned() {
     let data = fixture("lanes-x86_64.so");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    let exact = bare_c_in(&data, "fill", View::Exact);
+    let exact = bare_c_in(&data, "fill", Assumptions::NONE);
     assert!(exact.contains("BINBUN_TRAP_PROTECTION"), "{exact}");
-    let reading = bare_c_in(&data, "fill", View::Reading);
+    let reading = bare_c_in(&data, "fill", Assumptions::ALL);
     assert!(!reading.contains("BINBUN_TRAP_PROTECTION"), "{reading}");
     let options = verify::Options {
-        view: View::Reading,
+        assume: Assumptions::ALL,
         ..verify::Options::default()
     };
     let id = database.find_function("fill").unwrap();
@@ -677,22 +662,25 @@ fn a_c_library_function_takes_its_system_calls_flag_names() {
 #[test]
 fn a_load_a_conditional_move_makes_is_read_whichever_value_is_kept() {
     let data = fixture("interfaces-x86_64.elf");
-    for (view, pointee) in [(View::Exact, "binbun_i32_u"), (View::Reading, "int32_t")] {
-        let c = bare_c_in(&data, "chosen", view);
+    for (assume, pointee) in [
+        (Assumptions::NONE, "binbun_i32_u"),
+        (Assumptions::ALL, "int32_t"),
+    ] {
+        let c = bare_c_in(&data, "chosen", assume);
         let read = c.find(&format!("(void)*(volatile{pointee}*)a1;"));
         let select = c.find("a2!=0?*a1:41");
-        assert!(read.is_some() && read < select, "{view:?}: {c}");
+        assert!(read.is_some() && read < select, "{assume}: {c}");
     }
 }
 
-/// The same code in the exact view is the machine's: MXCSR read at
+/// The same code under no assumption is the machine's: MXCSR read at
 /// entry, each operation under the rounding it holds
 /// (`float_mul(a, b, rounding)`), the exceptions the operation raises
 /// (`float_mul_status`) tested against the masks for the trap, and a
 /// comparison `ucomisd` made written as C's quiet one, not `>`, which
 /// is the signalling comparison.
 #[test]
-fn scalar_floats_are_the_machines_operations_in_the_exact_view() {
+fn scalar_floats_are_the_machines_operations_under_no_assumption() {
     let data = fixture("floats-x86_64.elf");
     let c = bare_c(&data, "product");
     for expected in [
@@ -739,7 +727,7 @@ fn scalar_floats_are_the_machines_operations_in_the_exact_view() {
 /// first argument where it found it on one path still returns a
 /// `double`. The C says how many instructions it assumed this of.
 #[test]
-fn scalar_floats_are_cs_operations_in_the_reading_view() {
+fn scalar_floats_are_cs_operations_in_every_assumption() {
     let data = fixture("floats-x86_64.elf");
     let cases = [
         ("product", "doubleproduct(doublea1,doublea2){returna1*a2;}"),
@@ -761,18 +749,18 @@ fn scalar_floats_are_cs_operations_in_the_reading_view() {
         ("smaller", "doublesmaller(doublea1,doublea2){"),
     ];
     for (function, expected) in cases {
-        let c = bare_c_in(&data, function, View::Reading);
+        let c = bare_c_in(&data, function, Assumptions::ALL);
         assert!(c.contains(expected), "{function}: {c}");
     }
-    let c = bare_c_in(&data, "product", View::Reading);
+    let c = bare_c_in(&data, "product", Assumptions::ALL);
     assert!(
         c.contains(
-            "1instruction'sfloating-pointcontrols,1instruction'sfloating-pointresultassumed."
+            "Assumed:1instruction'sfloating-pointcontrols,1instruction'sfloating-pointresult."
         ),
         "{c}"
     );
     // A sign mask assumes nothing: it is exact.
-    let c = bare_c_in(&data, "negated", View::Exact);
+    let c = bare_c_in(&data, "negated", Assumptions::NONE);
     assert!(c.contains("doublenegated(doublea1){return-a1;}"), "{c}");
 }
 
@@ -790,7 +778,7 @@ fn scalar_floats_are_cs_operations_in_the_reading_view() {
 #[test]
 fn a_scalar_left_in_the_vector_register_is_the_result_unless_it_was_stored() {
     let data = fixture("floats-x86_64.elf");
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         for (function, expected) in [
             ("loaded", "doubleloaded("),
             ("summed", "doublesummed("),
@@ -798,11 +786,11 @@ fn a_scalar_left_in_the_vector_register_is_the_result_unless_it_was_stored() {
             ("copied", "voidcopied("),
             ("scaled", "voidscaled("),
         ] {
-            let c = bare_c_in(&data, function, view);
-            assert!(c.contains(expected), "{view:?} {function}: {c}");
+            let c = bare_c_in(&data, function, assume);
+            assert!(c.contains(expected), "{assume} {function}: {c}");
         }
     }
-    let c = bare_c_in(&data, "summed", View::Reading);
+    let c = bare_c_in(&data, "summed", Assumptions::ALL);
     for expected in [
         "doublesummed(double*a1,int32_ta2)",
         "if(a2<=0)return0.0;doubleresult=0.0;",
@@ -816,10 +804,10 @@ fn a_scalar_left_in_the_vector_register_is_the_result_unless_it_was_stored() {
         "{c}"
     );
     // `maxsd`'s choice is one between two doubles by their comparison.
-    let c = bare_c_in(&data, "largest", View::Reading);
+    let c = bare_c_in(&data, "largest", Assumptions::ALL);
     assert!(c.contains("result=v7>result?v7:result;"), "{c}");
     // The caller reads each.
-    let c = bare_c_in(&data, "main", View::Reading);
+    let c = bare_c_in(&data, "main", Assumptions::ALL);
     for call in ["=summed(", "=f64_bits(loaded(", "=f64_bits(largest("] {
         assert!(c.contains(call), "{call}: {c}");
     }
@@ -836,15 +824,15 @@ fn a_scalar_left_in_the_vector_register_is_the_result_unless_it_was_stored() {
 #[test]
 fn a_result_in_the_vector_register_is_told_from_one_in_the_integer_register_by_callers() {
     let data = fixture("floats-x86_64.elf");
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "shifted", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "shifted", assume);
         assert!(
             c.contains("floatshifted(int32_ta1,floata2)"),
-            "{view:?}: {c}"
+            "{assume}: {c}"
         );
-        let c = bare_c_in(&data, "main", view);
-        assert!(c.contains("floatshifted(int32_t,float);"), "{view:?}: {c}");
-        assert!(c.contains("=shifted("), "{view:?}: {c}");
+        let c = bare_c_in(&data, "main", assume);
+        assert!(c.contains("floatshifted(int32_t,float);"), "{assume}: {c}");
+        assert!(c.contains("=shifted("), "{assume}: {c}");
     }
 }
 
@@ -857,16 +845,16 @@ fn a_result_in_the_vector_register_is_told_from_one_in_the_integer_register_by_c
 #[test]
 fn a_callees_vector_result_returned_on_is_the_functions_own() {
     let data = fixture("floats-x86_64.elf");
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "forwarded", view);
-        assert!(c.contains("doubleforwarded(doublea1)"), "{view:?}: {c}");
-        let c = bare_c_in(&data, "wrapped", view);
-        assert!(c.contains("doublewrapped("), "{view:?}: {c}");
-        let c = bare_c_in(&data, "main", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "forwarded", assume);
+        assert!(c.contains("doubleforwarded(doublea1)"), "{assume}: {c}");
+        let c = bare_c_in(&data, "wrapped", assume);
+        assert!(c.contains("doublewrapped("), "{assume}: {c}");
+        let c = bare_c_in(&data, "main", assume);
         for expected in ["doubleforwarded(double);", "=wrapped(", "forwarded("] {
-            assert!(c.contains(expected), "{view:?} {expected}: {c}");
+            assert!(c.contains(expected), "{assume} {expected}: {c}");
         }
-        assert!(!c.contains("wrapped called"), "{view:?}: {c}");
+        assert!(!c.contains("wrapped called"), "{assume}: {c}");
     }
 }
 
@@ -954,12 +942,12 @@ fn a_locked_instruction_is_one_atomic_operation() {
         ("test_and_set", "v3=binbun_atomic_fetch_or64(a1,4);"),
         ("release", "v3=binbun_atomic_fetch_sub32(a1,1);"),
     ];
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         for (function, expected) in cases {
-            let c = bare_c_in(&data, function, view);
-            assert!(c.contains(expected), "{view:?} {function}: {c}");
+            let c = bare_c_in(&data, function, assume);
+            assert!(c.contains(expected), "{assume} {function}: {c}");
             for split in ["binbun_atomic_load", "binbun_atomic_store"] {
-                assert!(!c.contains(split), "{view:?} {function}: {c}");
+                assert!(!c.contains(split), "{assume} {function}: {c}");
             }
         }
     }
@@ -969,13 +957,13 @@ fn a_locked_instruction_is_one_atomic_operation() {
 /// from three tests with a load between them. Only once the load is in
 /// the condition and the tests are one `&&` is the `goto` all of an
 /// `if`'s arm beside the code it skips: the fold of forward `goto`s runs
-/// after that too, and the store is under the `if` (in the reading view:
+/// after that too, and the store is under the `if` (in the C under assumptions:
 /// the exact one's checks of the addresses loaded from stand between
 /// the tests).
 #[test]
 fn a_goto_over_code_from_merged_tests_is_an_if() {
     let data = fixture("interfaces-x86_64.elf");
-    let c = bare_c_in(&data, "guarded", View::Reading);
+    let c = bare_c_in(&data, "guarded", Assumptions::ALL);
     assert!(!c.contains("goto"), "{c}");
     assert!(c.contains("named[0]=1;named[1]=2;"), "{c}");
 }
@@ -983,15 +971,15 @@ fn a_goto_over_code_from_merged_tests_is_an_if() {
 /// `gapped` (`tests/fixtures/interfaces-x86_64.s`) calls `fp(a)` through
 /// `rdx`, after `rsi`, which holds what an earlier call left. The reading
 /// view assumes a call passes its arguments in order, each one set, so
-/// the call passes `a` alone; the exact view passes every register up to
+/// the call passes `a` alone; the C under no assumption passes every register up to
 /// `rdx`, `rsi` as the earlier call left it. Both agree with the machine.
 #[test]
 fn a_call_passes_nothing_after_an_argument_register_it_left_unset() {
     let data = fixture("interfaces-x86_64.elf");
-    let reading = bare_c_in(&data, "gapped", View::Reading);
+    let reading = bare_c_in(&data, "gapped", Assumptions::ALL);
     assert!(reading.contains("returna3(a1);"), "{reading}");
     assert!(!reading.contains("_clobbered"), "{reading}");
-    let exact = bare_c_in(&data, "gapped", View::Exact);
+    let exact = bare_c_in(&data, "gapped", Assumptions::NONE);
     assert!(
         exact.contains("returna3(a1,_RSI_clobbered,(uint64_t)a3);"),
         "{exact}"
@@ -999,15 +987,15 @@ fn a_call_passes_nothing_after_an_argument_register_it_left_unset() {
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function("gapped").unwrap();
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         let options = verify::Options {
-            view,
+            assume,
             ..verify::Options::default()
         };
         let verdict = verify::verify(&database, id, &options).verdict;
         assert!(
             matches!(verdict, Verdict::Agreed(_)),
-            "{view:?}: {verdict:?}"
+            "{assume}: {verdict:?}"
         );
     }
 }
@@ -1157,40 +1145,40 @@ fn a_struct_by_value_is_placed_by_microsofts_convention() {
 }
 
 /// `check_tty` (`tests/fixtures/forwarded.c`) calls `open` with two
-/// arguments and leaves `rdx` to `r9` as it found them: the exact view
+/// arguments and leaves `rdx` to `r9` as it found them: the C under no assumption
 /// keeps them its parameters, passed on (`open` may read them); the
-/// reading view assumes they hold no argument, as no call sets them.
+/// C under assumptions assumes they hold no argument, as no call sets them.
 /// `wrap_open` passes its own third argument on the same way, but
 /// `wrap_twice` passes it one that `main` sets: it keeps three
 /// parameters in both views.
 #[test]
-fn the_reading_view_assumes_a_register_only_passed_on_is_no_argument() {
+fn every_assumption_assumes_a_register_only_passed_on_is_no_argument() {
     let data = fixture("forwarded-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    let parameters = |name: &str, view: View| {
+    let parameters = |name: &str, assume: Assumptions| {
         let id = database.find_function(name).unwrap();
         let options = Options {
-            view,
+            assume,
             ..Options::default()
         };
         let decompiled = database.decompile(id, &options).result.unwrap();
         decompiled.mapping.parameters.len()
     };
-    assert_eq!(parameters("check_tty", View::Exact), 6);
-    assert_eq!(parameters("check_tty", View::Reading), 0);
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters("wrap_open", view), 3, "{view:?}");
-        assert_eq!(parameters("wrap_twice", view), 3, "{view:?}");
+    assert_eq!(parameters("check_tty", Assumptions::NONE), 6);
+    assert_eq!(parameters("check_tty", Assumptions::ALL), 0);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters("wrap_open", assume), 3, "{assume}");
+        assert_eq!(parameters("wrap_twice", assume), 3, "{assume}");
     }
-    assert_eq!(parameters("main", View::Reading), 2);
+    assert_eq!(parameters("main", Assumptions::ALL), 2);
 }
 
-/// The parameters of function `name` of `database` in `view`.
-fn parameters_in(database: &Database<'_>, name: &str, view: View) -> usize {
+/// The parameters of function `name` of `database` under `assume`.
+fn parameters_in(database: &Database<'_>, name: &str, assume: Assumptions) -> usize {
     let id = database.find_function(name).unwrap();
     let options = Options {
-        view,
+        assume,
         ..Options::default()
     };
     let decompiled = database.decompile(id, &options).result.unwrap();
@@ -1203,17 +1191,21 @@ fn parameters_in(database: &Database<'_>, name: &str, view: View) -> usize {
 /// a function that tail-calls the one the image defines, named as it,
 /// so the callers' calls read as calls of it and what they pass reaches
 /// it: `wrap_open` keeps the third parameter `main` sets through
-/// `wrap_twice` in the reading view too.
+/// `wrap_twice` in the C under assumptions too.
 #[test]
 fn a_shared_objects_calls_of_its_own_functions_reach_them() {
     let data = fixture("forwarded-x86_64.so");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "wrap_twice", view), 3, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(
+            parameters_in(&database, "wrap_twice", assume),
+            3,
+            "{assume}"
+        );
     }
-    assert_eq!(parameters_in(&database, "wrap_open", View::Reading), 3);
-    assert_eq!(parameters_in(&database, "check_tty", View::Reading), 0);
+    assert_eq!(parameters_in(&database, "wrap_open", Assumptions::ALL), 3);
+    assert_eq!(parameters_in(&database, "check_tty", Assumptions::ALL), 0);
     let c = bare_c(&data, "wrap_twice");
     assert!(c.contains("returnwrap_open("), "{c}");
     let c = bare_c(&data, "main");
@@ -1224,16 +1216,16 @@ fn a_shared_objects_calls_of_its_own_functions_reach_them() {
 /// `report` (`tests/fixtures/forwarded.c`) passes its two arguments on
 /// through a pointer and leaves `rdx` to `r9` as it found them; `main`
 /// calls it after other calls, with those registers undefined. Exported
-/// from the shared object, it may have callers unseen: the exact view
-/// keeps the six registers the callee may read, the reading view assumes
+/// from the shared object, it may have callers unseen: the C under no assumption
+/// keeps the six registers the callee may read, the assumptions take
 /// the four the call leaves undefined hold no argument.
 #[test]
-fn the_reading_view_assumes_a_register_a_call_leaves_undefined_is_no_argument() {
+fn every_assumption_assumes_a_register_a_call_leaves_undefined_is_no_argument() {
     let data = fixture("forwarded-x86_64.so");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    assert_eq!(parameters_in(&database, "report", View::Exact), 6);
-    assert_eq!(parameters_in(&database, "report", View::Reading), 2);
+    assert_eq!(parameters_in(&database, "report", Assumptions::NONE), 6);
+    assert_eq!(parameters_in(&database, "report", Assumptions::ALL), 2);
 }
 
 /// `scan` (`tests/fixtures/cycles.c`) has a loop entered at two places,
@@ -1248,28 +1240,28 @@ fn a_value_a_loop_carries_unchanged_is_its_entry_value() {
     let data = fixture("cycles-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "scan", view), 2, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters_in(&database, "scan", assume), 2, "{assume}");
     }
 }
 
 /// `raised` (`tests/fixtures/x87.c`) stores the x87 environment, whose
-/// tag word classifies each x87 register in use: the exact view reads
+/// tag word classifies each x87 register in use: the C under no assumption reads
 /// the eight registers, the tag word and TOP at entry, so takes them as
-/// parameters after its flags. The reading view takes the x87 stack as
+/// parameters after its flags. The C under assumptions takes the x87 stack as
 /// empty (no convention passes an argument there): its flags alone.
 #[test]
-fn the_reading_view_takes_no_argument_in_the_x87_stack() {
+fn every_assumption_takes_no_argument_in_the_x87_stack() {
     let data = fixture("x87-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    assert!(parameters_in(&database, "raised", View::Exact) > 1);
-    assert_eq!(parameters_in(&database, "raised", View::Reading), 1);
+    assert!(parameters_in(&database, "raised", Assumptions::NONE) > 1);
+    assert_eq!(parameters_in(&database, "raised", Assumptions::ALL), 1);
     // `main` only calls it: no instruction of its own reads the x87
     // state, so it assumes nothing of it.
     let id = database.find_function("main").unwrap();
     let options = Options {
-        view: View::Reading,
+        assume: Assumptions::ALL,
         ..Options::default()
     };
     let decompiled = database.decompile(id, &options).result.unwrap();
@@ -1287,8 +1279,12 @@ fn a_zero_test_an_earlier_one_decides_goes_its_way() {
     let data = fixture("bits-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "floor_pow2", view), 1, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(
+            parameters_in(&database, "floor_pow2", assume),
+            1,
+            "{assume}"
+        );
     }
 }
 
@@ -1303,8 +1299,8 @@ fn a_value_kept_for_a_zero_source_is_unread_where_only_a_nonzero_one_is_used() {
     let data = fixture("bits-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "bit_width", view), 1, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters_in(&database, "bit_width", assume), 1, "{assume}");
     }
 }
 
@@ -1320,8 +1316,8 @@ fn a_call_through_an_indirect_functions_slot_is_a_call_of_it() {
     let data = fixture("ifunc-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "twice", view), 1, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters_in(&database, "twice", assume), 1, "{assume}");
     }
     let c = bare_c(&data, "twice");
     assert!(c.contains("returnstrlen(s)*2;"), "{c}");
@@ -1337,63 +1333,66 @@ fn a_call_through_an_indirect_functions_slot_is_a_call_of_it() {
 /// FUTEX_PRIVATE_FLAG)`: its command is known though its flag is not, so
 /// it takes its word and `private` (it took six).
 /// `wake_shared` xors `private` into `FUTEX_WAKE_PRIVATE` (glibc's
-/// `__lll_lock_wake`): its command depends on `private`, so the exact view
-/// reads all six arguments; the reading view assumes `private` gives only
+/// `__lll_lock_wake`): its command depends on `private`, so the C under no assumption
+/// reads all six arguments; the assumptions take `private` gives only
 /// flags, and it takes its word and `private`.
 #[test]
 fn futex_reads_the_arguments_its_operation_takes() {
     let data = fixture("futex-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         for function in ["wait_on", "wake_one", "lock"] {
             assert_eq!(
-                parameters_in(&database, function, view),
+                parameters_in(&database, function, assume),
                 1,
-                "{function} {view:?}"
+                "{function} {assume}"
             );
         }
-        assert_eq!(parameters_in(&database, "wake_kind", view), 2, "{view:?}");
+        assert_eq!(parameters_in(&database, "wake_kind", assume), 2, "{assume}");
     }
-    assert!(parameters_in(&database, "wake_shared", View::Exact) > 2);
-    assert_eq!(parameters_in(&database, "wake_shared", View::Reading), 2);
-    assert!(View::ASSUMPTIONS.iter().any(|a| a.contains("futex")));
+    assert!(parameters_in(&database, "wake_shared", Assumptions::NONE) > 2);
+    assert_eq!(parameters_in(&database, "wake_shared", Assumptions::ALL), 2);
+    assert!(
+        Assumption::ALL
+            .iter()
+            .any(|a| a.statement().contains("futex"))
+    );
 }
 
 /// `kept-x86_64.elf` is `tests/fixtures/kept-x86_64.s`. `root` saves and
 /// restores `r15` and stores it on a path that did not assign it, which
-/// reads its caller's `r15`: the exact view takes it as a parameter, and
-/// so `caller`, which passes its own on; the reading view assumes a
+/// reads its caller's `r15`: the C under no assumption takes it as a parameter, and
+/// so `caller`, which passes its own on; the assumptions take a
 /// register a function keeps holds no argument, and takes it in neither.
 /// `thunk` reads `r15` without saving it: a parameter in both views.
 #[test]
-fn a_register_a_function_keeps_is_no_argument_in_the_reading_view() {
+fn a_register_a_function_keeps_is_no_argument_in_every_assumption() {
     let data = fixture("kept-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     for (function, exact, reading) in [("root", 2, 1), ("caller", 1, 0), ("thunk", 1, 1)] {
         assert_eq!(
-            parameters_in(&database, function, View::Exact),
+            parameters_in(&database, function, Assumptions::NONE),
             exact,
             "{function}"
         );
         assert_eq!(
-            parameters_in(&database, function, View::Reading),
+            parameters_in(&database, function, Assumptions::ALL),
             reading,
             "{function}"
         );
     }
-    assert!(
-        View::ASSUMPTIONS
-            .iter()
-            .any(|a| a.contains("a register a function must keep, and saves and restores"))
-    );
+    assert!(Assumption::ALL.iter().any(|a| {
+        a.statement()
+            .contains("a register a function must keep, and saves and restores")
+    }));
 }
 
 /// `callbacks-x86_64.elf` is `tests/fixtures/callbacks.c`. `apply` calls
 /// `f(x)` through a pointer, setting `rdi` and leaving `rdx`..`r9` as its
-/// callers left them, and no call sets them: the reading view assumes
-/// they hold no argument (two parameters; it took six), the exact view
+/// callers left them, and no call sets them: the assumptions take
+/// they hold no argument (two parameters; it took six), the C under no assumption
 /// keeps them. `relay`, with no call seen, hands its own arguments on
 /// through a pointer, setting none, as a dispatch does: both views keep
 /// the convention's six.
@@ -1402,16 +1401,15 @@ fn a_call_through_a_pointer_takes_nothing_after_the_arguments_it_sets() {
     let data = fixture("callbacks-x86_64.elf");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    assert_eq!(parameters_in(&database, "apply", View::Reading), 2);
-    assert_eq!(parameters_in(&database, "apply", View::Exact), 6);
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "relay", view), 6, "{view:?}");
+    assert_eq!(parameters_in(&database, "apply", Assumptions::ALL), 2);
+    assert_eq!(parameters_in(&database, "apply", Assumptions::NONE), 6);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters_in(&database, "relay", assume), 6, "{assume}");
     }
-    assert!(
-        View::ASSUMPTIONS
-            .iter()
-            .any(|a| a.contains("to a call through a pointer after the last argument"))
-    );
+    assert!(Assumption::ALL.iter().any(|a| {
+        a.statement()
+            .contains("to a call through a pointer after the last argument")
+    }));
 }
 
 /// `saves-x86_64.exe` is `tests/fixtures/saves-win.c`: `scaled` keeps its
@@ -1423,8 +1421,8 @@ fn saving_xmm6_reads_no_parameter_under_microsofts_convention() {
     let data = fixture("saves-x86_64.exe");
     let image = Image::parse(&data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
-    for view in [View::Exact, View::Reading] {
-        assert_eq!(parameters_in(&database, "scaled", view), 1, "{view:?}");
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        assert_eq!(parameters_in(&database, "scaled", assume), 1, "{assume}");
     }
 }
 
@@ -1442,10 +1440,10 @@ fn the_low_bits_a_call_keeps_hold_a_value_across_it() {
         let image = Image::parse(&data).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
         for function in ["scaled", "rescaled"] {
-            for view in [View::Exact, View::Reading] {
-                let at = format!("{name} {function} {view:?}");
-                assert_eq!(parameters_in(&database, function, view), 2, "{at}");
-                let c = bare_c_in(&data, function, view);
+            for assume in [Assumptions::NONE, Assumptions::ALL] {
+                let at = format!("{name} {function} {assume}");
+                assert_eq!(parameters_in(&database, function, assume), 2, "{at}");
+                let c = bare_c_in(&data, function, assume);
                 assert!(
                     !c.contains("V8_clobbered") && !c.contains("MM6_clobbered"),
                     "{at}: {c}"
@@ -1470,17 +1468,17 @@ fn aarch64_scalar_floats_return_what_callers_keep_across_calls() {
         ("product", "doubleproduct(doublea1,doublea2)"),
         ("main", "int32_tmain_2(int32_ta1,int64_t*a2)"),
     ] {
-        let c = bare_c_in(&data, function, View::Reading);
+        let c = bare_c_in(&data, function, Assumptions::ALL);
         assert!(c.contains(expected), "{function}: {c}");
     }
-    // The exact view takes FPCR.NEP as it is at entry: `product` may read
+    // The C under no assumption takes FPCR.NEP as it is at entry: `product` may read
     // `v0`'s upper half (merged above its result), but returns a double.
-    let c = bare_c_in(&data, "product", View::Exact);
+    let c = bare_c_in(&data, "product", Assumptions::NONE);
     assert!(c.contains("doubleproduct(u64x2a1,doublea2)"), "{c}");
 }
 
 /// Scalar floating point on AArch64 (`tests/fixtures/floats.c`) in the
-/// reading view, as on x86: an operation's NaN is its own whichever NaN
+/// C under assumptions, as on x86: an operation's NaN is its own whichever NaN
 /// AArch64's rule chooses (the first signalling NaN, else the first
 /// NaN, quieted, else the default NaN; FMA's default NaN for a quiet NaN
 /// addend and an infinity times a zero), a converted float is in range
@@ -1489,7 +1487,7 @@ fn aarch64_scalar_floats_return_what_callers_keep_across_calls() {
 /// convert to, gone), and a choice on a comparison's flags is the
 /// comparison C writes.
 #[test]
-fn aarch64_scalar_floats_are_cs_operations_in_the_reading_view() {
+fn aarch64_scalar_floats_are_cs_operations_in_every_assumption() {
     let data = fixture("floats-aarch64.elf");
     let cases = [
         ("product", "doubleproduct(doublea1,doublea2){returna1*a2;}"),
@@ -1514,7 +1512,7 @@ fn aarch64_scalar_floats_are_cs_operations_in_the_reading_view() {
         ("largest", "result=v4>result?v4:result;"),
     ];
     for (function, expected) in cases {
-        let c = bare_c_in(&data, function, View::Reading);
+        let c = bare_c_in(&data, function, Assumptions::ALL);
         assert!(c.contains(expected), "{function}: {c}");
         assert!(
             !c.contains("0x7ff8") && !c.contains("0x7fc0"),
@@ -1526,30 +1524,30 @@ fn aarch64_scalar_floats_are_cs_operations_in_the_reading_view() {
 /// The C of function `function` of the image `data` (exact), without
 /// white space.
 fn bare_c(data: &[u8], function: &str) -> String {
-    bare_c_in(data, function, View::Exact)
+    bare_c_in(data, function, Assumptions::NONE)
 }
 
 /// `apply` (`tests/fixtures/msvc.c`, 0x140001060) calls through its
 /// pointer parameter (`call rax`): the exact C checks that the pointer is
-/// canonical before the call; the reading view assumes every address it
+/// canonical before the call; the assumptions take every address it
 /// calls is, though the call pushes its return address between the check
 /// and the call.
 #[test]
-fn the_reading_view_assumes_a_called_pointer_canonical() {
+fn every_assumption_assumes_a_called_pointer_canonical() {
     let data = fixture("msvc-x86_64.exe");
-    assert!(bare_c_in(&data, "0x140001060", View::Exact).contains("binbun_check_canonical"));
-    assert!(!bare_c_in(&data, "0x140001060", View::Reading).contains("binbun_check_canonical"));
+    assert!(bare_c_in(&data, "0x140001060", Assumptions::NONE).contains("binbun_check_canonical"));
+    assert!(!bare_c_in(&data, "0x140001060", Assumptions::ALL).contains("binbun_check_canonical"));
 }
 
-/// The C of function `function` of the image `data` in `view`, without
+/// The C of function `function` of the image `data` under `assume`, without
 /// white space.
-fn bare_c_in(data: &[u8], function: &str, view: View) -> String {
+fn bare_c_in(data: &[u8], function: &str, assume: Assumptions) -> String {
     let image = Image::parse(data).unwrap();
     let database = Database::new(&image, Seeds::ALL).unwrap();
     let id = database.find_function(function).unwrap();
     let options = Options {
         style: Some("kr".to_owned()),
-        view,
+        assume,
         ..Options::default()
     };
     let c = database.decompile(id, &options).result.unwrap().c.unwrap();
@@ -1560,7 +1558,7 @@ fn bare_c_in(data: &[u8], function: &str, view: View) -> String {
 /// (`tests/fixtures/unaligned.c`: fixed-size `memcpy`, the machine's
 /// plain `mov`s). The exact C asks none: what a pointer points to is a
 /// type of alignment 1, so two stores through pointers that overlap in
-/// part are both seen by the load after them. The reading view writes
+/// part are both seen by the load after them. The C under assumptions writes
 /// C's types and says in its header that it takes addresses to be
 /// aligned for them.
 #[test]
@@ -1580,12 +1578,12 @@ fn what_a_pointer_points_to_asks_no_alignment_in_exact_c() {
         c.contains("halves(binbun_i64_u*a1,binbun_u16_u*a2,uint16_ta3)"),
         "{c}"
     );
-    let c = bare_c_in(&data, "twice", View::Reading);
+    let c = bare_c_in(&data, "twice", Assumptions::ALL);
     assert!(c.contains("twice(int32_t*a1,int32_t*a2)"), "{c}");
     assert!(
-        View::ASSUMPTIONS
+        Assumption::ALL
             .iter()
-            .any(|a| a.contains("aligned for the type"))
+            .any(|a| a.statement().contains("aligned for the type"))
     );
 }
 
@@ -1599,27 +1597,27 @@ fn what_a_pointer_points_to_asks_no_alignment_in_exact_c() {
 #[test]
 fn bytes_tested_for_characters_are_text() {
     let data = fixture("chars-x86_64.elf");
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "absolute", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "absolute", assume);
         for expected in ["absolute(char*a1)", "=*a1)=='/'", "=='.'"] {
-            assert!(c.contains(expected), "{view:?}: {expected}: {c}");
+            assert!(c.contains(expected), "{assume}: {expected}: {c}");
         }
         // The second byte too, which is tested for one character only.
-        assert_eq!(c.matches("=='/'").count(), 2, "{view:?}: {c}");
-        let c = bare_c_in(&data, "separators", view);
+        assert_eq!(c.matches("=='/'").count(), 2, "{assume}: {c}");
+        let c = bare_c_in(&data, "separators", assume);
         assert!(
             c.contains("==',')|(") && c.contains("==';')"),
-            "{view:?}: {c}"
+            "{assume}: {c}"
         );
-        let c = bare_c_in(&data, "chomp", view);
-        assert!(c.contains("*result='\\0';"), "{view:?}: {c}");
-        let c = bare_c_in(&data, "flagged", view);
+        let c = bare_c_in(&data, "chomp", assume);
+        assert!(c.contains("*result='\\0';"), "{assume}: {c}");
+        let c = bare_c_in(&data, "flagged", assume);
         assert!(
             c.contains("uint8_t*a1") && c.contains("*a1==64;"),
-            "{view:?}: {c}"
+            "{assume}: {c}"
         );
-        let c = bare_c_in(&data, "marked", view);
-        assert!(c.contains("==255)|(") && !c.contains('\''), "{view:?}: {c}");
+        let c = bare_c_in(&data, "marked", assume);
+        assert!(c.contains("==255)|(") && !c.contains('\''), "{assume}: {c}");
     }
 }
 
@@ -1656,12 +1654,12 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
     }
     database.set_user(user);
     let bare = |text: &str| -> String { text.split_whitespace().collect() };
-    for view in [View::Exact, View::Reading] {
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
         let c = |name: &str| {
             let id = database.find_function(name).unwrap();
             let options = Options {
                 style: Some("kr".to_owned()),
-                view,
+                assume,
                 ..Options::default()
             };
             bare(
@@ -1678,14 +1676,14 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
         for line in ["enum state v", "= status();", "!= DONE", "!= LOST"] {
             assert!(
                 compared.contains(&bare(line)),
-                "{view:?}: no {line} in\n{compared}"
+                "{assume}: no {line} in\n{compared}"
             );
         }
         let switched = c("switched");
         for line in ["enum state v", "case IDLE:", "case BUSY:", "case GONE:"] {
             assert!(
                 switched.contains(&bare(line)),
-                "{view:?}: no {line} in\n{switched}"
+                "{assume}: no {line} in\n{switched}"
             );
         }
         for name in ["mixed", "stepped"] {
@@ -1693,7 +1691,7 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
             // The variable compared is an integer, compared with numbers.
             let at = mixed
                 .find("!=3)")
-                .unwrap_or_else(|| panic!("{view:?}: {name}\n{mixed}"));
+                .unwrap_or_else(|| panic!("{assume}: {name}\n{mixed}"));
             let compared = &mixed[..at];
             let start = compared
                 .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1704,10 +1702,10 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
                 || mixed.contains(&format!("int32_t{variable}="));
             assert!(
                 declared && mixed.contains("!=5"),
-                "{view:?}: {name}\n{mixed}"
+                "{assume}: {name}\n{mixed}"
             );
             for constant in ["DONE", "LOST", "FAULT_"] {
-                assert!(!mixed.contains(constant), "{view:?}: {name}\n{mixed}");
+                assert!(!mixed.contains(constant), "{assume}: {name}\n{mixed}");
             }
         }
     }
@@ -1737,10 +1735,10 @@ fn a_narrower_call_result_kept_takes_its_declared_type() {
         let mut user = UserTypes::new(scope.into_types(), 64);
         user.set_prototype(entry, ty);
         database.set_user(user);
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = Options {
                 style: Some("kr".to_owned()),
-                view,
+                assume,
                 ..Options::default()
             };
             let c: String = database
@@ -1754,7 +1752,7 @@ fn a_narrower_call_result_kept_takes_its_declared_type() {
                 .collect();
             let at = c
                 .find("=status();")
-                .unwrap_or_else(|| panic!("{prototype}, {view:?}:\n{c}"));
+                .unwrap_or_else(|| panic!("{prototype}, {assume}:\n{c}"));
             let kept = &c[..at];
             let start = kept
                 .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1767,7 +1765,7 @@ fn a_narrower_call_result_kept_takes_its_declared_type() {
                 c.contains(&format!(";{declared}{variable};"))
                     || c.contains(&format!("{{{declared}{variable};"))
                     || initialized,
-                "{prototype}, {view:?}: {variable} not {declared} in\n{c}"
+                "{prototype}, {assume}: {variable} not {declared} in\n{c}"
             );
         }
     }
@@ -2037,8 +2035,8 @@ fn variadic_definitions_are_recognised_by_the_abi() {
 #[test]
 fn an_aapcs64_list_passed_on_takes_its_format() {
     let data = fixture("variadic-clang-aarch64.elf");
-    for view in [View::Exact, View::Reading] {
-        let c = bare_c_in(&data, "main", view);
+    for assume in [Assumptions::NONE, Assumptions::ALL] {
+        let c = bare_c_in(&data, "main", assume);
         // The call, after the declaration of `report` before the function.
         let start = c.rfind("report(").expect("a call of report") + "report(".len();
         let mut depth = 0;
@@ -2052,7 +2050,7 @@ fn an_aapcs64_list_passed_on_takes_its_format() {
                 _ => {}
             }
         }
-        assert_eq!(arguments, 5, "{view:?}: {c}");
+        assert_eq!(arguments, 5, "{assume}: {c}");
     }
 }
 
@@ -2113,7 +2111,7 @@ fn locals_beside_a_va_list_are_variables() {
 /// `char *` `find` compares, not a pointer to the struct.
 /// `elements` reads `dims[i]` (`int dims[3]`) in a loop to `rank`, where
 /// `rank <= 3` is checked first: the array is a field of three, and the
-/// read subscripts it, `i` proved in `0..=2` (the exact view takes the
+/// read subscripts it, `i` proved in `0..=2` (the C under no assumption takes the
 /// element's address, to check it). `unchecked` reads it to an unchecked
 /// `rank`, maybe past the array: the read stays bytes.
 /// `describe` reads two fields of the 40-byte `struct var` `made` passes
@@ -2122,21 +2120,25 @@ fn locals_beside_a_va_list_are_variables() {
 #[test]
 fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
     let o0 = fixture("objects-gcc-O0-x86_64.elf");
-    let c = bare_c_in(&o0, "make", View::Reading);
+    let c = bare_c_in(&o0, "make", Assumptions::ALL);
     for expected in ["result->ptr_8=s;", "result->dword_20=a3;"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
-    let c = bare_c_in(&fixture("objects-gcc-x86_64.elf"), "resolve", View::Reading);
+    let c = bare_c_in(
+        &fixture("objects-gcc-x86_64.elf"),
+        "resolve",
+        Assumptions::ALL,
+    );
     assert!(c.contains("char*ptr_8;"), "{c}");
-    let c = bare_c_in(&o0, "elements", View::Reading);
+    let c = bare_c_in(&o0, "elements", Assumptions::ALL);
     for expected in ["int32_tdword_4[3];", "a1->dword_4[i]"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
-    let c = bare_c_in(&o0, "elements", View::Exact);
+    let c = bare_c_in(&o0, "elements", Assumptions::NONE);
     assert!(c.contains("=&a1->dword_4[i];"), "{c}");
-    let c = bare_c_in(&o0, "unchecked", View::Reading);
+    let c = bare_c_in(&o0, "unchecked", Assumptions::ALL);
     assert!(!c.contains("dword_4[i]"), "{c}");
-    let c = bare_c_in(&o0, "made", View::Reading);
+    let c = bare_c_in(&o0, "made", Assumptions::ALL);
     assert!(c.contains("returndescribe(make(a1,a1,1));"), "{c}");
 }
 
@@ -2151,16 +2153,16 @@ fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
 #[test]
 fn stack_arrays_and_fields_of_strings_are_indexed() {
     let x64 = fixture("arrays-x86_64.elf");
-    let exact = bare_c_in(&x64, "local_array", View::Exact);
+    let exact = bare_c_in(&x64, "local_array", Assumptions::NONE);
     for expected in ["int64_tat_m118[32];", "int64_tat_m10;"] {
         assert!(exact.contains(expected), "{expected}: {exact}");
     }
-    let c = bare_c_in(&x64, "local_array", View::Reading);
+    let c = bare_c_in(&x64, "local_array", Assumptions::ALL);
     for expected in ["int64_tbuf_118[32];", "returnbuf_118[a2&0x1f];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let a64 = fixture("arrays-aarch64.elf");
-    let c = bare_c_in(&a64, "local_array", View::Reading);
+    let c = bare_c_in(&a64, "local_array", Assumptions::ALL);
     for expected in [
         "int64_tbuf_110[32];",
         "buf_110[0]=0;",
@@ -2168,7 +2170,7 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
     ] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
-    let c = bare_c_in(&a64, "first_char", View::Reading);
+    let c = bare_c_in(&a64, "first_char", Assumptions::ALL);
     for expected in ["uint8_t**ptr_8;", "returna1->ptr_8[a2][1];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
@@ -2177,13 +2179,13 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
 /// `local_array` (`tests/fixtures/arrays.c`, GCC `-O2`) has a stack
 /// protector: it copies the guard (`fs:0x28`) into its frame at entry and
 /// calls `__stack_chk_fail` if the copy differs before it returns. The
-/// exact C keeps the check; the reading view assumes it passes, says so
+/// exact C keeps the check; the assumptions take it passes, says so
 /// in its header, and has no call, no save of the canary, no read of the
 /// guard and no declaration of the thread's control block they read.
 #[test]
-fn the_reading_view_assumes_the_stack_protector_check_passes() {
+fn every_assumption_assumes_the_stack_protector_check_passes() {
     let x64 = fixture("arrays-x86_64.elf");
-    let exact = bare_c_in(&x64, "local_array", View::Exact);
+    let exact = bare_c_in(&x64, "local_array", Assumptions::NONE);
     for expected in [
         "__stack_chk_fail()",
         "frame.at_m10=binbun_tcb()->stack_guard;",
@@ -2191,7 +2193,7 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
     ] {
         assert!(exact.contains(expected), "{expected}: {exact}");
     }
-    let reading = bare_c_in(&x64, "local_array", View::Reading);
+    let reading = bare_c_in(&x64, "local_array", Assumptions::ALL);
     for gone in [
         "__stack_chk_fail",
         "stack_guard",
@@ -2201,10 +2203,7 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
     ] {
         assert!(!reading.contains(gone), "{gone}: {reading}");
     }
-    assert!(
-        reading.contains("1stack-protectorcheckassumed"),
-        "{reading}"
-    );
+    assert!(reading.contains("1stack-protectorcheck."), "{reading}");
 }
 
 /// `tests/fixtures/gs.c` (MSVC x64 `/GS`, no PDB): `local_array` (at
@@ -2212,22 +2211,22 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
 /// `puts`) save the cookie (`qword_140004040`, found through the load
 /// configuration) xored with rsp, and pass the copy xored back to
 /// `__security_check_cookie` (`sub_1400013f0`) before they return. The
-/// exact C keeps both; the reading view drops the call, the save and the
+/// exact C keeps both; the C under assumptions drops the call, the save and the
 /// read of the cookie, and counts the check. The CRT's exception handler
 /// check (`__GSHandlerCheckCommon`, at 0x140001200) passes a cookie it
 /// computes from the frame it is given: its call stays.
 #[test]
-fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
+fn every_assumption_assumes_msvc_security_cookie_checks_pass() {
     let exe = fixture("gs-x86_64.exe");
     for function in ["0x140001070", "0x140001000"] {
-        let exact = bare_c_in(&exe, function, View::Exact);
+        let exact = bare_c_in(&exe, function, Assumptions::NONE);
         for expected in [
             "frame.at_m18=qword_140004040^(uint64_t)&frame;",
             "sub_1400013f0(frame.at_m18^(uint64_t)&frame);",
         ] {
             assert!(exact.contains(expected), "{function} {expected}: {exact}");
         }
-        let reading = bare_c_in(&exe, function, View::Reading);
+        let reading = bare_c_in(&exe, function, Assumptions::ALL);
         for gone in [
             "sub_1400013f0(",
             "^(uint64_t)&frame",
@@ -2237,11 +2236,11 @@ fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
             assert!(!reading.contains(gone), "{function} {gone}: {reading}");
         }
         assert!(
-            reading.contains("1stack-protectorcheckassumed"),
+            reading.contains("1stack-protectorcheck."),
             "{function}: {reading}"
         );
     }
-    let handler = bare_c_in(&exe, "0x140001200", View::Reading);
+    let handler = bare_c_in(&exe, "0x140001200", Assumptions::ALL);
     assert!(handler.contains("sub_1400013f0("), "{handler}");
 }
 
@@ -2259,9 +2258,9 @@ fn a_count_of_bytes_stepped_by_the_elements_size_counts_elements() {
     let database = Database::new(&image, Seeds::ALL).unwrap();
     for function in ["copy", "back", "nested"] {
         let id = database.find_function(function).unwrap();
-        for view in [View::Exact, View::Reading] {
+        for assume in [Assumptions::NONE, Assumptions::ALL] {
             let options = verify::Options {
-                view,
+                assume,
                 ..verify::Options::default()
             };
             let verdict = verify::verify(&database, id, &options).verdict;
@@ -2271,18 +2270,18 @@ fn a_count_of_bytes_stepped_by_the_elements_size_counts_elements() {
             );
         }
     }
-    let c = bare_c_in(&data, "copy", View::Reading);
+    let c = bare_c_in(&data, "copy", Assumptions::ALL);
     assert!(
         c.contains("((int32_t*)a1)[v11]=((int32_t*)a2)[v11];"),
         "{c}"
     );
     assert!(c.contains("++v11"), "{c}");
-    let c = bare_c_in(&data, "back", View::Reading);
+    let c = bare_c_in(&data, "back", Assumptions::ALL);
     for expected in ["v6--;", "result+=((int64_t*)a1)[v6];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     assert!(!c.contains("uint8_t"), "{c}");
-    let c = bare_c_in(&data, "nested", View::Reading);
+    let c = bare_c_in(&data, "nested", Assumptions::ALL);
     assert!(c.contains("int64_tv14=v13<<2;"), "{c}");
 }
 

@@ -57,13 +57,13 @@ binbun xrefs /usr/bin/bash main                 # what refers to it
 binbun strings /usr/bin/bash --referenced
 ```
 
-C is in the reading view by default, as in the app: it assumes the checks the processor makes on the way, such as a canonical address or an aligned stack. `--view exact` keeps each check in the code. `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
+C is decompiled under every assumption by default, as in the app: it assumes the checks the processor makes on the way pass, such as a canonical address or an aligned stack. `--assume none` keeps each check in the code; `--no-assume NAME` switches one off (`binbun --help` lists them). `--debug FILE` reads a separate debug file; a PE image finds its PDB itself.
 
 Two commands tell you how far to trust the C:
 
 ```sh
 binbun why /usr/bin/bash main                   # where each name and type comes from
-binbun verify /usr/bin/bash main                # the exact C run against the machine code on sampled states
+binbun verify /usr/bin/bash main                # the C run against the machine code on sampled states
 ```
 
 The same from Python:
@@ -71,7 +71,7 @@ The same from Python:
 ```python
 import binbun
 
-with binbun.open("/usr/bin/bash") as db:        # view="exact" for exact C
+with binbun.open("/usr/bin/bash") as db:        # assume="none" for the C under no assumption
     main = db.functions.get_by_name("main")
     print(main.decompile().text)
     print(main.verify().verdict)                # agreed, differs or not_checkable

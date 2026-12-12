@@ -37,13 +37,14 @@ use binbun_collab::membership::{Record, Role};
 use binbun_collab::ticket::{Card, JoinTicket};
 use binbun_collab::{Config, Peer, Received, Transport, bounded};
 use binbun_session::identity::Identity;
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::talk::{Anchor, Deleted, PostOp, SuggestionState};
 use binbun_session::journal::{
     Body, Bound, ChainId, ChainOrigin, ChangeHash, EngineVersion, Head, Hlc, Key, Op, OpId, Origin,
     PublicKey, SignedChange, SignedHead, Signer, Under, Value,
 };
 use binbun_session::{
-    Bounds, Corrections, Error, Located, Options, Say, Session, Stage, Suggesting, View,
+    Assumptions, Bounds, Corrections, Error, Located, Options, Say, Session, Stage, Suggesting,
 };
 use ed25519_dalek::SigningKey;
 
@@ -371,14 +372,17 @@ async fn a_thread_on_a_c_line_follows_its_address_on_every_peer_across_a_renumbe
         .unwrap()
         .function_at(checked)
         .unwrap();
-    let document = ann.session.document_view(before, View::Exact).unwrap();
+    let document = ann
+        .session
+        .document_under(before, Assumptions::NONE)
+        .unwrap();
     let address = (0..document.lines().len())
         .rev()
         .find_map(|n| document.provenance.addresses_of(n).first().copied())
         .unwrap();
     let anchor = Anchor::Line {
         function: checked,
-        reading: false,
+        assume: AssumeSet(Assumptions::NONE),
         address,
     };
     let (thread, _) = open(&ann.session, anchor.clone(), "Checked twice?");
@@ -414,7 +418,7 @@ async fn a_thread_on_a_c_line_follows_its_address_on_every_peer_across_a_renumbe
             panic!("{}: not on a line", person.name);
         };
         assert_eq!(function, after);
-        let document = now.document_view(after, View::Exact).unwrap();
+        let document = now.document_under(after, Assumptions::NONE).unwrap();
         assert!(document.provenance.addresses_of(line).contains(&address));
     }
     for peer in [a, b, d] {

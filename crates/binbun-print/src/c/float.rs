@@ -296,7 +296,7 @@ impl Printer<'_> {
         let [a] = floats else {
             return None;
         };
-        if !self.float_defaults || !matches!(bits, 32 | 64) {
+        if !self.mode.float_defaults || !matches!(bits, 32 | 64) {
             return None;
         }
         let ty = CTy::Int { signed, bits };
@@ -352,7 +352,7 @@ impl Printer<'_> {
             bits: 32,
         };
         let (text, kind) = match (ordered, unordered) {
-            (1 | 3 | 4 | 6, _) if !self.float_defaults => {
+            (1 | 3 | 4 | 6, _) if !self.mode.float_defaults => {
                 let name = match ordered {
                     1 => "__builtin_isless",
                     3 => "__builtin_islessequal",

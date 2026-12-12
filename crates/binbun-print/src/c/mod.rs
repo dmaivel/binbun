@@ -837,11 +837,9 @@ struct Printer<'a> {
     declarations: &'a Declarations,
     style: &'a Style,
     image: &'a dyn Image,
-    /// How instructions without semantics print.
-    opaque: Opaque,
-    /// Whether floating-point operations run in the default environment
-    /// ([`Mode::float_defaults`]).
-    float_defaults: bool,
+    /// How it prints: instructions without semantics, floating-point
+    /// operations ([`Mode`]).
+    mode: Mode,
     /// The variables the printed code reads (not only instructions
     /// without semantics: [`unlifted::printed_reads`]).
     printed_reads: BTreeSet<VarId>,
@@ -977,8 +975,7 @@ impl<'a> Printer<'a> {
             declarations,
             style,
             image,
-            opaque: mode.opaque,
-            float_defaults: mode.float_defaults,
+            mode,
             printed_reads,
             unprinted,
             scoped,
@@ -1692,7 +1689,7 @@ impl<'a> Printer<'a> {
                 let info = self.declarations.intrinsic(*intrinsic)?;
                 if !info.opaque && info.outputs.len() == 1 {
                     one_var(results)?
-                } else if info.opaque && self.opaque == Opaque::Calls {
+                } else if info.opaque && self.mode.opaque == Opaque::Calls {
                     let printed: Vec<Place> = results
                         .iter()
                         .copied()

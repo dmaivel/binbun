@@ -18,7 +18,7 @@
 //! untouched argument register stays an argument (and so the caller's
 //! parameter). Only the caller's callers know whether they set it, and
 //! they are lowered after it; a second pass informed by them could drop a
-//! parameter no caller ever sets. The reading view's first assumption
+//! parameter no caller ever sets. The assumptions' first assumption
 //! does (`callers` in `binbun::decompile`), for registers a call passes
 //! where nothing says the callee reads them (`Lowering::forwarded_reads`).
 
@@ -703,7 +703,7 @@ impl<'c> Lowering<'_, 'c> {
     /// The caller's own entry value untouched is kept, since in-place
     /// forwarding of its parameter looks the same.
     /// Under [`Context::assume_arguments_in_order`](crate::lower::Context::assume_arguments_in_order)
-    /// (the reading view), none at or after the first such register
+    /// (under assumptions), none at or after the first such register
     /// either: C passes every argument it passes, by position, so a call
     /// that sets nothing there takes nothing there or after it.
     fn passed(&self, site: Site, used: usize) -> Vec<Source> {

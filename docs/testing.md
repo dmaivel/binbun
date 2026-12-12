@@ -19,7 +19,7 @@ scripts/python-tests.sh                # the wheel built into a venv; Python tes
 
 | Change | Also run |
 |---|---|
-| Decompiled C (lowering, structuring, types, printing) | `binbun decompile FILE --stats`, and again with `--view exact`, on `/usr/bin/bash` and your libc, before and after: identical when the output should not change, otherwise compare the numbers; `binbun verify FILE` and `binbun verify FILE --view reading`: no differences |
+| Decompiled C (lowering, structuring, types, printing) | `binbun decompile FILE --stats`, and again with `--assume none`, on `/usr/bin/bash` and your libc, before and after: identical when the output should not change, otherwise compare the numbers; `binbun verify FILE` and `binbun verify FILE --assume none`: no differences |
 | Function recovery | `binbun eval --seeds entry /usr/lib/libc.so.6 /usr/bin/bash` before and after |
 | x86 decoder | the XED oracle tests and the fuzz targets (`fuzz/README.md`) |
 | AArch64 decoder | the LLVM and exarmo oracle tests |

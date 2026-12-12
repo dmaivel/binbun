@@ -96,7 +96,7 @@ pub(super) struct Region {
     /// Whether it is memory an address used as a value may reach (else
     /// one slot's own variable, as in a frame no address escapes).
     pub(super) memory: bool,
-    /// Whether it is one object as the reading view assumes them
+    /// Whether it is one object as the assumptions take them
     /// ([`Frame::objects`]): a slot accessed at its first byte only, and
     /// bytes past it, are a buffer, no frame struct.
     pub(super) object: bool,
@@ -136,7 +136,7 @@ pub(super) struct Frame {
     /// bounds may step back from where it points (`container_of`) in code
     /// it is passed or stored to, the function's own code steps back from
     /// none ([`Lowering::steps_back_itself`]) and nothing else makes the
-    /// stack escape: every slot is reached unless the reading view assumes
+    /// stack escape: every slot is reached unless the assumptions take
     /// no such code steps back
     /// ([`Context::assume_forward_reach`](crate::lower::Context::assume_forward_reach)).
     pub(super) steps_back: bool,
@@ -220,7 +220,7 @@ type StackStore = (i64, i64, Value);
 type Uses = (Vec<i64>, Vec<(i64, Option<TypeId>)>, BTreeSet<i64>);
 
 /// Where the objects at the stack addresses used as values end, as the
-/// reading view assumes them
+/// C under assumptions assumes them
 /// ([`Context::assume_forward_reach`](crate::lower::Context::assume_forward_reach)):
 /// an address the function passes or stores reaches only its own object
 /// ([`Frame::objects`]).
@@ -939,7 +939,7 @@ impl Lowering<'_, '_> {
     /// nothing); or one is jumped to or given to an instruction without
     /// semantics, or a call is made on another stack (`tricks`). Passing
     /// one to a call, storing or returning it are not its own code: what
-    /// is done with it there is the reading view's assumption
+    /// is done with it there is the assumption
     /// ([`Context::assume_forward_reach`](crate::lower::Context::assume_forward_reach)).
     fn steps_back_itself(&self, tricks: &BTreeSet<Site>) -> bool {
         if !tricks.is_empty() {
@@ -1455,7 +1455,7 @@ impl Lowering<'_, '_> {
 
     /// The callee-saved or link register whose entry value `value` is, or
     /// the low part of (as a save of `xmm6` stores, the part of `zmm6` the
-    /// Microsoft x64 convention keeps). An entry value the reading view
+    /// Microsoft x64 convention keeps). An entry value the C under assumptions
     /// drops (undefined, [`Unknown::Entry`]) is still its register's: its
     /// save stays one.
     pub(super) fn saved_entry(&self, value: Value) -> Option<RegisterId> {
@@ -2336,7 +2336,7 @@ impl Frame {
     /// object at the highest of those may end ([`Self::taken_end`]); one
     /// for each other reach of an address used as a value with the slots
     /// it overlaps; each cut around the slots that are locals and the
-    /// promoted objects, and where the reading view knows the `objects`,
+    /// promoted objects, and where the C under assumptions knows the `objects`,
     /// into them ([`Self::objects`]). Every other slot in a `Frame`
     /// variable is one of its own.
     fn regions(&mut self, objects: Option<&Objects>) {
@@ -2445,7 +2445,7 @@ impl Frame {
     }
 
     /// The pieces `cut` of one span of memory below the entry stack
-    /// pointer split into the reading view's `objects`
+    /// pointer split into the assumptions' `objects`
     /// ([`Self::objects`]); `None` where a slot the function only writes
     /// is in none an address starts (a save area past a saved register,
     /// reached by stepping back from its top): the pieces then stay
@@ -2469,7 +2469,7 @@ impl Frame {
     }
 
     /// The objects in the memory `start..end` below the entry stack
-    /// pointer as the reading view assumes them (`objects`), each a
+    /// pointer as the assumptions take them (`objects`), each a
     /// `Frame` variable of its own: every slot in memory, and the object
     /// at each address used as a value, which reaches as far as its slot
     /// there and what is `known` of it, and where no slot starts there

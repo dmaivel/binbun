@@ -432,13 +432,13 @@ pub(crate) fn callers_on<'s>(
     let assumed = assumed_found(&found);
     let specialised = specialised(&whole, &found);
     let unread = unread(program, whole.clone(), &found);
-    let lowered = assumed.as_ref().unwrap_or(&found);
+    let basis = assumed.as_ref().unwrap_or(&found);
     let dropped = convention
         .as_ref()
-        .map(|convention| drops(convention, &whole, lowered, assume))
+        .map(|convention| drops(convention, &whole, basis, assume))
         .unwrap_or_default();
     let mut known = Interfaces {
-        interfaces: less(lowered, &dropped, &unread),
+        interfaces: less(basis, &dropped, &unread),
         functions: known.functions,
         callers: Callers {
             unread,
@@ -3114,7 +3114,7 @@ mod tests {
             (0x500, h),
         ]);
         let convention = convention();
-        let unread = unread_parameters(&convention, &found, false);
+        let unread = unread_parameters(&convention, &found, Assumptions::NONE);
         assert_eq!(
             unread,
             BTreeMap::from([

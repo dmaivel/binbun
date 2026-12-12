@@ -1786,6 +1786,19 @@ pub(crate) fn assumed_l1_recorded(
     )
 }
 
+/// `pass` run on `l1` under `manager` ([`assumed_of`]).
+fn run_l1<'e>(
+    manager: &mut Manager<Function, L1Env<'e>>,
+    env: &L1Env<'e>,
+    pass: &mut dyn Pass<Function, L1Env<'e>>,
+    l1: &mut Function,
+) -> Result<(), String> {
+    manager
+        .run(pass, l1, env)
+        .map(drop)
+        .map_err(|broken| fails("L1", &broken))
+}
+
 /// A function's L1 after the L1 passes, `bare`, under the assumptions
 /// `assume` ([`assumed_l1_recorded`]): where they change nothing, what
 /// lowering found of it before reading its context is kept.
@@ -1810,18 +1823,6 @@ fn assumed_of(
     let setting = L1Setting::new(image, l1.entry)?;
     let env = setting.env();
     let mut manager = l1_manager(&l1, disabled, record);
-    /// `pass` run on `l1` under `manager`.
-    fn run<'e>(
-        manager: &mut Manager<Function, L1Env<'e>>,
-        env: &L1Env<'e>,
-        pass: &mut dyn Pass<Function, L1Env<'e>>,
-        l1: &mut Function,
-    ) -> Result<(), String> {
-        manager
-            .run(pass, l1, env)
-            .map(drop)
-            .map_err(|broken| fails("L1", &broken))
-    }
     let mut groups: [Vec<u64>; 7] = Default::default();
     let [
         canonical,
@@ -1834,40 +1835,40 @@ fn assumed_of(
     ] = &mut groups;
     if assume.contains(Assumption::Canonical) {
         let mut pass = AssumeDereferenced::default();
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *canonical = pass.folded().to_vec();
     }
     if assume.contains(Assumption::StackAlignment) {
         let mut pass = AssumeAligned::default();
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *aligned = pass.folded().to_vec();
     }
     if assume.contains(Assumption::ReturnAuthentication)
         && let Some(link) = setting.link
     {
         let mut pass = AssumeAuthenticated::new(link);
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *authenticated = pass.folded().to_vec();
     }
     if assume.contains(Assumption::FloatDefaults) {
         let mut pass = AssumeFloatControls::new(setting.float_control.clone());
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *controls = pass.folded().to_vec();
         let mut pass = AssumeFloatResults::default();
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *results = pass.folded().to_vec();
     }
     if assume.contains(Assumption::EmptyX87) {
         let mut pass = AssumeEmptyX87::new(setting.x87.clone());
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *x87 = pass.folded().to_vec();
     }
     if assume.contains(Assumption::StackProtector) {
         let mut pass = AssumeStackProtector::new(protector);
-        run(&mut manager, &env, &mut pass, &mut l1)?;
+        run_l1(&mut manager, &env, &mut pass, &mut l1)?;
         *protected = pass.folded().to_vec();
     }
-    run(&mut manager, &env, &mut FoldBranches, &mut l1)?;
+    run_l1(&mut manager, &env, &mut FoldBranches, &mut l1)?;
     manager
         .check(&l1, &env)
         .map_err(|broken| fails("L1", &broken))?;

@@ -1206,6 +1206,13 @@ impl Session {
         }));
     }
 
+    /// The assumptions requests without any are answered under
+    /// ([`Options::assume`]), which the worker finds the program's
+    /// interfaces under first.
+    pub const fn assume(&self) -> Assumptions {
+        self.assume
+    }
+
     /// Asks for function `function`'s document; the request's number, which
     /// the [`Event::Document`] answering it carries.
     pub fn request(&self, function: FunctionId) -> u64 {

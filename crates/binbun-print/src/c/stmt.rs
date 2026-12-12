@@ -113,7 +113,7 @@ impl Printer<'_> {
         let mut simple_count = 0;
         let mut position = 0;
         while let Some(&id) = block.get(position) {
-            if self.opaque == Opaque::Asm && self.unlifted_at(id) {
+            if self.mode.opaque == Opaque::Asm && self.unlifted_at(id) {
                 // One block also across the assignments not printed.
                 let run: Vec<StmtId> = block
                     .get(position..)
@@ -1232,7 +1232,7 @@ impl Printer<'_> {
             .intrinsic(id)
             .ok_or_else(|| error(self.node, "an intrinsic not declared"))?;
         if info.opaque {
-            return match (self.opaque, self.node) {
+            return match (self.mode.opaque, self.node) {
                 (Opaque::Asm, Some(Node::Stmt(stmt))) => self.asm_block(&[stmt]),
                 (Opaque::Asm | Opaque::Calls, _) => self.unlifted_call(results),
             };

@@ -107,6 +107,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use binbun_bounded::{self as bounded, Bounded, Bounds, Bytes, Text};
 use binbun_session::identity::Identity;
+use binbun_session::journal::talk::AssumeSet;
 use binbun_session::journal::{EngineVersion, PublicKey};
 use binbun_sync::{LinkId, Phase};
 use chacha20poly1305::XChaCha20Poly1305;
@@ -183,17 +184,18 @@ const KEYS_WAIT: Duration = Duration::from_secs(10);
 /// How often a live frame waiting for this peer's keys looks again.
 const KEYS_POLL: Duration = Duration::from_millis(20);
 
-/// Where in the binary a participant's cursor is, and in which view.
+/// Where in the binary a participant's cursor is, and in which pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Place {
     /// The listing.
     Listing,
-    /// A function's C: its entry, the view (reading or exact), the line.
+    /// A function's C: its entry, the assumptions it is under, the line.
     C {
         /// The function's entry.
         function: u64,
-        /// The reading view (else the exact one).
-        reading: bool,
+        /// The assumptions its C is decompiled under (an older peer's
+        /// `true` reads as every one, `false` as none).
+        assume: AssumeSet,
         /// The line, from 0.
         line: u32,
     },
@@ -3142,7 +3144,9 @@ mod tests {
             What::Cursor(Cursor {
                 place: Place::C {
                     function: u64::MAX,
-                    reading: true,
+                    assume: binbun_session::journal::talk::AssumeSet(
+                        binbun_session::Assumptions::ALL,
+                    ),
                     line: u32::MAX,
                 },
                 address: u64::MAX,

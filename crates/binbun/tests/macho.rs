@@ -4,7 +4,7 @@
 //! every function the linker lists in `LC_FUNCTION_STARTS` and names the
 //! stubs (arm64e's authenticate their target with `braa`) by their
 //! imports; `printf`'s format places its variadic argument (on the stack
-//! under Apple's arm64 convention) and the reading view assumes away the
+//! under Apple's arm64 convention) and the assumptions take away the
 //! AArch64 stack-alignment checks and the arm64e return address's
 //! authentication; the dSYM's slice is the image's by `LC_UUID`.
 
@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 
 use binbun::Database;
 use binbun::analysis::Seeds;
-use binbun::decompile::{Decompiled, Options, View, threads};
+use binbun::decompile::{Assumptions, Decompiled, Options, threads};
 use binbun::prototypes::Imports;
 use binbun::queries::verify::{self, Verdict};
 use binbun_debuginfo::info::dsym;
@@ -34,12 +34,12 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// Function `name` of `database` decompiled to C in `view`.
-fn decompiled(database: &Database<'_>, name: &str, view: View) -> Decompiled {
+/// Function `name` of `database` decompiled to C under `assume`.
+fn decompiled(database: &Database<'_>, name: &str, assume: Assumptions) -> Decompiled {
     let id = database.find_function(name).unwrap();
     let options = Options {
         style: Some("kr".to_owned()),
-        view,
+        assume,
         ..Options::default()
     };
     database.decompile(id, &options).result.unwrap()
@@ -104,7 +104,7 @@ fn printf_takes_the_one_argument_its_format_says_where_the_convention_passes_it(
     for arch in ARCHES {
         let image = Image::parse_arch(&data, Some(arch)).unwrap();
         let database = Database::new(&image, Seeds::ALL).unwrap();
-        let main = decompiled(&database, "main", View::Reading);
+        let main = decompiled(&database, "main", Assumptions::ALL);
         let call = text(&main)
             .lines()
             .find(|line| line.contains("printf(\"%d\\n\", "))
@@ -133,7 +133,7 @@ fn printf_takes_the_one_argument_its_format_says_where_the_convention_passes_it(
 }
 
 #[test]
-fn returns_are_returns_and_the_reading_view_assumes_alignment_and_authentication() {
+fn returns_are_returns_and_every_assumption_assumes_alignment_and_authentication() {
     let data = fixture("program-universal.macho");
     for arch in ARCHES {
         let image = Image::parse_arch(&data, Some(arch)).unwrap();
@@ -142,7 +142,7 @@ fn returns_are_returns_and_the_reading_view_assumes_alignment_and_authentication
             // Exact: a return to the address the caller left (through the
             // top-byte view, and arm64e's authentication) is no trick;
             // the checks stay.
-            let exact = decompiled(&database, function, View::Exact);
+            let exact = decompiled(&database, function, Assumptions::NONE);
             assert!(!text(&exact).contains("binbun_stack_trick"), "{arch}");
             assert_eq!(
                 text(&exact).contains("BINBUN_TRAP_AUTHENTICATION"),
@@ -155,7 +155,7 @@ fn returns_are_returns_and_the_reading_view_assumes_alignment_and_authentication
                 "{arch} {function}"
             );
             // Reading: neither check nor the signing is left.
-            let reading = decompiled(&database, function, View::Reading);
+            let reading = decompiled(&database, function, Assumptions::ALL);
             for gone in ["binbun_stack_trick", "BINBUN_TRAP", "compute_pac"] {
                 assert!(
                     !text(&reading).contains(gone),
@@ -243,8 +243,8 @@ fn percent(part: usize, whole: usize) -> f64 {
 
 /// What the corpus test reports of one slice: recovered entries in
 /// `__TEXT,__text` against `LC_FUNCTION_STARTS`, stubs named by their
-/// imports, `decompile_all`'s failures by cause (exact view) and the
-/// verdicts of verify (exact view, the CLI's default states).
+/// imports, `decompile_all`'s failures by cause (C under no assumption) and the
+/// verdicts of verify (C under no assumption, the CLI's default states).
 fn report(name: &str, arch: Option<&str>, image: &Image<'_>, out: &mut String) {
     let label = format!("{name} {}", arch.unwrap_or("thin"));
     let database = match Database::new(image, Seeds::ALL) {
