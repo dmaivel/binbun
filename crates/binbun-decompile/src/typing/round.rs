@@ -1494,11 +1494,12 @@ impl<'r, 'a> Rounder<'r, 'a> {
         let solution = self.solution;
         let mut fields: Vec<(i64, u16, Option<Var>)> = Vec::new();
         for &view in answer.loads.iter().chain(&answer.stores) {
-            let found = solution.answer(view).fields;
+            let found = solution.answer(view);
             fields.extend(
                 found
-                    .into_iter()
-                    .map(|(field, var)| (field.offset, field.bits, Some(var))),
+                    .fields
+                    .iter()
+                    .map(|&(field, var)| (field.offset, field.bits, Some(var))),
             );
         }
         self.element(&fields, 0, usize::MAX, 0).map(|(_, ty)| ty)
@@ -1602,7 +1603,7 @@ impl<'r, 'a> Rounder<'r, 'a> {
                 strength = strength.max(Some(found));
             }
             for &view in answer.loads.iter().chain(&answer.stores) {
-                for (field, value) in solution.answer(view).fields {
+                for &(field, value) in &solution.answer(view).fields {
                     if counts(modulus, field.bits) {
                         fields.push((offset.wrapping_add(field.offset), field.bits, Some(value)));
                     }
