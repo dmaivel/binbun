@@ -393,7 +393,8 @@ impl Image for Unnamed {
 /// chosen on the plan where L2 leaves it free
 /// ([`Planner::choose_signs`]) and each local byte or `void` pointer's
 /// pointee ([`Planner::choose_pointees`]), then printed as planned
-/// ([`planned`]).
+/// ([`planned`]; as the planning printed it where the choices changed
+/// nothing: `Planner::printed`).
 ///
 /// # Errors
 ///
@@ -410,6 +411,9 @@ pub fn function(
     let mut planner = Planner::new(&function, declarations, style, image, opaque)?;
     planner.choose_signs()?;
     planner.choose_pointees()?;
+    if !planner.replanned() {
+        return planner.printed();
+    }
     planned(
         &function,
         declarations,
@@ -1048,9 +1052,17 @@ impl<'a> Printer<'a> {
     }
 
     /// The function as a translation unit ([`function`]).
-    fn finish(mut self) -> Result<Printed, PrintError> {
+    fn finish(self) -> Result<Printed, PrintError> {
+        self.finish_with(None)
+    }
+
+    /// [`Self::finish`], the body printed as `body` if given.
+    fn finish_with(mut self, body: Option<Vec<Doc>>) -> Result<Printed, PrintError> {
         let function = self.f;
-        let mut body = self.block(&function.body)?;
+        let mut body = match body {
+            Some(body) => body,
+            None => self.block(&function.body)?,
+        };
         body.splice(0..0, self.unused_parameters());
         body.splice(0..0, self.unread_frames());
         let head = self.signature()?;

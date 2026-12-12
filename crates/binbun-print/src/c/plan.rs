@@ -357,10 +357,16 @@ fn spelling(docs: &[Doc], out: &mut String) {
 }
 
 /// A function's conversion plan as it is made: the body printed once,
-/// its tokens discarded; then statements planned again under other types
-/// for variables.
+/// its tokens kept (what printing following the plan prints, while no
+/// statement is planned again: `Planner::printed`); then statements
+/// planned again under other types for variables.
 pub struct Planner<'a> {
     printer: Printer<'a>,
+    /// The body as the walk that made the plan printed it.
+    body: Vec<Doc>,
+    /// Whether a variable was retyped or a statement planned again
+    /// ([`Self::retype`], [`Self::replan`]).
+    replanned: bool,
 }
 
 impl core::fmt::Debug for Planner<'_> {
@@ -393,8 +399,31 @@ impl<'a> Planner<'a> {
             opaque,
             Ledger::making(Plan::default()),
         )?;
-        printer.block(&function.body)?;
-        Ok(Self { printer })
+        let body = printer.block(&function.body)?;
+        Ok(Self {
+            printer,
+            body,
+            replanned: false,
+        })
+    }
+
+    /// Whether a variable was retyped or a statement planned again since
+    /// the plan was made ([`Self::retype`], [`Self::replan`]).
+    pub(super) const fn replanned(&self) -> bool {
+        self.replanned
+    }
+
+    /// The function as [`planned`] prints it following the plan, where no
+    /// variable was retyped nor statement planned again
+    /// ([`Self::replanned`]): the walk that made the plan printed the body
+    /// so (each conversion as the rules decide it, its variables of their
+    /// L2 types), and the printer is as that walk left it.
+    ///
+    /// # Errors
+    ///
+    /// The printer refuses the function.
+    pub(super) fn printed(self) -> Result<Printed, PrintError> {
+        self.printer.finish_with(Some(self.body))
     }
 
     /// The plan so far.
@@ -433,6 +462,7 @@ impl<'a> Planner<'a> {
     /// type). The statements already planned keep their plans
     /// ([`Self::replan`]).
     pub fn retype(&mut self, var: VarId, ty: Option<Type>) {
+        self.replanned = true;
         if let Some(ty) = ty {
             let id = self.printer.types.intern(ty.clone());
             self.printer.var_types.insert(var, id);
@@ -450,6 +480,7 @@ impl<'a> Planner<'a> {
     ///
     /// The printer refuses one of them (as it is now typed).
     pub fn replan(&mut self, ids: &[StmtId]) -> Result<(), PrintError> {
+        self.replanned |= !ids.is_empty();
         for &id in ids {
             let site = self.printer.ledger.again(id).unwrap_or_default();
             self.printer.replan(id, site)?;
