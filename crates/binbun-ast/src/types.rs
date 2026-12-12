@@ -360,6 +360,38 @@ impl Types {
         (1..=MAX_WIDTH).contains(&width).then_some(width)
     }
 
+    /// The word IDA's vocabulary names an object of type `id` by where
+    /// nothing else names it (`qword_136450`, a field's `dword_18`):
+    /// `pointer` for a pointer (to data or code), `stru` for a struct or
+    /// union, an array's elements' word, else by width: `byte` (8 bits),
+    /// `word` (16), `dword` (32), `qword` (64), `xmmword` (128),
+    /// `ymmword` (256); `unk` for any other (no width, or another).
+    pub fn vocabulary(&self, id: TypeId, pointer: &'static str) -> &'static str {
+        let mut id = id;
+        // Arrays lead to their elements (at most once per type: a
+        // malformed table may have cycles).
+        for _ in 0..=self.entries.len() {
+            match self.get(id) {
+                Some(&Type::Array { element, .. }) => id = element,
+                Some(Type::Pointer(_) | Type::Code(_)) => return pointer,
+                Some(Type::Struct(_) | Type::Union(_)) => return "stru",
+                Some(_) => {
+                    return match self.width(id) {
+                        Some(8) => "byte",
+                        Some(16) => "word",
+                        Some(32) => "dword",
+                        Some(64) => "qword",
+                        Some(128) => "xmmword",
+                        Some(256) => "ymmword",
+                        Some(_) | None => "unk",
+                    };
+                }
+                None => return "unk",
+            }
+        }
+        "unk"
+    }
+
     /// The signature of code pointer type `id`.
     pub fn signature(&self, id: TypeId) -> Option<&Signature> {
         match self.get(id)? {

@@ -156,7 +156,7 @@ fn names_from_the_binary_are_made_c_identifiers_and_kept_in_comments() {
     assert!(text.contains("int16_t int_;"), "{text}");
     assert!(text.contains("a1->next->value + a1->value"), "{text}");
     assert!(text.contains("a1->data[2]"), "{text}");
-    assert!(text.contains("frame_m20[1] = a1->value;"), "{text}");
+    assert!(text.contains("buf_20[1] = a1->value;"), "{text}");
 }
 
 #[test]
@@ -477,7 +477,7 @@ fn an_index_into_a_global_array_is_scaled_to_its_element() {
     let ret = b.ret(loaded);
     let f = b.done(vec![held, ret]);
     let (text, printed) = print_with(&f, &Style::kr(), &symbols);
-    assert!(text.contains("v2 = g_5f00 + (a1 & 0x3f);"), "{text}");
+    assert!(text.contains("v2 = dword_5f00 + (a1 & 0x3f);"), "{text}");
     assert_eq!(printed.casts, 0, "{text}");
     let scratch = Scratch::new("element");
     scratch.write("out.c", &text);

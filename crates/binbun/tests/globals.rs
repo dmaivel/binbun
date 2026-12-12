@@ -67,10 +67,10 @@ fn a_global_s_fields_count_the_references_starting_in_them() {
     assert_eq!(
         fields,
         [
-            (0, 4, "field_0", 1),
-            (4, 4, "field_4", 2),
-            (8, 8, "field_8", 2),
-            (0x10, 8, "field_10", 3),
+            (0, 4, "dword_0", 1),
+            (4, 4, "dword_4", 2),
+            (8, 8, "qword_8", 2),
+            (0x10, 8, "qword_10", 3),
         ]
     );
 

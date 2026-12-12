@@ -710,7 +710,7 @@ fn the_users_version_of_a_synthesised_struct_replaces_it_and_is_saved() {
         wait_for(&events, Stage::Analysed);
         let start = function(&session, "_start");
         let before = session.document(start).unwrap().text.clone();
-        assert!(before.contains("v6->field_0 = v5;"), "{before}");
+        assert!(before.contains("v6->ptr_0 = v5;"), "{before}");
         let listed = session.synthesised().unwrap();
         let found = listed
             .iter()
@@ -719,7 +719,7 @@ fn the_users_version_of_a_synthesised_struct_replaces_it_and_is_saved() {
         assert_eq!((found.size, found.stated), (16, false));
         assert_eq!(
             found.c,
-            "struct struct__start_1 {\n    void *field_0;\n    int64_t field_8;\n};"
+            "struct struct__start_1 {\n    void *ptr_0;\n    int64_t qword_8;\n};"
         );
         let typed = found.typed();
         // A struct that does not parse is refused where it fails.
@@ -838,11 +838,11 @@ fn a_member_renamed_or_retyped_reaches_every_function_using_its_struct_and_is_sa
         // A synthesised struct's member, renamed from its use: the user's
         // version, the use printed with the new name, known as the
         // member's and standing for the access.
-        assert!(text(start).contains("v6->field_0 = v5;"), "{}", text(start));
+        assert!(text(start).contains("v6->ptr_0 = v5;"), "{}", text(start));
         session
             .edit_member(
                 "struct struct__start_1",
-                "field_0",
+                "ptr_0",
                 &MemberEdit::Rename("top".to_owned()),
             )
             .unwrap();

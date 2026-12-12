@@ -46,6 +46,25 @@ always read by later versions.
 - A parameter the machine code copied to another register to keep it
   across calls reads as the parameter (no more `int32_t v5 = a3;`), and
   `result = -1; return result;` reads `return -1;`.
+- The reading view prints a function's stack slots as ordinary locals
+  named by their offset (`uint8_t var_69; zreadc(fd, &var_69);`) and
+  buffers as arrays (`uint8_t buf_418[1024]`), where a `struct frame_*`
+  held them all; a frame struct is left only for slots the function's
+  own code reaches across. It assumes a stack address passed on reaches
+  only its own object, and `binbun --help` says so.
+- Names binbun makes up for globals and struct fields say their type, in
+  IDA's words: `qword_136450`, `off_` for a pointer, `stru_` for a
+  struct, `unk_` where nothing is known; fields `dword_18`, `ptr_20`,
+  `stru_30` (were `g_136450`, `field_18`). Symbols, debug information,
+  library declarations and your renames still win; edits and the Python
+  API still find globals by address.
+
+### Fixed
+
+- AArch64: functions no longer take the return address (`x30`) as a
+  trailing parameter, and calls no longer pass it (`xmalloc(n)`, not
+  `xmalloc(n, 0xffea4)`). Exact C reads it with
+  `binbun_return_address()` where pointer authentication checks it.
 
 ## v0.2.0 (2026-12-10)
 

@@ -77,11 +77,13 @@
 //!   are `unknown_<hex>[n]`, never padding, but where accesses index them
 //!   from a constant offset by their width (`p->a[i]`: [`Layout::arrays`])
 //!   they are an array of those elements from there to the next field
-//!   (`int32_t field_20[3]`). An array's element
+//!   (`int32_t dword_20[3]`). An array's element
 //!   ([`Layout::element`]) is the stride in size and holds no field past
 //!   it.
 //! - **Names**: `struct_<function>_<k>`, the function by its plain C name
-//!   if it has one, else its address in hex; fields `field_<hex offset>`.
+//!   if it has one, else its address in hex; fields by IDA's vocabulary
+//!   for their type and their hex offset ([`field_name`]: `qword_10`,
+//!   `ptr_20`, `stru_30`).
 //!   A struct that is a C++ class, or a class's virtual table, is named
 //!   by the class (the `named` submodule; [`super::classes`]) unless it
 //!   has a declared identity (below), which outranks it; and it unites
@@ -1364,12 +1366,13 @@ impl Structs {
             if offset > at {
                 self.gap(layout, (at, offset), byte, types, interned, &mut members);
             }
+            let ty = self.field_type(&field.ty, types, interned);
             let name = self
                 .member_name(id, offset, field, &members)
-                .unwrap_or_else(|| format!("field_{offset:x}"));
+                .unwrap_or_else(|| field_name(types, ty, offset));
             members.push(Member {
                 offset,
-                ty: self.field_type(&field.ty, types, interned),
+                ty,
                 name: Some(name),
             });
             at = offset.saturating_add(field.bytes());
@@ -1436,7 +1439,7 @@ impl Structs {
         members.push(Member {
             offset: start,
             ty,
-            name: Some(format!("field_{start:x}")),
+            name: Some(field_name(types, ty, start)),
         });
     }
 
@@ -1516,6 +1519,13 @@ fn plain(name: Option<&str>) -> Option<String> {
     let identifier = (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     (identifier && !name.starts_with("_Z")).then(|| String::from(name))
+}
+
+/// The name of a field of type `ty` at `offset` no declaration or class
+/// names: IDA's word for its type ([`Types::vocabulary`]; a pointer's
+/// `ptr`) and its offset in hex (`qword_10`, `ptr_20`, `stru_30`).
+fn field_name(types: &Types, ty: TypeId, offset: u64) -> String {
+    format!("{}_{offset:x}", types.vocabulary(ty, "ptr"))
 }
 
 /// Whether two layouts may be one struct's: they are one size (as C
@@ -1742,7 +1752,7 @@ pub(crate) fn qualifies(family: &Family, object: impl Fn(Var) -> bool) -> bool {
 /// byte wide: bytes read one by one, as an unrolled test of a string's
 /// first characters is (`p[0] == '/'`, `p[1] == '.'`, `p[2] == 0`), or a
 /// buffer's first and last. Offsets and widths alone do not say whether
-/// the source had `p[1]` or `p->member`; of a byte, `field_1` says no
+/// the source had `p[1]` or `p->member`; of a byte, `byte_1` says no
 /// more than `[1]` does, and a struct of three `char`s is a declaration
 /// to read that shows three things where there was one. So such a
 /// family is no struct of its own (it still is one where a callee, a
@@ -2809,7 +2819,7 @@ mod tests {
             .iter()
             .map(|f| f.name.clone().unwrap())
             .collect();
-        assert_eq!(names, ["field_0", "field_8"]);
+        assert_eq!(names, ["qword_0", "dword_8"]);
     }
 
     #[test]

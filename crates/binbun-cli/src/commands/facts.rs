@@ -849,7 +849,7 @@ fn why_global(database: &Database<'_>, wanted: &str) -> Result<String, String> {
     let callers = database.callers(&[]);
     let name = database
         .data_name(ty.start)
-        .unwrap_or_else(|| format!("g_{:x}", ty.start));
+        .unwrap_or_else(|| database.automatic_global_name(&callers, ty.start));
     let declaration = database
         .global_declaration(&callers, &ty, &name, &Style::kr())
         .unwrap_or_else(|| name.clone());

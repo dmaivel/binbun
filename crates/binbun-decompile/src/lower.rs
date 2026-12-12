@@ -161,7 +161,10 @@
 //!    floating-point control register ([`Convention::float_control`])
 //!    where the function keeps its controls (it holds its entry value at
 //!    every call and exit but for status flags raised, or what a call
-//!    left, which keeps them too). Callee-saved registers
+//!    left, which keeps them too). Nor is the link register (AArch64's
+//!    `x30`): its entry value is the return address, an environment
+//!    variable whatever the function does with it (pointer
+//!    authentication signs and checks it). Callee-saved registers
 //!    and the stack pointer are no variables: their saves and restores are
 //!    not needed, so they disappear.
 //! 5. **Expressions.** A value used once, in its own block, by a later
@@ -816,7 +819,11 @@ pub struct Context<'a> {
     /// only bytes at or above it, so where the function's own code does
     /// not step back either and nothing else makes the stack escape, the
     /// slots below every such address are variables of their own, not
-    /// memory ([`Found::steps_back`]; step 3 of the [module](self)).
+    /// memory ([`Found::steps_back`]; step 3 of the [module](self)); nor
+    /// past the object there (the bytes up to the next the function
+    /// accesses itself, unless a declared parameter's type says more), so
+    /// that the memory above it is variables of its own too, not one frame
+    /// struct.
     pub assume_forward_reach: bool,
     /// The reading view's assumption that a call passes its arguments in
     /// order, each one set (C evaluates and passes every argument, by

@@ -1248,6 +1248,11 @@ impl Lowering<'_, '_> {
     ///   status flags reads the flags the caller left, the environment's
     ///   too (C's floating-point environment is its status flags and its
     ///   control modes: C11 7.6), so it makes no parameter either.
+    /// - The link register (AArch64's `x30`): its entry value is the
+    ///   return address the call that entered the function left there,
+    ///   never an argument (pointer authentication signs and checks it;
+    ///   a callee reads it through `__builtin_return_address`), whatever
+    ///   the function does with it.
     fn environment_registers(&self) -> Vec<RegisterId> {
         let convention = self.cx.convention;
         let mut environment = Vec::new();
@@ -1265,6 +1270,11 @@ impl Lowering<'_, '_> {
             {
                 environment.push(control.register);
             }
+        }
+        if let Link::Register(register) = self.cx.link
+            && self.environment_entry(register).is_some()
+        {
+            environment.push(register);
         }
         environment
     }

@@ -328,11 +328,14 @@ pub trait Image {
 /// status flags the caller left), which a function that keeps its
 /// controls reads as an environment variable; C reads it once, first
 /// thing, into a local.
+/// AArch64's link register `x30` holds the return address at entry,
+/// which C reads as `__builtin_return_address(0)`.
 fn entry_reader(name: &str) -> Option<&'static str> {
     match name {
         "mxcsr" => Some("binbun_read_mxcsr"),
         "fcw" => Some("binbun_read_fcw"),
         "fpcr" => Some("binbun_read_fpcr"),
+        "x30" => Some("binbun_return_address"),
         _ => None,
     }
 }
@@ -1349,14 +1352,22 @@ impl<'a> Printer<'a> {
                     .unwrap_or_else(|| format!("v{index}")),
                 VarKind::Global(address) => {
                     symbol = self.image.symbol(address);
-                    symbol.clone().unwrap_or_else(|| format!("g_{address:x}"))
+                    symbol.clone().unwrap_or_else(|| {
+                        format!("{}_{address:x}", f.types.vocabulary(variable.ty, "off"))
+                    })
                 }
                 VarKind::Frame(_) if f.frames.contains(&VarId(index)) => String::from("frame"),
-                VarKind::Frame(offset) if registers => stack_name(offset),
-                VarKind::Frame(_) if f.promoted.contains(&VarId(index)) => format!("v{index}"),
-                VarKind::Frame(offset) if offset < 0 => {
-                    format!("frame_m{:x}", offset.unsigned_abs())
+                VarKind::Frame(_) if !registers && f.promoted.contains(&VarId(index)) => {
+                    format!("v{index}")
                 }
+                VarKind::Frame(offset)
+                    if offset < 0
+                        && matches!(f.types.get(variable.ty), Some(Type::Array { .. })) =>
+                {
+                    format!("buf_{:x}", offset.unsigned_abs())
+                }
+                VarKind::Frame(offset) if registers => stack_name(offset),
+                VarKind::Frame(offset) if offset < 0 => stack_name(offset),
                 VarKind::Frame(offset) => format!("frame_p{offset:x}"),
             };
             let base = variable

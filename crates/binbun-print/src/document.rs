@@ -116,7 +116,7 @@ pub struct Token {
     /// The L2 node it stands for, if any (boilerplate has none).
     pub node: Option<Node>,
     /// Whether it is a name binbun made up (`v17`, `a1`, `sub_401000`,
-    /// `g_404010`, `f_8`, `s_5`, `label_3`, `t0`): nothing (the user,
+    /// `qword_404010`, `f_8`, `s_5`, `label_3`, `t0`): nothing (the user,
     /// debug information, a symbol, a declaration, an inference) named
     /// what it stands for.
     pub automatic: bool,

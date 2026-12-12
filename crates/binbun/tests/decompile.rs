@@ -1021,7 +1021,7 @@ fn a_call_passes_nothing_after_an_argument_register_it_left_unset() {
 fn an_object_known_by_its_address_reaches_the_next_thing_in_the_frame() {
     let data = fixture("interfaces-x86_64.elf");
     let c = bare_c(&data, "escaped");
-    assert!(c.contains("uint8_tunknown_m18[24];"), "{c}");
+    assert!(c.contains("uint8_tbuf_18[24];"), "{c}");
 }
 
 /// `as_double` (`tests/fixtures/interfaces-x86_64.s`) leaves the bits of
@@ -1938,7 +1938,7 @@ fn a_driver_reads_as_kernel_mode_code() {
         (&tag_c, "__readgsqword(0x188)"),
         (
             &cookie_c,
-            "g_140003008 = ~v0; return; } binbun_interrupt(0x29); }",
+            "qword_140003008 = ~v0; return; } binbun_interrupt(0x29); }",
         ),
     ] {
         assert!(text.contains(&bare(expected)), "no {expected} in\n{text}");
@@ -2123,19 +2123,19 @@ fn locals_beside_a_va_list_are_variables() {
 fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
     let o0 = fixture("objects-gcc-O0-x86_64.elf");
     let c = bare_c_in(&o0, "make", View::Reading);
-    for expected in ["result->field_8=s;", "result->field_20=a3;"] {
+    for expected in ["result->ptr_8=s;", "result->dword_20=a3;"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let c = bare_c_in(&fixture("objects-gcc-x86_64.elf"), "resolve", View::Reading);
-    assert!(c.contains("char*field_8;"), "{c}");
+    assert!(c.contains("char*ptr_8;"), "{c}");
     let c = bare_c_in(&o0, "elements", View::Reading);
-    for expected in ["int32_tfield_4[3];", "a1->field_4[i]"] {
+    for expected in ["int32_tdword_4[3];", "a1->dword_4[i]"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let c = bare_c_in(&o0, "elements", View::Exact);
-    assert!(c.contains("=&a1->field_4[i];"), "{c}");
+    assert!(c.contains("=&a1->dword_4[i];"), "{c}");
     let c = bare_c_in(&o0, "unchecked", View::Reading);
-    assert!(!c.contains("field_4[i]"), "{c}");
+    assert!(!c.contains("dword_4[i]"), "{c}");
     let c = bare_c_in(&o0, "made", View::Reading);
     assert!(c.contains("returndescribe(make(a1,a1,1));"), "{c}");
 }
@@ -2156,20 +2156,20 @@ fn stack_arrays_and_fields_of_strings_are_indexed() {
         assert!(exact.contains(expected), "{expected}: {exact}");
     }
     let c = bare_c_in(&x64, "local_array", View::Reading);
-    for expected in ["int64_tat_m118[32];", "returnframe.at_m118[a2&0x1f];"] {
+    for expected in ["int64_tbuf_118[32];", "returnbuf_118[a2&0x1f];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let a64 = fixture("arrays-aarch64.elf");
     let c = bare_c_in(&a64, "local_array", View::Reading);
     for expected in [
-        "int64_tat_m110[32];",
-        "frame.at_m110[0]=0;",
-        "returnframe.at_m110[a2&0x1f];",
+        "int64_tbuf_110[32];",
+        "buf_110[0]=0;",
+        "returnbuf_110[a2&0x1f];",
     ] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
     let c = bare_c_in(&a64, "first_char", View::Reading);
-    for expected in ["uint8_t**field_8;", "returna1->field_8[a2][1];"] {
+    for expected in ["uint8_t**ptr_8;", "returna1->ptr_8[a2][1];"] {
         assert!(c.contains(expected), "{expected}: {c}");
     }
 }
@@ -2209,7 +2209,7 @@ fn the_reading_view_assumes_the_stack_protector_check_passes() {
 
 /// `tests/fixtures/gs.c` (MSVC x64 `/GS`, no PDB): `local_array` (at
 /// 0x140001070) and `greet` (at 0x140001000, whose frame escapes to
-/// `puts`) save the cookie (`g_140004040`, found through the load
+/// `puts`) save the cookie (`qword_140004040`, found through the load
 /// configuration) xored with rsp, and pass the copy xored back to
 /// `__security_check_cookie` (`sub_1400013f0`) before they return. The
 /// exact C keeps both; the reading view drops the call, the save and the
@@ -2222,7 +2222,7 @@ fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
     for function in ["0x140001070", "0x140001000"] {
         let exact = bare_c_in(&exe, function, View::Exact);
         for expected in [
-            "frame.at_m18=g_140004040^(uint64_t)&frame;",
+            "frame.at_m18=qword_140004040^(uint64_t)&frame;",
             "sub_1400013f0(frame.at_m18^(uint64_t)&frame);",
         ] {
             assert!(exact.contains(expected), "{function} {expected}: {exact}");
@@ -2231,7 +2231,7 @@ fn the_reading_view_assumes_msvc_security_cookie_checks_pass() {
         for gone in [
             "sub_1400013f0(",
             "^(uint64_t)&frame",
-            "g_140004040",
+            "qword_140004040",
             "at_m18",
         ] {
             assert!(!reading.contains(gone), "{function} {gone}: {reading}");

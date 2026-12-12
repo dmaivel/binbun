@@ -154,8 +154,8 @@ fn read_only_data_reads_as_constants_strings_and_functions() {
         assert!(text.contains(expected), "no {expected:?} in\n{text}");
     }
     // Bytes without a NUL at the end are no string: the array, named.
-    assert!(text.contains("extern const char g_6100[3];"), "{text}");
-    assert!(text.contains("puts(g_6100);"), "{text}");
+    assert!(text.contains("extern const char byte_6100[3];"), "{text}");
+    assert!(text.contains("puts(byte_6100);"), "{text}");
     // Nothing here is at a constant address: no `volatile`.
     assert!(!text.contains("volatile"), "{text}");
 }

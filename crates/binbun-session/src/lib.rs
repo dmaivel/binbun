@@ -2063,7 +2063,8 @@ impl Session {
     /// The one type of the global object holding `address` over the
     /// whole program ([`Database::global_type`]: every function's
     /// evidence joined, the user's type above all), with its name (the
-    /// user's, else its symbol, else `g_<address>`), its declaration as
+    /// user's, else its symbol, else by its type and address,
+    /// `qword_<address>`: [`Self::global_name`]), its declaration as
     /// the C prints it and its fields with the references into each
     /// ([`Database::global_fields`]: the hex view's overlay and counts),
     /// as the whole-program table found it last.
@@ -2088,9 +2089,18 @@ impl Session {
     }
 
     /// The name of the global starting at `start` as the C names it: the
-    /// user's, else its symbol, else `g_<address>`.
+    /// user's, else its symbol, else IDA's word for its type over the
+    /// whole program and its address (`qword_136450`; `unk_136450` while
+    /// no table is known: [`Database::automatic_global_name`]).
     pub fn global_name(&self, start: u64) -> String {
-        self.name(start).unwrap_or_else(|| format!("g_{start:x}"))
+        self.name(start).unwrap_or_else(|| {
+            self.database()
+                .and_then(|database| {
+                    let callers = database.known_callers(&[])?;
+                    Some(database.automatic_global_name(&callers, start))
+                })
+                .unwrap_or_else(|| format!("unk_{start:x}"))
+        })
     }
 
     /// The type of the global starting at `start` (as

@@ -54,7 +54,7 @@
 //!   or holds the result of): a member at the struct's start points to
 //!   the struct, one at a field to the field's type, one elsewhere to
 //!   nothing; an exact access at a field of its width takes the field's
-//!   type (the printer's `p->field_8`). A family with a stride is one only
+//!   type (the printer's `p->qword_8`). A family with a stride is one only
 //!   as an array of structs (`structs::element`): places in it are
 //!   modulo the stride (`p + d·i` points to the struct: `&base[i]`), and
 //!   accesses through members whose modulus is a multiple of it count as
