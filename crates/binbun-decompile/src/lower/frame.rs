@@ -2355,8 +2355,8 @@ impl Frame {
             .chain(self.promoted.iter().map(|&(start, end, _)| (start, end)))
             .collect();
         holes.sort_unstable();
-        let mut cut = Vec::new();
         for (start, end) in own {
+            let mut cut = Vec::new();
             let mut at = start;
             for &(hole_start, hole_end) in &holes {
                 if hole_end <= at || hole_start >= end {
@@ -2370,15 +2370,40 @@ impl Frame {
             if at < end {
                 cut.push((at, end));
             }
-        }
-        for (start, end) in cut {
-            match objects {
-                Some(objects) if end <= 0 => spans.extend(
-                    self.objects(start, end, objects)
+            // Split into the reading view's objects, unless a slot the
+            // function only writes is in none an address starts (a save
+            // area past a saved register, reached by stepping back from
+            // its top): then the span's pieces stay frame structs.
+            let split: Option<Vec<(i64, i64, Option<u64>)>> = objects
+                .filter(|_| end <= 0)
+                .map(|objects| {
+                    cut.iter()
+                        .flat_map(|&(start, end)| self.objects(start, end, objects))
+                        .collect()
+                })
+                .filter(|split: &Vec<(i64, i64, Option<u64>)>| {
+                    split.iter().all(|&(first, past, _)| {
+                        objects.is_some_and(|objects| {
+                            objects.anchors.range(first..past).next().is_some()
+                        }) || !self.slots.iter().any(|slot| {
+                            slot.home == Home::Frame
+                                && slot.offset >= first
+                                && slot.end <= past
+                                && slot.written
+                                && !slot.read
+                        })
+                    })
+                });
+            match split {
+                Some(split) => spans.extend(
+                    split
                         .into_iter()
                         .map(|(start, end, element)| (start, end, true, true, element)),
                 ),
-                Some(_) | None => spans.push((start, end, true, false, None)),
+                None => spans.extend(
+                    cut.into_iter()
+                        .map(|(start, end)| (start, end, true, false, None)),
+                ),
             }
         }
         spans.sort_unstable();
