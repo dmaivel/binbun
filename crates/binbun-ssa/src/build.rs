@@ -263,6 +263,16 @@ enum Var {
     Memory,
 }
 
+/// What a trivial parameter gets besides itself
+/// ([`Builder::remove_trivial_parameters`]).
+#[derive(Clone, Copy, Debug)]
+enum Gets {
+    /// One value, which replaces it.
+    One(Value),
+    /// Nothing: code nothing reaches, or a loop around nothing.
+    Nothing,
+}
+
 /// A register's value where a block starts, as the builder looked it up.
 #[derive(Clone, Copy, Debug)]
 enum Held {
@@ -1953,8 +1963,8 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 let replacement = match same {
-                    Some(value) => value,
-                    None => self.nothing(parameter),
+                    Gets::One(value) => value,
+                    Gets::Nothing => self.nothing(parameter),
                 };
                 self.replace(parameter, replacement);
                 work.extend_from_slice(users.get(parameter.0 as usize));
@@ -1974,8 +1984,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether `parameter` (its `arguments`) is trivial, not yet replaced:
-    /// the one value other than itself it gets (`None`: none).
-    fn trivial(&self, arguments: &Groups<Value>, parameter: Value) -> Option<Option<Value>> {
+    /// what it gets other than itself.
+    fn trivial(&self, arguments: &Groups<Value>, parameter: Value) -> Option<Gets> {
         if self
             .replaced
             .get(parameter.0 as usize)
@@ -1996,7 +2006,7 @@ impl<'a> Builder<'a> {
             }
             same = Some(argument);
         }
-        Some(same)
+        Some(same.map_or(Gets::Nothing, Gets::One))
     }
 
     /// What replaces `parameter` when it gets no value: undefined, or the
