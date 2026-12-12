@@ -568,9 +568,7 @@ impl<'a> Database<'a> {
             missing.dedup();
             missing
         };
-        decompile::phase("references");
         let references = self.references();
-        decompile::phase("callers_for");
         let found = match on {
             Some((pool, lifted)) => {
                 let lowerer = Lowerer {
@@ -816,14 +814,16 @@ impl<'a> Database<'a> {
     }
 
     /// Every function decompiled under `options` and given to `work`, on
-    /// `threads` threads ([`stream_parallel`]), what `work` makes of each
-    /// handed to `ready` callees first, as [`stream`](decompile::stream)
-    /// hands them over: each is lifted once, and only those waiting for a
-    /// callee (or for a thread) are held at a time. Each is decompiled as
+    /// `threads` threads (one pool of workers, [`stream_on`]), what `work`
+    /// makes of each handed to `ready` callees first, as
+    /// [`stream`](decompile::stream) hands them over. Each is decompiled as
     /// on one thread, so the results and their order are the same whatever
-    /// the threads. What callers read ([`Self::callers`]) comes first: it
-    /// builds the references, which compute the summaries on the way, so
-    /// the functions are not lifted for the summaries alone.
+    /// the threads. What callers read ([`Self::callers`]) comes first, on
+    /// the same workers: it builds the references, which compute the
+    /// summaries on the way, so the functions are not lifted for the
+    /// summaries alone; where it is not kept yet, each function's L1 it
+    /// lifts is kept for decompiling it ([`callers_on`]), so each is
+    /// lifted once.
     ///
     /// The funclets built into their functions' code (Microsoft x64,
     /// [`funclets::built_in`]) are not decompiled on their own: their code
@@ -851,7 +851,6 @@ impl<'a> Database<'a> {
         };
         let disabled = options.disabled.as_slice();
         Pool::scope(threads, |pool| {
-            decompile::phase("callers");
             let callers = self
                 .callers_of(
                     version,
@@ -862,7 +861,6 @@ impl<'a> Database<'a> {
                 )
                 .pop()
                 .unwrap_or_default();
-            decompile::phase("final");
             let known = Interfaces::of(&self.program, &callers);
             let summaries = self.summaries();
             if threads <= 1 {
@@ -882,7 +880,7 @@ impl<'a> Database<'a> {
                     self.image,
                     &self.program,
                     summaries,
-                    Arc::new(known),
+                    &Arc::new(known),
                     disabled,
                     &lifted,
                     &work,

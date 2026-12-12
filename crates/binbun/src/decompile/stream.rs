@@ -123,7 +123,7 @@ pub fn stream_parallel<T: Send>(
             image,
             program,
             summaries,
-            Arc::new(Interfaces::of(program, read)),
+            &Arc::new(Interfaces::of(program, read)),
             disabled,
             &lifted,
             &work,
@@ -145,7 +145,7 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
     image: &'s Image<'s>,
     program: &'s Program,
     summaries: &'s Summaries,
-    known: Arc<Interfaces>,
+    known: &Arc<Interfaces>,
     disabled: &'s [String],
     lifted: &'s Lifted,
     work: &'s (impl Fn(FunctionId, Result<Prepared, String>, &Interfaces) -> T + Sync),
@@ -167,7 +167,7 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
         let Some(&id) = order.get(at) else {
             continue;
         };
-        let (done, known) = (done.clone(), Arc::clone(&known));
+        let (done, known) = (done.clone(), Arc::clone(known));
         pool.spawn(rank, move |pool| {
             let prepared = lifted.lift(image, program, id, summaries, disabled);
             pool.post(&done, (at, work(id, prepared, &known)));
