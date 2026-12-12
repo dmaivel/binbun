@@ -994,6 +994,88 @@ impl Facts {
             })
             .clone()
     }
+
+    /// What lowering finds of `function` (these its analyses) before
+    /// reading its context, found now under `context` if not yet: whether
+    /// it is well formed, each value's definition and what it is a copy
+    /// of. Each later lowering of it starts from there.
+    ///
+    /// # Errors
+    ///
+    /// As for [`lower`], before reading its context.
+    pub fn prepare(&self, function: &Function, context: &Context<'_>) -> Result<(), LowerError> {
+        facts::Lowering::new(function, self, context).map(drop)
+    }
+
+    /// These facts as they move to another thread ([`SendFacts`]): the
+    /// analyses out of their [`Rc`]s (copied only where something else
+    /// still holds one), with what lowering found of the function once.
+    pub fn into_send(self) -> SendFacts {
+        SendFacts {
+            constants: Rc::unwrap_or_clone(self.constants),
+            stack: Rc::unwrap_or_clone(self.stack),
+            dominators: Rc::unwrap_or_clone(self.dominators),
+            switches: Rc::unwrap_or_clone(self.switches),
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
+}
+
+/// [`Facts`] as they move to another thread ([`Facts::into_send`]).
+#[derive(Debug)]
+pub struct SendFacts {
+    constants: Constants,
+    stack: Stack,
+    dominators: Dominators,
+    switches: Switches,
+    well_formed: OnceCell<Result<(), String>>,
+    start: OnceCell<facts::Start>,
+}
+
+impl SendFacts {
+    /// The facts as they were.
+    pub fn into_facts(self) -> Facts {
+        Facts {
+            constants: Rc::new(self.constants),
+            stack: Rc::new(self.stack),
+            dominators: Rc::new(self.dominators),
+            switches: Rc::new(self.switches),
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
+}
+
+/// What lowering found of a function before reading its context
+/// ([`Facts::prepare`]), apart from its analyses ([`Facts::into_started`]):
+/// a fraction of their memory, for facts computed again on the same L1.
+#[derive(Clone, Debug)]
+pub struct Started {
+    well_formed: OnceCell<Result<(), String>>,
+    start: OnceCell<facts::Start>,
+}
+
+impl Facts {
+    /// What lowering found of the function before reading its context,
+    /// the analyses dropped.
+    pub fn into_started(self) -> Started {
+        Started {
+            well_formed: self.well_formed,
+            start: self.start,
+        }
+    }
+
+    /// These facts, with what lowering found before reading its context
+    /// `started` from facts of the same L1 whose analyses are these.
+    #[must_use]
+    pub fn with_started(self, started: Started) -> Self {
+        Self {
+            well_formed: started.well_formed,
+            start: started.start,
+            ..self
+        }
+    }
 }
 
 /// `function` lowered to goto-only L2 under `context`, with its

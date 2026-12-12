@@ -58,6 +58,13 @@ always read by later versions.
   `stru_30` (were `g_136450`, `field_18`). Symbols, debug information,
   library declarations and your renames still win; edits and the Python
   API still find globals by address.
+- Decompiling a whole file (`binbun decompile FILE`, the Python API's
+  and the app's whole-program decompile, `binbun verify`) and finding
+  the interfaces that decompiling one function first needs take about a
+  quarter less time and CPU on large binaries (bash, glibc), with the
+  same C: each function is lifted once, and the interface pass keeps
+  every CPU busy instead of waiting on call chains. Whole-file runs use
+  a few hundred MB more memory.
 
 ### Fixed
 
