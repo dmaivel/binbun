@@ -1,11 +1,22 @@
 //! Guard clauses: [`guards`].
 //!
+//! Also where `A` goes on into `R` and `R` is a short exit (at most
+//! [`COPIED`] statements that never go on): `if (!c) { R' } A R`, `R'` a
+//! copy of `R` (fresh statements with the originals' provenance, as
+//! [`super::Exits`] copies an exit; in the same block, so the same `Try`).
+//!
 //! `if (c) { A } R`, where `A` never goes on, `R` is the rest of the
 //! block (no label in it, and it never goes on either) and `R` is smaller
 //! than `A`, becomes `if (!c) { R } A`: the short way out first, the long
 //! code one level less deep. Control that took the `if` runs `A` as
 //! before, control that did not runs `R` and leaves as before; neither
-//! falls out of the block, so nothing after it changes. The `if` keeps
+//! falls out of the block, so nothing after it changes.
+//!
+//! Where falling out of the block is a jump of its own (the body of a
+//! function returning nothing: `return`; a loop's body: `continue`), `R`
+//! may go on, the jump then ending the guard (`if (!c) { R; return; }
+//! A`), and an `if` ending the block with code enough (`if (c) { A }`,
+//! `A` going on or not) becomes `if (!c) return; A`. The `if` keeps
 //! its provenance, its condition negated as refinement negates one (the
 //! structure check does not compare which way a decision goes; the
 //! differential check does). The same with `A` in the `else` arm and the
@@ -17,10 +28,18 @@ use core::mem;
 
 use binbun_ast::ir::{Block, Function, Stmt, StmtId};
 
+use super::exits::copy_block;
 use super::refine::{falls, negate};
 
 /// Statements nested deeper than this are left as they are.
 const DEPTH: usize = 1000;
+
+/// The statements an `if` ending a block has at least to become a
+/// guard clause with nothing but the block's own way out in it.
+const LONG: usize = 4;
+
+/// The statements a short exit copied as a guard has at most.
+const COPIED: usize = 4;
 
 /// Guard clauses made in one block at most (each moves code out of an
 /// arm, which may hold another).
@@ -47,7 +66,12 @@ pub(super) fn guards(function: &mut Function) -> usize {
         count: 0,
     };
     let body = mem::take(&mut guard.function.body);
-    guard.function.body = guard.block(body, 0);
+    let end = guard
+        .function
+        .returns
+        .is_none()
+        .then_some(Stmt::Return(None));
+    guard.function.body = guard.block(body, end.as_ref(), 0);
     guard.count
 }
 
@@ -59,7 +83,9 @@ struct Guard<'f> {
 }
 
 impl Guard<'_> {
-    fn block(&mut self, mut block: Block, depth: usize) -> Block {
+    /// `block` with its guard clauses, `end` the jump falling out of it
+    /// is (if one).
+    fn block(&mut self, mut block: Block, end: Option<&Stmt>, depth: usize) -> Block {
         if depth > DEPTH {
             return block;
         }
@@ -67,10 +93,10 @@ impl Guard<'_> {
             self.inner(id, depth);
         }
         for _ in 0..ROUNDS {
-            let Some(at) = (0..block.len()).find(|&at| self.fits(&block, at)) else {
+            let Some(at) = (0..block.len()).find(|&at| self.fits(&block, at, end.is_some())) else {
                 break;
             };
-            self.turn(&mut block, at);
+            self.turn(&mut block, at, end);
             self.count += 1;
         }
         block
@@ -81,10 +107,17 @@ impl Guard<'_> {
         let Some(stmt) = self.function.stmts.get_mut(id.0 as usize) else {
             return;
         };
+        // A loop's body (a `for`'s last block) ends in going round.
+        let round = stmt.is_loop().then_some(Stmt::Continue(id));
+        let last = stmt.blocks().count().saturating_sub(1);
         let taken: Vec<Block> = stmt.blocks_mut().map(mem::take).collect();
         let done: Vec<Block> = taken
             .into_iter()
-            .map(|inner| self.block(inner, depth + 1))
+            .enumerate()
+            .map(|(index, inner)| {
+                let end = round.as_ref().filter(|_| index == last);
+                self.block(inner, end, depth + 1)
+            })
             .collect();
         if let Some(stmt) = self.function.stmts.get_mut(id.0 as usize) {
             for (slot, inner) in stmt.blocks_mut().zip(done) {
@@ -93,8 +126,9 @@ impl Guard<'_> {
         }
     }
 
-    /// Whether `block[at]` is an `if` that becomes a guard clause.
-    fn fits(&self, block: &[StmtId], at: usize) -> bool {
+    /// Whether `block[at]` is an `if` that becomes a guard clause, `ends`:
+    /// whether falling out of the block is a jump of its own.
+    fn fits(&self, block: &[StmtId], at: usize, ends: bool) -> bool {
         let function = &*self.function;
         let Some(Stmt::If {
             then, otherwise, ..
@@ -108,15 +142,24 @@ impl Guard<'_> {
             (true, true) | (false, false) => return false,
         };
         let rest = block.get(at + 1..).unwrap_or_default();
-        !rest.is_empty()
-            && !falls(function, arm, &self.broken)
-            && !falls(function, rest, &self.broken)
+        if rest.is_empty() {
+            return ends && size(function, arm) >= LONG;
+        }
+        if falls(function, arm, &self.broken) {
+            return !falls(function, rest, &self.broken)
+                && copyable(function, rest)
+                && size(function, rest) <= COPIED
+                && size(function, rest) < size(function, arm);
+        }
+        !falls(function, arm, &self.broken)
+            && (ends || !falls(function, rest, &self.broken))
             && !labelled(function, rest)
             && size(function, rest) < size(function, arm)
     }
 
-    /// `if (c) { A } R` at `block[at]` → `if (!c) { R } A`.
-    fn turn(&mut self, block: &mut Block, at: usize) {
+    /// `if (c) { A } R` at `block[at]` → `if (!c) { R } A`, `R` ended by
+    /// `end` where it goes on.
+    fn turn(&mut self, block: &mut Block, at: usize, end: Option<&Stmt>) {
         let Some(&id) = block.get(at) else {
             return;
         };
@@ -133,7 +176,37 @@ impl Guard<'_> {
         } else {
             (condition, otherwise)
         };
-        let rest: Block = block.drain(at + 1..).collect();
+        if falls(self.function, &arm, &self.broken)
+            && !falls(
+                self.function,
+                block.get(at + 1..).unwrap_or_default(),
+                &self.broken,
+            )
+        {
+            // `A` goes on into `R`: the guard is a copy of `R`.
+            let rest = block.get(at + 1..).unwrap_or_default().to_vec();
+            let Some(copy) = copy_block(self.function, &rest) else {
+                return;
+            };
+            if let Some(slot) = self.function.stmts.get_mut(id.0 as usize) {
+                *slot = Stmt::If {
+                    condition,
+                    then: copy,
+                    otherwise: Vec::new(),
+                };
+            }
+            let after = block.split_off(at + 1);
+            block.extend(arm);
+            block.extend(after);
+            return;
+        }
+        let mut rest: Block = block.drain(at + 1..).collect();
+        if let Some(end) = end
+            && falls(self.function, &rest, &self.broken)
+        {
+            let jump = self.function.add_stmt(end.clone());
+            rest.push(jump);
+        }
         if let Some(slot) = self.function.stmts.get_mut(id.0 as usize) {
             *slot = Stmt::If {
                 condition,
@@ -143,6 +216,47 @@ impl Guard<'_> {
         }
         block.extend(arm);
     }
+}
+
+/// Whether every statement of `block` (and of the blocks inside it) is
+/// one a short exit copied as a guard may have: no jump (a copy would be
+/// one more), loop, `switch`, label or `Try`.
+fn copyable(function: &Function, block: &[StmtId]) -> bool {
+    let mut work = block.to_vec();
+    while let Some(id) = work.pop() {
+        match function.stmt(id) {
+            Some(
+                Stmt::Assign { .. }
+                | Stmt::Call { .. }
+                | Stmt::Intrinsic { .. }
+                | Stmt::Expr(_)
+                | Stmt::Return(_)
+                | Stmt::Trap(_)
+                | Stmt::Unreachable
+                | Stmt::Escape { .. },
+            ) => {}
+            Some(Stmt::If {
+                then, otherwise, ..
+            }) => {
+                work.extend_from_slice(then);
+                work.extend_from_slice(otherwise);
+            }
+            Some(
+                Stmt::While { .. }
+                | Stmt::DoWhile { .. }
+                | Stmt::For { .. }
+                | Stmt::Switch { .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Label(_)
+                | Stmt::Goto(_)
+                | Stmt::Try { .. }
+                | Stmt::VaStart { .. },
+            )
+            | None => return false,
+        }
+    }
+    true
 }
 
 /// Whether `block` holds a label (in the blocks inside it too).

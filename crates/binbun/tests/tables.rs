@@ -78,10 +78,11 @@ fn a_table_is_a_switch_on_its_index() {
 fn a_boolean_guard_bounds_its_table() {
     let c = switch_c(&fixture("switch-aarch64.elf"), "pick");
     for case in [
-        "if(a1-97U<=21){switch(a1){",
+        // The guard's way out first, then the switch.
+        "if(!(a1-97U<=21))return0;switch(a1){",
         "case97:case115:return1;",
         "case98:case108:return2;",
-        "case99:case109:case118:return3;}}return0;",
+        "case99:case109:case118:return3;}return0;",
     ] {
         assert!(c.contains(case), "{c}");
     }
@@ -100,7 +101,7 @@ fn a_switch_on_a_character_has_character_cases() {
         "switch(v2){",
         "case'a':case's':return1;",
         "case'b':case'l':return2;",
-        "case'c':case'm':case'v':return3;}}return0;",
+        "case'c':case'm':case'v':return3;}return0;",
     ] {
         assert!(c.contains(case), "{c}");
     }
