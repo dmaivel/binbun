@@ -716,32 +716,40 @@ impl Lowering<'_, '_> {
             return None;
         }
         // The stores that may have written each byte last, where each
-        // block starts.
-        let mut start: BTreeMap<BlockId, Vec<BTreeSet<usize>>> = BTreeMap::new();
-        start.insert(BlockId(0), alloc::vec![BTreeSet::new(); bytes]);
-        let mut reaching: Vec<BTreeSet<usize>> = alloc::vec![BTreeSet::new(); members.len()];
-        let mut work = alloc::vec![BlockId(0)];
+        // block starts: per byte, a set of members as bits (`words` words).
+        let words = members.len().div_ceil(64);
+        let mut start: Vec<Option<Vec<u64>>> = vec![None; self.l1.blocks.len()];
+        *start.first_mut()? = Some(vec![0; bytes * words]);
+        let mut reaching: Vec<u64> = vec![0; members.len() * words];
+        let mut state: Vec<u64> = Vec::with_capacity(bytes * words);
+        let mut work = vec![BlockId(0)];
         let mut steps = 0;
         while let Some(id) = work.pop() {
             steps += 1;
             if steps > REUSE_STEPS {
                 return None;
             }
-            let Some(mut state) = start.get(&id).cloned() else {
+            let Some(Some(known)) = start.get(id.0 as usize) else {
                 continue;
             };
+            state.clear();
+            state.extend_from_slice(known);
             for &index in order.get(&id).map_or(&[][..], Vec::as_slice) {
                 let access = members.get(index)?;
                 let from = usize::try_from(access.offset - offset).ok()?;
-                let touched = state.get_mut(from..from + usize::from(access.bytes))?;
+                let touched =
+                    state.get_mut(from * words..(from + usize::from(access.bytes)) * words)?;
                 if access.write {
-                    for byte in touched {
-                        *byte = BTreeSet::from([index]);
+                    touched.fill(0);
+                    for byte in touched.chunks_exact_mut(words) {
+                        *byte.get_mut(index / 64)? |= 1 << (index % 64);
                     }
                 } else {
-                    let into = reaching.get_mut(index)?;
-                    for byte in touched {
-                        into.extend(byte.iter().copied());
+                    let into = reaching.get_mut(index * words..(index + 1) * words)?;
+                    for byte in touched.chunks_exact(words) {
+                        for (into, &from) in into.iter_mut().zip(byte) {
+                            *into |= from;
+                        }
                     }
                 }
             }
@@ -749,16 +757,18 @@ impl Lowering<'_, '_> {
                 continue;
             };
             for target in block.terminator.targets() {
-                let changed = if let Some(known) = start.get_mut(&target.block) {
+                let Some(slot) = start.get_mut(target.block.0 as usize) else {
+                    continue;
+                };
+                let changed = if let Some(known) = slot {
                     let mut changed = false;
-                    for (into, from) in known.iter_mut().zip(&state) {
-                        for &store in from {
-                            changed |= into.insert(store);
-                        }
+                    for (into, &from) in known.iter_mut().zip(&state) {
+                        changed |= from & !*into != 0;
+                        *into |= from;
                     }
                     changed
                 } else {
-                    start.insert(target.block, state.clone());
+                    *slot = Some(state.clone());
                     true
                 };
                 if changed {
@@ -767,8 +777,10 @@ impl Lowering<'_, '_> {
             }
         }
         let mut parent: Vec<usize> = (0..members.len()).collect();
-        for (read, stores) in reaching.iter().enumerate() {
-            for &store in stores {
+        for (read, stores) in reaching.chunks_exact(words).enumerate() {
+            for store in (0..members.len())
+                .filter(|&i| stores.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1))
+            {
                 let (a, b) = (root(&mut parent, read), root(&mut parent, store));
                 if let Some(link) = parent.get_mut(a.max(b)) {
                     *link = a.min(b);
