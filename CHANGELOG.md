@@ -35,6 +35,13 @@ always read by later versions.
 
 ## Unreleased
 
+### Changed
+
+- Decompiling (`binbun decompile`, the app) takes about 40% fewer
+  instructions, with the same C. Release builds check the IR once per
+  stage rather than after every pass; `BINBUN_VERIFY_PASSES=1` checks
+  after every pass again.
+
 ## v0.2.0 (2026-12-10)
 
 **Highlights**
