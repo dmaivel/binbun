@@ -61,6 +61,8 @@ pub(super) struct Slot {
     pub(super) whole: bool,
     /// Whether an access writes it.
     pub(super) written: bool,
+    /// Whether an access reads it (a load, a call's stack argument).
+    pub(super) read: bool,
     /// Whether an address used as a value may reach its bytes (or the
     /// stack escapes): it lives in memory but where it only saves a
     /// register ([`Lowering::reach`]).
@@ -577,6 +579,21 @@ fn root(parent: &mut [usize], mut index: usize) -> usize {
     }
 }
 
+/// The first byte of the lowest of `slots` (by offset) below `anchor`
+/// that the function writes and never reads itself, if one is, and
+/// whether every slot from it up to `anchor` is such a slot
+/// ([`Frame::objects`]).
+fn written_below(slots: &[&Slot], anchor: i64) -> Option<(i64, bool)> {
+    let below: Vec<&&Slot> = slots.iter().filter(|slot| slot.end <= anchor).collect();
+    let lowest = below.iter().position(|slot| slot.written && !slot.read)?;
+    let first = below.get(lowest)?.offset;
+    let only = below
+        .iter()
+        .skip(lowest)
+        .all(|slot| slot.written && !slot.read);
+    Some((first, only))
+}
+
 impl Lowering<'_, '_> {
     /// The frame: its accesses, slots and regions. `bounded`: addresses
     /// known to reach only as far as a given byte (a recognised
@@ -724,6 +741,7 @@ impl Lowering<'_, '_> {
         let is_whole = |a: &&Access| a.offset == offset && a.offset + i64::from(a.bytes) == end;
         let (shape, whole) = (members.iter().all(is_whole), members.iter().any(is_whole));
         let written = members.iter().any(|a| a.write);
+        let read = members.iter().any(|a| !a.write);
         let parts = written && passed_in_parts(members, offset, end);
         let mut register = None;
         let saves = members.iter().filter(|a| a.write).all(|a| {
@@ -756,6 +774,7 @@ impl Lowering<'_, '_> {
             shape,
             whole,
             written,
+            read,
             reached,
             home,
         });
@@ -2418,6 +2437,9 @@ impl Frame {
             .filter(|&(first, past)| first >= start && first < past && past <= end)
             .collect();
         let mut items: Vec<(i64, i64)> = slots.iter().map(|slot| (slot.offset, slot.end)).collect();
+        // The anchors whose objects take slots only written above them:
+        // bytes, no struct.
+        let mut written_only = BTreeSet::new();
         for &anchor in objects.anchors.range(start..end) {
             let slot = slots.iter().find(|slot| slot.offset == anchor);
             let mut far = slot.map_or(anchor + 1, |slot| slot.end);
@@ -2425,7 +2447,52 @@ impl Frame {
             if (slot.is_none() && !stated) || objects.buffers.contains(&anchor) {
                 far = far.max(next(anchor));
             }
-            items.push((anchor, far));
+            // A slot above, before the next address, that the function
+            // writes and never reads itself is what is given the address
+            // (a string's NUL, the fields set before a call): the object
+            // reaches it, and the slots between. An address of such a slot
+            // is no end (a `sigset_t` cleared 16 bytes at a time).
+            let written_only_at = |at: i64| {
+                slots
+                    .iter()
+                    .any(|slot| slot.offset == at && slot.written && !slot.read)
+            };
+            let limit = objects
+                .anchors
+                .range(anchor + 1..end)
+                .copied()
+                .find(|&at| !written_only_at(at))
+                .unwrap_or(end);
+            let above: Vec<&&Slot> = slots
+                .iter()
+                .filter(|slot| slot.offset >= far && slot.end <= limit)
+                .collect();
+            if let Some(last) = above.iter().rposition(|slot| slot.written && !slot.read)
+                && let Some(slot) = above.get(last)
+            {
+                far = slot.end;
+                if above
+                    .iter()
+                    .take(last)
+                    .all(|slot| slot.written && !slot.read)
+                {
+                    written_only.insert(anchor);
+                }
+            }
+            // Below the lowest address, a slot the function writes and
+            // never reads itself is reached only by stepping back from an
+            // address above it (AArch64's `va_list` holds the tops of its
+            // save areas): the object starts there.
+            let mut first = anchor;
+            if objects.anchors.range(start..anchor).next().is_none()
+                && let Some((lowest, only)) = written_below(&slots, anchor)
+            {
+                first = lowest;
+                if only {
+                    written_only.insert(first);
+                }
+            }
+            items.push((first, far));
         }
         items.extend(known);
         items.sort_unstable();
@@ -2439,13 +2506,18 @@ impl Frame {
         merged
             .into_iter()
             .map(|(first, past)| {
-                let element = objects.elements.get(&first).copied().filter(|&size| {
-                    first.abs_diff(past).is_multiple_of(size)
-                        && slots
-                            .iter()
-                            .filter(|slot| slot.offset >= first && slot.end <= past)
-                            .all(|slot| slot.shape && slot.bytes() == size)
-                });
+                let element = objects
+                    .elements
+                    .get(&first)
+                    .copied()
+                    .filter(|&size| {
+                        first.abs_diff(past).is_multiple_of(size)
+                            && slots
+                                .iter()
+                                .filter(|slot| slot.offset >= first && slot.end <= past)
+                                .all(|slot| slot.shape && slot.bytes() == size)
+                    })
+                    .or_else(|| written_only.range(first..past).next().map(|_| 1));
                 (first, past, element)
             })
             .collect()
