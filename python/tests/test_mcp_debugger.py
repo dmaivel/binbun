@@ -161,7 +161,7 @@ def test_an_agent_debugs_a_stripped_binary_through_binbun_mcp(mcp: Mcp, stripped
     )
     assert re.search(r"<Stop\.Signal SIGSEGV fault 0x10 at 0x[0-9a-f]+ \(live 0x[0-9a-f]+\)", shown), shown
     assert "<Frame 0 at " in shown and f"in {main_name} by registers>" in shown
-    assert re.search(r"line \d+ \*\(volatile \w+ \*\)16UL = 1;", shown), shown
+    assert re.search(r"line \d+ (if \(.*\) )?\*\(volatile \w+ \*\)16UL = 1;", shown), shown
 
     # The findings, citing the stops as text and the C lines.
     shown = run(
@@ -185,7 +185,7 @@ def test_an_agent_debugs_a_stripped_binary_through_binbun_mcp(mcp: Mcp, stripped
     assert "at ['The header parser returns the length of the first line']" in shown
     # The stops quoted as text, the C lines as evidence.
     assert re.search(rf"body Run with .*<Stop\.Breakpoint #\d+ at {parse_header:#x} .*step_out: <Stop\.Step at ", shown), shown
-    assert re.search(r"body <Stop\.Signal SIGSEGV fault 0x10 at .* at `\*\(volatile \w+ \*\)16UL = 1;`", shown), shown
+    assert re.search(r"body <Stop\.Signal SIGSEGV fault 0x10 at .* at `(if \(.*\) )?\*\(volatile \w+ \*\)16UL = 1;`", shown), shown
     assert shown.count("evidence [('lines', ") == 2 and "16UL = 1;" in shown.split("evidence")[-1], shown
 
     # Released: nothing left.

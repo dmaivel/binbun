@@ -135,12 +135,19 @@ def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_lef
     cycles_db: binbun.Database, assume: str
 ) -> None:
     l2 = cycles_db.functions.get_by_name("scan").l2(assume=assume)
-    [frame] = l2.frames
     # `buf[i++ & 63] = *s++`: under no assumption through a pointer the code
-    # computes first (`v11 = &frame + (result & 0x3f); *v11 = ...`).
+    # computes first (`v11 = &frame + (result & 0x3f); *v11 = ...`), into
+    # the one frame; under all the frame is split into the objects the code
+    # uses, and the store is into the first (`var_58`).
     [store] = [a for a in l2.accesses() if a.kind == "store" and a.index is not None]
-    assert store.points_to == ir.PointsTo(frame, 0)
-    assert store.points_to.room == frame.type.size == 88
+    assert store.points_to is not None
+    frame = store.points_to.variable
+    assert frame in l2.frames and store.points_to == ir.PointsTo(frame, 0)
+    if assume == "none":
+        assert [f.name for f in l2.frames] == ["frame"] and frame.type.size == 88
+    else:
+        assert [f.name for f in l2.frames] == ["var_58", "var_48", "var_38", "var_28"]
+    assert store.points_to.room == frame.type.size
     assert (store.scale, store.width) == (1, 8)
     assert store.index is not None
     read = {n.var.name for n in store.index.walk() if isinstance(n, ir.Var)}
@@ -155,8 +162,9 @@ def test_references_say_what_each_use_of_a_variable_is_for(cycles_db: binbun.Dat
     assert {("read", "index"), ("read", "return"), ("write", "assignment")} <= counter
     s = l2.references(l2.parameters[0])
     assert any(r.context == "dereference" for r in s) and any(r.access == "write" for r in s)
-    [frame] = l2.frames
-    assert {r.access for r in l2.references(frame)} == {"address"}
+    # The buffer's first object: its address is taken for the indexed store.
+    frame = next(f for f in l2.frames if f.name == "var_58")
+    assert "address" in {r.access for r in l2.references(frame)}
 
 
 def test_calls_are_found_by_name_function_or_address(fixture_db: binbun.Database) -> None:

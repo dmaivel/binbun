@@ -151,6 +151,7 @@ impl Printer<'_> {
                 && !self.break_labels.contains_key(&id)
                 && !self.scoped.contains_key(&id)
             {
+                self.unspelled_return = Some(id);
                 continue;
             }
             let (declared, (docs, simple, label)) = self.planned_statement(id)?;

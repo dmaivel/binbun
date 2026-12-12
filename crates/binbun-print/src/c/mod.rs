@@ -913,6 +913,9 @@ struct Printer<'a> {
     labels: BTreeMap<LabelId, String>,
     /// Labels after loops and switches a `break` leaves by `goto`.
     break_labels: BTreeMap<StmtId, String>,
+    /// The `return;` ending the body that is not printed: the function's
+    /// closing brace is its line.
+    unspelled_return: Option<StmtId>,
     /// Labels at the end of loop bodies a `continue` reaches by `goto`.
     continue_labels: BTreeMap<StmtId, String>,
     /// `for` loops whose step is not an expression list: printed after
@@ -1014,6 +1017,7 @@ impl<'a> Printer<'a> {
             temps: Vec::new(),
             labels: BTreeMap::new(),
             break_labels: BTreeMap::new(),
+            unspelled_return: None,
             continue_labels: BTreeMap::new(),
             late_steps: BTreeSet::new(),
             breakable: Vec::new(),
@@ -1083,7 +1087,7 @@ impl<'a> Printer<'a> {
             kind: BlockKind::Function,
             braces: Braces::Required,
             body: function_body,
-            node: None,
+            node: self.unspelled_return.map(Node::Stmt),
         });
         let enums = self.used_enums(&definition, &declared, &structs, &typedefs)?;
         for section in [enums, typedefs, structs, declared] {
