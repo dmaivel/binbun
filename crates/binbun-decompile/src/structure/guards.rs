@@ -218,6 +218,17 @@ impl Guard<'_> {
     }
 }
 
+/// The statements of `code` if it is a short exit (at most [`COPIED`]
+/// statements, those inside counted, that never go on, of the kinds
+/// [`copyable`] allows).
+pub(super) fn exit(function: &Function, code: &[StmtId]) -> Option<Block> {
+    (!code.is_empty()
+        && size(function, code) <= COPIED
+        && copyable(function, code)
+        && !falls(function, code, &BTreeSet::new()))
+    .then(|| code.to_vec())
+}
+
 /// Whether every statement of `block` (and of the blocks inside it) is
 /// one a short exit copied as a guard may have: no jump (a copy would be
 /// one more), loop, `switch`, label or `Try`.
