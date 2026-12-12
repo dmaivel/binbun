@@ -278,6 +278,9 @@ pub struct Manager<F, E> {
     /// The passes that changed the function since the verifier last ran,
     /// in order, if it waits for [`Manager::check`].
     unchecked: Vec<&'static str>,
+    /// Whether the verifier passed the function as the last pass that
+    /// changed it left it ([`Manager::verified_by`]).
+    verified: bool,
     disabled: BTreeSet<String>,
     stats: BTreeMap<&'static str, PassStats>,
     refusals: Vec<(&'static str, Refusal)>,
@@ -315,6 +318,7 @@ impl<F, E> Manager<F, E> {
             verifier: None,
             staged: false,
             unchecked: Vec::new(),
+            verified: false,
             disabled: BTreeSet::new(),
             stats: BTreeMap::new(),
             refusals: Vec::new(),
@@ -364,7 +368,20 @@ impl<F, E> Manager<F, E> {
             } else {
                 message
             },
-        })
+        })?;
+        self.verified = true;
+        Ok(())
+    }
+
+    /// Whether `verifier`, the manager's, passed the function as it is:
+    /// as the last pass that changed it left it, verified after it or at
+    /// a check since ([`Manager::check`]). Not where no pass changed it
+    /// (the manager never saw it verified).
+    pub fn verified_by(&self, verifier: Verifier<F, E>) -> bool {
+        self.verified
+            && self
+                .verifier
+                .is_some_and(|ours| core::ptr::fn_addr_eq(ours, verifier))
     }
 
     /// The pass named `name` is not run.
@@ -429,6 +446,7 @@ impl<F, E> Manager<F, E> {
                 let mut preserved = Preserved::default();
                 pass.preserves(&mut preserved);
                 self.analyses.retain(&preserved);
+                self.verified = false;
                 if self.staged && self.recording.is_none() {
                     self.unchecked.push(name);
                 } else if let Some(verifier) = self.verifier {
@@ -436,6 +454,7 @@ impl<F, E> Manager<F, E> {
                         pass: name,
                         message,
                     })?;
+                    self.verified = true;
                 }
                 if let Some(recording) = &mut self.recording {
                     recording.taken.push((name, (recording.copy)(function)));
