@@ -274,7 +274,7 @@ impl<F> Recorded<F> {
 ///    remove the code before an inner decision);
 /// 3. [`Prune`] once more (what the fixed point's last round left:
 ///    coalescing's copies of a variable to itself);
-///    then [`Exits`] (a `goto` to a small exit, at most three statements
+///    then [`Exits`] (a `goto` to a small exit, at most eight statements
 ///    ending in a `return` or a call that does not return, replaced by a
 ///    copy of it: after the fixed point, so that `&&`/`||` have merged
 ///    the decisions going to one exit and the exits are as small as they

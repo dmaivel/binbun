@@ -46,7 +46,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use binbun_ast::ir::{Block, Expr, ExprId, Function, StmtId};
+use binbun_ast::ir::{Block, Expr, ExprId, Function, Origin, StmtId};
 use binbun_ast::verify::expr_width;
 use binbun_semantics::bits::Bits;
 use binbun_semantics::core::pass::{Changed, Cx, Pass, Refusal};
@@ -564,13 +564,36 @@ impl Run<'_> {
                         id
                     };
                     let fresh = function.exprs.len();
-                    if let Some(new) = self.rewrite(function, info, current, id) {
+                    if let Some(mut new) = self.rewrite(function, info, current, id) {
                         // The result stands for what the rewrite matched:
                         // a new node takes its instructions, else (an
                         // operand kept, which may be shared) the statement.
+                        // A decision's own block (an operand of `&&` or
+                        // `||` names it) stays on the result: a new node,
+                        // or a fresh copy of the kept node's root.
                         let folded = dropped(function, current, new);
+                        let blocks: Vec<Origin> = function
+                            .provenance
+                            .expr(current)
+                            .iter()
+                            .filter(|origin| matches!(origin, Origin::Block(_)))
+                            .copied()
+                            .collect();
+                        if !blocks.is_empty()
+                            && (new.0 as usize) < fresh
+                            && let Some(&kept) = function.expr(new)
+                        {
+                            new = append(function, info, kept, new);
+                        }
                         if new.0 as usize >= fresh {
                             function.provenance.absorb_expr(new, &folded);
+                            let mut origins = function.provenance.expr(new).to_vec();
+                            for block in blocks {
+                                if !origins.contains(&block) {
+                                    origins.push(block);
+                                }
+                            }
+                            function.provenance.set_expr(new, &origins);
                         } else {
                             function.provenance.absorb_stmt(self.at, &folded);
                         }

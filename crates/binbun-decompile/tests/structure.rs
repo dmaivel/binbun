@@ -241,6 +241,86 @@ fn shape(f: &Ast) -> (Successor, BTreeMap<BlockId, BTreeSet<Successor>>) {
     (flow.start, flow.blocks())
 }
 
+/// Where going to each block of `blocks` (a [`shape`]) with one successor
+/// may go instead: past it, to where it goes (resolved through such
+/// blocks). The check against L1 lets an entry pass such a block where it
+/// has no node (one copy of a region may fold it away while another
+/// keeps it): a decision whose ways meet, a block that only jumps.
+fn passing(blocks: &BTreeMap<BlockId, BTreeSet<Successor>>) -> BTreeMap<BlockId, Successor> {
+    let single = |block: BlockId| {
+        let successors = blocks.get(&block)?;
+        let mut ways = successors.iter();
+        match (ways.next(), ways.next()) {
+            (Some(&way), None) => Some(way),
+            _ => None,
+        }
+    };
+    blocks
+        .keys()
+        .filter_map(|&block| {
+            let mut way = single(block)?;
+            let mut seen = BTreeSet::from([block]);
+            while let Successor::Block(next) = way
+                && seen.insert(next)
+                && let Some(further) = single(next)
+            {
+                way = further;
+            }
+            Some((block, way))
+        })
+        .collect()
+}
+
+/// `successors` with each block `passed` passes replaced by where it goes.
+fn past(
+    successors: &BTreeSet<Successor>,
+    passed: &BTreeMap<BlockId, Successor>,
+) -> BTreeSet<Successor> {
+    successors
+        .iter()
+        .map(|&way| match way {
+            Successor::Block(block) => passed.get(&block).copied().unwrap_or(way),
+            other => other,
+        })
+        .collect()
+}
+
+/// [`kept_shape`] of `before` and [`shape`] of `after`, each with the
+/// blocks that go to one place only passed ([`passing`], again until
+/// none is left: passing one may leave another going to one place), as
+/// the check against L1 compares them; with what was passed, in turn.
+fn shapes(
+    before: &Ast,
+    after: &Ast,
+) -> (
+    (Successor, BTreeMap<BlockId, BTreeSet<Successor>>),
+    (Successor, BTreeMap<BlockId, BTreeSet<Successor>>),
+    Vec<BTreeMap<BlockId, Successor>>,
+) {
+    let (mut kept, mut got) = (kept_shape(before, after), shape(after));
+    let mut rounds = Vec::new();
+    loop {
+        let passed = passing(&kept.1);
+        let normal = |(start, blocks): &(Successor, BTreeMap<BlockId, BTreeSet<Successor>>)| {
+            let start = past(&BTreeSet::from([*start]), &passed)
+                .into_iter()
+                .next()
+                .unwrap_or(Successor::Exit);
+            let blocks = blocks
+                .iter()
+                .map(|(&block, successors)| (block, past(successors, &passed)))
+                .collect();
+            (start, blocks)
+        };
+        let next = (normal(&kept), normal(&got));
+        if next.0 == kept {
+            return (kept, got, rounds);
+        }
+        (kept, got) = next;
+        rounds.push(passed);
+    }
+}
+
 /// [`shape`] of `before` as structuring keeps it in `after`: without the
 /// blocks `after` has no node of that go to one place only (a decision
 /// with nothing in either arm, which refinement drops, as the check
@@ -348,7 +428,8 @@ fn short_circuit(f: &mut Ast) -> usize {
 /// Runs [`Exits`] on `f` through a pass manager (with the verifier): how
 /// many `goto`s it replaced by a copy.
 fn copy_exits(f: &mut Ast) -> usize {
-    let mut pass = Exits::default();
+    // The limits these tests are built around: exits of three statements.
+    let mut pass = Exits::new(3);
     let mut manager = Manager::new(Fuel::new(u64::MAX)).with_verifier(l2::verify);
     let env = L2Env {
         declarations: &DECLARATIONS,
@@ -375,16 +456,15 @@ fn unfolded(before: &Ast, after: &Ast, inputs: &[[u64; 2]]) {
     if let Err(error) = verify(after, &DECLARATIONS) {
         panic!("{error:?}\n{}", context());
     }
-    let (start, blocks) = kept_shape(before, after);
-    assert_eq!(
-        (start, &blocks),
-        (shape(after).0, &shape(after).1),
-        "{}",
-        context()
-    );
+    let ((start, blocks), got, passed) = shapes(before, after);
+    assert_eq!((start, &blocks), (got.0, &got.1), "{}", context());
     for region in Graph::of(after, &NONE).unwrap().flow().unwrap().regions {
         assert_eq!(
-            Some(&region.successors),
+            Some(
+                &passed
+                    .iter()
+                    .fold(region.successors.clone(), |ways, round| past(&ways, round))
+            ),
             blocks.get(&region.block),
             "block {} entered at node {}\n{}",
             region.block.0,
@@ -418,7 +498,8 @@ fn same(before: &Ast, after: &Ast, inputs: &[[u64; 2]]) -> usize {
     if let Err(error) = verify(after, &DECLARATIONS) {
         panic!("{error:?}\n{}", context());
     }
-    assert_eq!(kept_shape(before, after), shape(after), "{}", context());
+    let (kept, got, _) = shapes(before, after);
+    assert_eq!(kept, got, "{}", context());
     let mut ended = 0;
     for &input in inputs {
         let expected = outcome(before, input, FUEL);
@@ -992,7 +1073,7 @@ fn a_jump_to_an_empty_latch_is_a_continue() {
 }
 
 #[test]
-fn two_exits_of_a_loop_to_two_joins_leave_one_goto() {
+fn two_exits_of_a_loop_to_two_joins_leave_no_goto() {
     // 0: if (k < 5) goto 1 else goto 3; 1: if (x0 == 0) goto 4 else goto 2;
     // 2: if (x1 == 0) goto 3 else goto 0; 3: x1 += 1; goto 4; 4: return.
     // Exits to 3 and 4, both joins: 3 follows the loop, 4 after it is a
@@ -1015,16 +1096,14 @@ fn two_exits_of_a_loop_to_two_joins_leave_one_goto() {
     g.ret(X[1]);
     let before = g.finish();
     let (after, stats, _, _) = check(&before, &Options::default(), &[[0, 0], [1, 1], [1, 0]]);
+    // Block 3 copied onto the loop's exit to it: none is left.
     assert_eq!(
         (stats.loops, stats.gotos_after, stats.exits),
-        (1, 1, 0),
+        (1, 0, 0),
         "{}",
         print(&after, &DECLARATIONS)
     );
-    assert_eq!(
-        reasons(&before, &Options::default()),
-        [(GotoReason::LoopExit, 1)].into()
-    );
+    assert_eq!(reasons(&before, &Options::default()), BTreeMap::new());
 }
 
 #[test]
@@ -1074,14 +1153,14 @@ fn a_small_join_is_sunk_into_its_switch_so_the_rest_break() {
     let inputs = [[0, 0], [1, 0], [2, 0], [3, 0]];
     let (after, stats, _, _) = check(&before, &Options::default(), &inputs);
     let text = print(&after, &DECLARATIONS);
-    assert_eq!(stats.gotos_after, 1, "{text}");
-    assert_eq!(
-        reasons(&before, &Options::default()),
-        [(GotoReason::Arm, 1)].into()
-    );
+    // The `goto` the sunk join left between arms: copied.
+    assert_eq!(stats.gotos_after, 0, "{text}");
+    assert_eq!(reasons(&before, &Options::default()), BTreeMap::new());
     // Without: the first join follows the switch, the arms to 6 `goto` it.
+    // (Nor copies, which would leave none either.)
     let today = Options {
         follow: false,
+        rewrites: Rewrites { joins: false },
         ..Options::default()
     };
     let (after, stats, _, _) = check(&before, &today, &inputs);
@@ -1449,10 +1528,12 @@ fn a_small_exit_is_copied_at_each_goto_and_its_dead_original_goes() {
     let before = g.finish();
     let inputs = [[0, 0], [0, 1], [1, 0], [1, 1]];
     let mut after = before.clone();
-    // The gotos to blocks 3 and 4 (not to 1 and 2, whose code goes on).
+    // The gotos to blocks 3 and 4 (not to 1 and 2, whose code goes on),
+    // then (a second round) to block 1, an exit once block 3 is copied
+    // into it.
     assert_eq!(
         copy_exits(&mut after),
-        3,
+        4,
         "{}",
         print(&after, &DECLARATIONS)
     );
@@ -1523,7 +1604,12 @@ fn random_graphs_keep_their_flow_through_copied_exits() {
         let back = [0, 10, 25][round % 3];
         let before = random_cfg(&mut random, blocks, back, 25, 60);
         let inputs = inputs(&mut random);
-        let (mut after, _, _, _) = check(&before, &Options::default(), &inputs);
+        // Structuring's own copies aside: the exits are left to the pass.
+        let options = Options {
+            rewrites: Rewrites { joins: false },
+            ..Options::default()
+        };
+        let (mut after, _, _, _) = check(&before, &options, &inputs);
         let left = gotos(&after);
         let count = copy_exits(&mut after);
         unfolded(&before, &after, &inputs);
@@ -1886,11 +1972,13 @@ fn ten_thousand_blocks() {
             .count();
         println!("{name}, {blocks} blocks: {elapsed:?} {stats:?}");
         verify(&after, &DECLARATIONS).unwrap();
-        assert_eq!(kept_shape(&before, &after), shape(&after));
+        let (kept, got, _) = shapes(&before, &after);
+        assert_eq!(kept, got);
         let start = Instant::now();
         let merged = short_circuit(&mut after);
         println!("  short circuits: {merged} merged in {:?}", start.elapsed());
-        assert_eq!(kept_shape(&before, &after), shape(&after));
+        let (kept, got, _) = shapes(&before, &after);
+        assert_eq!(kept, got);
     }
 }
 

@@ -35,6 +35,10 @@ always read by later versions.
 
 ## Unreleased
 
+### Changed
+
+- Decompiler output has about half the `goto`s: short shared code (returns, error paths, small `if`s with calls) is repeated where it is reached instead of jumped to, and a `goto` that only passes empty jumps is a `break` or falls through.
+
 ## v0.2.0 (2026-12-10)
 
 **Highlights**
