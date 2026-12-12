@@ -138,7 +138,9 @@ def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_lef
     # `buf[i++ & 63] = *s++`: under no assumption through a pointer the code
     # computes first (`v11 = &frame + (result & 0x3f); *v11 = ...`), into
     # the one frame; under all the frame is split into the objects the code
-    # uses, and the store is into the first (`var_58`).
+    # uses, and the index, which reaches 64 bytes, keeps every slot it can
+    # reach in one: the 64-byte frame struct the store is into, never a
+    # 16-byte `var_58` it would run past.
     [store] = [a for a in l2.accesses() if a.kind == "store" and a.index is not None]
     assert store.points_to is not None
     frame = store.points_to.variable
@@ -146,7 +148,7 @@ def test_a_store_into_a_stack_buffer_names_the_buffer_its_index_and_the_room_lef
     if assume == "none":
         assert [f.name for f in l2.frames] == ["frame"] and frame.type.size == 88
     else:
-        assert [f.name for f in l2.frames] == ["var_58", "var_48", "var_38", "var_28"]
+        assert [f.name for f in l2.frames] == ["frame"] and frame.type.size == 64
     assert store.points_to.room == frame.type.size
     assert (store.scale, store.width) == (1, 8)
     assert store.index is not None
@@ -162,8 +164,8 @@ def test_references_say_what_each_use_of_a_variable_is_for(cycles_db: binbun.Dat
     assert {("read", "index"), ("read", "return"), ("write", "assignment")} <= counter
     s = l2.references(l2.parameters[0])
     assert any(r.context == "dereference" for r in s) and any(r.access == "write" for r in s)
-    # The buffer's first object: its address is taken for the indexed store.
-    frame = next(f for f in l2.frames if f.name == "var_58")
+    # The buffer's object: its address is taken for the indexed store.
+    frame = next(f for f in l2.frames if f.name == "frame")
     assert "address" in {r.access for r in l2.references(frame)}
 
 

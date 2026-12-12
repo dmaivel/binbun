@@ -702,17 +702,20 @@ impl Lowering<'_, '_> {
                 objects.known.push((offset, offset.saturating_add(bytes)));
             }
         }
-        for (&(start, size), &most) in &self.indexed() {
+        for &(start, size) in self.indexed().keys() {
+            if start < 0 {
+                objects.elements.insert(start, size);
+            }
+        }
+        // An index reaches every byte up to its bound's, or with none, as
+        // far as a buffer does.
+        for (start, far) in self.index_reaches() {
             if start >= 0 {
                 continue;
             }
             objects.anchors.insert(start);
-            objects.elements.insert(start, size);
-            let size = i64::try_from(size).unwrap_or(i64::MAX);
-            match most.and_then(|most| i64::try_from(most).ok()) {
-                Some(most) => objects
-                    .known
-                    .push((start, start.saturating_add(size.saturating_mul(most)))),
+            match far {
+                Some(far) => objects.known.push((start, far)),
                 None => {
                     objects.buffers.insert(start);
                 }
@@ -1989,6 +1992,45 @@ impl Lowering<'_, '_> {
     /// ([`Self::index_bound`]).
     pub(super) fn indexed(&self) -> BTreeMap<(i64, u64), Option<u64>> {
         let mut found: BTreeMap<(i64, u64), Option<u64>> = BTreeMap::new();
+        for (start, scale, index, bytes) in self.indexed_accesses() {
+            if scale == bytes && matches!(bytes, 2 | 4 | 8) {
+                let count = self
+                    .index_bound(index, 0)
+                    .map(|bound| bound.saturating_add(1));
+                found
+                    .entry((start, bytes))
+                    .and_modify(|known| *known = known.zip(count).map(|(a, b)| a.max(b)))
+                    .or_insert(count);
+            }
+        }
+        found
+    }
+
+    /// How far the loads and stores at a stack address plus an index
+    /// ([`Self::scaled`], any scale and width: `buf[i & 63]` of bytes)
+    /// reach, by the offset an index of 0 reaches: past the last byte the
+    /// largest index reaches where each access's own index is bounded
+    /// ([`Self::index_bound`]), else `None` (anywhere above).
+    fn index_reaches(&self) -> BTreeMap<i64, Option<i64>> {
+        let mut found: BTreeMap<i64, Option<i64>> = BTreeMap::new();
+        for (start, scale, index, bytes) in self.indexed_accesses() {
+            let far = self.index_bound(index, 0).and_then(|bound| {
+                let last = bound.checked_mul(scale)?.checked_add(bytes)?;
+                start.checked_add_unsigned(last)
+            });
+            found
+                .entry(start)
+                .and_modify(|known| *known = known.zip(far).map(|(a, b)| a.max(b)))
+                .or_insert(far);
+        }
+        found
+    }
+
+    /// The loads and stores at a stack address plus an index
+    /// ([`Self::scaled`]): the offset an index of 0 reaches, the index's
+    /// scale, the index and the bytes accessed.
+    fn indexed_accesses(&self) -> Vec<(i64, u64, Value, u64)> {
+        let mut found = Vec::new();
         for (_, block) in self.blocks() {
             for &inst in &block.insts {
                 let Some(i) = self.l1.inst(inst) else {
@@ -2025,17 +2067,8 @@ impl Lowering<'_, '_> {
                     | Op::SystemCall { .. }
                     | Op::Landing { .. } => continue,
                 };
-                if let Some((start, scale, index)) = self.scaled(address)
-                    && scale == bytes
-                    && matches!(bytes, 2 | 4 | 8)
-                {
-                    let count = self
-                        .index_bound(index, 0)
-                        .map(|bound| bound.saturating_add(1));
-                    found
-                        .entry((start, bytes))
-                        .and_modify(|known| *known = known.zip(count).map(|(a, b)| a.max(b)))
-                        .or_insert(count);
+                if let Some((start, scale, index)) = self.scaled(address) {
+                    found.push((start, scale, index, bytes));
                 }
             }
         }
@@ -2109,7 +2142,7 @@ impl Lowering<'_, '_> {
     /// The stack offset `address` reaches with its index 0, the index's
     /// scale and the index, where it is a sum of one stack address,
     /// constants and one index scaled by a constant (a product, or a left
-    /// shift).
+    /// shift), or not scaled (a scale of 1).
     fn scaled(&self, address: Value) -> Option<(i64, u64, Value)> {
         let mut base: Option<i64> = None;
         let mut constant: i64 = 0;
@@ -2142,24 +2175,37 @@ impl Lowering<'_, '_> {
                 constant = constant.wrapping_add(c.cast_signed());
                 continue;
             }
-            let Kind::Pure(inst) = self.kind(value) else {
-                return None;
+            let op = match self.kind(value) {
+                Kind::Pure(inst) => Some(&self.l1.inst(inst)?.op),
+                Kind::None
+                | Kind::Undefined(..)
+                | Kind::Address(_)
+                | Kind::Entry(_)
+                | Kind::Phi
+                | Kind::Load(_)
+                | Kind::Result(_)
+                | Kind::CallView { .. }
+                | Kind::Const(_) => None,
             };
-            let op = &self.l1.inst(inst)?.op;
-            if let &Op::Binary(Binary::Add, a, b) = op {
+            if let Some(&Op::Binary(Binary::Add, a, b)) = op {
                 work.extend([a, b]);
                 continue;
             }
-            let factor = if let &Op::Binary(Binary::Shl, i, c) = op {
-                (1u64.checked_shl(u32::try_from(constant_of(c)?).ok()?)?, i)
-            } else if let &Op::Binary(Binary::Mul, a, b) = op {
-                match (constant_of(b), constant_of(a)) {
-                    (Some(c), _) => (c, a),
-                    (None, Some(c)) => (c, b),
-                    (None, None) => return None,
+            let factor = match op {
+                Some(&Op::Binary(Binary::Shl, i, c)) if constant_of(c).is_some() => {
+                    (1u64.checked_shl(u32::try_from(constant_of(c)?).ok()?)?, i)
                 }
-            } else {
-                return None;
+                Some(&Op::Binary(Binary::Mul, a, b))
+                    if constant_of(a).is_some() || constant_of(b).is_some() =>
+                {
+                    match (constant_of(b), constant_of(a)) {
+                        (Some(c), _) => (c, a),
+                        (None, Some(c)) => (c, b),
+                        (None, None) => return None,
+                    }
+                }
+                // Any other value is an index of its own, not scaled.
+                Some(_) | None => (1, value),
             };
             if scale.replace(factor).is_some() {
                 return None;

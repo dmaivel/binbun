@@ -639,6 +639,38 @@ fn the_functions_own_step_back_keeps_the_slots_below_in_memory() {
 }
 
 #[test]
+fn a_bounded_index_keeps_every_slot_it_reaches_in_one_object() {
+    // *(sp − 0x58) = b; *(sp − 0x48) = c;
+    // *(uint8_t *)(sp − 0x58 + (c & 0x3f)) = c;
+    // return *(sp − 0x58) + *(sp − 0x48): the index reaches 64 bytes from
+    // sp − 0x58, both slots, so the reading view keeps them in one object
+    // (here the frame struct), not two variables the index runs past.
+    let mut l1 = L1::new();
+    let [_, b, c, _, memory] = l1.entry;
+    let low = l1.below(0x58);
+    let memory = l1.store(memory, low, b);
+    let high = l1.below(0x48);
+    let memory = l1.store(memory, high, c);
+    let mask = l1.constant(0x3f);
+    let index = l1.pure(Op::Binary(Binary::And, c, mask));
+    let at = l1.pure(Op::Binary(Binary::Add, low, index));
+    let byte = l1.inst(
+        Op::Extract {
+            value: c,
+            offset: 0,
+            width: 8,
+        },
+        &[L1Type::Bits(8)],
+    )[0];
+    let memory = l1.store(memory, at, byte);
+    let first = l1.load(memory, low);
+    let second = l1.load(memory, high);
+    let value = l1.pure(Op::Binary(Binary::Add, first, second));
+    let l2 = lowered_assuming(&l1.finish(memory, value), true);
+    assert_eq!(frame_slots(&l2), ["at_m58", "at_m48"]);
+}
+
+#[test]
 fn a_slot_written_whole_and_read_in_part_is_a_local() {
     // *(sp − 0x30) = b; four(a, b, c, (int32_t)*(sp − 0x30)): a slot
     // written whole and read in part as a call's stack argument (pushed
