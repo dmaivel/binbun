@@ -690,30 +690,7 @@ impl Lowering<'_, '_> {
     fn webs(&self, members: &[&Access], places: &[Option<(u32, u32)>]) -> Option<Vec<Vec<usize>>> {
         let (offset, end) = extent(members);
         let bytes = usize::try_from(end - offset).ok()?;
-        // Each block's accesses, in order: by block, then instruction (a
-        // tail call's arguments after the block's instructions), then member.
-        let mut placed: Vec<(u32, u32, usize)> = Vec::with_capacity(members.len());
-        for (index, access) in members.iter().enumerate() {
-            let (block, position) = match access.at {
-                At::Inst(inst) | At::Argument(Site::Call(inst), _) => {
-                    *places.get(inst.0 as usize)?.as_ref()?
-                }
-                At::Argument(Site::Tail(block), _) => {
-                    if !self.reached(block) {
-                        return None;
-                    }
-                    (block.0, u32::MAX)
-                }
-            };
-            placed.push((block, position, index));
-        }
-        placed.sort_unstable();
-        let order = Groups::new(
-            self.l1.blocks.len(),
-            placed
-                .iter()
-                .map(|&(block, _, index)| (block as usize, index)),
-        );
+        let order = self.order(members, places)?;
         // The stores that may have written each byte last, where each
         // block starts: per byte, a set of members as bits (`words` words).
         let words = members.len().div_ceil(64);
@@ -860,6 +837,35 @@ impl Lowering<'_, '_> {
             }
         }
         false
+    }
+
+    /// Each block's accesses of `members`, in order (by block, then
+    /// instruction, a tail call's arguments after the block's
+    /// instructions, then member), as indices into `members`; `None` where
+    /// one is in no block lowered. `places`: [`Self::places`].
+    fn order(&self, members: &[&Access], places: &[Option<(u32, u32)>]) -> Option<Groups<usize>> {
+        let mut sorted: Vec<(u32, u32, usize)> = Vec::with_capacity(members.len());
+        for (index, access) in members.iter().enumerate() {
+            let (block, position) = match access.at {
+                At::Inst(inst) | At::Argument(Site::Call(inst), _) => {
+                    *places.get(inst.0 as usize)?.as_ref()?
+                }
+                At::Argument(Site::Tail(block), _) => {
+                    if !self.reached(block) {
+                        return None;
+                    }
+                    (block.0, u32::MAX)
+                }
+            };
+            sorted.push((block, position, index));
+        }
+        sorted.sort_unstable();
+        Some(Groups::new(
+            self.l1.blocks.len(),
+            sorted
+                .iter()
+                .map(|&(block, _, index)| (block as usize, index)),
+        ))
     }
 
     /// Each instruction's block and position in it, for those of the blocks

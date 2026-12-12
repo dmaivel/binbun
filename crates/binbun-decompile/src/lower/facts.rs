@@ -1357,15 +1357,13 @@ fn fingerprint(op: &Op) -> u64 {
             self.0
         }
         fn write(&mut self, bytes: &[u8]) {
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let mut word = [0; 8];
-                word.copy_from_slice(chunk);
+            let (words, rest) = bytes.as_chunks::<8>();
+            for &word in words {
                 self.add(u64::from_le_bytes(word));
             }
             let mut tail = [0; 8];
-            if let Some(start) = tail.get_mut(..chunks.remainder().len()) {
-                start.copy_from_slice(chunks.remainder());
+            if let Some(start) = tail.get_mut(..rest.len()) {
+                start.copy_from_slice(rest);
             }
             self.add(u64::from_le_bytes(tail) ^ (bytes.len() as u64) << 56);
         }

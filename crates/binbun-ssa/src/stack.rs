@@ -2494,7 +2494,7 @@ impl Dirty {
         let blocks = blocks as usize;
         let mut words = vec![u64::MAX; blocks.div_ceil(64)];
         if let Some(last) = words.last_mut()
-            && blocks % 64 != 0
+            && !blocks.is_multiple_of(64)
         {
             *last = (1 << (blocks % 64)) - 1;
         }
