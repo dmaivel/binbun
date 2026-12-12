@@ -280,28 +280,24 @@ fn past(
         .iter()
         .map(|&way| match way {
             Successor::Block(block) => passed.get(&block).copied().unwrap_or(way),
-            other => other,
+            other @ (Successor::Exit | Successor::Spin) => other,
         })
         .collect()
 }
+
+/// A [`shape`]: where the body starts, each block's successors.
+type Shape = (Successor, BTreeMap<BlockId, BTreeSet<Successor>>);
 
 /// [`kept_shape`] of `before` and [`shape`] of `after`, each with the
 /// blocks that go to one place only passed ([`passing`], again until
 /// none is left: passing one may leave another going to one place), as
 /// the check against L1 compares them; with what was passed, in turn.
-fn shapes(
-    before: &Ast,
-    after: &Ast,
-) -> (
-    (Successor, BTreeMap<BlockId, BTreeSet<Successor>>),
-    (Successor, BTreeMap<BlockId, BTreeSet<Successor>>),
-    Vec<BTreeMap<BlockId, Successor>>,
-) {
+fn shapes(before: &Ast, after: &Ast) -> (Shape, Shape, Vec<BTreeMap<BlockId, Successor>>) {
     let (mut kept, mut got) = (kept_shape(before, after), shape(after));
     let mut rounds = Vec::new();
     loop {
         let passed = passing(&kept.1);
-        let normal = |(start, blocks): &(Successor, BTreeMap<BlockId, BTreeSet<Successor>>)| {
+        let normal = |(start, blocks): &Shape| {
             let start = past(&BTreeSet::from([*start]), &passed)
                 .into_iter()
                 .next()

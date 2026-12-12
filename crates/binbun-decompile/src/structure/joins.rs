@@ -15,7 +15,7 @@ use super::exits::{copy_block, copy_exprs, copy_stmt};
 
 /// The statements a copied region has at most: those that will remain
 /// once simplified ([`Costs`]), its decisions included.
-const STATEMENTS: usize = 8;
+const STATEMENTS: usize = 12;
 
 /// The blocks a copied region has at most, blocks with no code that only
 /// jump aside.

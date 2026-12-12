@@ -100,11 +100,13 @@ mod duplicates;
 mod exits;
 mod flow;
 mod forward;
+mod guards;
 mod heads;
 mod joins;
 mod loops;
 mod plan;
 mod refine;
+mod retarget;
 mod schemas;
 mod short;
 mod switches;
@@ -672,7 +674,7 @@ enum Trial {
 }
 
 /// How many times [`rewritten`] lays a function out again at most.
-const TRIALS: usize = 32;
+const TRIALS: usize = 64;
 
 /// Lays `function` (its `graph` placed by `plan`) out with the copies of
 /// the small regions [`joins::region`] allows ([`Rewrites::joins`],

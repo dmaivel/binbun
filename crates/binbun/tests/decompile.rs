@@ -1675,7 +1675,7 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
             )
         };
         let compared = c("compared");
-        for line in ["enum state v", "= status();", "!= DONE", "!= LOST"] {
+        for line in ["enum state v", "= status();", "== DONE", "!= LOST"] {
             assert!(
                 compared.contains(&bare(line)),
                 "{view:?}: no {line} in\n{compared}"
@@ -1690,9 +1690,11 @@ fn a_variable_of_one_enumerations_values_keeps_its_type() {
         }
         for name in ["mixed", "stepped"] {
             let mixed = c(name);
-            // The variable compared is an integer, compared with numbers.
+            // The variable compared is an integer, compared with numbers
+            // (either way round: a guard clause may come first).
             let at = mixed
                 .find("!=3)")
+                .or_else(|| mixed.find("==3)"))
                 .unwrap_or_else(|| panic!("{view:?}: {name}\n{mixed}"));
             let compared = &mixed[..at];
             let start = compared
@@ -1938,7 +1940,7 @@ fn a_driver_reads_as_kernel_mode_code() {
         (&tag_c, "__readgsqword(0x188)"),
         (
             &cookie_c,
-            "g_140003008 = ~v0; return; } binbun_interrupt(0x29); }",
+            "binbun_interrupt(0x29); g_140003008 = ~v0; return; }",
         ),
     ] {
         assert!(text.contains(&bare(expected)), "no {expected} in\n{text}");
