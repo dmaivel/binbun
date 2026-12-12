@@ -886,8 +886,8 @@ impl<'a, 'c> Lowering<'a, 'c> {
     fn see_through(&mut self) {
         let l1 = self.l1;
         let blocks: Vec<_> = self.blocks().collect();
-        // A block's pure operations so far, by fingerprint.
-        let mut seen: BTreeMap<u64, Vec<(Op, Value)>> = BTreeMap::new();
+        // A block's pure operations so far.
+        let mut seen = Seen::default();
         for _ in 0..CANON_PASSES {
             let mut changed = false;
             for &(id, block) in &blocks {
@@ -905,7 +905,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                         changed = true;
                     }
                 }
-                seen.clear();
+                seen.reset(block.insts.len());
                 for &inst in &block.insts {
                     let Some(i) = l1.inst(inst) else {
                         continue;
@@ -942,18 +942,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                         | Op::SystemCall { .. }
                         | Op::Landing { .. } => None,
                     };
-                    let same = same.or_else(|| {
-                        let key = fingerprint(&op);
-                        let bucket = seen.entry(key).or_default();
-                        let earlier = bucket
-                            .iter()
-                            .find(|(other, _)| *other == op)
-                            .map(|&(_, value)| value);
-                        if earlier.is_none() {
-                            bucket.push((op, result));
-                        }
-                        earlier
-                    });
+                    let same = same.or_else(|| seen.earlier(op, result));
                     if let Some(same) = same
                         && same != result
                         && let Some(slot) = self.canon.get_mut(result.0 as usize)
@@ -1307,6 +1296,49 @@ fn pure(op: &Op) -> bool {
         | Op::Call { .. }
         | Op::SystemCall { .. }
         | Op::Landing { .. } => false,
+    }
+}
+
+/// The pure operations of a block so far, each with its result, found by
+/// their [`fingerprint`]s in an open-addressed table (a slot holds an
+/// operation's place in `entries` plus one; 0 is empty).
+#[derive(Default)]
+struct Seen {
+    table: Vec<u32>,
+    entries: Vec<(u64, Op, Value)>,
+}
+
+impl Seen {
+    /// Empty, for a block of `insts` instructions.
+    fn reset(&mut self, insts: usize) {
+        let size = (insts * 2).next_power_of_two().max(8);
+        self.table.clear();
+        self.table.resize(size, 0);
+        self.entries.clear();
+    }
+
+    /// The result of an operation equal to `op` seen before; else `op`
+    /// (of `result`) is seen now.
+    fn earlier(&mut self, op: Op, result: Value) -> Option<Value> {
+        let key = fingerprint(&op);
+        let mask = self.table.len().checked_sub(1)?;
+        // The fingerprint's high bits are the ones its multiply mixed.
+        let mut at = (key >> 32) as usize & mask;
+        loop {
+            let slot = self.table.get_mut(at)?;
+            let Some(index) = slot.checked_sub(1) else {
+                self.entries.push((key, op, result));
+                *slot = u32::try_from(self.entries.len()).ok()?;
+                return None;
+            };
+            if let Some((other, same, value)) = self.entries.get(index as usize)
+                && *other == key
+                && *same == op
+            {
+                return Some(*value);
+            }
+            at = (at + 1) & mask;
+        }
     }
 }
 
