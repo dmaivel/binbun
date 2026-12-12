@@ -129,7 +129,10 @@ impl<'e> Analysis<Function, L1Env<'e>> for Constants {
 #[derive(Clone, Copy, Debug)]
 enum User {
     Inst(InstId, BlockId),
+    /// The condition of a branch or the address of an indirect jump.
     Terminator(BlockId),
+    /// An argument of an edge ([`Propagation::edges`]) to this parameter.
+    Argument(u32, Value),
 }
 
 /// The pass `fold-branches`: every branch whose condition [`Constants`]
@@ -192,8 +195,13 @@ fn fold_branches(function: &mut Function, constants: &Constants) -> usize {
 
 /// Constant propagation over `function`, folding loads `memory` knows.
 pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
-    // Every (operand, user) pair, then the users of each value.
+    // Every (operand, user) pair, then the users of each value. Edges are
+    // numbered by block, then target position; an edge's arguments reach
+    // its parameters when it is first taken and, after that, each time one
+    // of them changes (not each time the block's terminator is looked at).
     let mut pairs: Vec<(usize, User)> = Vec::new();
+    let mut first_edge = Vec::with_capacity(function.blocks.len());
+    let mut edges = 0_u32;
     for (index, block) in function.blocks.iter().enumerate() {
         let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
         for &inst in &block.insts {
@@ -205,16 +213,36 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
                 );
             }
         }
-        let terminator = &block.terminator;
-        let arguments = terminator
-            .targets()
-            .flat_map(|t| t.arguments.iter().copied());
-        pairs.extend(
-            terminator
-                .operands()
-                .chain(arguments)
-                .map(|operand| (operand.0 as usize, User::Terminator(id))),
-        );
+        match &block.terminator {
+            Terminator::Branch { condition, .. } => {
+                pairs.push((condition.0 as usize, User::Terminator(id)));
+            }
+            Terminator::IndirectJump { address, .. } => {
+                pairs.push((address.0 as usize, User::Terminator(id)));
+            }
+            Terminator::Jump(_)
+            | Terminator::Invoke { .. }
+            | Terminator::Return { .. }
+            | Terminator::Leave { .. }
+            | Terminator::Trap(_)
+            | Terminator::Stop
+            | Terminator::Open => {}
+        }
+        first_edge.push(edges);
+        for target in block.terminator.targets() {
+            let parameters = function
+                .block(target.block)
+                .map_or(&[][..], |b| b.parameters.as_slice());
+            pairs.extend(
+                parameters
+                    .iter()
+                    .zip(&target.arguments)
+                    .map(|(&parameter, &argument)| {
+                        (argument.0 as usize, User::Argument(edges, parameter))
+                    }),
+            );
+            edges += 1;
+        }
     }
     let users = Groups::new(function.values.len(), pairs.iter().copied());
     drop(pairs);
@@ -223,6 +251,8 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
         memory,
         values: vec![Lattice::Unknown; function.values.len()],
         reachable: vec![false; function.blocks.len()],
+        first_edge,
+        taken: vec![false; edges as usize],
         blocks: Vec::new(),
         changed: Vec::new(),
     };
@@ -244,7 +274,11 @@ pub fn propagate(function: &Function, memory: &dyn ReadOnly) -> Constants {
                 match user {
                     User::Inst(inst, block) if p.is_reachable(block) => p.evaluate(inst),
                     User::Terminator(block) if p.is_reachable(block) => p.terminator(block),
-                    User::Inst(..) | User::Terminator(_) => {}
+                    User::Argument(edge, parameter) if p.is_taken(edge) => {
+                        let lattice = p.get(value);
+                        p.set(parameter, lattice);
+                    }
+                    User::Inst(..) | User::Terminator(_) | User::Argument(..) => {}
                 }
             }
         } else {
@@ -262,6 +296,10 @@ struct Propagation<'a> {
     memory: &'a dyn ReadOnly,
     values: Vec<Lattice>,
     reachable: Vec<bool>,
+    /// The number of each block's first edge (its targets in order).
+    first_edge: Vec<u32>,
+    /// Whether each edge has been taken.
+    taken: Vec<bool>,
     /// Blocks newly reachable, to visit.
     blocks: Vec<BlockId>,
     /// Values whose lattice changed, whose users need another look.
@@ -276,6 +314,10 @@ impl Propagation<'_> {
             .unwrap_or(false)
     }
 
+    fn is_taken(&self, edge: u32) -> bool {
+        self.taken.get(edge as usize).copied().unwrap_or(false)
+    }
+
     fn get(&self, value: Value) -> Lattice {
         self.values
             .get(value.0 as usize)
@@ -285,6 +327,10 @@ impl Propagation<'_> {
 
     /// Lowers `value` to `lattice` (met with what it was).
     fn set(&mut self, value: Value, lattice: Lattice) {
+        // The top: it lowers nothing.
+        if matches!(lattice, Lattice::Unknown) {
+            return;
+        }
         let Some(slot) = self.values.get_mut(value.0 as usize) else {
             return;
         };
@@ -309,9 +355,14 @@ impl Propagation<'_> {
         self.terminator(block);
     }
 
-    /// Takes the edge to `target`: marks its block reachable and passes
-    /// the arguments to its parameters.
-    fn take(&mut self, target: &Target) {
+    /// Takes edge `edge`, to `target`, if not taken before: marks its block
+    /// reachable and passes the arguments to its parameters (later changes
+    /// to them pass on as they come).
+    fn take(&mut self, edge: u32, target: &Target) {
+        match self.taken.get_mut(edge as usize) {
+            Some(taken) if !*taken => *taken = true,
+            Some(_) | None => return,
+        }
         let to = target.block;
         let parameters = self
             .function
@@ -334,29 +385,30 @@ impl Propagation<'_> {
         let Some(b) = function.block(block) else {
             return;
         };
+        let first = self.first_edge.get(block.0 as usize).copied().unwrap_or(0);
         match &b.terminator {
-            Terminator::Jump(target) => self.take(target),
+            Terminator::Jump(target) => self.take(first, target),
             Terminator::Branch {
                 condition,
                 then,
                 otherwise,
             } => match self.get(*condition) {
-                Lattice::Constant(bits) if bits.low_u64() != 0 => self.take(then),
-                Lattice::Constant(_) => self.take(otherwise),
+                Lattice::Constant(bits) if bits.low_u64() != 0 => self.take(first, then),
+                Lattice::Constant(_) => self.take(first + 1, otherwise),
                 Lattice::Varies => {
-                    self.take(then);
-                    self.take(otherwise);
+                    self.take(first, then);
+                    self.take(first + 1, otherwise);
                 }
                 Lattice::Unknown => {}
             },
             // The callee may return or throw.
             Terminator::Invoke { normal, unwind } => {
-                self.take(normal);
-                self.take(unwind);
+                self.take(first, normal);
+                self.take(first + 1, unwind);
             }
             Terminator::IndirectJump { address, targets } => {
                 let lattice = self.get(*address);
-                for target in targets {
+                for (edge, target) in (first..).zip(targets) {
                     let taken = match lattice {
                         Lattice::Constant(bits) => function
                             .block(target.block)
@@ -365,7 +417,7 @@ impl Propagation<'_> {
                         Lattice::Unknown => false,
                     };
                     if taken {
-                        self.take(target);
+                        self.take(edge, target);
                     }
                 }
             }
