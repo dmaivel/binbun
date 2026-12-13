@@ -22,7 +22,7 @@ use crate::validate::Link;
 
 /// What of calls' register arguments counts as needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Passing {
+pub(super) enum Passing {
     /// Every argument.
     All,
     /// What an argument is computed from, where it is not only entry
@@ -32,6 +32,10 @@ enum Passing {
     /// None.
     None,
 }
+
+/// What [`Lowering::needed_from`] finds: per value, whether needed and
+/// its bits used; per slot, whether read.
+pub(super) type NeededFrom = (Vec<bool>, Vec<u16>, Vec<bool>);
 
 /// On which runs a value is used ([`Lowering::needed_from`]): none, only
 /// those where a test of a value against zero holds as stated (its
@@ -760,7 +764,36 @@ impl Lowering<'_, '_> {
     /// What is needed ([`find_needed`](Self::find_needed)), calls' register
     /// arguments as `arguments` says: per value, whether needed and its
     /// bits used; per slot, whether read.
-    fn needed_from(&self, arguments: Passing) -> (Vec<bool>, Vec<u16>, Vec<bool>) {
+    fn needed_from(&self, arguments: Passing) -> NeededFrom {
+        if let Some(found) = self
+            .needed_memo
+            .borrow()
+            .as_ref()
+            .and_then(|memo| memo.iter().find(|(passing, _)| *passing == arguments))
+        {
+            return found.1.clone();
+        }
+        let found = self.find_needed_from(arguments);
+        if let Some(memo) = self.needed_memo.borrow_mut().as_mut() {
+            memo.push((arguments, found.clone()));
+        }
+        found
+    }
+
+    /// From now until [`Self::forget_needed`], [`Self::needed_from`]
+    /// finds what is needed once for each way of counting arguments: the
+    /// caller changes nothing it reads in between.
+    pub(super) fn remember_needed(&self) {
+        *self.needed_memo.borrow_mut() = Some(Vec::new());
+    }
+
+    /// [`Self::needed_from`] finds what is needed each time again.
+    pub(super) fn forget_needed(&self) {
+        *self.needed_memo.borrow_mut() = None;
+    }
+
+    /// [`Self::needed_from`], found.
+    fn find_needed_from(&self, arguments: Passing) -> NeededFrom {
         let count = self.l1.values.len();
         let mut needed = vec![false; count];
         let mut bits = vec![0u16; count];

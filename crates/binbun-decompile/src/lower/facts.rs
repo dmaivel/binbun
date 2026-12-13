@@ -7,6 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::hash::{Hash, Hasher};
 
 use binbun_ast::types::{TypeId, Types};
@@ -22,7 +23,7 @@ use super::atomic::Atomics;
 use super::calls::{Callee, Formatting, Returns};
 use super::coalesce::Classes;
 use super::frame::Frame;
-use super::needed::Needed;
+use super::needed::{Needed, NeededFrom, Passing};
 use super::variadic::{Plan, Unprinted};
 use super::{
     Context, Counts, DebugCounts, Facts, Formats, Frames, Interface, LowerError, Variadic,
@@ -256,6 +257,9 @@ pub(super) struct Lowering<'a, 'c> {
     /// The types the user states for its variables
     /// ([`Prototypes::user`](crate::prototype::Prototypes::user)).
     pub(super) user: UserStated,
+    /// What [`Self::needed_from`] found, while the caller says nothing it
+    /// reads changes ([`Self::remember_needed`]).
+    pub(super) needed_memo: RefCell<Option<Vec<(Passing, NeededFrom)>>>,
 }
 
 /// The most passes seeing through copies takes.
@@ -332,6 +336,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug,
             debug_counts,
             user,
+            needed_memo: _,
         } = self;
         Lowered {
             preds,
@@ -435,6 +440,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug,
             debug_counts,
             user,
+            needed_memo: RefCell::new(None),
         }
     }
 }
@@ -507,6 +513,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug: None,
             debug_counts: DebugCounts::default(),
             user: UserStated::default(),
+            needed_memo: RefCell::new(None),
         };
         // Each value's definition and what it is a copy of read only the
         // function and its analyses: found once, kept with the analyses,

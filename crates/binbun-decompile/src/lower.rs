@@ -1360,6 +1360,8 @@ pub fn interface(
     let mut lowering = facts::Lowering::new(function, facts, context)?;
     lowering.signature();
     let results = lowering.result_reads();
+    // Nothing below changes what is needed.
+    lowering.remember_needed();
     let strays = lowering.stray_reads();
     let passes = lowering.passes();
     let reads = lowering.entry_reads();
@@ -1444,13 +1446,21 @@ pub fn lower_ahead(
 ) -> Result<Ahead, LowerError> {
     let mut lowering = facts::Lowering::new(function, facts, context)?;
     lowering.signature();
+    // Nothing here changes what is needed but the results' reads, which
+    // find it again.
+    lowering.remember_needed();
     let own_reads = lowering.own_reads();
     let declared_reads = lowering.declared_reads();
     let strays = lowering.stray_reads();
+    let interface = lowering.interface();
+    let callees = lowering.callee_addresses();
+    lowering.forget_needed();
+    let results = lowering.result_reads();
+    lowering.remember_needed();
     let found = Found {
-        interface: lowering.interface(),
-        callees: lowering.callee_addresses(),
-        results: lowering.result_reads(),
+        interface,
+        callees,
+        results,
         alternative: lowering.alternative_result(),
         strays,
         passes: lowering.passes(),
@@ -1470,6 +1480,7 @@ pub fn lower_ahead(
         assumed: None,
         kept: lowering.kept_registers(),
     };
+    lowering.forget_needed();
     lowering.fold();
     Ok(Ahead {
         found,
