@@ -904,7 +904,12 @@ fn rewritten(
         let mut laid = lay(&mut with, (&placed, &again), &placing, options);
         let fewer = (laid.gotos(), laid.stats.gotos_after + laid.stats.exits)
             < (best.gotos(), best.stats.gotos_after + best.stats.exits);
-        if fewer && laid.shape.entering <= first.entering && laid.shape.depth <= first.depth + 2 {
+        // Statements two levels deeper only where that leaves no `goto`.
+        let deeper = if laid.gotos() == 0 { 2 } else { 1 };
+        if fewer
+            && laid.shape.entering <= first.entering
+            && laid.shape.depth <= first.depth + deeper
+        {
             laid.copies = best.copies + taken;
             laid.copied = best.copied + statements;
             best = laid;

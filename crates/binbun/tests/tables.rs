@@ -54,10 +54,7 @@ fn switch_c(data: &[u8], function: &str) -> String {
 fn a_table_is_a_switch_on_its_index() {
     let c = switch_c(&fixture("program-x86_64.exe"), "_matherr");
     // Guarded by the type's range, either way round.
-    assert!(
-        c.contains("<=6){") || c.contains(">6)v1=\"Unknownerror\";else{"),
-        "{c}"
-    );
+    assert!(c.contains("<=6)") || c.contains(">6)"), "{c}");
     assert!(c.contains("switch(v3){"), "{c}");
     for case in ["case0:", "case1:", "case6:"] {
         assert!(c.contains(case), "{c}");

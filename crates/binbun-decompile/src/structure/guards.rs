@@ -36,10 +36,10 @@ const DEPTH: usize = 1000;
 
 /// The statements an `if` ending a block has at least to become a
 /// guard clause with nothing but the block's own way out in it.
-const LONG: usize = 4;
+const LONG: usize = 3;
 
 /// The statements a short exit copied as a guard has at most.
-const COPIED: usize = 4;
+const COPIED: usize = 12;
 
 /// Guard clauses made in one block at most (each moves code out of an
 /// arm, which may hold another).
@@ -149,12 +149,12 @@ impl Guard<'_> {
             return !falls(function, rest, &self.broken)
                 && copyable(function, rest)
                 && size(function, rest) <= COPIED
-                && size(function, rest) < size(function, arm);
+                && size(function, rest) <= size(function, arm);
         }
         !falls(function, arm, &self.broken)
             && (ends || !falls(function, rest, &self.broken))
             && !labelled(function, rest)
-            && size(function, rest) < size(function, arm)
+            && size(function, rest) <= size(function, arm)
     }
 
     /// `if (c) { A } R` at `block[at]` → `if (!c) { R } A`, `R` ended by
