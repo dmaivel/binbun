@@ -1036,63 +1036,56 @@ pub(crate) fn joined(function: &Function, id: StmtId) -> bool {
 pub(super) fn drop_labels(function: &mut Function) {
     let count = function.labels as usize;
     let mut targets = vec![false; count];
-    let mut labelled = false;
-    let mut holders = Vec::new();
-    let mut work = function.body.clone();
-    while let Some(id) = work.pop() {
+    // Each label statement, with the statement whose block holds it
+    // (`None`: the body).
+    let mut labels: Vec<(StmtId, LabelId, Option<StmtId>)> = Vec::new();
+    let mut work: Vec<(StmtId, Option<StmtId>)> =
+        function.body.iter().map(|&id| (id, None)).collect();
+    while let Some((id, holder)) = work.pop() {
         let Some(stmt) = function.stmt(id) else {
             continue;
         };
-        if let Stmt::Goto(label) = *stmt
-            && let Some(slot) = targets.get_mut(label.0 as usize)
-        {
-            *slot = true;
-        }
-        labelled |= matches!(stmt, Stmt::Label(_));
-        let before = work.len();
-        for inner in stmt.blocks() {
-            work.extend_from_slice(inner);
-        }
-        if work.len() > before {
-            holders.push(id);
-        }
-    }
-    if !labelled {
-        return;
-    }
-    let stmts = &function.stmts;
-    let unused = |id: &StmtId| {
-        matches!(stmts.get(id.0 as usize), Some(&Stmt::Label(label))
-            if !targets.get(label.0 as usize).copied().unwrap_or(false))
-    };
-    let mut body = core::mem::take(&mut function.body);
-    body.retain(|id| !unused(id));
-    let mut blocks: Vec<(StmtId, Vec<Block>)> = Vec::new();
-    for id in holders {
-        if let Some(stmt) = function.stmts.get(id.0 as usize)
-            && stmt.blocks().any(|block| block.iter().any(unused))
-        {
-            let kept = stmt
-                .blocks()
-                .map(|block| {
-                    block
-                        .iter()
-                        .copied()
-                        .filter(|inner| !unused(inner))
-                        .collect()
-                })
-                .collect();
-            blocks.push((id, kept));
-        }
-    }
-    for (id, kept) in blocks {
-        if let Some(stmt) = function.stmts.get_mut(id.0 as usize) {
-            for (slot, block) in stmt.blocks_mut().zip(kept) {
-                *slot = block;
+        match *stmt {
+            Stmt::Goto(label) => {
+                if let Some(slot) = targets.get_mut(label.0 as usize) {
+                    *slot = true;
+                }
+            }
+            Stmt::Label(label) => labels.push((id, label, holder)),
+            _ => {
+                for inner in stmt.blocks() {
+                    work.extend(inner.iter().map(|&inner| (inner, Some(id))));
+                }
             }
         }
     }
-    function.body = body;
+    let unused = |label: LabelId| !targets.get(label.0 as usize).copied().unwrap_or(false);
+    labels.retain(|&(_, label, _)| unused(label));
+    if labels.is_empty() {
+        return;
+    }
+    let mut dropped = vec![false; function.stmts.len()];
+    for &(id, _, _) in &labels {
+        if let Some(slot) = dropped.get_mut(id.0 as usize) {
+            *slot = true;
+        }
+    }
+    let gone = |id: &StmtId| dropped.get(id.0 as usize).copied().unwrap_or(false);
+    let mut holders: Vec<Option<StmtId>> = labels.iter().map(|&(_, _, holder)| holder).collect();
+    holders.sort_unstable();
+    holders.dedup();
+    for holder in holders {
+        match holder {
+            None => function.body.retain(|id| !gone(id)),
+            Some(holder) => {
+                if let Some(stmt) = function.stmts.get_mut(holder.0 as usize) {
+                    for block in stmt.blocks_mut() {
+                        block.retain(|id| !gone(id));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Counts the output's statements into `stats`.
