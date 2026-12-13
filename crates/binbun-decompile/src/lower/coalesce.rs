@@ -119,10 +119,14 @@ impl Classes {
     }
 }
 
+/// No dense index ([`Liveness::index`]).
+const NO_INDEX: usize = usize::MAX;
+
 /// Live values per block, as bit sets over the values with variables.
 struct Liveness {
-    /// Dense index of each value with a variable.
-    index: BTreeMap<Value, usize>,
+    /// Dense index of each value with a variable, by value ([`NO_INDEX`]:
+    /// none).
+    index: Vec<usize>,
     /// Per block: the values live at its end.
     live_out: Vec<Vec<u64>>,
     /// Per block: each value used in it, with its last use's position.
@@ -372,9 +376,14 @@ impl Lowering<'_, '_> {
         } else {
             return false;
         };
-        let Some(&index) = liveness.index.get(&first) else {
+        let index = liveness
+            .index
+            .get(first.0 as usize)
+            .copied()
+            .unwrap_or(NO_INDEX);
+        if index == NO_INDEX {
             return false;
-        };
+        }
         liveness.live_out(at.block, index) || liveness.used_after(at.block, index, at.pos)
     }
 
@@ -467,21 +476,29 @@ impl Lowering<'_, '_> {
 
     /// Liveness of the values in `classes`, or `None` past the budget.
     fn liveness(&self, classes: &Classes, steps: &mut u64) -> Option<Liveness> {
-        let index: BTreeMap<Value, usize> = classes
+        let mut index = vec![NO_INDEX; self.l1.values.len()];
+        let mut count = 0;
+        for value in classes
             .sets
             .iter()
             .flat_map(|class| class.members.iter().copied())
-            .enumerate()
-            .map(|(i, v)| (v, i))
-            .collect();
-        let words = index.len().div_ceil(64);
+        {
+            if let Some(slot) = index.get_mut(value.0 as usize) {
+                *slot = count;
+            }
+            count += 1;
+        }
+        let words = count.div_ceil(64);
         let blocks = self.l1.blocks.len();
         let uses = self.block_uses();
         let mut last_use: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); blocks];
         // Upward-exposed uses: of values defined in other blocks.
         let mut gen_sets = vec![vec![0u64; words]; blocks];
         let mut defs = vec![vec![0u64; words]; blocks];
-        for (&value, &i) in &index {
+        for (value, &i) in (0u32..).map(Value).zip(&index) {
+            if i == NO_INDEX {
+                continue;
+            }
             let def = self.def(value);
             if let Some(word) = defs
                 .get_mut(def.block as usize)
@@ -492,9 +509,10 @@ impl Lowering<'_, '_> {
         }
         for (&block, list) in &uses {
             for &(value, pos) in list {
-                let Some(&i) = index.get(&value) else {
+                let i = index.get(value.0 as usize).copied().unwrap_or(NO_INDEX);
+                if i == NO_INDEX {
                     continue;
-                };
+                }
                 if let Some(map) = last_use.get_mut(block as usize) {
                     let last = map.entry(i).or_insert(pos);
                     *last = (*last).max(pos);
@@ -526,6 +544,7 @@ impl Lowering<'_, '_> {
             .collect();
         let mut live_in = vec![vec![0u64; words]; blocks];
         let mut live_out = vec![vec![0u64; words]; blocks];
+        let (mut out, mut inn) = (vec![0u64; words], vec![0u64; words]);
         let mut changed = true;
         while changed {
             changed = false;
@@ -535,7 +554,7 @@ impl Lowering<'_, '_> {
                 if *steps > self.cx.budget {
                     return None;
                 }
-                let mut out = vec![0u64; words];
+                out.fill(0);
                 for &s in successors.get(b).map_or(&[][..], Vec::as_slice) {
                     if let Some(set) = live_in.get(s) {
                         for (o, i) in out.iter_mut().zip(set) {
@@ -543,7 +562,10 @@ impl Lowering<'_, '_> {
                         }
                     }
                 }
-                let mut inn = gen_sets.get(b).cloned().unwrap_or_default();
+                match gen_sets.get(b) {
+                    Some(set) => inn.copy_from_slice(set),
+                    None => inn.fill(0),
+                }
                 if let Some(def) = defs.get(b) {
                     for ((n, o), d) in inn.iter_mut().zip(&out).zip(def) {
                         *n |= o & !d;
@@ -552,11 +574,11 @@ impl Lowering<'_, '_> {
                 if live_in.get(b) != Some(&inn) {
                     changed = true;
                     if let Some(slot) = live_in.get_mut(b) {
-                        *slot = inn;
+                        slot.copy_from_slice(&inn);
                     }
                 }
                 if let Some(slot) = live_out.get_mut(b) {
-                    *slot = out;
+                    slot.copy_from_slice(&out);
                 }
             }
         }
