@@ -1982,7 +1982,12 @@ fn unread_parameters(
     } else {
         BTreeSet::new()
     };
-    let mut reads = Reads::new(found, left, assume.contains(Assumption::KeptRegisters));
+    let mut reads = Reads::new(
+        found,
+        left,
+        assume.contains(Assumption::KeptRegisters),
+        passed_on,
+    );
     // For each parameter, the registers of callers that pass their entry
     // value there.
     let mut passers: BTreeMap<Parameter, Vec<Parameter>> = BTreeMap::new();
@@ -2125,26 +2130,45 @@ fn taken(function: &Found, assume: bool) -> Option<&BTreeSet<RegisterId>> {
 /// takes no argument there, whatever it passes the register on to.
 fn left_by_calls(found: &BTreeMap<u64, Found>) -> BTreeSet<Parameter> {
     let mut left: BTreeSet<Parameter> = BTreeSet::new();
-    loop {
-        let mut grew = false;
-        for (&caller, function) in found {
-            let taken = taken(function, true);
-            for (&callee, passes) in &function.passes {
-                for (&at, passed) in passes {
-                    let leaves = passed.undefined
-                        || passed.entries.iter().any(|register| {
-                            taken.is_some_and(|taken| !taken.contains(register))
-                                || (function.passed_on.contains(register)
-                                    && left.contains(&(caller, *register)))
-                        });
-                    grew |= leaves && left.insert((callee, at));
+    let mut work = Vec::new();
+    // For each register a caller only passes on, the parameters its entry
+    // value goes to: left undefined once it is.
+    let mut through: BTreeMap<Parameter, Vec<Parameter>> = BTreeMap::new();
+    for (&caller, function) in found {
+        let taken = taken(function, true);
+        for (&callee, passes) in &function.passes {
+            for (&at, passed) in passes {
+                let parameter = (callee, at);
+                let leaves = passed.undefined
+                    || passed
+                        .entries
+                        .iter()
+                        .any(|register| taken.is_some_and(|taken| !taken.contains(register)));
+                if leaves {
+                    if left.insert(parameter) {
+                        work.push(parameter);
+                    }
+                    continue;
+                }
+                for &register in &passed.entries {
+                    if function.passed_on.contains(&register) {
+                        through
+                            .entry((caller, register))
+                            .or_default()
+                            .push(parameter);
+                    }
                 }
             }
         }
-        if !grew {
-            return left;
+    }
+    while let Some(parameter) = work.pop() {
+        for next in through.remove(&parameter).unwrap_or_default() {
+            if left.insert(next) {
+                work.push(next);
+            }
         }
     }
+    left
 }
 
 /// The parameters read so far ([`unread_parameters`]).
@@ -2168,13 +2192,29 @@ struct Reads<'a> {
     /// The callee-saved registers their function keeps ([`Found::kept`]):
     /// under [`Assumption::KeptRegisters`], never read.
     kept: BTreeSet<Parameter>,
+    /// Every call's argument where its callee may take one, as (caller,
+    /// parameter, what the call passes): under [`Assumption::PassedOn`]
+    /// only ([`Self::set_by_calls`]).
+    sites: Vec<(u64, Parameter, &'a Passed)>,
+    /// For each register of a caller, the sites ([`Self::sites`]) passing
+    /// its entry value.
+    holding: BTreeMap<Parameter, Vec<usize>>,
+    /// The sites to look at again: one of what they pass is read or set
+    /// since they were last.
+    pending: Vec<usize>,
 }
 
 impl<'a> Reads<'a> {
     /// None read yet of the functions `found`, whose calls leave `left`
     /// undefined; with `kept` ([`Assumption::KeptRegisters`]), none of
-    /// their kept registers ever.
-    fn new(found: &'a BTreeMap<u64, Found>, left: BTreeSet<Parameter>, kept: bool) -> Self {
+    /// their kept registers ever; the calls' sites indexed for
+    /// [`Self::set_by_calls`] if `passed_on` ([`Assumption::PassedOn`]).
+    fn new(
+        found: &'a BTreeMap<u64, Found>,
+        left: BTreeSet<Parameter>,
+        kept: bool,
+        passed_on: bool,
+    ) -> Self {
         let kept = if kept {
             found
                 .iter()
@@ -2185,6 +2225,23 @@ impl<'a> Reads<'a> {
         } else {
             BTreeSet::new()
         };
+        let mut sites = Vec::new();
+        let mut holding: BTreeMap<Parameter, Vec<usize>> = BTreeMap::new();
+        if passed_on {
+            for (&caller, function) in found {
+                for (&callee, passes) in &function.passes {
+                    for (&at, passed) in passes {
+                        for &register in &passed.entries {
+                            holding
+                                .entry((caller, register))
+                                .or_default()
+                                .push(sites.len());
+                        }
+                        sites.push((caller, (callee, at), passed));
+                    }
+                }
+            }
+        }
         Self {
             found,
             read: BTreeSet::new(),
@@ -2193,6 +2250,17 @@ impl<'a> Reads<'a> {
             set: BTreeSet::new(),
             unstated: BTreeSet::new(),
             kept,
+            pending: (0..sites.len()).rev().collect(),
+            sites,
+            holding,
+        }
+    }
+
+    /// `parameter` is read or set: the sites passing its entry value are
+    /// looked at again.
+    fn holds(&mut self, parameter: Parameter) {
+        if let Some(sites) = self.holding.get(&parameter) {
+            self.pending.extend_from_slice(sites);
         }
     }
 
@@ -2202,6 +2270,7 @@ impl<'a> Reads<'a> {
     fn read(&mut self, parameter: Parameter) {
         if !self.kept.contains(&parameter) && self.read.insert(parameter) {
             self.work.push(parameter);
+            self.holds(parameter);
         }
     }
 
@@ -2248,37 +2317,30 @@ impl<'a> Reads<'a> {
     /// [`Self::unstated`]) hold an argument, then: read.
     fn set_by_calls(&mut self) {
         let found = self.found;
-        loop {
-            let mut grew = false;
-            for (&caller, function) in found {
-                for (&callee, passes) in &function.passes {
-                    for (&at, passed) in passes {
-                        let parameter = (callee, at);
-                        let holds = |register: &RegisterId| {
-                            let own = (caller, *register);
-                            self.read.contains(&own) || self.set.contains(&own)
-                        };
-                        if self.set.contains(&parameter)
-                            || self.left_undefined(parameter)
-                            || self.untaken(parameter)
-                            || !(passed.value || passed.entries.iter().any(holds))
-                        {
-                            continue;
-                        }
-                        self.set.insert(parameter);
-                        grew = true;
-                        if self.unstated.contains(&parameter)
-                            || found
-                                .get(&callee)
-                                .is_some_and(|function| function.forwarded.contains(&at))
-                        {
-                            self.read(parameter);
-                        }
-                    }
-                }
+        while let Some(site) = self.pending.pop() {
+            let Some(&(caller, parameter, passed)) = self.sites.get(site) else {
+                continue;
+            };
+            let holds = |register: &RegisterId| {
+                let own = (caller, *register);
+                self.read.contains(&own) || self.set.contains(&own)
+            };
+            if self.set.contains(&parameter)
+                || self.left_undefined(parameter)
+                || self.untaken(parameter)
+                || !(passed.value || passed.entries.iter().any(holds))
+            {
+                continue;
             }
-            if !grew {
-                break;
+            self.set.insert(parameter);
+            self.holds(parameter);
+            let (callee, at) = parameter;
+            if self.unstated.contains(&parameter)
+                || found
+                    .get(&callee)
+                    .is_some_and(|function| function.forwarded.contains(&at))
+            {
+                self.read(parameter);
             }
         }
     }
