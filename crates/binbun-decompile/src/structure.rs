@@ -741,7 +741,7 @@ enum Trial {
 const SMALL: usize = 512;
 
 /// How many times [`rewritten`] lays a function out again at most.
-const TRIALS: usize = 64;
+const TRIALS: usize = 256;
 
 /// Lays `function` (its `graph` placed by `plan`) out with the copies of
 /// the small regions [`joins::region`] allows ([`Rewrites::joins`],
@@ -779,6 +779,8 @@ fn rewritten(
     let mut costs = joins::Costs::new(&base, &graph);
     let cap = joins::cap(costs.total(&base, &graph));
     let mut simple = joins::simple(&base, &graph, analysis);
+    // The edges to each block, once a trial needs them.
+    let mut incoming = None;
     // Whether a trial was kept: `base` is then the function as laid out
     // last (the copies' code is as it was; what a layout rewrites, a
     // block's decision and jumps, copies take from the graph).
@@ -819,6 +821,14 @@ fn rewritten(
         let region = |target: u32, stops: &[u32]| {
             joins::region((&base, &graph, &current), (&simple, &costs), target, stops)
         };
+        if matches!(
+            trial,
+            Trial::Split(_) | Trial::Between(_) | Trial::Blockers(_)
+        ) && incoming.is_none()
+        {
+            incoming = Some(joins::incoming(&graph));
+        }
+        let edges_in: &[Vec<(u32, u32)>] = incoming.as_deref().unwrap_or_default();
         let copies: Vec<((u32, u32), joins::Join)> = match trial {
             Trial::Free => best
                 .emitted
@@ -846,8 +856,9 @@ fn rewritten(
                 // it does not come before).
                 let position = current.position(target);
                 match joins::chain(&base, &graph, &costs, target) {
-                    Some(found) => joins::into(&graph, target)
-                        .into_iter()
+                    Some(found) => joins::into(edges_in, target)
+                        .iter()
+                        .copied()
                         .filter(|&(source, _)| current.position(source) < position)
                         .map(|edge| (edge, found.clone()))
                         .collect(),
@@ -867,7 +878,7 @@ fn rewritten(
                         if !current.dominates(anchor, join) {
                             continue;
                         }
-                        let into = joins::into(&graph, join);
+                        let into = joins::into(edges_in, join);
                         if into.len() < 2 {
                             continue;
                         }
@@ -878,7 +889,7 @@ fn rewritten(
                         else {
                             continue;
                         };
-                        copies.extend(into.into_iter().map(|edge| (edge, found.clone())));
+                        copies.extend(into.iter().map(|&edge| (edge, found.clone())));
                     }
                 }
                 copies
@@ -908,7 +919,7 @@ fn rewritten(
                     if !seen.insert(join) {
                         continue;
                     }
-                    let into = joins::into(&graph, join);
+                    let into = joins::into(edges_in, join);
                     if into.len() < 2 {
                         continue;
                     }
@@ -916,7 +927,7 @@ fn rewritten(
                     else {
                         continue;
                     };
-                    for edge in into {
+                    for &edge in into {
                         copies.push((edge, found.clone()));
                     }
                 }
@@ -971,6 +982,7 @@ fn rewritten(
             best = laid;
             costs = joins::Costs::new(&with, &placed);
             simple = joins::simple(&with, &placed, &again);
+            incoming = None;
             current = again;
             plan = placing;
             base = with;

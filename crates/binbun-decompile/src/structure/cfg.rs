@@ -87,28 +87,32 @@ pub(super) enum Term {
 
 impl Term {
     /// The edges, in order (an edge's index in it names it).
-    pub(super) fn edges(&self) -> Vec<&Edge> {
-        fn arm(arm: &Arm) -> Option<&Edge> {
-            match arm {
-                Arm::Edge(edge) => Some(edge),
-                Arm::Stop(_) => None,
-            }
-        }
+    pub(super) fn edges(&self) -> Edges<'_> {
+        let mut edges = Edges {
+            first: [None, None],
+            at: 0,
+            cases: [].iter(),
+            handlers: [].iter(),
+            last: None,
+        };
         match self {
-            Self::Stop => Vec::new(),
-            Self::Jump(edge) => vec![edge],
+            Self::Stop => {}
+            Self::Jump(edge) => edges.first = [Some(edge), None],
             Self::Branch {
                 then, otherwise, ..
-            } => [then, otherwise].into_iter().filter_map(arm).collect(),
-            Self::Switch { cases, none, .. } => cases
-                .iter()
-                .filter_map(|case| arm(&case.arm))
-                .chain(none)
-                .collect(),
+            } => edges.first = [arm(then), arm(otherwise)],
+            Self::Switch { cases, none, .. } => {
+                edges.cases = cases.iter();
+                edges.last = none.as_ref();
+            }
             Self::Try {
                 handlers, normal, ..
-            } => handlers.iter().filter_map(arm).chain([normal]).collect(),
+            } => {
+                edges.handlers = handlers.iter();
+                edges.last = Some(normal);
+            }
         }
+        edges
     }
 
     /// Whether an arm leaves the function.
@@ -151,6 +155,45 @@ impl Term {
                 .chain([normal])
                 .collect(),
         }
+    }
+}
+
+/// The edge of `arm`, if it is one.
+fn arm(arm: &Arm) -> Option<&Edge> {
+    match arm {
+        Arm::Edge(edge) => Some(edge),
+        Arm::Stop(_) => None,
+    }
+}
+
+/// A terminator's edges, in order ([`Term::edges`]): a jump's or a
+/// branch's arms' (`first`), a switch's cases' or a try's handlers', then
+/// a switch's edge where no case matches or a try's normal edge (`last`).
+pub(super) struct Edges<'a> {
+    first: [Option<&'a Edge>; 2],
+    at: usize,
+    cases: core::slice::Iter<'a, Case>,
+    handlers: core::slice::Iter<'a, Arm>,
+    last: Option<&'a Edge>,
+}
+
+impl<'a> Iterator for Edges<'a> {
+    type Item = &'a Edge;
+
+    fn next(&mut self) -> Option<&'a Edge> {
+        while let Some(slot) = self.first.get(self.at) {
+            self.at += 1;
+            if let Some(edge) = slot {
+                return Some(edge);
+            }
+        }
+        if let Some(edge) = self.cases.by_ref().find_map(|case| arm(&case.arm)) {
+            return Some(edge);
+        }
+        if let Some(edge) = self.handlers.by_ref().find_map(arm) {
+            return Some(edge);
+        }
+        self.last.take()
     }
 }
 
@@ -236,7 +279,7 @@ impl Cfg {
         let falls = parser
             .nodes
             .iter()
-            .any(|node| node.term.edges().iter().any(|edge| edge.target == To::End));
+            .any(|node| node.term.edges().any(|edge| edge.target == To::End));
         if falls && function.returns.is_some() {
             return Err(Refusal::Malformed {
                 stmt: None,
