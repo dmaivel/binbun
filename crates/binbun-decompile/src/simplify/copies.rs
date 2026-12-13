@@ -438,7 +438,7 @@ fn address_terms(function: &Function, info: &Info, at: StmtId, var: VarId) -> bo
     if work.iter().any(|&root| is_var(root)) {
         return false;
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = super::expr::Seen::default();
     while let Some(id) = work.pop() {
         if !seen.insert(id) {
             continue;
@@ -918,7 +918,7 @@ fn narrow_widths(function: &Function, facts: &Facts) -> BTreeMap<VarId, u16> {
     // kind.
     let mut widest: BTreeMap<VarId, u16> = BTreeMap::new();
     let mut other: BTreeSet<VarId> = BTreeSet::new();
-    let mut seen: BTreeSet<ExprId> = BTreeSet::new();
+    let mut seen = vec![false; function.exprs.len()];
     for (index, stmt) in function.stmts.iter().enumerate() {
         let id = StmtId(u32::try_from(index).unwrap_or(u32::MAX));
         if facts.position(id).is_none() {
@@ -932,7 +932,7 @@ fn narrow_widths(function: &Function, facts: &Facts) -> BTreeMap<VarId, u16> {
             work.push(root);
         }
         while let Some(at) = work.pop() {
-            if !seen.insert(at) {
+            if !first_visit(&mut seen, at) {
                 continue;
             }
             let Some(&expr) = function.expr(at) else {
@@ -1234,7 +1234,7 @@ type Standing = (BTreeMap<u64, Vec<ExprId>>, BTreeMap<u64, Vec<StmtId>>);
 /// of their expressions) standing for each instruction.
 fn standing(function: &Function, facts: &Facts, take: &dyn Fn(StmtId) -> bool) -> Standing {
     let (mut exprs, mut stmts): Standing = Default::default();
-    let mut seen = BTreeSet::new();
+    let mut seen = vec![false; function.exprs.len()];
     for (index, stmt) in function.stmts.iter().enumerate() {
         let id = StmtId(u32::try_from(index).unwrap_or(u32::MAX));
         if facts.position(id).is_none() || !take(id) {
@@ -1247,7 +1247,7 @@ fn standing(function: &Function, facts: &Facts, take: &dyn Fn(StmtId) -> bool) -
         }
         let mut work = roots(stmt);
         while let Some(e) = work.pop() {
-            if !seen.insert(e) {
+            if !first_visit(&mut seen, e) {
                 continue;
             }
             for origin in function.provenance.expr(e) {
@@ -1369,5 +1369,14 @@ fn blocks_mut(stmt: &mut Stmt) -> Vec<&mut Block> {
         | Stmt::Unreachable
         | Stmt::Escape { .. }
         | Stmt::VaStart { .. } => Vec::new(),
+    }
+}
+
+/// Marks `id` in `seen` (one flag per expression of the function, an id
+/// past them never marked); whether it was not marked before.
+fn first_visit(seen: &mut [bool], id: ExprId) -> bool {
+    match seen.get_mut(id.0 as usize) {
+        Some(flag) => !mem::replace(flag, true),
+        None => true,
     }
 }

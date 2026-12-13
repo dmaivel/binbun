@@ -1,6 +1,5 @@
 //! Sinking pure assignments toward their uses: [`Sink`].
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -104,9 +103,10 @@ fn vec_of(len: usize) -> Vec<Option<Summary>> {
 #[derive(Clone, Debug, Default)]
 struct Summary {
     /// The variables not in memory it reads.
-    reads: BTreeSet<VarId>,
+    /// Sorted, without repeats, as are the other lists.
+    reads: Vec<VarId>,
     /// The variables not in memory it writes.
-    writes: BTreeSet<VarId>,
+    writes: Vec<VarId>,
     /// Whether control may enter it from elsewhere or leave it for
     /// elsewhere in the function.
     crossed: bool,
@@ -115,9 +115,9 @@ struct Summary {
     pure: Option<VarId>,
     /// The loops and switches it is or holds (where its `break`s and
     /// `continue`s may go and stay inside).
-    inner: BTreeSet<StmtId>,
+    inner: Vec<StmtId>,
     /// The statements its `break`s and `continue`s name.
-    exits: BTreeSet<StmtId>,
+    exits: Vec<StmtId>,
     /// The L1 block whose code it is, if it holds no blocks (`None`: it
     /// holds some, or stands for none).
     block: Option<BlockId>,
@@ -145,6 +145,10 @@ impl Summaries<'_> {
                 *slot = Some(summary);
             }
         }
+        tidy(&mut total.reads);
+        tidy(&mut total.writes);
+        tidy(&mut total.inner);
+        tidy(&mut total.exits);
         total
     }
 
@@ -163,7 +167,7 @@ impl Summaries<'_> {
             if let &Place::Var(var) = place
                 && !in_memory(function, var)
             {
-                summary.writes.insert(var);
+                summary.writes.push(var);
             }
         };
         match stmt {
@@ -182,7 +186,7 @@ impl Summaries<'_> {
             Stmt::VaStart { list } => write(list),
             Stmt::Label(_) | Stmt::Goto(_) => summary.crossed = true,
             &Stmt::Break(target) | &Stmt::Continue(target) => {
-                summary.exits.insert(target);
+                summary.exits.push(target);
             }
             Stmt::Expr(_)
             | Stmt::If { .. }
@@ -199,7 +203,7 @@ impl Summaries<'_> {
             summary.crossed = true;
         }
         if stmt.is_loop() || matches!(stmt, Stmt::Switch { .. }) {
-            summary.inner.insert(id);
+            summary.inner.push(id);
         }
         let mut held = false;
         let guards = matches!(stmt, Stmt::Try { .. });
@@ -229,11 +233,23 @@ impl Summaries<'_> {
                     | Origin::Proved => None,
                 });
         }
+        tidy(&mut summary.reads);
+        tidy(&mut summary.writes);
+        tidy(&mut summary.inner);
+        tidy(&mut summary.exits);
         // An exit to a statement it holds stays inside.
         let inner = &summary.inner;
-        summary.exits.retain(|target| !inner.contains(target));
+        summary
+            .exits
+            .retain(|target| inner.binary_search(target).is_err());
         summary
     }
+}
+
+/// `list` sorted, without repeats.
+fn tidy<T: Ord>(list: &mut Vec<T>) {
+    list.sort_unstable();
+    list.dedup();
 }
 
 /// Adds what `other` does to `summary` (not whether it is pure).
@@ -270,9 +286,12 @@ fn sink(each: &[Option<Summary>], block: &mut Block, moved: &mut Vec<(StmtId, bo
             };
             let blocks = other.crossed
                 || !other.exits.is_empty()
-                || other.reads.contains(&var)
-                || other.writes.contains(&var)
-                || other.writes.iter().any(|write| own.reads.contains(write));
+                || other.reads.binary_search(&var).is_ok()
+                || other.writes.binary_search(&var).is_ok()
+                || other
+                    .writes
+                    .iter()
+                    .any(|write| own.reads.binary_search(write).is_ok());
             if blocks {
                 break;
             }

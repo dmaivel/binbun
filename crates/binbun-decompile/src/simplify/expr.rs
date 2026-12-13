@@ -346,9 +346,9 @@ pub(crate) fn same(function: &Function, a: ExprId, b: ExprId) -> bool {
 }
 
 /// The variables `root` reads that are not in memory, into `vars`.
-pub(crate) fn reads(function: &Function, root: ExprId, vars: &mut BTreeSet<VarId>) {
+pub(crate) fn reads(function: &Function, root: ExprId, vars: &mut impl Extend<VarId>) {
     let mut work = vec![root];
-    let mut seen = BTreeSet::new();
+    let mut seen = Seen::default();
     while let Some(id) = work.pop() {
         if !seen.insert(id) {
             continue;
@@ -359,7 +359,7 @@ pub(crate) fn reads(function: &Function, root: ExprId, vars: &mut BTreeSet<VarId
         if let Expr::Var(var) = *expr
             && !in_memory(function, var)
         {
-            vars.insert(var);
+            vars.extend([var]);
         }
         work.extend(expr.operands(function));
     }
@@ -413,4 +413,32 @@ pub(super) fn loads(function: &Function, info: &Info, root: ExprId) -> Vec<ExprI
         }
     }
     found
+}
+
+/// The expressions a walk of one statement's met: a short list (most
+/// statements' trees are small), a set once it is long.
+#[derive(Default)]
+pub(crate) struct Seen {
+    few: Vec<ExprId>,
+    many: BTreeSet<ExprId>,
+}
+
+impl Seen {
+    /// The most the list holds.
+    const FEW: usize = 32;
+
+    /// Adds `id`; whether it was not there.
+    pub(crate) fn insert(&mut self, id: ExprId) -> bool {
+        if self.many.is_empty() {
+            if self.few.contains(&id) {
+                return false;
+            }
+            if self.few.len() < Self::FEW {
+                self.few.push(id);
+                return true;
+            }
+            self.many.extend(self.few.drain(..));
+        }
+        self.many.insert(id)
+    }
 }

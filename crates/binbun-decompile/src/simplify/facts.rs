@@ -27,8 +27,9 @@ pub(super) struct Position {
 /// What a statement and the statements it holds may do.
 #[derive(Clone, Debug, Default)]
 struct Summary {
-    /// The variables not in memory it writes.
-    writes: BTreeSet<VarId>,
+    /// The variables not in memory it writes, sorted, without repeats
+    /// (once [`tidy`]).
+    writes: Vec<VarId>,
     /// Whether it may write memory (a store, a call, an intrinsic, an
     /// escape).
     memory: bool,
@@ -96,12 +97,22 @@ fn targets(function: &Function, block: &Block, found: &mut BTreeSet<LabelId>) {
 /// evaluated twice.
 struct Counter {
     paths: Vec<u32>,
+    /// By variable: where in `reads` it is (+ 1; 0: not yet), while
+    /// counting.
+    slots: Vec<u32>,
 }
 
 impl Counter {
-    /// Adds `roots`' reads of each variable not in memory to `reads`
-    /// (grown as needed); the number of nodes visited.
-    fn count(&mut self, function: &Function, roots: &[ExprId], reads: &mut Vec<u32>) -> u64 {
+    /// Puts `roots`' reads of each variable not in memory in `reads`
+    /// (each variable read once, with its count, in the order first
+    /// counted); the number of nodes visited.
+    fn count(
+        &mut self,
+        function: &Function,
+        roots: &[ExprId],
+        reads: &mut Vec<(VarId, u32)>,
+    ) -> u64 {
+        reads.clear();
         if self.paths.len() < function.exprs.len() {
             self.paths.resize(function.exprs.len(), 0);
         }
@@ -142,11 +153,17 @@ impl Counter {
                 && !in_memory(function, var)
             {
                 let index = var.0 as usize;
-                if reads.len() <= index {
-                    reads.resize(index + 1, 0);
+                if self.slots.len() <= index {
+                    self.slots.resize(index + 1, 0);
                 }
-                if let Some(count) = reads.get_mut(index) {
-                    *count = count.saturating_add(paths);
+                if let Some(slot) = self.slots.get_mut(index) {
+                    if *slot == 0 {
+                        reads.push((var, 0));
+                        *slot = u32::try_from(reads.len()).unwrap_or(u32::MAX);
+                    }
+                    if let Some((_, count)) = reads.get_mut(*slot as usize - 1) {
+                        *count = count.saturating_add(paths);
+                    }
                 }
             }
             for operand in expr.operands(function) {
@@ -160,6 +177,11 @@ impl Counter {
                 *slot = 0;
             }
         }
+        for &(var, _) in reads.iter() {
+            if let Some(slot) = self.slots.get_mut(var.0 as usize) {
+                *slot = 0;
+            }
+        }
         u64::try_from(nodes.len()).unwrap_or(u64::MAX)
     }
 }
@@ -170,6 +192,8 @@ struct Builder<'a> {
     info: &'a Info,
     targeted: BTreeSet<LabelId>,
     counter: Counter,
+    /// [`Counter::count`]'s output, reused.
+    counts: Vec<(VarId, u32)>,
     facts: Facts,
     visited: u64,
 }
@@ -194,11 +218,13 @@ impl Builder<'_> {
                 let below = self.block(nested, Some(id), inner);
                 merge(&mut summary, below);
             }
+            tidy(&mut summary);
             if let Some(slot) = self.facts.summary.get_mut(id.0 as usize) {
                 *slot = summary.clone();
             }
             merge(&mut total, summary);
         }
+        tidy(&mut total);
         total
     }
 
@@ -207,9 +233,10 @@ impl Builder<'_> {
     fn own(&mut self, id: StmtId, stmt: &Stmt) -> Summary {
         let function = self.function;
         let roots = roots(stmt);
-        let mut counts = Vec::new();
+        let mut counts = core::mem::take(&mut self.counts);
         self.visited += 1 + self.counter.count(function, &roots, &mut counts);
-        for (index, &count) in counts.iter().enumerate() {
+        for &(var, count) in &counts {
+            let index = var.0 as usize;
             if count == 0 {
                 continue;
             }
@@ -223,7 +250,7 @@ impl Builder<'_> {
         let mut summary = Summary::default();
         let write = |place: &Place, summary: &mut Summary, facts: &mut Facts| match *place {
             Place::Var(var) if !in_memory(function, var) => {
-                summary.writes.insert(var);
+                summary.writes.push(var);
                 if let Some(defs) = facts.defs.get_mut(var.0 as usize) {
                     defs.push(id);
                 }
@@ -243,7 +270,11 @@ impl Builder<'_> {
                 if let Place::Var(var) = *place
                     && let Some(own) = self.facts.own.get_mut(var.0 as usize)
                 {
-                    *own = own.saturating_add(counts.get(var.0 as usize).copied().unwrap_or(0));
+                    let read = counts
+                        .iter()
+                        .find(|&&(read, _)| read == var)
+                        .map_or(0, |&(_, count)| count);
+                    *own = own.saturating_add(read);
                 }
             }
             Stmt::Call { results, .. }
@@ -281,11 +312,18 @@ impl Builder<'_> {
             summary.memory = true;
             summary.noise = Noise::Effect;
         }
+        self.counts = counts;
         summary
     }
 }
 
 /// Adds `other` to `summary`.
+/// `summary`'s writes sorted, without repeats.
+fn tidy(summary: &mut Summary) {
+    summary.writes.sort_unstable();
+    summary.writes.dedup();
+}
+
 fn merge(summary: &mut Summary, other: Summary) {
     summary.writes.extend(other.writes);
     summary.memory |= other.memory;
@@ -344,7 +382,11 @@ impl Facts {
             function,
             info,
             targeted,
-            counter: Counter { paths: Vec::new() },
+            counter: Counter {
+                paths: Vec::new(),
+                slots: Vec::new(),
+            },
+            counts: Vec::new(),
             facts: Facts {
                 position: vec![None; function.stmts.len()],
                 summary: vec![Summary::default(); function.stmts.len()],
@@ -570,7 +612,7 @@ impl Facts {
 
     fn summary(&self, id: StmtId) -> &Summary {
         const NONE: &Summary = &Summary {
-            writes: BTreeSet::new(),
+            writes: Vec::new(),
             memory: true,
             label: true,
             noise: Noise::Effect,

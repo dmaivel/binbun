@@ -209,13 +209,14 @@ impl Facts {
         let predecessors = flow.predecessors();
         let mut work: Vec<u32> = (0..u32::try_from(count).unwrap_or(u32::MAX)).collect();
         let mut queued = vec![true; count];
+        let (mut out, mut input) = (vec![0u64; words], vec![0u64; words]);
         while let Some(node) = work.pop() {
             fuel.spend(1)?;
             let n = node as usize;
             if let Some(flag) = queued.get_mut(n) {
                 *flag = false;
             }
-            let mut out = vec![0u64; words];
+            out.fill(0);
             for &next in flow.successors.get(n).map_or(&[][..], Vec::as_slice) {
                 if let Some(other) = live_in.get(next as usize) {
                     for (word, bits) in out.iter_mut().zip(other) {
@@ -223,7 +224,7 @@ impl Facts {
                     }
                 }
             }
-            let mut input = out.clone();
+            input.copy_from_slice(&out);
             let Some(own) = self.nodes.get(n) else {
                 continue;
             };
@@ -236,11 +237,11 @@ impl Facts {
                 insert(&mut input, used);
             }
             if let Some(slot) = live_out.get_mut(n) {
-                *slot = out;
+                slot.copy_from_slice(&out);
             }
             if live_in.get(n) != Some(&input) {
                 if let Some(slot) = live_in.get_mut(n) {
-                    *slot = input;
+                    slot.copy_from_slice(&input);
                 }
                 for &previous in predecessors.get(n).map_or(&[][..], Vec::as_slice) {
                     if let Some(flag) = queued.get_mut(previous as usize)
@@ -323,14 +324,20 @@ impl Facts {
             let values = values.after(index);
             for &def in &node.defs {
                 let own = values.get(def).copied().unwrap_or(0);
-                for other in 0..self.vars.len() {
-                    let differ = own == 0 || values.get(other).copied().unwrap_or(0) != own;
-                    if other != def && has(live, other) && differ {
-                        if let Some(set) = interference.get_mut(def) {
-                            insert(set, other);
-                        }
-                        if let Some(set) = interference.get_mut(other) {
-                            insert(set, def);
+                // The variables live after the node.
+                for (at, &word) in (0..).step_by(64).zip(live) {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let other = at + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let differ = own == 0 || values.get(other).copied().unwrap_or(0) != own;
+                        if other != def && differ {
+                            if let Some(set) = interference.get_mut(def) {
+                                insert(set, other);
+                            }
+                            if let Some(set) = interference.get_mut(other) {
+                                insert(set, def);
+                            }
                         }
                     }
                 }
