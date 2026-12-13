@@ -16,6 +16,7 @@ use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::{Dominators, predecessors};
 use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Type, Unknown, Value};
 use binbun_ssa::jump::Switches;
+use binbun_ssa::pack::{Reader, Writer};
 use binbun_ssa::stack::Stack;
 
 use super::atomic::Atomics;
@@ -143,6 +144,43 @@ fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 pub(super) struct Start {
     defs: Vec<Def>,
     canon: Vec<Value>,
+}
+
+impl Start {
+    /// Writes it as [`binbun_ssa::pack`] packs a function's parts: each
+    /// definition's block (0 for none) and place, each value's copy as its
+    /// distance back from the value.
+    pub(super) fn pack(&self, out: &mut Writer) {
+        out.count(self.defs.len());
+        for def in &self.defs {
+            out.u(u64::from(def.block.wrapping_add(1)));
+            out.u(u64::from(def.pos));
+        }
+        out.count(self.canon.len());
+        for (at, canon) in (0u32..).zip(&self.canon) {
+            out.s(i64::from(at) - i64::from(canon.0));
+        }
+    }
+
+    /// What [`Self::pack`] wrote: `None` if `from` does not read that.
+    pub(super) fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        let count = from.count()?;
+        let mut defs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let block = from.u32()?.wrapping_sub(1);
+            defs.push(Def {
+                block,
+                pos: from.u32()?,
+            });
+        }
+        let count = from.count()?;
+        let mut canon = Vec::with_capacity(count);
+        for at in 0..count {
+            let at = i64::try_from(at).ok()?;
+            canon.push(Value(u32::try_from(at.checked_sub(from.s()?)?).ok()?));
+        }
+        Some(Self { defs, canon })
+    }
 }
 
 /// What a value is, as lowering sees it.

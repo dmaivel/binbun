@@ -57,6 +57,7 @@ use crate::ir::{
     Block, BlockId, Definition, Function, Inst, InstId, Op, Target, Terminator, Type, Unknown,
     Value, ValueInfo,
 };
+use crate::pack::{Reader, Writer};
 use crate::pass::{L1Env, blocks};
 
 /// What is known about a value as a stack address.
@@ -115,6 +116,84 @@ impl<'e> Analysis<Function, L1Env<'e>> for Stack {
 }
 
 impl Stack {
+    /// Writes it as [`pack`](crate::pack) packs a function's parts.
+    pub fn pack(&self, out: &mut Writer) {
+        out.count(self.offsets.len());
+        for offset in &self.offsets {
+            match *offset {
+                Offset::Unknown => out.u(0),
+                Offset::Varies => out.u(1),
+                Offset::Known(offset) => {
+                    out.u(2);
+                    out.s(offset);
+                }
+            }
+        }
+        out.bool(self.escaped);
+        out.count(self.escaping.len());
+        for &offset in &self.escaping {
+            out.s(offset);
+        }
+        out.count(self.sp);
+        out.count(self.predecessors.len());
+        for predecessors in &self.predecessors {
+            out.count(predecessors.len());
+            for &(block, index) in predecessors {
+                out.u(u64::from(block.0));
+                out.count(index);
+            }
+        }
+        out.count(self.stores.len());
+        for &stores in &self.stores {
+            out.bool(stores);
+        }
+    }
+
+    /// What [`Self::pack`] wrote: `None` if `from` does not read that.
+    pub fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        let count = from.count()?;
+        let mut offsets = Vec::with_capacity(count);
+        for _ in 0..count {
+            offsets.push(match from.u()? {
+                0 => Offset::Unknown,
+                1 => Offset::Varies,
+                2 => Offset::Known(from.s()?),
+                _ => return None,
+            });
+        }
+        let escaped = from.bool()?;
+        let count = from.count()?;
+        let mut escaping = Vec::with_capacity(count);
+        for _ in 0..count {
+            escaping.push(from.s()?);
+        }
+        let sp = usize::try_from(from.u()?).ok()?;
+        let count = from.count()?;
+        let mut predecessors = Vec::with_capacity(count);
+        for _ in 0..count {
+            let count = from.count()?;
+            let mut of = Vec::with_capacity(count);
+            for _ in 0..count {
+                let block = BlockId(from.u32()?);
+                of.push((block, usize::try_from(from.u()?).ok()?));
+            }
+            predecessors.push(of);
+        }
+        let count = from.count()?;
+        let mut stores = Vec::with_capacity(count);
+        for _ in 0..count {
+            stores.push(from.bool()?);
+        }
+        Some(Self {
+            offsets,
+            escaped,
+            escaping,
+            sp,
+            predecessors,
+            stores,
+        })
+    }
+
     /// Finds stack addresses in `function` (of an architecture that
     /// declares `declarations`), whose stack pointer is `stack_pointer` and
     /// whose calls take arguments in `arguments`.

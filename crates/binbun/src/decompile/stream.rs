@@ -8,17 +8,23 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun_decompile::data::Data;
-use binbun_decompile::lower::{self as lowering, Context, Found, Interface, SendFacts};
+use binbun_decompile::lower::{self as lowering, Context, Found, Interface, SendFacts, Started};
 use binbun_decompile::prototype::Prototypes;
 use binbun_decompile::typing::Summary;
 use binbun_loader::Image;
 use binbun_semantics::core::pass::PassStats;
+use binbun_ssa::constant::Constants;
+use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::Function;
+use binbun_ssa::jump::Switches;
+use binbun_ssa::pack::{Packed, Reader, Writer};
+use binbun_ssa::stack::Stack;
 
 use super::callers::Callers;
 use super::pool::Pool;
 use super::{
-    Assumption, Assumptions, Bare, L1, Prepared, decompile_l1, with_context, with_context_reading,
+    Analysed, Assumption, Assumptions, Bare, L1, Prepared, decompile_l1, with_context,
+    with_context_reading,
 };
 use crate::cfg::{FunctionId, Program};
 use crate::summary::{Summaries, callees_first};
@@ -198,29 +204,133 @@ pub(crate) fn stream_on<'s, T: Send + 's>(
 }
 
 /// The functions' L1 one whole-program pass keeps for the next, by
-/// function, without their analyses ([`Bare`]): each function is lifted
-/// once, whatever finds its interface and then decompiles it. Taken from
-/// any thread.
+/// function, as [`Bare`] with the L1 and its analyses packed ([`Kept`]):
+/// each function is lifted once, whatever finds its interface and then
+/// decompiles it. Taken from any thread.
 #[derive(Default)]
 pub(crate) struct Lifted {
-    kept: Mutex<BTreeMap<FunctionId, Result<Bare, String>>>,
+    kept: Mutex<BTreeMap<FunctionId, Result<Kept, String>>>,
+}
+
+/// A function's [`Bare`] L1 as [`Lifted`] keeps it: the function
+/// ([`Packed`]), its analyses and what lowering found of it packed, a
+/// tenth of their memory, shared by its copies; unpacked when lifted.
+#[derive(Clone)]
+pub(crate) struct Kept {
+    /// What is packed.
+    packed: Arc<Packing>,
+    /// The counts of the L1 passes, by name.
+    passes: Vec<(&'static str, PassStats)>,
+    /// How many times each L1 analysis was computed, by type name.
+    analyses: Vec<(&'static str, usize)>,
+}
+
+/// What [`Kept`] packs.
+struct Packing {
+    /// The L1 function after the L1 passes.
+    l1: Packed,
+    /// Its analyses ([`Analysed`]) where it has them: its constants, stack
+    /// and dominators packed, and its switches.
+    analysed: Option<(Box<[u8]>, Switches)>,
+    /// What lowering found of it before reading its context
+    /// ([`Started`]), packed.
+    started: Box<[u8]>,
+}
+
+impl Kept {
+    /// `bare`, packed.
+    fn of(bare: Bare) -> Self {
+        let Bare {
+            l1,
+            passes,
+            analyses,
+            started,
+            kept,
+        } = bare;
+        let l1 = Packed::new(l1);
+        let analysed = kept.map(|analysed| {
+            let Analysed {
+                constants,
+                stack,
+                dominators,
+                switches,
+            } = *analysed;
+            let mut out = Writer::default();
+            constants.pack(&mut out);
+            stack.pack(&mut out);
+            dominators.pack(&mut out);
+            (out.bytes.into_boxed_slice(), switches)
+        });
+        let mut out = Writer::default();
+        started.pack(&mut out);
+        let started = out.bytes.into_boxed_slice();
+        Self {
+            packed: Arc::new(Packing {
+                l1,
+                analysed,
+                started,
+            }),
+            passes,
+            analyses,
+        }
+    }
+
+    /// The [`Bare`] L1 it keeps.
+    ///
+    /// # Errors
+    ///
+    /// What it packed does not unpack (it always does).
+    fn bare(self) -> Result<Bare, String> {
+        let unpacked = || "the kept L1 does not unpack".to_owned();
+        let l1 = self.packed.l1.unpack().ok_or_else(unpacked)?;
+        let kept = match &self.packed.analysed {
+            Some((bytes, switches)) => {
+                let from = &mut Reader::new(bytes);
+                let analysed = Constants::unpack(from).and_then(|constants| {
+                    Some(Analysed {
+                        constants,
+                        stack: Stack::unpack(from)?,
+                        dominators: Dominators::unpack(from)?,
+                        switches: switches.clone(),
+                    })
+                });
+                Some(Box::new(analysed.ok_or_else(unpacked)?))
+            }
+            None => None,
+        };
+        let started =
+            Started::unpack(&mut Reader::new(&self.packed.started)).ok_or_else(unpacked)?;
+        Ok(Bare {
+            l1,
+            passes: self.passes,
+            analyses: self.analyses,
+            started,
+            kept,
+        })
+    }
 }
 
 impl Lifted {
     /// The kept L1s, whatever thread panicked holding them.
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<FunctionId, Result<Bare, String>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<FunctionId, Result<Kept, String>>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keeps function `id`'s L1 `prepared` (or why it has none), without
-    /// its analyses.
+    /// Keeps function `id`'s L1 `prepared` (or why it has none), packed,
+    /// with the analyses that were its alone ([`Bare::of`]); where it is
+    /// kept already (it was lifted from there, to read), that stays.
     pub(super) fn keep(&self, id: FunctionId, prepared: Result<Prepared, String>) {
-        self.lock().insert(id, prepared.map(Bare::of));
+        if self.lock().contains_key(&id) {
+            return;
+        }
+        let kept = prepared.map(|prepared| Kept::of(Bare::of(prepared)));
+        self.lock().insert(id, kept);
     }
 
     /// Function `id` of `program` (recovered from `image`, with
-    /// `summaries`) in L1, the passes `disabled`: taken out if kept (its
-    /// analyses computed again), else lifted ([`decompile_l1`]).
+    /// `summaries`) in L1, the passes `disabled`: unpacked if kept (and
+    /// kept: [`Self::keep`] keeps it as it was), else lifted
+    /// ([`decompile_l1`]).
     pub(super) fn lift(
         &self,
         image: &Image<'_>,
@@ -229,14 +339,15 @@ impl Lifted {
         summaries: &Summaries,
         disabled: &[String],
     ) -> Result<Prepared, String> {
-        let kept = self.lock().remove(&id);
+        let kept = self.lock().get(&id).cloned();
         match kept {
-            Some(bare) => bare?.prepared(image),
+            Some(kept) => kept?.bare()?.prepared(image),
             None => decompile_l1(image, program, id, summaries, disabled),
         }
     }
 
-    /// [`Self::lift`], a kept L1 left bare.
+    /// [`Self::lift`], a kept L1 taken out (nothing lifts it again) and left
+    /// bare.
     fn l1(
         &self,
         image: &Image<'_>,
@@ -247,7 +358,7 @@ impl Lifted {
     ) -> Result<L1, String> {
         let kept = self.lock().remove(&id);
         match kept {
-            Some(bare) => bare.map(L1::Bare),
+            Some(kept) => kept.and_then(Kept::bare).map(L1::Bare),
             None => decompile_l1(image, program, id, summaries, disabled).map(L1::Prepared),
         }
     }

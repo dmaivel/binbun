@@ -21,6 +21,8 @@
 //! - [`stack`]: stack slots, and what loads from them read; checks that a
 //!   stack address is canonical made jumps
 //!   ([`AssumeCanonical`](stack::AssumeCanonical)).
+//! - [`pack`]: a function in a compact byte form, to keep many between
+//!   whole-program passes.
 //! - [`pass`]: the environment ([`pass::L1Env`]) in which these analyses
 //!   and passes run under [`binbun_semantics::core::pass`]'s manager.
 //! - [`summary`]: a function's effect on its caller.
@@ -44,6 +46,7 @@ pub mod interpret;
 pub mod ir;
 pub mod jump;
 pub mod locations;
+pub mod pack;
 pub mod pass;
 pub mod stack;
 pub mod summary;

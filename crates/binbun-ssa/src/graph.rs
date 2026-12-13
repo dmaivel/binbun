@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use binbun_semantics::core::pass::{Analyses, Analysis};
 
 use crate::ir::{BlockId, Function};
+use crate::pack::{Reader, Writer};
 use crate::pass::L1Env;
 
 /// Each block's predecessors: the predecessor and the position of the edge
@@ -42,6 +43,28 @@ impl<'e> Analysis<Function, L1Env<'e>> for Dominators {
 }
 
 impl Dominators {
+    /// Writes it as [`pack`](crate::pack) packs a function's parts.
+    pub fn pack(&self, out: &mut Writer) {
+        out.count(self.idom.len());
+        for idom in &self.idom {
+            out.u(idom.map_or(0, |idom| idom as u64 + 1));
+        }
+    }
+
+    /// What [`Self::pack`] wrote: `None` if `from` does not read that.
+    pub fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        let count = from.count()?;
+        let mut idom = Vec::with_capacity(count);
+        for _ in 0..count {
+            idom.push(match from.u()? {
+                0 => None,
+                block => Some(usize::try_from(block - 1).ok()?),
+            });
+        }
+        let walk = walk(&idom);
+        Some(Self { idom, walk })
+    }
+
     /// Cooper, Harvey and Kennedy's iteration ("A Simple, Fast Dominance
     /// Algorithm") over the blocks in reverse postorder.
     pub fn new(function: &Function) -> Self {
