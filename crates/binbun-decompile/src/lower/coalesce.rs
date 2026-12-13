@@ -476,18 +476,7 @@ impl Lowering<'_, '_> {
 
     /// Liveness of the values in `classes`, or `None` past the budget.
     fn liveness(&self, classes: &Classes, steps: &mut u64) -> Option<Liveness> {
-        let mut index = vec![NO_INDEX; self.l1.values.len()];
-        let mut count = 0;
-        for value in classes
-            .sets
-            .iter()
-            .flat_map(|class| class.members.iter().copied())
-        {
-            if let Some(slot) = index.get_mut(value.0 as usize) {
-                *slot = count;
-            }
-            count += 1;
-        }
+        let (index, count) = dense_index(classes, self.l1.values.len());
         let words = count.div_ceil(64);
         let blocks = self.l1.blocks.len();
         let uses = self.block_uses();
@@ -589,4 +578,22 @@ impl Lowering<'_, '_> {
             intervals: self.intervals(),
         })
     }
+}
+
+/// Each of `classes`' members numbered from 0 in turn, by value (of
+/// `values`; [`NO_INDEX`] for the others), and how many.
+fn dense_index(classes: &Classes, values: usize) -> (Vec<usize>, usize) {
+    let mut index = vec![NO_INDEX; values];
+    let mut count = 0;
+    for value in classes
+        .sets
+        .iter()
+        .flat_map(|class| class.members.iter().copied())
+    {
+        if let Some(slot) = index.get_mut(value.0 as usize) {
+            *slot = count;
+        }
+        count += 1;
+    }
+    (index, count)
 }
