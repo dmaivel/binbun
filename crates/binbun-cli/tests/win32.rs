@@ -253,6 +253,7 @@ fn win32_imports_have_the_embedded_prototypes() {
     assert!(c.contains("#ifndef MB_OK\n#define MB_OK 0\n#endif"), "{c}");
     assert_eq!(parameters(&c, "CreateFileW"), 7, "{c}");
     assert_eq!(parameters(&c, "CreateWindowExW"), 12, "{c}");
-    // No database directory was made.
-    assert!(!home.exists());
+    // No database directory was made (the analysis cache is).
+    assert!(!home.join(".cache").join("binbun-typedb").exists());
+    assert!(home.join("cache").join("binbun").join("analyses").exists());
 }

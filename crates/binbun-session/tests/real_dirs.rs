@@ -10,7 +10,9 @@
 //! and `LOCALAPPDATA`) an empty directory of its own, and the overrides
 //! (`BINBUN_HOME`, the XDG variables) unset, so that whatever a test
 //! writes where binbun keeps the user's files lands there instead. It
-//! must stay empty.
+//! must stay empty, but for the analysis cache
+//! ([`binbun_paths::Place::Analyses`]: what opening a binary computes,
+//! kept for the next opening; no user's file).
 //!
 //! The binaries are the newest built beside this one (`cargo test`
 //! builds every test target of the crate before running any).
@@ -19,6 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
+
+use binbun_paths::{Place, Platform};
 
 /// The variables binbun's folders are found under, on any platform.
 const BASES: [&str; 4] = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
@@ -142,7 +146,22 @@ fn no_test_writes_the_real_config_or_data_directories() {
             ));
         }
     }
-    let written = everything_under(&home);
+    // The analysis cache, the folders holding it, and the tag binbun's
+    // cache folder takes with it.
+    let analyses = Place::Analyses
+        .path_in(Platform::CURRENT, |name| {
+            BASES.contains(&name).then(|| home.clone().into_os_string())
+        })
+        .unwrap();
+    let written: Vec<PathBuf> = everything_under(&home)
+        .into_iter()
+        .filter(|path| {
+            let path = home.join(path);
+            !analyses.starts_with(&path)
+                && !path.starts_with(&analyses)
+                && analyses.parent().map(|cache| cache.join("CACHEDIR.TAG")) != Some(path)
+        })
+        .collect();
     assert!(
         written.is_empty(),
         "tests wrote where binbun keeps the user's files (here under {}): {written:#?}",
