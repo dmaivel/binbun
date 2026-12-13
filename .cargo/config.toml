@@ -1,2 +1,11 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# jemalloc's configuration built into the executables that use it (the
+# `binbun` command and the GUI's): 4 arenas instead of 4 per CPU, so
+# what one worker thread frees another reuses (decompiling a whole
+# program: peak memory a quarter to a third lower, no measured cost). A
+# JEMALLOC_SYS_WITH_MALLOC_CONF of the environment wins; _RJEM_MALLOC_CONF
+# overrides it when the program runs.
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = { value = "narenas:4", force = false }
