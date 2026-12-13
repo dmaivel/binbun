@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{OnceCell, RefCell};
 use core::hash::{Hash, Hasher};
 
 use binbun_ast::types::{TypeId, Types};
@@ -260,6 +260,9 @@ pub(super) struct Lowering<'a, 'c> {
     /// What [`Self::needed_from`] found, while the caller says nothing it
     /// reads changes ([`Self::remember_needed`]).
     pub(super) needed_memo: RefCell<Option<Vec<(Passing, NeededFrom)>>>,
+    /// Whether the function has a float comparison
+    /// ([`binbun_ssa::condition::compares_floats`]), once asked.
+    pub(super) compares_floats: OnceCell<bool>,
 }
 
 /// The most passes seeing through copies takes.
@@ -337,6 +340,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug_counts,
             user,
             needed_memo: _,
+            compares_floats: _,
         } = self;
         Lowered {
             preds,
@@ -441,6 +445,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug_counts,
             user,
             needed_memo: RefCell::new(None),
+            compares_floats: OnceCell::new(),
         }
     }
 }
@@ -514,6 +519,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             debug_counts: DebugCounts::default(),
             user: UserStated::default(),
             needed_memo: RefCell::new(None),
+            compares_floats: OnceCell::new(),
         };
         // Each value's definition and what it is a copy of read only the
         // function and its analyses: found once, kept with the analyses,

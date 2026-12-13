@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use binbun_ast::ir::Origin;
 use binbun_ast::types::{Evidence, TypeId};
 use binbun_semantics::ir::{Binary, LaneOp, RegisterId};
-use binbun_ssa::condition::{FloatRelation, comparison, float_relation};
+use binbun_ssa::condition::{FloatRelation, compares_floats, comparison, float_relation};
 use binbun_ssa::implied::{Key, zero_test};
 use binbun_ssa::ir::{BlockId, Definition, InstId, Op, Terminator, Value};
 use binbun_ssa::stack::{authenticated_entry, entry_value, top_byte_view};
@@ -233,6 +233,12 @@ impl Lowering<'_, '_> {
     /// outcomes of one float comparison and 0 for the others, however
     /// the flags it left were combined ([`float_relation`]).
     pub(super) fn float_relation(&self, v: Value) -> Option<FloatRelation> {
+        if !*self
+            .compares_floats
+            .get_or_init(|| compares_floats(self.l1))
+        {
+            return None;
+        }
         float_relation(self.l1, self.constants, v)
     }
 

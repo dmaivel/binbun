@@ -375,6 +375,22 @@ pub fn float_relation(
     })
 }
 
+/// Whether `function` has a float comparison [`float_relation`] can find
+/// (of one lane, giving a value): without one, it finds none.
+pub fn compares_floats(function: &Function) -> bool {
+    function.insts.iter().any(|inst| {
+        matches!(
+            inst.op,
+            Op::Float {
+                op: FloatOp::Compare { .. },
+                lanes: 1,
+                output: FloatOutput::Value,
+                ..
+            }
+        )
+    })
+}
+
 /// The values `value` is computed from by pure operations, operands
 /// first, into `cone`, down to constants and to one float comparison of
 /// one lane (`compare`); `None` if it is computed from anything else, or
