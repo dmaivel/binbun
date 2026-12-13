@@ -1405,7 +1405,8 @@ pub fn summarise(
 ) -> Result<(Found, Option<Summary>), LowerError> {
     let ahead = lower_ahead(function, facts, context)?;
     let solved = solve_ahead(function, facts, context, ahead);
-    Ok(round_ahead(function, facts, context, solved))
+    let (found, summary, _) = round_ahead(function, facts, context, solved);
+    Ok((found, summary))
 }
 
 /// What [`summarise`] finds of a function before solving its types
@@ -1527,20 +1528,21 @@ pub fn solve_ahead(
 
 /// The rest of [`summarise`] for `function` (with its analyses `facts`)
 /// `solved` ahead: its types rounded under `context`'s structs, which has
-/// the interfaces [`lower_ahead`] read.
+/// the interfaces [`lower_ahead`] read; with the lowering it is through
+/// with ([`Spent`]).
 pub fn round_ahead(
     function: &Function,
     facts: &Facts,
     context: &Context<'_>,
     solved: SolvedAhead,
-) -> (Found, Option<Summary>) {
+) -> (Found, Option<Summary>, Spent) {
     let SolvedAhead {
         found,
         summary,
         lowered,
         ..
     } = solved;
-    let lowering = facts::Lowering::from_parts(function, facts, context, lowered);
+    let mut lowering = facts::Lowering::from_parts(function, facts, context, lowered);
     let typed::SolvedTypes {
         arguments,
         structs,
@@ -1558,7 +1560,23 @@ pub fn round_ahead(
             ..found
         },
         summary,
+        Spent {
+            _lowering: lowering.into_parts(),
+        },
     )
+}
+
+/// A lowering [`round_ahead`] is through with, to drop: where it is
+/// dropped is where its memory is freed (best on a thread with nothing
+/// else to do; the thread that allocated it frees it fastest).
+pub struct Spent {
+    _lowering: facts::Lowered,
+}
+
+impl fmt::Debug for Spent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spent").finish_non_exhaustive()
+    }
 }
 
 /// Why the type solver types `values` of `function` as it does

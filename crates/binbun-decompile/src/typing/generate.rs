@@ -198,7 +198,44 @@ pub(crate) struct View<'a> {
     pub(crate) user_slots: Vec<(usize, TypeId)>,
 }
 
+/// What a [`View`] has of its own (not borrowed from its lowering and
+/// context): made once, it serves every view of a lowering that has not
+/// changed since ([`View::into_parts`]).
+pub(crate) struct ViewParts {
+    pub(crate) shapes: Vec<Option<Shape>>,
+    pub(crate) evolutions: Evolutions,
+    pub(crate) variables: Vec<bool>,
+    pub(crate) slots: Vec<Option<u16>>,
+    pub(crate) reached: Vec<bool>,
+    pub(crate) nulls: BTreeSet<(Value, Value)>,
+    pub(crate) stores: Vec<InstId>,
+    pub(crate) conditions: Vec<Value>,
+    pub(crate) calls: Vec<Call>,
+    pub(crate) parameters: Vec<Parameter>,
+    pub(crate) returns: Returns,
+    pub(crate) user_values: Vec<(Value, TypeId)>,
+    pub(crate) user_slots: Vec<(usize, TypeId)>,
+}
+
 impl View<'_> {
+    /// What it has of its own, but [`Self::codes`] (rounding's).
+    pub(crate) fn into_parts(self) -> ViewParts {
+        ViewParts {
+            shapes: self.shapes,
+            evolutions: self.evolutions,
+            variables: self.variables,
+            slots: self.slots,
+            reached: self.reached,
+            nulls: self.nulls,
+            stores: self.stores,
+            conditions: self.conditions,
+            calls: self.calls,
+            parameters: self.parameters,
+            returns: self.returns,
+            user_values: self.user_values,
+            user_slots: self.user_slots,
+        }
+    }
     /// `v` with copies seen through.
     pub(crate) fn canonical(&self, v: Value) -> Value {
         self.canon.get(v.0 as usize).copied().unwrap_or(v)

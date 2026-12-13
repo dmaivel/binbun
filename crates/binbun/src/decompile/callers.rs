@@ -234,7 +234,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use binbun_decompile::data::Data;
 use binbun_decompile::lower::{
-    Ahead, Context, Convention, Found, Interface, Passed, Read, SolvedAhead, solve_ahead,
+    Ahead, Context, Convention, Found, Interface, Passed, Read, SolvedAhead, Spent, solve_ahead,
 };
 use binbun_decompile::mapping::Source;
 use binbun_decompile::prototype::{AllocSize, Prototypes};
@@ -954,7 +954,11 @@ impl<'s> Lowerer<'s> {
                 return;
             };
             Arc::make_mut(&mut known.callers.schemes).visit(entry);
-            let Some((mut function, summary)) = self.summarised(id, entry, arrived, &known) else {
+            let (summarised, through) = self.summarised(id, entry, arrived, &known);
+            // Freed on a worker (whose memory most of it is), off this
+            // thread, which the sweep waits on.
+            pool.spawn(0, move |_| drop(through));
+            let Some((mut function, summary)) = summarised else {
                 whole.extend(targets(program, id));
                 return;
             };
@@ -1136,20 +1140,21 @@ impl<'s> Lowerer<'s> {
     /// ([`round_ahead`]); lowered and solved again on this thread where
     /// they failed there, or an interface or scheme of its callees they
     /// read is not `known`'s ([`read_alike`], [`schemes_alike`]). `None`
-    /// where it has no L1 or lowering fails. Its L1 is kept.
+    /// where it has no L1 or lowering fails. Its L1 is kept. With what it
+    /// is through with, to drop.
     fn summarised(
         self,
         id: FunctionId,
         entry: u64,
         arrived: Arrived,
         known: &Interfaces,
-    ) -> Option<(Found, Option<Summary>)> {
+    ) -> (Option<(Found, Option<Summary>)>, Through) {
         let Arrived { read, schemes, l1 } = arrived;
         let (moved, solved) = match l1 {
             Ok(l1) => l1,
             Err(error) => {
                 self.lifted.keep(id, Err(error));
-                return None;
+                return (None, Through::default());
             }
         };
         let prepared = moved.prepared();
@@ -1179,7 +1184,7 @@ impl<'s> Lowerer<'s> {
                 )
             }),
         };
-        let summarised = solved
+        let rounded = solved
             .and_then(|solved| {
                 round_ahead(
                     self.image,
@@ -1192,7 +1197,16 @@ impl<'s> Lowerer<'s> {
             })
             .ok();
         self.lifted.keep(id, Ok(prepared));
-        summarised
+        let (summarised, lowering) = match rounded {
+            Some((found, summary, spent)) => (Some((found, summary)), Some(spent)),
+            None => (None, None),
+        };
+        let through = Through {
+            _lowering: lowering,
+            _read: read,
+            _schemes: Some(schemes),
+        };
+        (summarised, through)
     }
 
     /// What each function of `work` (in `order`, at their `place`s
@@ -1366,6 +1380,16 @@ impl<'s> Lowerer<'s> {
             }
         });
     }
+}
+
+/// What the sweep is through with of a function once it rounded its
+/// types ([`Lowerer::summarised`]), to drop: its lowering, and the
+/// interfaces and schemes it arrived with.
+#[derive(Default)]
+struct Through {
+    _lowering: Option<Spent>,
+    _read: Reading,
+    _schemes: Option<Box<Schemes>>,
 }
 
 /// `mutex`'s value, whatever thread panicked holding it.

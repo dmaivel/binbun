@@ -18,7 +18,7 @@ use super::needed::Role;
 use crate::mapping::Source;
 use crate::typing::{
     self, Arguments, Call, Declared, Evolutions, Explained, Members, Parameter, Returns, Shape,
-    Solved, Sort, Summary, View,
+    Solved, Sort, Summary, View, ViewParts,
 };
 
 /// What [`Lowering::round_solved`] rounds of what
@@ -37,7 +37,10 @@ pub(super) struct SolvedTypes {
 impl Lowering<'_, '_> {
     /// Generation and solving (after folding).
     pub(super) fn solve_types(&mut self) {
-        let solved = typing::solve(&self.typing_view());
+        let view = self.typing_view();
+        let solved = typing::solve(&view);
+        let parts = view.into_parts();
+        self.view = Some(parts);
         match solved {
             Ok(solved) => self.solved = Some(solved),
             Err(outcome) => self.typing = outcome,
@@ -60,7 +63,8 @@ impl Lowering<'_, '_> {
             .ok()
             .and_then(|solved| typing::summary(&view, solved));
         let callees: BTreeSet<u64> = view.calls.iter().filter_map(|call| call.callee).collect();
-        drop(view);
+        let parts = view.into_parts();
+        self.view = Some(parts);
         match solved {
             Ok(solved) => self.solved = Some(solved),
             Err(outcome) => self.typing = outcome,
@@ -71,7 +75,17 @@ impl Lowering<'_, '_> {
     /// What [`Self::solve_scheme`] solved rounded ([`SolvedTypes`]; empty
     /// unless solved), of one rounding view of this lowering
     /// ([`Self::rounding_view`]).
-    pub(super) fn round_solved(&self) -> SolvedTypes {
+    pub(super) fn round_solved(&mut self) -> SolvedTypes {
+        if self.solved.is_none() {
+            return SolvedTypes {
+                arguments: Arguments::new(),
+                structs: typing::Contribution::default(),
+                signature: typing::FunctionTypes::default(),
+            };
+        }
+        let mut types = self.types.clone();
+        let parts = self.view.take().unwrap_or_else(|| self.view_parts());
+        let view = self.rounding_view(parts, &mut types);
         let Some(solved) = self.solved.as_ref() else {
             return SolvedTypes {
                 arguments: Arguments::new(),
@@ -79,8 +93,6 @@ impl Lowering<'_, '_> {
                 signature: typing::FunctionTypes::default(),
             };
         };
-        let mut types = self.types.clone();
-        let view = self.rounding_view(&mut types);
         SolvedTypes {
             arguments: typing::arguments(&view, solved, &mut types.clone()),
             structs: self.contribution(&view, solved, &mut types.clone()),
@@ -184,13 +196,21 @@ impl Lowering<'_, '_> {
     /// Per L1 value: what [`Self::solve_types`] solved rounds it to alone,
     /// where it is a pointer-wide variable (nothing unless solved), for
     /// coalescing.
-    pub(super) fn sorts(&self) -> Vec<Option<Sort>> {
-        let Some(solved) = self.solved.as_ref() else {
+    pub(super) fn sorts(&mut self) -> Vec<Option<Sort>> {
+        if self.solved.is_none() {
             return Vec::new();
-        };
+        }
         let mut types = self.types.clone();
-        let view = self.rounding_view(&mut types);
-        typing::sorts(&view, solved, &mut types)
+        let parts = self.view.take().unwrap_or_else(|| self.view_parts());
+        let view = self.rounding_view(parts, &mut types);
+        let sorts = self
+            .solved
+            .as_ref()
+            .map(|solved| typing::sorts(&view, solved, &mut types))
+            .unwrap_or_default();
+        let parts = view.into_parts();
+        self.view = Some(parts);
+        sorts
     }
 
     /// Rounding of what [`Self::solve_types`] solved, for the classes
@@ -225,7 +245,8 @@ impl Lowering<'_, '_> {
             })
             .collect();
         let mut types = self.types.clone();
-        let view = self.rounding_view(&mut types);
+        let parts = self.view.take().unwrap_or_else(|| self.view_parts());
+        let view = self.rounding_view(parts, &mut types);
         let (rounded, outcome) = typing::round(&view, &solved, &members, &mut types);
         self.types = types;
         self.typed = Some(rounded);
@@ -235,8 +256,8 @@ impl Lowering<'_, '_> {
     /// What rounding reads: [`Self::typing_view`] with the code types of
     /// the functions whose addresses are kept constants (interned in
     /// `types`), each with whether it is the convention's guess.
-    fn rounding_view(&self, types: &mut Types) -> View<'_> {
-        let mut view = self.typing_view();
+    fn rounding_view(&self, parts: ViewParts, types: &mut Types) -> View<'_> {
+        let mut view = self.view_of(parts);
         view.codes = self.codes(&view, types);
         view
     }
@@ -257,8 +278,17 @@ impl Lowering<'_, '_> {
             .collect()
     }
 
-    /// What typing reads of this lowering.
-    fn typing_view(&self) -> View<'_> {
+    /// What typing reads of this lowering: the view's own parts kept
+    /// ([`Self::view`]) where it has not changed since they were made,
+    /// else made.
+    fn typing_view(&mut self) -> View<'_> {
+        let parts = self.view.take().unwrap_or_else(|| self.view_parts());
+        self.view_of(parts)
+    }
+
+    /// What a view of this lowering has of its own
+    /// ([`typing::ViewParts`]).
+    fn view_parts(&self) -> ViewParts {
         let slots = self
             .frame
             .slots
@@ -272,13 +302,7 @@ impl Lowering<'_, '_> {
         let shapes = self.shapes();
         let nulls = self.null_arguments(&shapes);
         let returns = self.typing_returns(&parts, &nulls);
-        View {
-            l1: self.l1,
-            constants: self.constants,
-            types: &self.types,
-            data: self.cx.data,
-            functions: self.cx.functions,
-            canon: &self.canon,
+        ViewParts {
             shapes,
             nulls,
             evolutions: Evolutions::new(
@@ -296,18 +320,11 @@ impl Lowering<'_, '_> {
                 .collect(),
             slots,
             reached: self.frame.slots.iter().map(|slot| slot.reached).collect(),
-            dominators: self.dominators,
-            slot_of: &self.frame.accesses,
             stores: self.lowered_stores(),
             conditions: self.conditions(),
-            switches: self.switches,
             calls: self.typing_calls(&parts),
             parameters: self.typing_parameters(&parts),
             returns,
-            codes: BTreeMap::new(),
-            schemes: self.cx.schemes,
-            specialised: self.cx.specialised,
-            specialisations: self.cx.specialisations,
             user_values: self
                 .user
                 .values
@@ -328,6 +345,53 @@ impl Lowering<'_, '_> {
                         .map(|ty| (index, ty))
                 })
                 .collect(),
+        }
+    }
+
+    /// The view of this lowering whose own parts are `parts`.
+    fn view_of(&self, parts: ViewParts) -> View<'_> {
+        let ViewParts {
+            shapes,
+            evolutions,
+            variables,
+            slots,
+            reached,
+            nulls,
+            stores,
+            conditions,
+            calls,
+            parameters,
+            returns,
+            user_values,
+            user_slots,
+        } = parts;
+        View {
+            l1: self.l1,
+            constants: self.constants,
+            types: &self.types,
+            data: self.cx.data,
+            functions: self.cx.functions,
+            canon: &self.canon,
+            shapes,
+            nulls,
+            evolutions,
+            variables,
+            slots,
+            reached,
+            dominators: self.dominators,
+            slot_of: &self.frame.accesses,
+            stores,
+            conditions,
+            switches: self.switches,
+            calls,
+            parameters,
+            returns,
+            codes: BTreeMap::new(),
+            schemes: self.cx.schemes,
+            specialised: self.cx.specialised,
+            specialisations: self.cx.specialisations,
+            user_values,
+            user_slots,
         }
     }
 

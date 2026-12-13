@@ -411,7 +411,8 @@ pub(super) fn lower_ahead(
 /// The rest of [`lower_ahead`]'s function `prepared`, its types `solved`
 /// ([`lowering::solve_ahead`]): rounded under the interfaces and structs
 /// `known` ([`lowering::round_ahead`]), which has the same interfaces of
-/// its callees as lowering it read.
+/// its callees as lowering it read; with the lowering it is through with
+/// ([`lowering::Spent`]).
 ///
 /// # Errors
 ///
@@ -423,7 +424,7 @@ pub(super) fn round_ahead(
     data: &dyn Data,
     known: &Interfaces,
     solved: lowering::SolvedAhead,
-) -> Result<(Found, Option<Summary>), String> {
+) -> Result<(Found, Option<Summary>, lowering::Spent), String> {
     with_context(
         image,
         prepared.l1.entry,

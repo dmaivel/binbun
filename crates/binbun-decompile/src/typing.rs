@@ -138,7 +138,7 @@ pub use classes::{Classes, CxxClass};
 pub(crate) use declared::Declared;
 pub(crate) use evolution::Evolutions;
 pub use explain::{BOUNDS, BoundShape, Clue, Explained, REASONS};
-pub(crate) use generate::{Call, Generated, Parameter, Returns, Shape, View};
+pub(crate) use generate::{Call, Generated, Parameter, Returns, Shape, View, ViewParts};
 pub use globals::{
     GlobalClue, GlobalSource, GlobalType, Globals, Kind, Seen, Shape as GlobalShape,
 };

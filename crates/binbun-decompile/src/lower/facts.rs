@@ -29,7 +29,7 @@ use super::{
 };
 use crate::mapping::Source;
 use crate::prototype::{DebugStated, SystemCall, UserStated};
-use crate::typing::{Outcome, Rounded, Solved};
+use crate::typing::{Outcome, Rounded, Solved, ViewParts};
 
 /// Where a value is defined: a block and a position in it (0: the block's
 /// parameters; `k + 1`: its instruction `k`; then the terminator, then the
@@ -226,6 +226,10 @@ pub(super) struct Lowering<'a, 'c> {
     /// ([`Self::null_arguments`]): the edge's copy is of 0, and the two
     /// share no variable.
     pub(super) nulls: BTreeSet<(Value, Value)>,
+    /// What the last view of typing had of its own
+    /// ([`typing::ViewParts`]), kept while the lowering does not change
+    /// what it reads (from solving through coalescing's sorts).
+    pub(super) view: Option<ViewParts>,
     /// Copies emitted on edges.
     pub(super) copies: usize,
     /// The solver's constraints, solved, between folding and rounding.
@@ -277,6 +281,7 @@ pub struct Lowered {
     needed: Needed,
     classes: Classes,
     nulls: BTreeSet<(Value, Value)>,
+    view: Option<ViewParts>,
     copies: usize,
     solved: Option<Solved>,
     typed: Option<Rounded>,
@@ -315,6 +320,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             needed,
             classes,
             nulls,
+            view,
             copies,
             solved,
             typed,
@@ -343,6 +349,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             needed,
             classes,
             nulls,
+            view,
             copies,
             solved,
             typed,
@@ -381,6 +388,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             needed,
             classes,
             nulls,
+            view,
             copies,
             solved,
             typed,
@@ -415,6 +423,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             needed,
             classes,
             nulls,
+            view,
             copies,
             solved,
             typed,
@@ -486,6 +495,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
             needed: Needed::default(),
             classes: Classes::default(),
             nulls: BTreeSet::new(),
+            view: None,
             copies: 0,
             solved: None,
             typed: None,

@@ -223,7 +223,11 @@ impl Lowering<'_, '_> {
     pub(super) fn coalesce(&mut self) {
         let mut classes = self.singletons();
         let sorts = self.sorts();
-        self.nulls = self.null_arguments(&self.shapes());
+        // The view's, which made them of the lowering as it is.
+        self.nulls = match &self.view {
+            Some(parts) => parts.nulls.clone(),
+            None => self.null_arguments(&self.shapes()),
+        };
         let mut steps = 0u64;
         let merged = self
             .liveness(&classes, &mut steps)
@@ -234,6 +238,8 @@ impl Lowering<'_, '_> {
             classes.over_budget = true;
         }
         self.classes = classes;
+        // Typing's view reads the classes.
+        self.view = None;
     }
 
     /// Each value with a variable in a class of its own.
