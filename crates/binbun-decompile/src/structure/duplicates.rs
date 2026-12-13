@@ -63,6 +63,10 @@ const BUDGET: u32 = 256;
 /// How many blocks that only jump a [`way`] passes.
 const THROUGH: usize = 16;
 
+/// A [`way`]: its statements (each with whether it is a block's code),
+/// the block it comes to, and whether it passed a block.
+type Route = (Vec<(StmtId, bool)>, u32, bool);
+
 /// Blocks whose decision is the same test ([the module](self)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Duplicates {
@@ -113,6 +117,10 @@ struct Test {
     /// edges' own copies.
     ways: [Vec<StmtId>; 2],
     lifted: Vec<StmtId>,
+    /// Whether a way passes a block (which, an L1 block of its own, may
+    /// do on one path what it does not on another: the structure check
+    /// refuses a joined test over it).
+    passes: bool,
     targets: [u32; 2],
     temps: BTreeMap<VarId, ExprId>,
 }
@@ -152,7 +160,8 @@ pub(super) fn join(function: &mut Function, cfg: &mut Cfg) -> usize {
     for class in &classes {
         let chosen = chosen(&tests, class);
         let set = duplicates(function, cfg, &chosen);
-        if !set.checkable || cyclic(&successors, &set) {
+        if !set.checkable || cyclic(&successors, &set) || chosen.iter().any(|(test, _)| test.passes)
+        {
             continue;
         }
         let Some(lifted) = chosen
@@ -354,7 +363,9 @@ fn classes(function: &Function, cfg: &Cfg) -> (Vec<Test>, Vec<Vec<(usize, bool)>
             continue;
         };
         let route = |edge: &Edge| way(function, cfg, &predecessors, edge);
-        let (Some((then_way, yes)), Some((else_way, no))) = (route(then), route(otherwise)) else {
+        let (Some((then_way, yes, then_passes)), Some((else_way, no, else_passes))) =
+            (route(then), route(otherwise))
+        else {
             continue;
         };
         let temps = temporaries(function, &node.code, &reads);
@@ -370,6 +381,7 @@ fn classes(function: &Function, cfg: &Cfg) -> (Vec<Test>, Vec<Vec<(usize, bool)>
             condition: *condition,
             ways,
             lifted,
+            passes: then_passes || else_passes,
             targets: [yes, no],
             temps,
         });
@@ -492,16 +504,12 @@ fn one_block(origins: &[Origin]) -> Option<BlockId> {
 /// copy), and the block it comes to; past the blocks that only jump
 /// (at most [`THROUGH`]), of no code or of copies a block entered only
 /// from one place (`predecessors` counts each block's) has.
-fn way(
-    function: &Function,
-    cfg: &Cfg,
-    predecessors: &[usize],
-    edge: &Edge,
-) -> Option<(Vec<(StmtId, bool)>, u32)> {
+fn way(function: &Function, cfg: &Cfg, predecessors: &[usize], edge: &Edge) -> Option<Route> {
     let mut statements: Vec<(StmtId, bool)> = edge.copies.iter().map(|&id| (id, false)).collect();
     let To::Node(mut node) = edge.target else {
         return None;
     };
+    let mut passes = false;
     for _ in 0..THROUGH {
         let Some(Node {
             code,
@@ -522,8 +530,9 @@ fn way(
         statements.extend(code.iter().map(|&id| (id, true)));
         statements.extend(next.copies.iter().map(|&id| (id, false)));
         node = after;
+        passes = true;
     }
-    Some((statements, node))
+    Some((statements, node, passes))
 }
 
 /// Whether statement `id` is a copy a way may pass: an assignment to a

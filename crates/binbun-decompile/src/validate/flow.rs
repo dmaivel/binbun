@@ -93,17 +93,14 @@
 //! - The code on each way is the same for every block: the blocks L2 has
 //!   no node of that a way passes on its way (contracted) and that do
 //!   something are the same blocks for each. A passed block does nothing
-//!   when it jumps and makes no call, system call, intrinsic or landing
-//!   (what it computes, loads and stores is data, as the arguments it
-//!   passes are, and the differential's, as for any block contracted: a
-//!   frame spill lowering made a variable of, a copy the compiler put on
-//!   each path), or when every instruction of it computes a value alone
-//!   and none of those values is used anywhere else (no other block's
-//!   instruction, no decision, no argument passed on, no exit state): the
-//!   no-assumption C's check that a constant jump target is canonical,
-//!   its trap branch folded, which each duplicated path has a copy of; a
-//!   block with no instructions. A block that calls, or decides on a
-//!   value (a branch L2 has no node of whose ways meet), does something.
+//!   when every instruction of it computes a value alone (no load,
+//!   store, call, system call, intrinsic or landing) and none of those
+//!   values is used anywhere else (no other block's instruction, no
+//!   decision, no argument passed on, no exit state): the no-assumption C's
+//!   check that a constant jump target is canonical, its trap branch
+//!   folded, which each duplicated path has a copy of; a block with no
+//!   instructions. A block that loads, stores, calls, or decides on a
+//!   value (a branch L2 has no node of whose ways meet) does something.
 //!   The values each block passes its target (block arguments) are not
 //!   compared: one block's are not another's, and whether L2's copies on
 //!   the shared way are each block's is the differential check's.
@@ -564,25 +561,19 @@ impl L1<'_> {
         code
     }
 
-    /// Whether block `id` does nothing to control flow: it jumps and no
-    /// instruction of it calls, makes a system call, an intrinsic or a
-    /// landing (what it computes, loads and stores is data, as the
-    /// arguments it passes are: where L2 has it, and that it has it, is
-    /// the differential check's, as for any block contracted: a frame
-    /// spill lowering made a variable of, a copy the compiler put on each
-    /// path); or every instruction of it computes a value alone and none
-    /// of those values is used past its instructions: by no other block's
-    /// instruction, no terminator (its own included: no decision on them,
-    /// no argument passed on) and no exit state, so that what it computes
-    /// reaches nothing, whichever way it is passed (the no-assumption C's
-    /// check that a constant jump target is canonical, its trap branch
-    /// folded; a block of no instructions).
+    /// Whether block `id` does nothing: every instruction of it computes a
+    /// value alone (no load, store, call, system call, intrinsic or
+    /// landing), and none of those values is used past its instructions:
+    /// by no other block's instruction, no terminator (its own included:
+    /// no decision on them, no argument passed on) and no exit state. What
+    /// such a block computes reaches nothing, whichever way it is passed
+    /// (the no-assumption C's check that a constant jump target is canonical,
+    /// its trap branch folded; a block of no instructions).
     fn inert(&self, id: BlockId) -> bool {
         let l1 = self.function;
         let Some(block) = l1.block(id) else {
             return false;
         };
-        let jumps = matches!(block.terminator, Terminator::Jump(_));
         let mut results = BTreeSet::new();
         for inst in block.insts.iter().filter_map(|&inst| l1.inst(inst)) {
             match inst.op {
@@ -597,7 +588,6 @@ impl L1<'_> {
                 | Op::Select { .. }
                 | Op::Lanes { .. }
                 | Op::Float { .. } => results.extend(inst.results.iter().copied()),
-                Op::Load { .. } | Op::Store { .. } if jumps => {}
                 Op::Load { .. }
                 | Op::Store { .. }
                 | Op::Intrinsic { .. }
@@ -606,7 +596,7 @@ impl L1<'_> {
                 | Op::Landing { .. } => return false,
             }
         }
-        if results.is_empty() || jumps {
+        if results.is_empty() {
             return true;
         }
         let own: BTreeSet<InstId> = block.insts.iter().copied().collect();

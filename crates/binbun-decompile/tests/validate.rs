@@ -1520,6 +1520,11 @@ fn structure_catches_duplicates_going_different_ways() {
     // the other way round.
     let mismatch = structure(&joined_l1(Duplicate::Swapped), &l2).unwrap_err();
     assert!(mismatch.message.contains("other way"), "{mismatch}");
+    // `k`'s true edge stores 9 on its way to block 6: an edge of `j`'s
+    // does not. Refused by the check alone, whatever the differential
+    // reaches.
+    let mismatch = structure(&joined_l1(Duplicate::ExtraCopy), &l2).unwrap_err();
+    assert!(mismatch.message.contains("block 8"), "{mismatch}");
 }
 
 /// A block the test stands for must have exactly its two successors: one
@@ -1752,19 +1757,15 @@ fn structure_takes_a_duplicate_crossed_where_the_test_records_it() {
     assert!(!report.passed(), "{report:?}");
 }
 
-/// A way passing a block that only computes values and jumps is the same
-/// as one passing nothing to control flow. One passing a block that
-/// stores (`k`'s true edge stores 9 on its way to block 6, `j`'s does
-/// not) is too, as any block L2 has nothing of: that the store is lost
-/// is the differential's to catch.
+/// A way passing a block whose instructions compute values nothing
+/// reads is the same as one passing nothing; one passing a block that
+/// stores is not.
 #[test]
 fn structure_sees_through_a_passed_block_that_does_nothing() {
     let l2 = joined_l2(Entry::Faithful);
     structure(&joined_l1(Duplicate::Inert), &l2).unwrap();
-    let stores = joined_l1(Duplicate::ExtraCopy);
-    structure(&stores, &l2).unwrap();
-    let report = run(&stores, &l2, &joined_mapping());
-    assert!(!report.passed(), "{report:?}");
+    let mismatch = structure(&joined_l1(Duplicate::ExtraCopy), &l2).unwrap_err();
+    assert!(mismatch.message.contains("block 8"), "{mismatch}");
 }
 
 /// A pointer register `p` and the stack pointer, 64 bits each.
