@@ -217,6 +217,7 @@ dependencies = [
  "binbun-demangle",
  "binbun-isa",
  "binbun-loader",
+ "binbun-paths",
  "binbun-print",
  "binbun-semantics",
  "binbun-sigpack",
@@ -227,6 +228,8 @@ dependencies = [
  "binbun-x86-lift",
  "blake3",
  "msvc-demangler",
+ "postcard",
+ "ruzstd",
  "serde",
  "sha2",
  "toml",
@@ -254,6 +257,7 @@ version = "0.2.0"
 dependencies = [
  "binbun-semantics",
  "binbun-ssa",
+ "serde",
 ]
 
 [[package]]
@@ -338,6 +342,7 @@ dependencies = [
  "binbun-semantics",
  "binbun-ssa",
  "binbun-typeinfer",
+ "serde",
 ]
 
 [[package]]
@@ -382,6 +387,7 @@ dependencies = [
  "gimli",
  "msvc-demangler",
  "object",
+ "serde",
 ]
 
 [[package]]
@@ -412,6 +418,7 @@ version = "0.2.0"
 dependencies = [
  "binbun-macros",
  "rustc_apfloat",
+ "serde",
 ]
 
 [[package]]
@@ -461,6 +468,7 @@ name = "binbun-ssa"
 version = "0.2.0"
 dependencies = [
  "binbun-semantics",
+ "serde",
 ]
 
 [[package]]
@@ -488,6 +496,10 @@ dependencies = [
 [[package]]
 name = "binbun-typeinfer"
 version = "0.2.0"
+dependencies = [
+ "hashbrown 0.17.1",
+ "serde",
+]
 
 [[package]]
 name = "binbun-x86"
