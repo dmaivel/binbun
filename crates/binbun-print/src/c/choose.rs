@@ -126,6 +126,7 @@ impl Planner<'_> {
     /// statements (or kept as they are, a tie keeping them); whether that
     /// changed a spelling.
     fn choose(&mut self, choice: &Choice) -> Result<bool, PrintError> {
+        let replanned = self.replanned();
         let now: Vec<Option<Type>> = choice
             .vars
             .iter()
@@ -164,6 +165,9 @@ impl Planner<'_> {
             }
             self.replan(&choice.statements)?;
         }
+        // Every local as it was, its statements planned again so; else
+        // something changed.
+        self.restored(replanned || best.1.is_some());
         Ok(best.1.is_some())
     }
 

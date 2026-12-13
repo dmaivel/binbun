@@ -552,7 +552,7 @@ pub fn type_names(
 }
 
 /// Names given out, unique in the translation unit.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Names {
     taken: BTreeSet<String>,
 }
@@ -836,6 +836,7 @@ struct Intrinsic {
     name: String,
 }
 
+#[derive(Clone)]
 struct Printer<'a> {
     f: &'a Function,
     declarations: &'a Declarations,
