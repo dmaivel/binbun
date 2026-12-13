@@ -50,15 +50,19 @@ use binbun_print::style::{IntSpelling, Naming, Placement, Spacing, Style};
 use binbun_semantics::Declarations;
 use binbun_semantics::core::pass::{Broken, Changed, Fuel, Manager, Pass, PassStats, Refusal};
 use binbun_semantics::ir::RegisterId;
-use binbun_ssa::constant::FoldBranches;
+use binbun_ssa::constant::{Constants, FoldBranches};
 use binbun_ssa::float::{AssumeEmptyX87, AssumeFloatControls, AssumeFloatResults, Control};
+use binbun_ssa::graph::Dominators;
 use binbun_ssa::implied::FoldImplied;
 use binbun_ssa::ir::Function;
+use binbun_ssa::jump::Switches as JumpSwitches;
 use binbun_ssa::pass::{self as l1, L1Env};
+use binbun_ssa::stack::Stack;
 use binbun_ssa::stack::{
     AssumeAligned, AssumeAuthenticated, AssumeCanonical, AssumeDereferenced, AssumeStackProtector,
     Protector, TailJumps,
 };
+use std::rc::Rc;
 
 use crate::data::ImageData;
 use crate::funclets::catch_all;
@@ -1095,10 +1099,12 @@ impl L1 {
     }
 }
 
-/// A function's L1 after the L1 passes ([`decompile_l1`]) without the
-/// analyses lowering reads, which are computed again from it when needed
-/// ([`Bare::prepared`]): what a whole-program pass keeps of each function
-/// from one pass to the next, a fraction of their memory.
+/// A function's L1 after the L1 passes ([`decompile_l1`]), with the
+/// analyses lowering reads moved out of their shared handles (so it can
+/// go to another thread) where nothing else held them: what a
+/// whole-program pass keeps of each function from one pass to the next.
+/// Those it does not have are computed again from it when needed
+/// ([`Bare::prepared`]).
 #[derive(Clone, Debug)]
 pub struct Bare {
     /// The L1 function after the L1 passes.
@@ -1109,10 +1115,76 @@ pub struct Bare {
     pub analyses: Vec<(&'static str, usize)>,
     /// What lowering found of it before reading its context, if it did.
     pub started: Started,
+    /// The analyses of its L1 ([`Facts`]), if they were its alone.
+    pub kept: Option<Box<Analysed>>,
+}
+
+/// The analyses of an L1 function that lowering reads ([`Facts`]), each
+/// its own.
+#[derive(Clone, Debug)]
+pub struct Analysed {
+    /// Constant propagation.
+    pub constants: Constants,
+    /// The stack analysis.
+    pub stack: Stack,
+    /// The dominator tree.
+    pub dominators: Dominators,
+    /// The computed jumps read as switches.
+    pub switches: JumpSwitches,
+}
+
+impl Analysed {
+    /// `facts`' analyses, where `facts` held them alone; and what
+    /// lowering found before reading its context.
+    fn take(facts: Facts) -> (Option<Box<Self>>, Started) {
+        let shared = (
+            Rc::clone(&facts.constants),
+            Rc::clone(&facts.stack),
+            Rc::clone(&facts.dominators),
+            Rc::clone(&facts.switches),
+        );
+        let started = facts.into_started();
+        let (constants, stack, dominators, switches) = shared;
+        let kept = match (
+            Rc::try_unwrap(constants),
+            Rc::try_unwrap(stack),
+            Rc::try_unwrap(dominators),
+            Rc::try_unwrap(switches),
+        ) {
+            (Ok(constants), Ok(stack), Ok(dominators), Ok(switches)) => Some(Box::new(Self {
+                constants,
+                stack,
+                dominators,
+                switches,
+            })),
+            _ => None,
+        };
+        (kept, started)
+    }
+
+    /// Facts of these analyses, with `started`.
+    fn facts(self, started: Started) -> Facts {
+        Facts::new(
+            Rc::new(self.constants),
+            Rc::new(self.stack),
+            Rc::new(self.dominators),
+            Rc::new(self.switches),
+        )
+        .with_started(started)
+    }
+
+    /// Gives `manager` these analyses of the function it runs on.
+    fn seed(self, manager: &mut Manager<Function, L1Env<'_>>) {
+        manager.seed(Rc::new(self.constants));
+        manager.seed(Rc::new(self.stack));
+        manager.seed(Rc::new(self.dominators));
+        manager.seed(Rc::new(self.switches));
+    }
 }
 
 impl Bare {
-    /// `prepared` without its analyses.
+    /// `prepared`, its analyses moved out of their handles where they are
+    /// its alone ([`Analysed`]).
     pub fn of(prepared: Prepared) -> Self {
         let Prepared {
             l1,
@@ -1120,11 +1192,13 @@ impl Bare {
             passes,
             analyses,
         } = prepared;
+        let (kept, started) = Analysed::take(facts);
         Self {
             l1,
             passes,
             analyses,
-            started: facts.into_started(),
+            started,
+            kept,
         }
     }
 
@@ -1137,10 +1211,14 @@ impl Bare {
     ///
     /// The image's code is not lifted.
     pub fn prepared(self, image: &Image<'_>) -> Result<Prepared, String> {
-        let setting = L1Setting::new(image, self.l1.entry)?;
-        let env = setting.env();
-        let mut manager = l1_manager(&self.l1, &[], false);
-        let facts = Facts::of(&mut manager, &self.l1, &env).with_started(self.started);
+        let facts = if let Some(kept) = self.kept {
+            kept.facts(self.started)
+        } else {
+            let setting = L1Setting::new(image, self.l1.entry)?;
+            let env = setting.env();
+            let mut manager = l1_manager(&self.l1, &[], false);
+            Facts::of(&mut manager, &self.l1, &env).with_started(self.started)
+        };
         Ok(Prepared {
             l1: self.l1,
             facts,
@@ -1821,10 +1899,14 @@ fn assumed_of(
         passes,
         analyses,
         started,
+        kept,
     } = bare;
     let setting = L1Setting::new(image, l1.entry)?;
     let env = setting.env();
     let mut manager = l1_manager(&l1, disabled, record);
+    if let Some(kept) = kept {
+        kept.seed(&mut manager);
+    }
     let mut groups: [Vec<u64>; 7] = Default::default();
     let [
         canonical,

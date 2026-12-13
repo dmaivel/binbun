@@ -87,6 +87,13 @@ impl<F, E> Analyses<F, E> {
         self.computed.iter().map(|(&name, &count)| (name, count))
     }
 
+    /// Takes `analysis` as analysis `A` of the function as it is (computed
+    /// elsewhere, of the same function in the same environment).
+    pub fn seed<A: 'static>(&mut self, analysis: Rc<A>) {
+        self.cache
+            .insert(TypeId::of::<A>(), analysis as Rc<dyn Any>);
+    }
+
     /// Drops every analysis but those `preserved` names.
     fn retain(&mut self, preserved: &Preserved) {
         self.cache.retain(|key, _| preserved.0.contains(key));
@@ -532,12 +539,7 @@ impl<F, E> Manager<F, E> {
     /// round, each quiet since the last change (`quiet`: the fuel each
     /// spent), spent and counted without running them, if the fuel left
     /// covers them all; whether it did (else nothing changes).
-    fn replay(
-        &mut self,
-        passes: &[&mut dyn Pass<F, E>],
-        at: usize,
-        quiet: &[Option<u64>],
-    ) -> bool {
+    fn replay(&mut self, passes: &[&mut dyn Pass<F, E>], at: usize, quiet: &[Option<u64>]) -> bool {
         let rest = passes.get(at..).unwrap_or_default();
         let spent: u64 = quiet
             .get(at..)
@@ -555,6 +557,13 @@ impl<F, E> Manager<F, E> {
             }
         }
         true
+    }
+
+    /// Takes `analysis` as analysis `A` of the function the passes will
+    /// run on ([`Analyses::seed`]): what an earlier manager computed of
+    /// it as it is.
+    pub fn seed<A: 'static>(&mut self, analysis: Rc<A>) {
+        self.analyses.seed(analysis);
     }
 
     /// Analysis `A` of `function`, as passes see it.
