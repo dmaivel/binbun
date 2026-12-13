@@ -2006,12 +2006,7 @@ fn unread_parameters(
     } else {
         BTreeSet::new()
     };
-    let mut reads = Reads::new(
-        found,
-        left,
-        assume.contains(Assumption::KeptRegisters),
-        passed_on,
-    );
+    let mut reads = Reads::new(found, left, assume);
     // For each parameter, the registers of callers that pass their entry
     // value there.
     let mut passers: BTreeMap<Parameter, Vec<Parameter>> = BTreeMap::new();
@@ -2230,16 +2225,16 @@ struct Reads<'a> {
 
 impl<'a> Reads<'a> {
     /// None read yet of the functions `found`, whose calls leave `left`
-    /// undefined; with `kept` ([`Assumption::KeptRegisters`]), none of
+    /// undefined; under `assume`'s [`Assumption::KeptRegisters`], none of
     /// their kept registers ever; the calls' sites indexed for
-    /// [`Self::set_by_calls`] if `passed_on` ([`Assumption::PassedOn`]).
+    /// [`Self::set_by_calls`] under its [`Assumption::PassedOn`].
     fn new(
         found: &'a BTreeMap<u64, Found>,
         left: BTreeSet<Parameter>,
-        kept: bool,
-        passed_on: bool,
+        assume: Assumptions,
     ) -> Self {
-        let kept = if kept {
+        let passed_on = assume.contains(Assumption::PassedOn);
+        let kept = if assume.contains(Assumption::KeptRegisters) {
             found
                 .iter()
                 .flat_map(|(&entry, function)| {
@@ -2358,11 +2353,10 @@ impl<'a> Reads<'a> {
             }
             self.set.insert(parameter);
             self.holds(parameter);
-            let (callee, at) = parameter;
             if self.unstated.contains(&parameter)
                 || found
-                    .get(&callee)
-                    .is_some_and(|function| function.forwarded.contains(&at))
+                    .get(&parameter.0)
+                    .is_some_and(|function| function.forwarded.contains(&parameter.1))
             {
                 self.read(parameter);
             }

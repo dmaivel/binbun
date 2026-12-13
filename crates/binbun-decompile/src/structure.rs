@@ -124,7 +124,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use binbun_ast::ir::{Block, Function, LabelId, Origin, Stmt, StmtId};
+use binbun_ast::ir::{Function, LabelId, Origin, Stmt, StmtId};
 use binbun_semantics::core::pass::{self, Changed, Cx, Pass};
 
 use crate::pass::{L2Env, size};
@@ -524,7 +524,7 @@ fn choose(
     (graph, analysis): (&cfg::Cfg, &analysis::Analysis),
     options: &Options,
     budget: &mut Budget,
-) -> Result<(plan::Plan, Choices, Option<(Function, Laid)>), Refusal> {
+) -> Result<(plan::Plan, Choices, Option<LaidOut>), Refusal> {
     let rules = Choices { loop_follow: false };
     let plan = plan::Plan::new(graph, analysis, budget, rules)?;
     let wanted = options.choices;
@@ -559,6 +559,9 @@ fn choose(
         Ok((plan, rules, Some(base)))
     }
 }
+
+/// A function laid out, with how ([`lay`]).
+type LaidOut = (Function, Laid);
 
 /// A function laid out ([`lay`]).
 struct Laid {
@@ -779,18 +782,17 @@ fn rewritten(
     (analysis, mut plan): (&analysis::Analysis, plan::Plan),
     options: &Options,
     budget: &mut Budget,
-    laid_out: Option<(Function, Laid)>,
+    laid_out: Option<LaidOut>,
 ) -> Laid {
     let irreducible = analysis.irreducible.len();
     let work = function.stmts.len() as u64;
     // The function as structuring takes it, with the changes kept; laid
     // out by `plan` (as `laid_out` has it, where it is).
-    let (mut base, mut best) = match laid_out {
-        Some((out, laid)) => (core::mem::replace(function, out), laid),
-        None => {
-            let base = function.clone();
-            (base, lay(function, (&graph, analysis), &plan, options))
-        }
+    let (mut base, mut best) = if let Some((out, laid)) = laid_out {
+        (core::mem::replace(function, out), laid)
+    } else {
+        let base = function.clone();
+        (base, lay(function, (&graph, analysis), &plan, options))
     };
     if best.emitted.small_gotos.is_empty() && analysis.irreducible.is_empty() {
         return best;
@@ -1052,7 +1054,23 @@ pub(super) fn drop_labels(function: &mut Function) {
                 }
             }
             Stmt::Label(label) => labels.push((id, label, holder)),
-            _ => {
+            Stmt::Assign { .. }
+            | Stmt::Call { .. }
+            | Stmt::Intrinsic { .. }
+            | Stmt::Expr(_)
+            | Stmt::If { .. }
+            | Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Return(_)
+            | Stmt::Trap(_)
+            | Stmt::Unreachable
+            | Stmt::Escape { .. }
+            | Stmt::Try { .. }
+            | Stmt::VaStart { .. } => {
                 for inner in stmt.blocks() {
                     work.extend(inner.iter().map(|&inner| (inner, Some(id))));
                 }
