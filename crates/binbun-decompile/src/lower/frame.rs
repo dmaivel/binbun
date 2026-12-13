@@ -1811,8 +1811,8 @@ impl Lowering<'_, '_> {
                         .inst(inst)
                         .is_some_and(|i| i.op.operands().into_iter().any(|o| is(&derived, o))),
                     Candidate::Phi(block, index) => {
-                        let incoming = self.incoming(block, index);
-                        !incoming.is_empty() && incoming.iter().all(|&(_, a)| is(&derived, a))
+                        let mut incoming = self.incoming(block, index).peekable();
+                        incoming.peek().is_some() && incoming.all(|(_, a)| is(&derived, a))
                     }
                     Candidate::Load(start, end) => {
                         let mut writers = stores
