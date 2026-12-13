@@ -67,7 +67,7 @@ use binbun_semantics::bits::Bits;
 use binbun_semantics::ir::{Binary, Format};
 
 use super::convert::Class;
-use super::types::{CTy, field_names};
+use super::types::CTy;
 use super::value::{Op, Value};
 use super::{PrintError, Printer, error};
 use crate::document::Doc;
@@ -224,13 +224,14 @@ impl Printer<'_> {
     /// there: through nested structures and unions (a union's first
     /// member that has one), to an element of an array.
     fn designator(&self, aggregate: TypeId, offset: u64, bits: u16, depth: u8) -> Option<Vec<Doc>> {
-        let (Type::Struct(fields) | Type::Union(fields)) = self.types.get(aggregate)? else {
+        let (Type::Struct(_) | Type::Union(_)) = self.types.get(aggregate)? else {
             return None;
         };
         let depth = depth.checked_add(1).filter(|&depth| depth < 16)?;
         let node = self.node;
-        field_names(fields)
-            .into_iter()
+        self.field_names(aggregate)
+            .iter()
+            .cloned()
             .find_map(|(start, ty, name)| {
                 let within = offset.checked_sub(start)?;
                 if within >= self.types.width(ty)? / 8 {

@@ -7,6 +7,7 @@
 //! [`Function::indices`]: binbun_ast::ir::Function::indices
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,7 +20,7 @@ use binbun_semantics::ir::Binary;
 
 use super::convert::{Class, constant_value};
 use super::expr::Shape;
-use super::types::{CTy, FieldName, field_names};
+use super::types::{CTy, FieldName};
 use super::value::{Op, Value};
 use super::{PrintError, Printer, error};
 use crate::document::{Doc, TokenKind};
@@ -597,20 +598,20 @@ impl Printer<'_> {
             return self.element_field(object, Some(scale), offset, fit);
         }
         let fields = match self.types.get(object) {
-            Some(Type::Struct(aggregate) | Type::Union(aggregate)) => field_names(aggregate),
+            Some(Type::Struct(_) | Type::Union(_)) => self.field_names(object),
             Some(_) | None => return Ok(None),
         };
-        for (field_offset, field_ty, name) in fields {
+        for (field_offset, field_ty, name) in fields.iter().cloned() {
             let start = i128::from(field_offset);
             if start == offset && self.fits(field_ty, fit)? {
                 return Ok(Some((Form::Field(name, object), field_ty)));
             }
             // A union field at the offset: the member the access fits.
             let members = match self.types.get(field_ty) {
-                Some(Type::Union(union)) if start == offset => field_names(union),
-                Some(_) | None => Vec::new(),
+                Some(Type::Union(_)) if start == offset => self.field_names(field_ty),
+                Some(_) | None => Rc::from([]),
             };
-            for (member_offset, member_ty, member_name) in members {
+            for (member_offset, member_ty, member_name) in members.iter().cloned() {
                 if member_offset == 0 && self.fits(member_ty, fit)? {
                     let form = Form::FieldMember(name, object, member_name, field_ty);
                     return Ok(Some((form, member_ty)));
@@ -651,7 +652,7 @@ impl Printer<'_> {
             return Ok(None);
         }
         let (element, within) = (offset.div_euclid(size), offset.rem_euclid(size));
-        for (at, ty, name) in field_names(aggregate) {
+        for (at, ty, name) in self.field_names(object).iter().cloned() {
             if i128::from(at) != within || matches!(self.types.get(ty), Some(Type::Array { .. })) {
                 continue;
             }
@@ -680,11 +681,11 @@ impl Printer<'_> {
         fit: Fit<'_>,
     ) -> Result<Option<(Form, TypeId)>, PrintError> {
         let fields = match self.types.get(object) {
-            Some(Type::Struct(aggregate)) => field_names(aggregate),
+            Some(Type::Struct(_)) => self.field_names(object),
             Some(_) | None => return Ok(None),
         };
         let scale = i128::from(scale);
-        for (at, ty, name) in fields {
+        for (at, ty, name) in fields.iter().cloned() {
             let Some(&Type::Array {
                 element,
                 length: Some(length),
@@ -727,12 +728,13 @@ impl Printer<'_> {
         bounds: Option<(i128, i128)>,
     ) -> Option<(FieldName, TypeId, TypeId, i128)> {
         let (lo, hi) = bounds?;
-        let Some(Type::Struct(aggregate)) = self.types.get(target) else {
+        let Some(Type::Struct(_)) = self.types.get(target) else {
             return None;
         };
         let scale = i128::from(scale);
-        field_names(aggregate)
-            .into_iter()
+        self.field_names(target)
+            .iter()
+            .cloned()
             .find_map(|(at, ty, name)| {
                 let &Type::Array {
                     element,
@@ -1095,17 +1097,17 @@ impl Printer<'_> {
     fn field_at(&self, pointer: CTy, offset: i128) -> Option<(FieldName, TypeId, TypeId)> {
         let (target, _) = self.pointee(pointer)?;
         let target = target?;
-        let Some(Type::Struct(aggregate)) = self.types.get(target) else {
+        let Some(Type::Struct(_)) = self.types.get(target) else {
             return None;
         };
-        field_names(aggregate)
-            .into_iter()
-            .find(|&(at, ty, _)| {
+        self.field_names(target)
+            .iter()
+            .find(|&&(at, ty, _)| {
                 i128::from(at) == offset
                     && !matches!(self.types.get(ty), Some(Type::Array { .. }))
                     && self.field_addressable(ty, target)
             })
-            .map(|(_, ty, name)| (name, ty, target))
+            .map(|(_, ty, name)| (name.clone(), *ty, target))
     }
 
     /// The address `offset` bytes into variable `var`, a struct, where a
@@ -1115,7 +1117,7 @@ impl Printer<'_> {
     /// to its element.
     fn member_address(&mut self, var: VarId, offset: i128) -> Option<Value> {
         let ty = self.var_ty(var)?;
-        let Some(Type::Struct(aggregate)) = self.types.get(ty) else {
+        let Some(Type::Struct(_)) = self.types.get(ty) else {
             return None;
         };
         if !self.storing {
@@ -1123,7 +1125,7 @@ impl Printer<'_> {
         }
         let node = self.node;
         let object = self.var(var);
-        for (at, field, name) in field_names(aggregate) {
+        for (at, field, name) in self.field_names(ty).iter().cloned() {
             let start = i128::from(at);
             let size = i128::from(self.types.width(field)? / 8);
             if offset < start || offset >= start + size {
@@ -1205,10 +1207,11 @@ impl Printer<'_> {
                 return Ok(None);
             };
             let first = match self.types.get(ty) {
-                Some(Type::Struct(aggregate)) => field_names(aggregate)
-                    .into_iter()
-                    .find(|&(at, _, _)| at == 0)
-                    .map(|(_, field, _)| field),
+                Some(Type::Struct(_)) => self
+                    .field_names(ty)
+                    .iter()
+                    .find(|&&(at, _, _)| at == 0)
+                    .map(|&(_, field, _)| field),
                 Some(_) | None => None,
             };
             let Some(field) = first else {
@@ -1301,15 +1304,15 @@ impl Printer<'_> {
             return None;
         }
         let (element, within) = (offset.div_euclid(size), offset.rem_euclid(size));
-        field_names(aggregate)
-            .into_iter()
-            .find(|&(at, ty, _)| {
+        self.field_names(target)
+            .iter()
+            .find(|&&(at, ty, _)| {
                 within != 0
                     && i128::from(at) == within
                     && !matches!(self.types.get(ty), Some(Type::Array { .. }))
                     && self.field_addressable(ty, target)
             })
-            .map(|(_, ty, name)| (element, name, ty, target))
+            .map(|(_, ty, name)| (element, name.clone(), *ty, target))
     }
 
     /// `base + index` (`base - index` for `minus`), `index` an integer of

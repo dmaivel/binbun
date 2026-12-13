@@ -174,10 +174,11 @@ pub use unlifted::{Mode, Opaque, Unlifted};
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use binbun_ast::ir::{
@@ -836,6 +837,9 @@ struct Intrinsic {
     name: String,
 }
 
+/// A struct's or union's fields by offset, with their C names.
+type FieldNames = Rc<[(u64, TypeId, types::FieldName)]>;
+
 #[derive(Clone)]
 struct Printer<'a> {
     f: &'a Function,
@@ -866,6 +870,9 @@ struct Printer<'a> {
     unknown_names: Vec<unknown::UnknownName>,
     /// The function's types, and the pointer types the printer needs.
     types: Types,
+    /// The fields of each struct and union named so far
+    /// ([`types::field_names`]; interning never changes a type).
+    field_names: RefCell<BTreeMap<TypeId, FieldNames>>,
     /// The width of every expression.
     widths: Vec<u16>,
     names: Names,
@@ -944,6 +951,22 @@ struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
+    /// The fields of struct or union `aggregate` with their C names
+    /// ([`types::field_names`]), named once (nothing for another type).
+    fn field_names(&self, aggregate: TypeId) -> FieldNames {
+        if let Some(known) = self.field_names.borrow().get(&aggregate) {
+            return Rc::clone(known);
+        }
+        let named: FieldNames = match self.types.get(aggregate) {
+            Some(Type::Struct(fields) | Type::Union(fields)) => types::field_names(fields).into(),
+            Some(_) | None => Rc::from([]),
+        };
+        self.field_names
+            .borrow_mut()
+            .insert(aggregate, Rc::clone(&named));
+        named
+    }
+
     fn new(
         f: &'a Function,
         declarations: &'a Declarations,
@@ -992,6 +1015,7 @@ impl<'a> Printer<'a> {
             unknowns_printed: BTreeSet::new(),
             unknown_names: Vec::new(),
             types: f.types.clone(),
+            field_names: RefCell::new(BTreeMap::new()),
             widths,
             names,
             function_name,
