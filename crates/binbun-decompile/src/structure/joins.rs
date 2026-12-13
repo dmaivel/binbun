@@ -23,7 +23,7 @@ const TAIL: usize = 24;
 
 /// The blocks a copied region has at most, blocks with no code that only
 /// jump aside.
-const BLOCKS: usize = 16;
+const BLOCKS: usize = 32;
 
 /// The blocks a copied region has at most, all told.
 const ALL_BLOCKS: usize = 64;
