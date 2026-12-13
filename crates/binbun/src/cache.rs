@@ -223,7 +223,8 @@ impl Cache {
     }
 
     /// Writes `value` as the entry `key` (replacing any), then removes the
-    /// entries read longest ago while the cache holds more than its limit.
+    /// entries read longest ago while the cache holds more than its limit
+    /// (never the one just written).
     /// A cache that cannot be written is left as it is.
     pub(crate) fn store<T: Serialize>(&self, key: &Key, value: &T) {
         let Ok(encoded) = postcard::to_stdvec(value) else {
@@ -249,23 +250,24 @@ impl Cache {
             WRITTEN.fetch_add(1, Ordering::Relaxed)
         ));
         let written = File::create(&temporary).and_then(|mut file| file.write_all(&bytes));
-        if written.is_err() || fs::rename(&temporary, self.path(key)).is_err() {
+        let path = self.path(key);
+        if written.is_err() || fs::rename(&temporary, &path).is_err() {
             let _ = fs::remove_file(&temporary);
             return;
         }
-        self.evict();
+        self.evict(&path);
     }
 
-    /// Removes the entries read longest ago while the cache holds more
-    /// than its limit.
-    fn evict(&self) {
+    /// Removes the entries read longest ago but `kept` (the one just
+    /// written) while the cache holds more than its limit.
+    fn evict(&self, kept: &Path) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
         let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
             .flatten()
             .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-            .filter(|entry| entry.file_name() != "CACHEDIR.TAG")
+            .filter(|entry| entry.file_name() != "CACHEDIR.TAG" && entry.path() != kept)
             .filter_map(|entry| {
                 let meta = entry.metadata().ok()?;
                 meta.is_file()
@@ -273,7 +275,8 @@ impl Cache {
                     .and_then(|()| Some((meta.modified().ok()?, meta.len(), entry.path())))
             })
             .collect();
-        let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+        let mut total: u64 = files.iter().map(|(_, size, _)| size).sum::<u64>()
+            + fs::metadata(kept).map_or(0, |meta| meta.len());
         if total <= self.limit {
             return;
         }

@@ -35,6 +35,18 @@ always read by later versions.
 
 ## Unreleased
 
+### Added
+
+- Opening a binary again is fast: what the whole-program analyses find
+  (its functions, their summaries and references, what callers read
+  under each set of assumptions) is kept in binbun's cache folder
+  (`analyses`, shown by `binbun paths cache`; at most 1 GB, the entries
+  read longest ago dropped first) and read back by the CLI, the Python
+  package and the app; decompiling one function of bash the second time
+  takes about 0.1 s instead of 2. The C is the same. `--no-cache` (any
+  command), `BINBUN_NO_CACHE=1` or `binbun.open(path, cache=False)` turn
+  it off.
+
 ### Changed
 
 - **Breaking:** the exact and reading views are replaced by one C whose
