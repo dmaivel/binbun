@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use binbun_ast::ir::{Expr, Function, Place, Stmt, StmtId, VarId, VarKind};
+use binbun_ast::ir::{Expr, ExprId, Function, Place, Stmt, StmtId, VarId, VarKind};
 
 use super::analysis::{Analysis, NONE, number};
 use super::cfg::{Arm, Cfg, Edge, Node, Term, To};
@@ -65,38 +65,76 @@ pub(super) fn cap(statements: usize) -> usize {
 /// assignment to a variable in no memory read only in that code counts
 /// for nothing (propagation moves its value into its reads).
 pub(super) struct Costs {
-    reads: BTreeMap<VarId, usize>,
+    /// By variable.
+    reads: Vec<usize>,
     /// The assignments of each variable in the whole function.
-    writes: BTreeMap<VarId, usize>,
+    writes: Vec<usize>,
 }
 
 impl Costs {
     /// The reads of the statements of `cfg` (of `function`).
     pub(super) fn new(function: &Function, cfg: &Cfg) -> Self {
-        let mut reads = BTreeMap::new();
-        let mut writes = BTreeMap::new();
+        let count = function.variables.len();
+        let mut costs = Self {
+            reads: vec![0; count],
+            writes: vec![0; count],
+        };
+        let mut work = Vec::new();
+        let mut both = |costs: &mut Self, id: StmtId| {
+            each_read(function, id, &mut work, |var| add(&mut costs.reads, var));
+            each_write(function, id, |var| add(&mut costs.writes, var));
+        };
         for node in &cfg.nodes {
-            let (stmts, _) = contents(node);
-            for id in stmts {
-                count_reads(function, id, &mut reads);
-                count_writes(function, id, &mut writes);
+            for &id in &node.code {
+                both(&mut costs, id);
+            }
+            for edge in node.term.edges() {
+                for &id in &edge.copies {
+                    both(&mut costs, id);
+                }
             }
             match &node.term {
-                &Term::Branch { stmt, .. } | &Term::Switch { stmt, .. } => {
-                    count_reads(function, stmt, &mut reads);
+                Term::Branch {
+                    stmt,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    for arm in [then, otherwise] {
+                        if let Arm::Stop(block) = arm {
+                            for &id in block {
+                                both(&mut costs, id);
+                            }
+                        }
+                    }
+                    let mut work = Vec::new();
+                    each_read(function, *stmt, &mut work, |var| add(&mut costs.reads, var));
+                }
+                &Term::Switch { stmt, .. } => {
+                    let mut work = Vec::new();
+                    each_read(function, stmt, &mut work, |var| add(&mut costs.reads, var));
                 }
                 &Term::Try { stmt, .. } => {
                     if let Some(Stmt::Try { body, .. }) = function.stmt(stmt) {
                         for &id in body {
-                            count_reads(function, id, &mut reads);
-                            count_writes(function, id, &mut writes);
+                            both(&mut costs, id);
                         }
                     }
                 }
                 Term::Stop | Term::Jump(_) => {}
             }
         }
-        Self { reads, writes }
+        costs
+    }
+
+    /// The reads of `var` in the whole function.
+    fn reads(&self, var: VarId) -> usize {
+        self.reads.get(var.0 as usize).copied().unwrap_or(0)
+    }
+
+    /// The assignments of `var` in the whole function.
+    fn writes(&self, var: VarId) -> usize {
+        self.writes.get(var.0 as usize).copied().unwrap_or(0)
     }
 
     /// The statements of `stmts` that will remain, `decisions` more.
@@ -112,7 +150,7 @@ impl Costs {
                     place: Place::Var(var),
                     ..
                 }) if register(function, var) => {
-                    let total = self.reads.get(&var).copied().unwrap_or(0);
+                    let total = self.reads(var);
                     usize::from(total > inside.get(&var).copied().unwrap_or(0))
                 }
                 Some(Stmt::Label(_) | Stmt::Goto(_)) | None => 0,
@@ -376,31 +414,53 @@ fn passing(block: &Node) -> bool {
 /// Adds the reads of each variable statement `id` makes (not those of
 /// the blocks it holds) to `reads`.
 fn count_reads(function: &Function, id: StmtId, reads: &mut BTreeMap<VarId, usize>) {
-    let Some(stmt) = function.stmt(id) else {
-        return;
-    };
-    let mut work = stmt.roots();
-    while let Some(expr) = work.pop() {
-        let Some(node) = function.expr(expr) else {
-            continue;
-        };
-        if let Expr::Var(var) = *node {
-            *reads.entry(var).or_default() += 1;
-        }
-        work.extend(node.operands(function));
-    }
+    each_read(function, id, &mut Vec::new(), |var| {
+        *reads.entry(var).or_default() += 1;
+    });
 }
 
 /// Adds the variables statement `id` assigns (not in the blocks it
 /// holds) to `writes`.
 fn count_writes(function: &Function, id: StmtId, writes: &mut BTreeMap<VarId, usize>) {
+    each_write(function, id, |var| *writes.entry(var).or_default() += 1);
+}
+
+/// Each variable read statement `id` makes (not those of the blocks it
+/// holds), once per read, to `read`; `work` is scratch.
+fn each_read(function: &Function, id: StmtId, work: &mut Vec<ExprId>, mut read: impl FnMut(VarId)) {
+    let Some(stmt) = function.stmt(id) else {
+        return;
+    };
+    work.clear();
+    work.extend(stmt.roots());
+    while let Some(expr) = work.pop() {
+        let Some(node) = function.expr(expr) else {
+            continue;
+        };
+        if let Expr::Var(var) = *node {
+            read(var);
+        }
+        work.extend(node.operands(function));
+    }
+}
+
+/// Each variable statement `id` assigns (not in the blocks it holds),
+/// once per place, to `write`.
+fn each_write(function: &Function, id: StmtId, mut write: impl FnMut(VarId)) {
     let Some(stmt) = function.stmt(id) else {
         return;
     };
     for place in stmt.places() {
         if let &Place::Var(var) = place {
-            *writes.entry(var).or_default() += 1;
+            write(var);
         }
+    }
+}
+
+/// One more of `var` in `counts` (by variable).
+fn add(counts: &mut [usize], var: VarId) {
+    if let Some(slot) = counts.get_mut(var.0 as usize) {
+        *slot += 1;
     }
 }
 
@@ -433,9 +493,8 @@ fn temporaries(function: &Function, cfg: &Cfg, nodes: &[u32], costs: &Costs) -> 
             function
                 .var(var)
                 .is_some_and(|variable| variable.kind == VarKind::Local)
-                && costs.writes.get(&var) == Some(&count)
-                && costs.reads.get(&var).copied().unwrap_or(0)
-                    == reads.get(&var).copied().unwrap_or(0)
+                && costs.writes(var) == count
+                && costs.reads(var) == reads.get(&var).copied().unwrap_or(0)
         })
         .map(|(&var, _)| var)
         .collect();

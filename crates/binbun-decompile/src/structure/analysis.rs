@@ -53,11 +53,75 @@ pub(super) fn list(lists: &[Vec<u32>], index: u32) -> &[u32] {
     lists.get(index as usize).map_or(&[], Vec::as_slice)
 }
 
+/// A list per node, flat: node `n`'s is `items[start[n]..start[n + 1]]`.
+#[derive(Clone, Debug, Default)]
+struct Lists {
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Lists {
+    /// The lists of nodes `0..count`, each item of `pairs` (node, item)
+    /// pushed onto its node's list in turn (those of other nodes left
+    /// out); `pairs` gives the same items each time it is called.
+    fn of<I: Iterator<Item = (u32, u32)>>(count: usize, pairs: impl Fn() -> I) -> Self {
+        let mut start = vec![0u32; count + 1];
+        for (node, _) in pairs() {
+            if (node as usize) < count
+                && let Some(slot) = start.get_mut(node as usize + 1)
+            {
+                *slot += 1;
+            }
+        }
+        let mut total = 0;
+        for slot in &mut start {
+            total += *slot;
+            *slot = total;
+        }
+        let mut next = start.clone();
+        let mut items = vec![0u32; total as usize];
+        for (node, item) in pairs() {
+            if (node as usize) < count
+                && let Some(cursor) = next.get_mut(node as usize)
+            {
+                if let Some(slot) = items.get_mut(*cursor as usize) {
+                    *slot = item;
+                }
+                *cursor += 1;
+            }
+        }
+        Self { start, items }
+    }
+
+    /// Adds a list, for the node after the last.
+    fn push(&mut self, list: &[u32]) {
+        if self.start.is_empty() {
+            self.start.push(0);
+        }
+        self.items.extend_from_slice(list);
+        self.start.push(number(self.items.len()));
+    }
+
+    /// Node `node`'s list.
+    fn get(&self, node: u32) -> &[u32] {
+        let index = node as usize;
+        let (Some(&from), Some(&to)) = (self.start.get(index), self.start.get(index + 1)) else {
+            return &[];
+        };
+        self.items
+            .get(from as usize..to as usize)
+            .unwrap_or_default()
+    }
+}
+
 /// A dominator tree of the nodes reached from a root.
 #[derive(Clone, Debug, Default)]
 struct Tree {
     /// The nodes reached, in reverse post-order (the root first).
     order: Vec<u32>,
+    /// Each node's predecessors that are reached, by the order of their
+    /// edges (sources in `order`, each one's edges in order).
+    predecessors: Lists,
     /// Each node's position in `order` ([`NONE`]: not reached).
     position: Vec<u32>,
     /// Each node's immediate dominator (the root's is itself; [`NONE`]:
@@ -70,22 +134,24 @@ struct Tree {
 }
 
 impl Tree {
-    /// The dominator tree of `successors` from `root`.
-    fn new(successors: &[Vec<u32>], root: u32, budget: &mut Budget) -> Result<Self, Refusal> {
-        let count = successors.len();
-        let order = reverse_post_order(successors, root, budget)?;
+    /// The dominator tree from `root` of the graph of `count` nodes whose
+    /// `successors` each node has.
+    fn new<'s>(
+        successors: impl Fn(u32) -> &'s [u32],
+        count: usize,
+        root: u32,
+        budget: &mut Budget,
+    ) -> Result<Self, Refusal> {
+        let order = reverse_post_order(&successors, count, root, budget)?;
         let mut position = vec![NONE; count];
         for (index, &node) in order.iter().enumerate() {
             put(&mut position, node, number(index));
         }
-        let mut predecessors = vec![Vec::new(); count];
-        for &node in &order {
-            for &next in list(successors, node) {
-                if let Some(slot) = predecessors.get_mut(next as usize) {
-                    slot.push(node);
-                }
-            }
-        }
+        let predecessors = Lists::of(count, || {
+            order
+                .iter()
+                .flat_map(|&node| successors(node).iter().map(move |&next| (next, node)))
+        });
         let mut idom = vec![NONE; count];
         put(&mut idom, root, root);
         let mut changed = true;
@@ -94,7 +160,7 @@ impl Tree {
             budget.charge(count as u64)?;
             for &node in order.iter().skip(1) {
                 let mut new = NONE;
-                for &before in list(&predecessors, node) {
+                for &before in predecessors.get(node) {
                     if at(&idom, before) == NONE {
                         continue;
                     }
@@ -113,6 +179,7 @@ impl Tree {
         let (enter, exit) = intervals(&idom, &order, root);
         Ok(Self {
             order,
+            predecessors,
             position,
             idom,
             enter,
@@ -133,13 +200,15 @@ impl Tree {
     }
 }
 
-/// The nodes reached from `root`, in reverse post-order.
-fn reverse_post_order(
-    successors: &[Vec<u32>],
+/// The nodes reached from `root` of the graph of `count` nodes whose
+/// `successors` each node has, in reverse post-order.
+fn reverse_post_order<'s>(
+    successors: &impl Fn(u32) -> &'s [u32],
+    count: usize,
     root: u32,
     budget: &mut Budget,
 ) -> Result<Vec<u32>, Refusal> {
-    let mut seen = vec![false; successors.len()];
+    let mut seen = vec![false; count];
     let mut order = Vec::new();
     let mut stack = vec![(root, 0usize)];
     if let Some(slot) = seen.get_mut(root as usize) {
@@ -148,7 +217,7 @@ fn reverse_post_order(
     while let Some((node, next)) = stack.last_mut() {
         budget.charge(1)?;
         let node = *node;
-        if let Some(&target) = list(successors, node).get(*next) {
+        if let Some(&target) = successors(node).get(*next) {
             *next += 1;
             if let Some(slot) = seen.get_mut(target as usize)
                 && !*slot
@@ -188,15 +257,12 @@ fn intersect(
 /// Pre-order intervals of the tree `idom` over `order` from `root`.
 fn intervals(idom: &[u32], order: &[u32], root: u32) -> (Vec<u32>, Vec<u32>) {
     let count = idom.len();
-    let mut children = vec![Vec::new(); count];
-    for &node in order {
-        let parent = at(idom, node);
-        if node != root
-            && let Some(slot) = children.get_mut(parent as usize)
-        {
-            slot.push(node);
-        }
-    }
+    let children = Lists::of(count, || {
+        order
+            .iter()
+            .filter(|&&node| node != root)
+            .map(|&node| (at(idom, node), node))
+    });
     let mut enter = vec![NONE; count];
     let mut exit = vec![NONE; count];
     let mut clock = 0;
@@ -204,7 +270,7 @@ fn intervals(idom: &[u32], order: &[u32], root: u32) -> (Vec<u32>, Vec<u32>) {
     put(&mut enter, root, clock);
     while let Some((node, next)) = stack.last_mut() {
         let node = *node;
-        if let Some(&child) = list(&children, node).get(*next) {
+        if let Some(&child) = children.get(node).get(*next) {
             *next += 1;
             clock += 1;
             put(&mut enter, child, clock);
@@ -261,7 +327,7 @@ impl Analysis {
     ) -> Result<Self, Refusal> {
         let edges: usize = successors.iter().map(Vec::len).sum();
         budget.charge((successors.len() + edges) as u64)?;
-        let dominators = Tree::new(successors, 0, budget)?;
+        let dominators = Tree::new(|node| list(successors, node), successors.len(), 0, budget)?;
         let (post_dominators, sink) = post_dominators(successors, exits, &dominators, budget)?;
         let mut analysis = Self {
             dominators,
@@ -336,14 +402,13 @@ impl Analysis {
     /// Finds the natural loops, inner headers (later in the order) first,
     /// and nests them.
     fn find_loops(&mut self, successors: &[Vec<u32>], budget: &mut Budget) -> Result<(), Refusal> {
-        let order = self.dominators.order.clone();
-        let mut predecessors = vec![Vec::new(); successors.len()];
+        // Put back once the loops are found (`nest` and the exits read
+        // them).
+        let order = core::mem::take(&mut self.dominators.order);
+        let predecessors = core::mem::take(&mut self.dominators.predecessors);
         let mut latches = vec![Vec::new(); successors.len()];
         for &node in &order {
             for &next in list(successors, node) {
-                if let Some(slot) = predecessors.get_mut(next as usize) {
-                    slot.push(node);
-                }
                 if self.position(next) <= self.position(node) {
                     if self.dominates(next, node) {
                         if let Some(slot) = latches.get_mut(next as usize) {
@@ -394,7 +459,8 @@ impl Analysis {
                         .map_or(node, |found| found.header)
                 };
                 work.extend(
-                    list(&predecessors, from)
+                    predecessors
+                        .get(from)
                         .iter()
                         .copied()
                         .filter(|&before| before != header && self.dominates(header, before)),
@@ -402,6 +468,8 @@ impl Analysis {
             }
         }
         self.nest(&order);
+        self.dominators.order = order;
+        self.dominators.predecessors = predecessors;
         Ok(())
     }
 
@@ -498,15 +566,13 @@ fn post_dominators(
 ) -> Result<(Tree, u32), Refusal> {
     let count = successors.len();
     let sink = number(count);
-    // The reverse graph, the sink first reaching the exits.
-    let mut reverse = vec![Vec::new(); count + 1];
-    for (node, targets) in successors.iter().enumerate() {
-        for &next in targets {
-            if let Some(slot) = reverse.get_mut(next as usize) {
-                slot.push(number(node));
-            }
-        }
-    }
+    // The reverse graph, the sink (added last) reaching the exits.
+    let mut reverse = Lists::of(count, || {
+        successors
+            .iter()
+            .enumerate()
+            .flat_map(|(node, targets)| targets.iter().map(move |&next| (next, number(node))))
+    });
     let mut into_sink: Vec<u32> = (0..count)
         .filter(|&node| exits.get(node).copied().unwrap_or(false))
         .map(number)
@@ -522,15 +588,16 @@ fn post_dominators(
             mark(&reverse, &mut reaches, &mut work, budget)?;
         }
     }
-    if let Some(slot) = reverse.get_mut(count) {
-        *slot = into_sink;
-    }
-    Ok((Tree::new(&reverse, sink, budget)?, sink))
+    reverse.push(&into_sink);
+    Ok((
+        Tree::new(|node| reverse.get(node), count + 1, sink, budget)?,
+        sink,
+    ))
 }
 
 /// Marks in `reaches` the nodes `reverse` reaches from `work`.
 fn mark(
-    reverse: &[Vec<u32>],
+    reverse: &Lists,
     reaches: &mut [bool],
     work: &mut Vec<u32>,
     budget: &mut Budget,
@@ -541,7 +608,7 @@ fn mark(
             Some(slot) if !*slot => *slot = true,
             Some(_) | None => continue,
         }
-        work.extend(list(reverse, node).iter().copied());
+        work.extend(reverse.get(node).iter().copied());
     }
     Ok(())
 }

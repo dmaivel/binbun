@@ -474,7 +474,7 @@ fn layout(
     let size = successors.len() + edges + function.stmts.len();
     let mut budget = Budget::new(options, size as u64);
     let analysis = analysis::Analysis::new(&successors, &exits, &mut budget)?;
-    let (plan, choices) = choose(function, (&graph, &analysis), options, &mut budget)?;
+    let (plan, choices, laid_out) = choose(function, (&graph, &analysis), options, &mut budget)?;
     let chosen = Options {
         choices,
         ..*options
@@ -486,7 +486,17 @@ fn layout(
         ..Stats::default()
     };
     let laid = if options.rewrites.joins {
-        rewritten(function, graph, (&analysis, plan), options, &mut budget)
+        rewritten(
+            function,
+            graph,
+            (&analysis, plan),
+            options,
+            &mut budget,
+            laid_out,
+        )
+    } else if let Some((out, laid)) = laid_out {
+        *function = out;
+        laid
     } else {
         lay(function, (&graph, &analysis), &plan, options)
     };
@@ -507,27 +517,28 @@ fn layout(
 /// more into a block and statements at most one level deeper than the
 /// rules' plan, else the rules' plan: two more layouts where the choices
 /// place a block otherwise, charged to `budget` (if it cannot pay, the
-/// rules' plan).
+/// rules' plan). With them, the function laid out by the plan chosen
+/// ([`lay`] under `options` with the choices chosen).
 fn choose(
     function: &Function,
     (graph, analysis): (&cfg::Cfg, &analysis::Analysis),
     options: &Options,
     budget: &mut Budget,
-) -> Result<(plan::Plan, Choices), Refusal> {
+) -> Result<(plan::Plan, Choices, Option<(Function, Laid)>), Refusal> {
     let rules = Choices { loop_follow: false };
     let plan = plan::Plan::new(graph, analysis, budget, rules)?;
     let wanted = options.choices;
     if wanted == rules {
-        return Ok((plan, rules));
+        return Ok((plan, rules, None));
     }
     let chosen = plan::Plan::new(graph, analysis, budget, wanted)?;
     let work = function.stmts.len() as u64;
     if chosen.chosen == 0 || budget.charge(work.saturating_mul(2)).is_err() {
-        return Ok((plan, rules));
+        return Ok((plan, rules, None));
     }
     let lay_out = |plan: &plan::Plan, choices: Choices| {
         let mut out = function.clone();
-        lay(
+        let laid = lay(
             &mut out,
             (graph, analysis),
             plan,
@@ -535,16 +546,17 @@ fn choose(
                 choices,
                 ..*options
             },
-        )
+        );
+        (out, laid)
     };
     let (base, laid) = (lay_out(&plan, rules), lay_out(&chosen, wanted));
-    if laid.gotos() < base.gotos()
-        && laid.shape.entering <= base.shape.entering
-        && laid.shape.depth <= base.shape.depth + 1
+    if laid.1.gotos() < base.1.gotos()
+        && laid.1.shape.entering <= base.1.shape.entering
+        && laid.1.shape.depth <= base.1.shape.depth + 1
     {
-        Ok((chosen, wanted))
+        Ok((chosen, wanted, Some(laid)))
     } else {
-        Ok((plan, rules))
+        Ok((plan, rules, Some(base)))
     }
 }
 
@@ -746,7 +758,8 @@ const TRIALS: usize = 256;
 /// Lays `function` (its `graph` placed by `plan`) out with the copies of
 /// the small regions [`joins::region`] allows ([`Rewrites::joins`],
 /// within [`joins::cap`] of its statements) that leave fewer `goto`s.
-/// Laid out once; then each trial copies the regions of one set of
+/// Laid out once (`laid_out`, where [`choose`] laid it out by `plan`);
+/// then each trial copies the regions of one set of
 /// `goto`s onto them, places the graph again and lays it out on a
 /// scratch copy, kept if C will have fewer `goto`s ([`Laid::gotos`], then
 /// all of them), no more into a block nor statements more than two levels
@@ -766,12 +779,19 @@ fn rewritten(
     (analysis, mut plan): (&analysis::Analysis, plan::Plan),
     options: &Options,
     budget: &mut Budget,
+    laid_out: Option<(Function, Laid)>,
 ) -> Laid {
     let irreducible = analysis.irreducible.len();
     let work = function.stmts.len() as u64;
-    // The function as structuring takes it, with the changes kept.
-    let mut base = function.clone();
-    let mut best = lay(function, (&graph, analysis), &plan, options);
+    // The function as structuring takes it, with the changes kept; laid
+    // out by `plan` (as `laid_out` has it, where it is).
+    let (mut base, mut best) = match laid_out {
+        Some((out, laid)) => (core::mem::replace(function, out), laid),
+        None => {
+            let base = function.clone();
+            (base, lay(function, (&graph, analysis), &plan, options))
+        }
+    };
     if best.emitted.small_gotos.is_empty() && analysis.irreducible.is_empty() {
         return best;
     }
