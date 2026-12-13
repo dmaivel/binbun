@@ -86,7 +86,10 @@
 //! standing for each of their blocks (a block of the graph of its own,
 //! each of theirs going to it after its own code), which the structure
 //! check takes as each block in turn: the function is laid out both
-//! ways, the joined one kept where it leaves no more `goto`s.
+//! ways, the joined one kept where it leaves no more `goto`s. A set of
+//! them a way of which passes blocks of its own (L1 blocks, which the
+//! check compares by what they do) is joined only where
+//! [`Rewrites::passing`] says so.
 //!
 //! The input's blocks are its labels (each block's code after its label),
 //! but the output keeps only the labels a `goto` goes to: L1's blocks are
@@ -196,6 +199,11 @@ pub struct Rewrites {
     /// ([`duplicated_tests`]) become one `if` standing for all of them
     /// where the structure check takes it.
     pub tests: bool,
+    /// Whether such tests are joined too where a way of theirs passes
+    /// blocks of its own (L1 blocks: the structure check compares what
+    /// each way's do, and a set it cannot prove does the same on each
+    /// is to be structured again without).
+    pub passing: bool,
 }
 
 impl Default for Rewrites {
@@ -203,6 +211,7 @@ impl Default for Rewrites {
         Self {
             joins: true,
             tests: true,
+            passing: true,
         }
     }
 }
@@ -301,6 +310,9 @@ pub struct Stats {
     /// The statements those copies have (those that will remain, and
     /// their jumps).
     pub copied: usize,
+    /// Sets of duplicated tests joined a way of which passes blocks of
+    /// its own ([`Rewrites::passing`]).
+    pub passing: usize,
 }
 
 /// Why a `goto` is in the C. The schemas give each `goto` they write one
@@ -434,20 +446,22 @@ fn structure(
     if options.rewrites.tests {
         let mut with = function.clone();
         let mut placed = graph.clone();
-        if duplicates::join(&mut with, &mut placed) > 0 {
-            joined = Some((with, placed));
+        let (sets, passing) = duplicates::join(&mut with, &mut placed, options.rewrites.passing);
+        if sets > 0 {
+            joined = Some((with, placed, passing));
         }
     }
     let plain = |function: &mut Function, graph| {
         layout(function, graph, options, gotos_before)
             .map(|(stats, laid)| (stats, laid.emitted.reasons))
     };
-    let Some((mut with, placed)) = joined else {
+    let Some((mut with, placed, passing)) = joined else {
         return plain(function, graph);
     };
-    let Ok(tried) = layout(&mut with, placed, options, gotos_before) else {
+    let Ok(mut tried) = layout(&mut with, placed, options, gotos_before) else {
         return plain(function, graph);
     };
+    tried.0.passing = passing;
     let Ok(plain) = layout(function, graph, options, gotos_before) else {
         *function = with;
         return Ok((tried.0, tried.1.emitted.reasons));

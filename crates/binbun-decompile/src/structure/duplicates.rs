@@ -119,7 +119,7 @@ struct Test {
     lifted: Vec<StmtId>,
     /// Whether a way passes a block (which, an L1 block of its own, may
     /// do on one path what it does not on another: the structure check
-    /// refuses a joined test over it).
+    /// compares what each does).
     passes: bool,
     targets: [u32; 2],
     temps: BTreeMap<VarId, ExprId>,
@@ -148,20 +148,24 @@ pub(super) fn find(function: &Function, cfg: &Cfg) -> Vec<Duplicates> {
 /// test's ways' copies to the tests' two targets; each block of the set
 /// runs its own code and copies of its lifted ones (naming no block),
 /// then goes to it. Blocks no longer reached (passed only on the way
-/// from a test) are emptied. Returns how many sets were joined.
-pub(super) fn join(function: &mut Function, cfg: &mut Cfg) -> usize {
+/// from a test) are emptied. A set a way of whose tests passes a block
+/// (an L1 block of its own, which may do on one path what another does
+/// not: the structure check compares what each does) is joined only if
+/// `passing`. Returns how many sets were joined, and how many of them
+/// pass a block.
+pub(super) fn join(function: &mut Function, cfg: &mut Cfg, passing: bool) -> (usize, usize) {
     let (tests, classes) = classes(function, cfg);
     if classes.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let before = reached(cfg);
     let (successors, _) = cfg.graph();
-    let mut joined = 0;
+    let (mut joined, mut over) = (0, 0);
     for class in &classes {
         let chosen = chosen(&tests, class);
         let set = duplicates(function, cfg, &chosen);
-        if !set.checkable || cyclic(&successors, &set) || chosen.iter().any(|(test, _)| test.passes)
-        {
+        let passes = chosen.iter().any(|(test, _)| test.passes);
+        if !set.checkable || cyclic(&successors, &set) || (passes && !passing) {
             continue;
         }
         let Some(lifted) = chosen
@@ -189,6 +193,7 @@ pub(super) fn join(function: &mut Function, cfg: &mut Cfg) -> usize {
             }
         }
         joined += 1;
+        over += usize::from(passes);
     }
     if joined > 0 {
         let after = reached(cfg);
@@ -203,7 +208,7 @@ pub(super) fn join(function: &mut Function, cfg: &mut Cfg) -> usize {
             }
         }
     }
-    joined
+    (joined, over)
 }
 
 /// Whether a target of `set`'s tests reaches one of its blocks, in the

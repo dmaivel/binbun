@@ -295,12 +295,14 @@ fn copies_both_ways_of_a_test_begin_with_are_lifted_ahead_of_it() {
 }
 
 /// Structures `f` (copies of joins off, duplicated tests joined if
-/// `tests`) under the verifier: the `goto`s left.
-fn structured(f: &mut Ast, tests: bool) -> usize {
+/// `tests`, those whose ways pass blocks too if `passing`) under the
+/// verifier: the `goto`s left.
+fn structured(f: &mut Ast, tests: bool, passing: bool) -> usize {
     let options = Options {
         rewrites: Rewrites {
             joins: false,
             tests,
+            passing,
         },
         ..Options::default()
     };
@@ -369,18 +371,21 @@ fn ifs(f: &Ast) -> Vec<StmtId> {
 
 /// Blocks 1 and 2 testing one flag (or its complement) become one `if`
 /// after their own code, standing for both (the complement crossed), its
-/// condition read through the first block's temporary (their ways pass
-/// no block: one that does may do on one path what it does not on the
-/// other, and stays unjoined): no `goto` is
-/// left where two were, and the body returns what it did.
+/// condition read through the first block's temporary (where their ways
+/// pass blocks of their own, the second's setting `y`, only if asked):
+/// no `goto` is left where two were, and the body returns what it did.
 #[test]
 fn duplicated_tests_are_structured_as_one_if_standing_for_each() {
-    for second in [Second::Same, Second::Complement] {
+    for second in [Second::Same, Second::Complement, Second::Clobbered] {
         let original = body(second);
         let mut separate = original.clone();
-        assert!(structured(&mut separate, false) > 0);
+        assert!(structured(&mut separate, false, true) > 0);
+        if second == Second::Clobbered {
+            let mut strict = original.clone();
+            assert!(structured(&mut strict, true, false) > 0);
+        }
         let mut joined = original.clone();
-        assert_eq!(structured(&mut joined, true), 0);
+        assert_eq!(structured(&mut joined, true, true), 0);
         let both = [Origin::Block(BlockId(2)), Origin::Block(BlockId(3))];
         let tests: Vec<StmtId> = ifs(&joined)
             .into_iter()

@@ -49,7 +49,7 @@ use binbun::target::setup;
 use binbun_ast::ir::{Callee, Expr, ExprId, Function as Ast, Place, Stmt, StmtId};
 use binbun_decompile::itanium::Exceptions;
 use binbun_decompile::pass::L2Env;
-use binbun_decompile::validate::{differential, random_states, structure};
+use binbun_decompile::validate::{differential, random_states};
 use binbun_loader::Image;
 
 const FIXTURES: &[&str] = &[
@@ -443,15 +443,18 @@ impl Corpus<'_> {
             exceptions: &self.exceptions,
             feeds: None,
         };
-        let passed = l2_passes(&mut l2, &env, &[]);
+        let passed = l2_passes(&mut l2, &env, &[], prepared);
         tally.passes += start.elapsed();
-        if let Err(message) = passed {
-            tally.broken.push(format!("{path} {entry:#x}: {message}"));
-            return;
-        }
+        let passed = match passed {
+            Ok(passed) => passed,
+            Err(message) => {
+                tally.broken.push(format!("{path} {entry:#x}: {message}"));
+                return;
+            }
+        };
         tally.used += used_variables(&l2);
         let start = Instant::now();
-        if let Err(mismatch) = structure(l1, &l2, &self.exceptions, &prepared.facts.switches) {
+        if let Err(mismatch) = passed.structure {
             tally
                 .structure
                 .push(format!("{path} {entry:#x}: {mismatch}"));
