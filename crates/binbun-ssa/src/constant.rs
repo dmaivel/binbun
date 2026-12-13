@@ -30,6 +30,7 @@ use binbun_semantics::ir::{Binary, LaneOp};
 
 use crate::groups::Groups;
 use crate::ir::{BlockId, Definition, Function, InstId, Op, Target, Terminator, Type, Value};
+use crate::pack::{Reader, Writer};
 use crate::pass::{L1Env, blocks};
 
 /// What constant propagation knows about a value.
@@ -114,6 +115,54 @@ impl PartialEq for Constants {
 impl Eq for Constants {}
 
 impl Constants {
+    /// Writes it as [`pack`](crate::pack) packs a function's parts.
+    pub fn pack(&self, out: &mut Writer) {
+        out.count(self.values.len());
+        for known in &self.values {
+            out.u(match *known {
+                Known::Unknown => 0,
+                Known::Varies => 1,
+                Known::Constant(index) => u64::from(index) + 2,
+            });
+        }
+        out.count(self.bits.len());
+        for bits in &self.bits {
+            out.bits(bits);
+        }
+        out.count(self.reachable.len());
+        for &reachable in &self.reachable {
+            out.bool(reachable);
+        }
+    }
+
+    /// What [`Self::pack`] wrote: `None` if `from` does not read that.
+    pub fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        let count = from.count()?;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(match from.u()? {
+                0 => Known::Unknown,
+                1 => Known::Varies,
+                index => Known::Constant(u32::try_from(index - 2).ok()?),
+            });
+        }
+        let count = from.count()?;
+        let mut bits = Vec::with_capacity(count);
+        for _ in 0..count {
+            bits.push(from.bits()?);
+        }
+        let count = from.count()?;
+        let mut reachable = Vec::with_capacity(count);
+        for _ in 0..count {
+            reachable.push(from.bool()?);
+        }
+        Some(Self {
+            values,
+            bits,
+            reachable,
+        })
+    }
+
     /// What is known about `value`.
     pub fn lattice(&self, value: Value) -> Lattice {
         match self.values.get(value.0 as usize) {

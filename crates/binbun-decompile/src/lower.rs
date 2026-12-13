@@ -266,6 +266,7 @@ use binbun_ssa::constant::Constants;
 use binbun_ssa::graph::Dominators;
 use binbun_ssa::ir::{Function, Value};
 use binbun_ssa::jump::Switches;
+use binbun_ssa::pack::{Reader, Writer};
 use binbun_ssa::pass::L1Env;
 use binbun_ssa::stack::Stack;
 
@@ -1061,6 +1062,50 @@ impl SendFacts {
 pub struct Started {
     well_formed: OnceCell<Result<(), String>>,
     start: OnceCell<facts::Start>,
+}
+
+impl Started {
+    /// Writes it as [`binbun_ssa::pack`] packs a function's parts.
+    pub fn pack(&self, out: &mut Writer) {
+        match self.well_formed.get() {
+            None => out.u(0),
+            Some(Ok(())) => out.u(1),
+            Some(Err(error)) => {
+                out.u(2);
+                out.count(error.len());
+                out.bytes.extend_from_slice(error.as_bytes());
+            }
+        }
+        match self.start.get() {
+            None => out.bool(false),
+            Some(start) => {
+                out.bool(true);
+                start.pack(out);
+            }
+        }
+    }
+
+    /// What [`Self::pack`] wrote: `None` if `from` does not read that.
+    pub fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        let well_formed = OnceCell::new();
+        match from.u()? {
+            0 => {}
+            1 => {
+                let _ = well_formed.set(Ok(()));
+            }
+            2 => {
+                let len = from.count()?;
+                let error = String::from_utf8(from.bytes(len)?.to_vec()).ok()?;
+                let _ = well_formed.set(Err(error));
+            }
+            _ => return None,
+        }
+        let start = OnceCell::new();
+        if from.bool()? {
+            let _ = start.set(facts::Start::unpack(from)?);
+        }
+        Some(Self { well_formed, start })
+    }
 }
 
 impl Facts {
