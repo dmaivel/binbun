@@ -7,6 +7,8 @@
 //! ([`thread_pointer`]; its register is the convention's
 //! [`Convention::thread_pointer`]).
 
+use std::sync::LazyLock;
+
 use binbun_aarch64_lift::AARCH64;
 use binbun_aarch64_lift::registers::{self as a64};
 use binbun_decompile::lower::Convention;
@@ -82,16 +84,27 @@ pub(crate) struct Abi {
 }
 
 impl Abi {
-    /// The convention of `image`'s code.
+    /// The convention of `image`'s code, made once per instruction set
+    /// and format.
     ///
     /// # Errors
     ///
     /// The image's code is not lifted.
-    pub(crate) fn of(image: &Image<'_>) -> Result<Self, SsaError> {
-        Ok(match Isa::of(image)? {
-            Isa::X86_64 => x86_64(image.format),
-            Isa::A64 => aapcs64(image.format),
-        })
+    pub(crate) fn of(image: &Image<'_>) -> Result<&'static Self, SsaError> {
+        static FORMATS: [Format; 3] = [Format::Elf, Format::Pe, Format::MachO];
+        static X86_64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(x86_64));
+        static A64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(aapcs64));
+        let table = match Isa::of(image)? {
+            Isa::X86_64 => &X86_64,
+            Isa::A64 => &A64,
+        };
+        let at = FORMATS
+            .iter()
+            .position(|&format| format == image.format)
+            .unwrap_or_default();
+        table
+            .get(at)
+            .ok_or_else(|| SsaError(format!("{:?} has no convention", image.format)))
     }
 
     /// What an exception unwinding through a call to the landing pad
