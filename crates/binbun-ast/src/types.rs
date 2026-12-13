@@ -28,11 +28,15 @@ use binbun_semantics::bits::MAX_WIDTH;
 use binbun_semantics::ir::Format;
 
 /// A type of a [`Types`] table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TypeId(pub u32);
 
 /// A binbun type.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Type {
     /// Nothing known but the width, in bits.
     Bits(u16),
@@ -82,7 +86,18 @@ pub enum Type {
 }
 
 /// What code takes and gives.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Signature {
     /// The parameters' types, in order (each fits a value).
     pub parameters: Vec<TypeId>,
@@ -93,7 +108,18 @@ pub struct Signature {
 }
 
 /// A struct's or union's layout.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Aggregate {
     /// Its name, if known.
     pub name: Option<String>,
@@ -104,7 +130,9 @@ pub struct Aggregate {
 }
 
 /// An integer type whose values have names ([`Type::Enum`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Enumeration {
     /// Its tag, if it has one.
     pub name: Option<String>,
@@ -197,7 +225,9 @@ impl Enumeration {
 }
 
 /// A field of an [`Aggregate`].
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Field {
     /// Its first byte.
     pub offset: u64,
@@ -229,7 +259,7 @@ pub enum Evidence {
 }
 
 /// A table of types.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Types {
     pointer_width: u16,
     entries: Vec<Type>,

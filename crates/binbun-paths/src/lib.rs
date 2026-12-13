@@ -324,11 +324,15 @@ pub enum Place {
     /// The Python environment binbun makes for itself when the user's
     /// Python has no `binbun` package, `python` ([`Dir::Data`]): a venv.
     PythonEnv,
+    /// What the whole-program analyses found of each binary opened,
+    /// `analyses` ([`Dir::Cache`]): kept so the next opening of the same
+    /// binary starts from it; bounded, the oldest dropped first.
+    Analyses,
 }
 
 impl Place {
     /// Every place.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Settings,
         Self::Startup,
         Self::Themes,
@@ -346,6 +350,7 @@ impl Place {
         Self::Fetches,
         Self::Downloads,
         Self::PythonEnv,
+        Self::Analyses,
     ];
 
     /// The folder it is in.
@@ -362,7 +367,7 @@ impl Place {
             | Self::ConsoleHistory
             | Self::SkippedUpdate
             | Self::QuietAgents => Dir::State,
-            Self::Symbols | Self::TypeDb | Self::Fetches => Dir::Cache,
+            Self::Symbols | Self::TypeDb | Self::Fetches | Self::Analyses => Dir::Cache,
             Self::Servers => Dir::Runtime,
         }
     }
@@ -387,6 +392,7 @@ impl Place {
             Self::Fetches => &["collab", "fetches"],
             Self::Downloads => &["downloads"],
             Self::PythonEnv => &["python"],
+            Self::Analyses => &["analyses"],
         }
     }
 

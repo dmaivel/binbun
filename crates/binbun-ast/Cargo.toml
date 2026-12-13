@@ -14,6 +14,7 @@ categories = ["development-tools::debugging", "no-std"]
 [dependencies]
 binbun-semantics.workspace = true
 binbun-ssa.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

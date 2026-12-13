@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use binbun::Database;
 use binbun::analysis::Seeds;
+use binbun::cache::Cache;
 #[cfg(target_os = "linux")]
 use binbun::cfg::BlockId;
 use binbun::cfg::FunctionId;
@@ -84,6 +85,8 @@ pub(crate) struct Shared {
     arch: Option<String>,
     /// How library signatures are matched ([`crate::Options::signatures`]).
     pub(crate) signatures: signatures::Options,
+    /// Whether the analysis cache is used ([`crate::Options::cache`]).
+    cache: bool,
     /// What became of it.
     symbol_slot: Mutex<Slot>,
     /// The signature packs for the binary's target, read once (the exact
@@ -180,6 +183,8 @@ pub(crate) struct DebugInput {
     pub(crate) arch: Option<String>,
     /// How library signatures are matched ([`crate::Options::signatures`]).
     pub(crate) signatures: signatures::Options,
+    /// Whether the analysis cache is used ([`crate::Options::cache`]).
+    pub(crate) cache: bool,
 }
 
 /// The edits, and the functions decompiled and printed with them.
@@ -272,6 +277,7 @@ impl Shared {
             identity: debug.identity,
             arch: debug.arch,
             signatures: debug.signatures,
+            cache: debug.cache,
             symbol_slot: Mutex::new(Slot::default()),
             signature_packs: OnceLock::new(),
             debug_file: OnceLock::new(),
@@ -641,8 +647,21 @@ fn analyse(shared: &Arc<Shared>) -> Option<&Database<'_>> {
         return None;
     }
     let corrections = shared.state().edits.corrections().clone();
+    let cache = shared
+        .cache
+        .then(|| {
+            let bytes = image_bytes(loaded.borrow_owner(), loaded.borrow_dependent());
+            Cache::standard(bytes, shared.debug_file.get().map(PathBuf::as_path))
+        })
+        .flatten();
     let analysed = Analysed::try_new(loaded, |loaded| {
-        Database::with_corrections(loaded.borrow_dependent(), Seeds::ALL, debug, corrections)
+        Database::with_cache(
+            loaded.borrow_dependent(),
+            Seeds::ALL,
+            debug,
+            corrections,
+            cache,
+        )
     })
     .map_err(|error| {
         shared.emit(&Event::Failed(format!(

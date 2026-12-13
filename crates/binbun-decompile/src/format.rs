@@ -19,7 +19,7 @@
 use alloc::vec::Vec;
 
 /// Which family's conversion specifications a format string has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Family {
     /// `printf`'s: the arguments are values.
     Printf,

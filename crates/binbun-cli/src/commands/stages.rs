@@ -63,7 +63,7 @@ pub fn stages_command(args: &[String]) -> Result<String, String> {
     }
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let id = database.find_function(function)?;
     let options = Options {
         assume,

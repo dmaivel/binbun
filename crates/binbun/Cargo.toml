@@ -20,6 +20,7 @@ binbun-decompile.workspace = true
 binbun-demangle.workspace = true
 binbun-isa.workspace = true
 binbun-loader.workspace = true
+binbun-paths.workspace = true
 binbun-semantics.workspace = true
 binbun-sigpack.workspace = true
 binbun-ssa.workspace = true
@@ -29,6 +30,8 @@ binbun-x86.workspace = true
 binbun-x86-lift = { workspace = true, features = ["profiles"] }
 blake3.workspace = true
 msvc-demangler.workspace = true
+postcard.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 sha2.workspace = true
 toml = { workspace = true, features = ["display"] }

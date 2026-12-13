@@ -46,7 +46,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let state = ExampleState::parse(&text).map_err(|e| format!("{state_path}: {e}"))?;
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let id = database.find_function(wanted)?;
     let decompiling = Options {
         style: None,

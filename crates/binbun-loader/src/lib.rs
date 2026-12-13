@@ -288,7 +288,9 @@ pub struct CodePointer {
 }
 
 /// The relocation that makes a stored word a pointer ([`Pointer`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Relocation {
     /// An ELF relative relocation (`R_*_RELATIVE`, packed `.relr.dyn`
     /// entries): the load address plus an addend.

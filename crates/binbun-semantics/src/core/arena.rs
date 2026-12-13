@@ -124,6 +124,26 @@ impl<I: Id, T: PartialEq> PartialEq for Arena<I, T> {
 
 impl<I: Id, T: Eq> Eq for Arena<I, T> {}
 
+/// As its elements in order (their ids are their places).
+impl<I: Id, T: serde::Serialize> serde::Serialize for Arena<I, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.items.serialize(serializer)
+    }
+}
+
+impl<'de, I: Id, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Arena<I, T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<T>::deserialize(deserializer)?;
+        if u32::try_from(items.len().saturating_sub(1)).is_err() {
+            return Err(serde::de::Error::custom("more elements than ids"));
+        }
+        Ok(Self {
+            items,
+            id: PhantomData,
+        })
+    }
+}
+
 impl<I: Id, T: fmt::Debug> fmt::Debug for Arena<I, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()

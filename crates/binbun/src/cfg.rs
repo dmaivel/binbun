@@ -91,15 +91,19 @@ pub use loops::Loop;
 pub use recover::{Options, recover};
 
 /// A basic block's id.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Id)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Id, serde::Serialize, serde::Deserialize,
+)]
 pub struct BlockId(u32);
 
 /// A function's id.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Id)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Id, serde::Serialize, serde::Deserialize,
+)]
 pub struct FunctionId(u32);
 
 /// Whether a function returns to its caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Returns {
     /// It can return.
     Yes,
@@ -156,7 +160,7 @@ impl Callees for NothingKnown {
 }
 
 /// Where a computed jump goes, as a [`Resolver`] found it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     /// The addresses it can go to, sorted.
     pub targets: Vec<u64>,
@@ -401,7 +405,9 @@ pub enum Frame {
 }
 
 /// A set of [`SeedKind`]s.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct SeedKinds(u8);
 
 impl SeedKinds {
@@ -417,7 +423,7 @@ impl SeedKinds {
 }
 
 /// Where a jump or call goes, as recovery resolved it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Destination {
     /// Code at an address.
     Address(u64),
@@ -439,7 +445,7 @@ impl Destination {
 }
 
 /// How control leaves a block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Exit {
     /// It continues at the block's end, where another block starts.
     Next,
@@ -466,7 +472,7 @@ pub enum Exit {
 }
 
 /// A basic block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     /// Its first instruction's address.
     pub start: u64,
@@ -556,7 +562,7 @@ fn unwind_successor(unwind: &Unwind, block: Block) -> Option<(EdgeKind, u64)> {
 }
 
 /// A function.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     /// Its entry point.
     pub entry: u64,
@@ -588,7 +594,7 @@ pub struct Function {
 
 /// Bytes decoded as two different instructions: an instruction that
 /// overlaps another block's start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
     /// The instruction's address.
     pub instruction: u64,
@@ -597,7 +603,7 @@ pub struct Conflict {
 }
 
 /// The recovered control flow of a program.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     /// Every block decoded (including any after calls later found not to
     /// return, which belong to no function).

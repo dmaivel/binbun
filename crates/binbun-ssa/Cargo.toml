@@ -13,6 +13,7 @@ categories = ["development-tools::debugging", "compilers", "no-std"]
 
 [dependencies]
 binbun-semantics.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 binbun-aarch64.workspace = true

@@ -40,7 +40,9 @@ use crate::solution::Solution;
 use crate::term::{Code, Evidence, Field, Pointer, Record, Side, Strength, System, Term, Var};
 
 /// A term of a scheme, over its variables (by index).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 enum Shape {
     Top,
     Bottom,
@@ -74,7 +76,7 @@ type SchemeBound = (u32, Side, Shape, Evidence);
 
 /// A solved type over some root variables, to instantiate elsewhere (the
 /// [module](self) says what it keeps).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Scheme {
     /// How many variables it has.
     vars: u32,

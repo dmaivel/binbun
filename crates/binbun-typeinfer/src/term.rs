@@ -19,7 +19,9 @@ impl Var {
 /// A field capability: `bits` bits at `offset` bytes from where a
 /// pointer points (negative offsets reach before it, as `container_of`
 /// does).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Field {
     /// Its first byte, from the record's start.
     pub offset: i64,
@@ -119,7 +121,9 @@ impl Code {
 
 /// A side of a constraint `lhs ≤ rhs`, and of the bounds it gives a
 /// variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Side {
     /// A lower bound (`term ≤ var`): what flows in.
     Lower,
@@ -150,12 +154,36 @@ pub enum Term {
 
 /// How strong evidence is, weakest first: the caller maps its ranks onto
 /// it. Where a lower and an upper bound conflict, the stronger wins.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Strength(pub u8);
 
 /// Why a constraint holds: the caller's reason, opaque here, and its
 /// strength.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Evidence {
     /// The caller's reason (an index into its own table of reasons).
     pub tag: u32,

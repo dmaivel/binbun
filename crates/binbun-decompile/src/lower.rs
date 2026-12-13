@@ -702,7 +702,7 @@ fn x86_float_control(declarations: &Declarations) -> Vec<FloatControl> {
 
 /// What lowering found a function takes and gives ([`interface`]): how
 /// its callers' calls pass arguments and get its result.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Interface {
     /// Its parameters, in the state at its entry (a call's state).
     pub parameters: Vec<Source>,

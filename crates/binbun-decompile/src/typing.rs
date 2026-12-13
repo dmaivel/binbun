@@ -425,7 +425,7 @@ pub(crate) fn declare(
 }
 
 /// Where a root of a [`Summary`] is in its function's interface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Root {
     /// A register parameter's value of this width (its entry value, or a
     /// low part of it kept).
@@ -437,7 +437,7 @@ pub(crate) enum Root {
 /// A function's scheme: its solved type over its interface (its register
 /// parameters by [`Source`], its return value), for its callers to
 /// instantiate at each call ([`binbun_typeinfer::scheme`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     scheme: Scheme,
     roots: Vec<Root>,
@@ -452,7 +452,7 @@ impl Summary {
 
 /// What a value rounds to alone, as the top-down specialisation compares
 /// callers' arguments: portable between functions (no interned type).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Class {
     /// A scalar: an integer of a width and signedness, C's `char`, a
     /// truth value, a float.
@@ -523,7 +523,7 @@ pub type Arguments = BTreeMap<u64, Vec<(Source, Argument)>>;
 /// says more), for the program's table of signatures
 /// ([`Schemes::settle_signatures`]), which types the calls no instance of
 /// its scheme reaches.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FunctionTypes {
     /// The parameters' types, by where they are.
     pub parameters: Vec<(Source, FieldType)>,
@@ -558,7 +558,7 @@ fn informative(ty: &FieldType) -> bool {
 /// the callee came before the caller ([`Schemes::before`]), so in a cycle
 /// of calls the first reached gets none from the others, and a function
 /// decompiled alone reads exactly what the whole program's does.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Schemes {
     /// Each function's place in the order, by entry.
     order: BTreeMap<u64, usize>,

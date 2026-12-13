@@ -14,6 +14,7 @@ categories = ["development-tools::debugging", "no-std"]
 [dependencies]
 binbun-macros.workspace = true
 rustc_apfloat.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

@@ -276,7 +276,9 @@ impl Assumption {
 /// differs from the C under none only on runs they rule out, and prints
 /// instructions without semantics as `__asm` blocks ([`Opaque::Asm`]),
 /// which no compiler takes.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Assumptions(u16);
 
 impl Assumptions {
