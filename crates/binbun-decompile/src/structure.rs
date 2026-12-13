@@ -750,8 +750,8 @@ fn exit(function: &Function, code: &[StmtId]) -> bool {
 const EXIT: usize = 8;
 
 /// A trial of [`rewritten`]: the `goto`s whose copy's way on is free,
-/// the `goto`s to a block, the joins placed before a block, or a block an
-/// irreducible edge goes to.
+/// those of them to a block, the joins placed before a block, or a block
+/// an irreducible edge goes to.
 #[derive(Clone, Copy, Debug)]
 enum Trial {
     Free,
@@ -783,8 +783,9 @@ const TRIALS: usize = 256;
 /// deeper than without copies, and the graph no more irreducible edges.
 /// The trials: the `goto`s whose copy's way on would be free (it only
 /// leaves the function, or goes where control after the `goto` goes),
-/// then the `goto`s to each block with `goto`s to it in the layout kept,
-/// in order; at most [`TRIALS`], each charged to `budget` (one it cannot
+/// then the `goto`s to each block with `goto`s to it in the layout kept
+/// whose copy's way on is free (copies whose way on is a `goto` again
+/// seldom leave fewer), in order; at most [`TRIALS`], each charged to `budget` (one it cannot
 /// pay is not made).
 #[allow(
     clippy::too_many_lines,
@@ -881,9 +882,7 @@ fn rewritten(
                 .iter()
                 .filter(|&&(_, to, _)| to == target)
                 .filter_map(|(edge, _, stops)| {
-                    let join = region(target, stops)
-                        .filter(|join| join.free(stops))
-                        .or_else(|| region(target, &[]))?;
+                    let join = region(target, stops).filter(|join| join.free(stops))?;
                     Some((*edge, join))
                 })
                 .collect(),
