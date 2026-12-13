@@ -472,6 +472,15 @@ impl<F, E> Manager<F, E> {
     /// Runs `passes` in order, round after round, until a round changes
     /// nothing or `rounds` rounds have run.
     ///
+    /// Once every pass has run since the last change without changing the
+    /// function (and without refusing), the rest of the round would run
+    /// each of them again on the function it last saw: deterministic, they
+    /// would change nothing again and spend the fuel they spent then. So
+    /// they are not run: the manager spends that fuel and counts the runs
+    /// (its counts, fuel and refusals are those of running them), and the
+    /// round ends the fixed point. One whose fuel is no longer left runs
+    /// (and refuses).
+    ///
     /// # Errors
     ///
     /// As for [`Manager::run`].
@@ -483,10 +492,27 @@ impl<F, E> Manager<F, E> {
         env: &E,
     ) -> Result<Fixpoint, Broken> {
         let mut changed = Changed::No;
+        // Per pass: the fuel its last run spent, if it changed nothing and
+        // refused nothing, and no pass changed the function since.
+        let mut quiet: Vec<Option<u64>> = alloc::vec![None; passes.len()];
         for _ in 0..rounds {
             let mut round = Changed::No;
-            for pass in passes.iter_mut() {
-                round = round.or(self.run(&mut **pass, function, env)?);
+            for at in 0..passes.len() {
+                if quiet.iter().all(Option::is_some) && self.replay(passes, at, &quiet) {
+                    break;
+                }
+                let Some(pass) = passes.get_mut(at) else {
+                    break;
+                };
+                let (left, refused) = (self.fuel.left(), self.refusals.len());
+                let outcome = self.run(&mut **pass, function, env)?;
+                round = round.or(outcome);
+                if outcome == Changed::Yes {
+                    quiet.fill(None);
+                } else if let Some(slot) = quiet.get_mut(at) {
+                    *slot = (self.refusals.len() == refused)
+                        .then(|| left.saturating_sub(self.fuel.left()));
+                }
             }
             changed = changed.or(round);
             if round == Changed::No {
@@ -500,6 +526,35 @@ impl<F, E> Manager<F, E> {
             changed,
             stable: false,
         })
+    }
+
+    /// The runs of `passes` from `at` on in [`Manager::fixpoint`]'s
+    /// round, each quiet since the last change (`quiet`: the fuel each
+    /// spent), spent and counted without running them, if the fuel left
+    /// covers them all; whether it did (else nothing changes).
+    fn replay(
+        &mut self,
+        passes: &[&mut dyn Pass<F, E>],
+        at: usize,
+        quiet: &[Option<u64>],
+    ) -> bool {
+        let rest = passes.get(at..).unwrap_or_default();
+        let spent: u64 = quiet
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .map(|spent| spent.unwrap_or(0))
+            .sum();
+        if self.fuel.spend(spent).is_err() {
+            return false;
+        }
+        for pass in rest {
+            let name = pass.name();
+            if !self.disabled.contains(name) {
+                self.stats.entry(name).or_default().runs += 1;
+            }
+        }
+        true
     }
 
     /// Analysis `A` of `function`, as passes see it.
