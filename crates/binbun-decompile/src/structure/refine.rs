@@ -252,8 +252,12 @@ fn turn(
     out.extend(after);
 }
 
-/// Whether `stmt` is `if (c) break loop;`: its condition.
+/// Whether `stmt` is `if (c) break loop;`: its condition. Not of a
+/// joined test ([`super::joined`]): no loop stands for several blocks.
 fn breaks_out(function: &Function, stmt: StmtId, loop_id: StmtId) -> Option<ExprId> {
+    if super::joined(function, stmt) {
+        return None;
+    }
     match function.stmt(stmt) {
         Some(Stmt::If {
             condition,

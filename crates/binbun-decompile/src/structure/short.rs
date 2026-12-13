@@ -104,9 +104,10 @@ impl<'e> Pass<Function, L2Env<'e>> for ShortCircuit {
     }
 }
 
-/// The block among `origins`, if one.
+/// The block among `origins`, if one: none where they name several (a
+/// joined test, [`super::joined`]).
 fn block_among(origins: &[Origin]) -> Option<BlockId> {
-    origins.iter().find_map(|origin| match *origin {
+    let mut blocks = origins.iter().filter_map(|origin| match *origin {
         Origin::Block(block) => Some(block),
         Origin::Value(_)
         | Origin::Instruction(_)
@@ -115,7 +116,9 @@ fn block_among(origins: &[Origin]) -> Option<BlockId> {
         | Origin::Slot { .. }
         | Origin::Absorbed(_)
         | Origin::Proved => None,
-    })
+    });
+    let first = blocks.next()?;
+    blocks.all(|other| other == first).then_some(first)
 }
 
 /// An `if` statement's parts, and the block it decides.

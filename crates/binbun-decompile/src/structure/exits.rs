@@ -418,6 +418,8 @@ pub(super) fn copy_stmt(function: &mut Function, id: StmtId) -> Option<StmtId> {
     let origins = function.provenance.stmt(id).to_vec();
     let new = function.add_stmt(copy);
     function.provenance.set_stmt(new, &origins);
+    let crossed = function.provenance.crossed(id).to_vec();
+    function.provenance.set_crossed(new, &crossed);
     Some(new)
 }
 

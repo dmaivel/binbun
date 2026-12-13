@@ -310,7 +310,6 @@ pub(super) fn region(
             .node(node)?
             .term
             .edges()
-            .into_iter()
             .filter_map(|edge| match edge.target {
                 To::Node(target) => Some(target),
                 To::End | To::Next => None,
@@ -451,7 +450,8 @@ fn temporaries(function: &Function, cfg: &Cfg, nodes: &[u32], costs: &Costs) -> 
     for &node in nodes {
         for edge in cfg
             .node(node)
-            .map_or_else(Vec::new, |block| block.term.edges())
+            .into_iter()
+            .flat_map(|block| block.term.edges())
         {
             if let To::Node(target) = edge.target
                 && let Some(&i) = index.get(&target)
@@ -603,7 +603,7 @@ pub(super) fn copy(
         let goes = cfg.node(source).and_then(|node| {
             node.term
                 .edges()
-                .get(index as usize)
+                .nth(index as usize)
                 .map(|edge| edge.target)
         });
         if goes != join.nodes.first().map(|&start| To::Node(start)) {
@@ -641,21 +641,29 @@ pub(super) fn copy(
     (taken, statements)
 }
 
-/// The edges of `cfg` to `node`, as `(source, index)`.
-pub(super) fn into(cfg: &Cfg, node: u32) -> Vec<(u32, u32)> {
-    let mut edges = Vec::new();
+/// The edges of `cfg` to each node, as `(source, index)`, by the node.
+pub(super) fn incoming(cfg: &Cfg) -> Vec<Vec<(u32, u32)>> {
+    let mut edges = vec![Vec::new(); cfg.nodes.len()];
     for (source, block) in cfg.nodes.iter().enumerate() {
-        for (index, edge) in block.term.edges().into_iter().enumerate() {
-            if edge.target == To::Node(node) {
-                edges.push((number(source), number(index)));
+        for (index, edge) in block.term.edges().enumerate() {
+            if let To::Node(node) = edge.target
+                && let Some(into) = edges.get_mut(node as usize)
+            {
+                into.push((number(source), number(index)));
             }
         }
     }
     edges
 }
 
+/// The edges to `node` of a graph whose edges to each node are
+/// `incoming` ([`incoming`]).
+pub(super) fn into(incoming: &[Vec<(u32, u32)>], node: u32) -> &[(u32, u32)] {
+    incoming.get(node as usize).map_or(&[], Vec::as_slice)
+}
+
 /// The blocks of `cfg` reached from its start.
-fn reached(cfg: &Cfg) -> Vec<bool> {
+pub(super) fn reached(cfg: &Cfg) -> Vec<bool> {
     let mut seen = vec![false; cfg.nodes.len()];
     let mut work = vec![0u32];
     if let Some(slot) = seen.get_mut(0) {
@@ -825,6 +833,8 @@ fn copy_term(function: &mut Function, term: &Term, map: &BTreeMap<u32, u32>) -> 
             });
             let origins = function.provenance.stmt(stmt).to_vec();
             function.provenance.set_stmt(copy, &origins);
+            let crossed = function.provenance.crossed(stmt).to_vec();
+            function.provenance.set_crossed(copy, &crossed);
             let arm = |function: &mut Function, arm: &Arm| -> Option<Arm> {
                 Some(match arm {
                     Arm::Edge(edge) => Arm::Edge(copy_edge(function, edge, map)?),

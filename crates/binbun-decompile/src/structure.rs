@@ -81,6 +81,13 @@
 //! ([`Rewrites::joins`]). A copy runs exactly the blocks the `goto` ran
 //! (each statement copied with its provenance), its temporaries renamed.
 //!
+//! First of all, the tests the compiler duplicated into each path to
+//! them ([`duplicated_tests`], [`Rewrites::tests`]) may become one `if`
+//! standing for each of their blocks (a block of the graph of its own,
+//! each of theirs going to it after its own code), which the structure
+//! check takes as each block in turn: the function is laid out both
+//! ways, the joined one kept where it leaves no more `goto`s.
+//!
 //! The input's blocks are its labels (each block's code after its label),
 //! but the output keeps only the labels a `goto` goes to: L1's blocks are
 //! known by their statements' and decisions' provenance
@@ -117,7 +124,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use binbun_ast::ir::{Block, Function, LabelId, Stmt, StmtId};
+use binbun_ast::ir::{Block, Function, LabelId, Origin, Stmt, StmtId};
 use binbun_semantics::core::pass::{self, Changed, Cx, Pass};
 
 use crate::pass::{L2Env, size};
@@ -185,11 +192,18 @@ pub struct Rewrites {
     /// counted) become copies of it, within twice the function's
     /// statements (at least 96).
     pub joins: bool,
+    /// Whether the tests a compiler duplicated into each path to them
+    /// ([`duplicated_tests`]) become one `if` standing for all of them
+    /// where the structure check takes it.
+    pub tests: bool,
 }
 
 impl Default for Rewrites {
     fn default() -> Self {
-        Self { joins: true }
+        Self {
+            joins: true,
+            tests: true,
+        }
     }
 }
 
@@ -407,12 +421,54 @@ impl<'e> Pass<Function, L2Env<'e>> for Structure {
 
 /// [`Structure`]: work is bounded by `options.work` per block, edge and
 /// statement; on a refusal the function is unchanged. With the stats, why
-/// each `goto` was written.
+/// each `goto` was written. Where the function has duplicated tests
+/// ([`Rewrites::tests`]) it is laid out with them joined too, kept if
+/// that leaves no more `goto`s ([`Laid::gotos`], then all of them).
 fn structure(
     function: &mut Function,
     options: &Options,
 ) -> Result<(Stats, BTreeMap<StmtId, GotoReason>), Refusal> {
     let graph = cfg::Cfg::of(function)?;
+    let gotos_before = graph.gotos;
+    let mut joined = None;
+    if options.rewrites.tests {
+        let mut with = function.clone();
+        let mut placed = graph.clone();
+        if duplicates::join(&mut with, &mut placed) > 0 {
+            joined = Some((with, placed));
+        }
+    }
+    let plain = |function: &mut Function, graph| {
+        layout(function, graph, options, gotos_before)
+            .map(|(stats, laid)| (stats, laid.emitted.reasons))
+    };
+    let Some((mut with, placed)) = joined else {
+        return plain(function, graph);
+    };
+    let Ok(tried) = layout(&mut with, placed, options, gotos_before) else {
+        return plain(function, graph);
+    };
+    let Ok(plain) = layout(function, graph, options, gotos_before) else {
+        *function = with;
+        return Ok((tried.0, tried.1.emitted.reasons));
+    };
+    let count = |(stats, laid): &(Stats, Laid)| (laid.gotos(), stats.gotos_after + stats.exits);
+    if count(&tried) <= count(&plain) {
+        *function = with;
+        Ok((tried.0, tried.1.emitted.reasons))
+    } else {
+        Ok((plain.0, plain.1.emitted.reasons))
+    }
+}
+
+/// [`structure`] of `function`, whose graph is `graph` (of `gotos_before`
+/// `goto`s as the pass took it): its stats and layout.
+fn layout(
+    function: &mut Function,
+    graph: cfg::Cfg,
+    options: &Options,
+    gotos_before: usize,
+) -> Result<(Stats, Laid), Refusal> {
     let (successors, exits) = graph.graph();
     let edges: usize = successors.iter().map(Vec::len).sum();
     let size = successors.len() + edges + function.stmts.len();
@@ -425,7 +481,7 @@ fn structure(
     };
     let options = &chosen;
     let mut stats = Stats {
-        gotos_before: graph.gotos,
+        gotos_before,
         irreducible: analysis.irreducible.len(),
         ..Stats::default()
     };
@@ -442,7 +498,7 @@ fn structure(
     stats.loops = laid.stats.loops;
     stats.ifs = laid.stats.ifs;
     stats.switches = laid.stats.switches;
-    Ok((stats, laid.emitted.reasons))
+    Ok((stats, laid))
 }
 
 /// The plan of `graph` (and its `analysis`, of `function`) under the
@@ -685,7 +741,7 @@ enum Trial {
 const SMALL: usize = 512;
 
 /// How many times [`rewritten`] lays a function out again at most.
-const TRIALS: usize = 64;
+const TRIALS: usize = 256;
 
 /// Lays `function` (its `graph` placed by `plan`) out with the copies of
 /// the small regions [`joins::region`] allows ([`Rewrites::joins`],
@@ -723,6 +779,8 @@ fn rewritten(
     let mut costs = joins::Costs::new(&base, &graph);
     let cap = joins::cap(costs.total(&base, &graph));
     let mut simple = joins::simple(&base, &graph, analysis);
+    // The edges to each block, once a trial needs them.
+    let mut incoming = None;
     // Whether a trial was kept: `base` is then the function as laid out
     // last (the copies' code is as it was; what a layout rewrites, a
     // block's decision and jumps, copies take from the graph).
@@ -763,6 +821,14 @@ fn rewritten(
         let region = |target: u32, stops: &[u32]| {
             joins::region((&base, &graph, &current), (&simple, &costs), target, stops)
         };
+        if matches!(
+            trial,
+            Trial::Split(_) | Trial::Between(_) | Trial::Blockers(_)
+        ) && incoming.is_none()
+        {
+            incoming = Some(joins::incoming(&graph));
+        }
+        let edges_in: &[Vec<(u32, u32)>] = incoming.as_deref().unwrap_or_default();
         let copies: Vec<((u32, u32), joins::Join)> = match trial {
             Trial::Free => best
                 .emitted
@@ -790,8 +856,9 @@ fn rewritten(
                 // it does not come before).
                 let position = current.position(target);
                 match joins::chain(&base, &graph, &costs, target) {
-                    Some(found) => joins::into(&graph, target)
-                        .into_iter()
+                    Some(found) => joins::into(edges_in, target)
+                        .iter()
+                        .copied()
                         .filter(|&(source, _)| current.position(source) < position)
                         .map(|edge| (edge, found.clone()))
                         .collect(),
@@ -811,7 +878,7 @@ fn rewritten(
                         if !current.dominates(anchor, join) {
                             continue;
                         }
-                        let into = joins::into(&graph, join);
+                        let into = joins::into(edges_in, join);
                         if into.len() < 2 {
                             continue;
                         }
@@ -822,7 +889,7 @@ fn rewritten(
                         else {
                             continue;
                         };
-                        copies.extend(into.into_iter().map(|edge| (edge, found.clone())));
+                        copies.extend(into.iter().map(|&edge| (edge, found.clone())));
                     }
                 }
                 copies
@@ -852,7 +919,7 @@ fn rewritten(
                     if !seen.insert(join) {
                         continue;
                     }
-                    let into = joins::into(&graph, join);
+                    let into = joins::into(edges_in, join);
                     if into.len() < 2 {
                         continue;
                     }
@@ -860,7 +927,7 @@ fn rewritten(
                     else {
                         continue;
                     };
-                    for edge in into {
+                    for &edge in into {
                         copies.push((edge, found.clone()));
                     }
                 }
@@ -915,6 +982,7 @@ fn rewritten(
             best = laid;
             costs = joins::Costs::new(&with, &placed);
             simple = joins::simple(&with, &placed, &again);
+            incoming = None;
             current = again;
             plan = placing;
             base = with;
@@ -926,6 +994,22 @@ fn rewritten(
         *function = base;
     }
     best
+}
+
+/// Whether statement `id` names several L1 blocks: a joined test
+/// ([`duplicated_tests`]), which stands for each of them in turn and is
+/// no one block's decision (no loop's, nor part of another's condition).
+pub(crate) fn joined(function: &Function, id: StmtId) -> bool {
+    let mut blocks = function.provenance.stmt(id).iter().filter_map(|origin| {
+        if let Origin::Block(block) = *origin {
+            Some(block)
+        } else {
+            None
+        }
+    });
+    blocks
+        .next()
+        .is_some_and(|first| blocks.any(|other| other != first))
 }
 
 /// Drops the labels no `goto` goes to.

@@ -10,12 +10,18 @@
 //! `p` read through a temporary of their own, both going to blocks 3 and
 //! 4.
 
+use binbun_ast::interpret::{Outcome, run};
 use binbun_ast::ir::{
     Expr, ExprId, Function as Ast, LabelId, Origin, Place, Stmt, StmtId, VarId, VarKind, Variable,
 };
 use binbun_ast::types::{Evidence, Type, Types};
-use binbun_decompile::structure::duplicated_tests;
+use binbun_decompile::itanium::NONE;
+use binbun_decompile::pass::{self as l2, L2Env};
+use binbun_decompile::structure::{Options, Rewrites, Structure, duplicated_tests};
+use binbun_semantics::Declarations;
 use binbun_semantics::bits::Bits;
+use binbun_semantics::core::pass::{Fuel, Manager};
+use binbun_semantics::interpret::{Fault, Machine, Value};
 use binbun_semantics::ir::{Binary, RegisterId};
 use binbun_ssa::ir::{BlockId, Unknown};
 
@@ -286,4 +292,124 @@ fn copies_both_ways_of_a_test_begin_with_are_lifted_ahead_of_it() {
     assert_eq!(duplicates.lifted[0], Vec::<StmtId>::new());
     assert_eq!(duplicates.lifted[1].len(), 1);
     assert!(duplicates.checkable);
+}
+
+/// Structures `f` (copies of joins off, duplicated tests joined if
+/// `tests`) under the verifier: the `goto`s left.
+fn structured(f: &mut Ast, tests: bool) -> usize {
+    let options = Options {
+        rewrites: Rewrites {
+            joins: false,
+            tests,
+        },
+        ..Options::default()
+    };
+    let mut pass = Structure::new(options);
+    let mut manager = Manager::new(Fuel::new(u64::MAX)).with_verifier(l2::verify);
+    let env = L2Env {
+        declarations: &Declarations {
+            registers: &[],
+            intrinsics: &[],
+            sites: &[],
+        },
+        exceptions: &NONE,
+        feeds: None,
+    };
+    manager.run(&mut pass, f, &env).unwrap();
+    assert!(manager.refusals().is_empty(), "{:?}", manager.refusals());
+    pass.stats().unwrap().gotos_after
+}
+
+/// A machine without memory: the bodies here only use variables.
+struct NoMemory;
+
+impl Machine for NoMemory {
+    fn read(&mut self, _: RegisterId) -> Value {
+        unreachable!("no registers")
+    }
+
+    fn write(&mut self, _: RegisterId, _: Value) {
+        unreachable!("no registers")
+    }
+
+    fn load(&mut self, address: u64, _: u16) -> Result<Value, Fault> {
+        Err(Fault {
+            address,
+            write: false,
+        })
+    }
+
+    fn store(&mut self, address: u64, _: Value) -> Result<(), Fault> {
+        Err(Fault {
+            address,
+            write: true,
+        })
+    }
+}
+
+/// What `f` returns for `p` (and `q` 0).
+fn outcome(f: &Ast, p: u64) -> Outcome {
+    let arguments = [p, 0].map(|value| Value::defined(Bits::from_u64(32, value)));
+    run(f, &mut NoMemory, &arguments, 0x8000, 4000)
+}
+
+/// The `if`s of `f`'s body (and those inside them).
+fn ifs(f: &Ast) -> Vec<StmtId> {
+    let mut found = Vec::new();
+    let mut work = f.body.clone();
+    while let Some(id) = work.pop() {
+        let stmt = f.stmt(id).unwrap();
+        if matches!(stmt, Stmt::If { .. }) {
+            found.push(id);
+        }
+        work.extend(stmt.blocks().flatten().copied());
+    }
+    found
+}
+
+/// Blocks 1 and 2 testing one flag (or its complement) become one `if`
+/// after their own code, standing for both (the complement crossed), its
+/// condition read through the first block's temporary (their ways pass
+/// no block: one that does may do on one path what it does not on the
+/// other, and stays unjoined): no `goto` is
+/// left where two were, and the body returns what it did.
+#[test]
+fn duplicated_tests_are_structured_as_one_if_standing_for_each() {
+    for second in [Second::Same, Second::Complement] {
+        let original = body(second);
+        let mut separate = original.clone();
+        assert!(structured(&mut separate, false) > 0);
+        let mut joined = original.clone();
+        assert_eq!(structured(&mut joined, true), 0);
+        let both = [Origin::Block(BlockId(2)), Origin::Block(BlockId(3))];
+        let tests: Vec<StmtId> = ifs(&joined)
+            .into_iter()
+            .filter(|&id| joined.provenance.stmt(id).starts_with(&both))
+            .collect();
+        let [test] = tests[..] else {
+            panic!("{tests:?}");
+        };
+        let crossed: &[BlockId] = if second == Second::Complement {
+            &[BlockId(3)]
+        } else {
+            &[]
+        };
+        assert_eq!(joined.provenance.crossed(test), crossed);
+        let Some(&Stmt::If { condition, .. }) = joined.stmt(test) else {
+            unreachable!()
+        };
+        let mut reads = Vec::new();
+        let mut work = vec![condition];
+        while let Some(at) = work.pop() {
+            let expr = joined.expr(at).unwrap();
+            if let &Expr::Var(var) = expr {
+                reads.push(var);
+            }
+            work.extend(expr.operands(&joined));
+        }
+        assert_eq!(reads, [joined.parameters[0]]);
+        for p in [0, 1, 2, 3, 6] {
+            assert_eq!(outcome(&joined, p), outcome(&original, p), "p = {p}");
+        }
+    }
 }

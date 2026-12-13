@@ -66,7 +66,7 @@ impl Plan {
             let Some(block) = cfg.node(node) else {
                 continue;
             };
-            for (index, edge) in block.term.edges().into_iter().enumerate() {
+            for (index, edge) in block.term.edges().enumerate() {
                 if let To::Node(target) = edge.target
                     && analysis.position(node) < analysis.position(target)
                     && let Some(slot) = forward.get_mut(target as usize)
@@ -94,7 +94,7 @@ impl Plan {
             slots: cfg
                 .nodes
                 .iter()
-                .map(|block| number(block.term.edges().len()))
+                .map(|block| number(block.term.edges().count()))
                 .chain([0])
                 .scan(0, |next, edges| {
                     let first = *next;
@@ -710,7 +710,8 @@ fn outside(cfg: &Cfg, analysis: &Analysis) -> Vec<u32> {
         };
         for edge in cfg
             .node(node)
-            .map_or_else(Vec::new, |block| block.term.edges())
+            .into_iter()
+            .flat_map(|block| block.term.edges())
         {
             if let To::Node(target) = edge.target
                 && !inside(node, target)

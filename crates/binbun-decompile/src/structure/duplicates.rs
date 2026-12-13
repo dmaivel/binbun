@@ -26,8 +26,11 @@
 //! both ways of a test begin with alike (the same assignments, in the
 //! same order) is lifted ahead of the test where the test reads none of
 //! what they assign ([`Duplicates::lifted`]): it runs on that block's
-//! path, before the joined test. What is left on each way must be the
-//! edges' own copies alone, the same for each block.
+//! path, before the joined test, as an edge's copies run (naming no block:
+//! the blocks it passed, which only jump, have no code left, and the
+//! structure check passes them, as it passes the code
+//! [`super::CommonArms`] moves out of arms). What is left on each way
+//! must be the edges' own copies alone, the same for each block.
 //!
 //! What a set of them is said to be ([`Duplicates::checkable`]) is what
 //! the structure check requires of one `if` standing for them (one
@@ -45,7 +48,10 @@ use binbun_semantics::ir::{Binary, Unary};
 use binbun_ssa::ir::BlockId;
 
 use super::Refusal;
+use super::analysis::number;
 use super::cfg::{Arm, Cfg, Edge, Node, Term, To};
+use super::exits::copy_block;
+use super::joins::reached;
 use crate::simplify::expr::{in_memory, same};
 
 /// How many temporaries deep a test is read through.
@@ -56,6 +62,10 @@ const BUDGET: u32 = 256;
 
 /// How many blocks that only jump a [`way`] passes.
 const THROUGH: usize = 16;
+
+/// A [`way`]: its statements (each with whether it is a block's code),
+/// the block it comes to, and whether it passed a block.
+type Route = (Vec<(StmtId, bool)>, u32, bool);
 
 /// Blocks whose decision is the same test ([the module](self)).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,9 +93,7 @@ pub struct Duplicates {
     /// block, passes the structure check as far as L2 shows: each `if`
     /// names one L1 block, all different, and each block's test is
     /// entered from its own code (its last statement the same L1
-    /// block's) or only from blocks going to no other of them; the
-    /// lifted copies come from no machine instruction (made copies on
-    /// the path, with no block of their own, they hide no code of L1).
+    /// block's) or only from blocks going to no other of them.
     pub checkable: bool,
 }
 
@@ -109,12 +117,232 @@ struct Test {
     /// edges' own copies.
     ways: [Vec<StmtId>; 2],
     lifted: Vec<StmtId>,
+    /// Whether a way passes a block (which, an L1 block of its own, may
+    /// do on one path what it does not on another: the structure check
+    /// refuses a joined test over it).
+    passes: bool,
     targets: [u32; 2],
     temps: BTreeMap<VarId, ExprId>,
 }
 
 /// [`duplicated_tests`] of `function`'s body, whose graph is `cfg`.
 pub(super) fn find(function: &Function, cfg: &Cfg) -> Vec<Duplicates> {
+    let (tests, classes) = classes(function, cfg);
+    let mut found: Vec<Duplicates> = classes
+        .iter()
+        .map(|class| duplicates(function, cfg, &chosen(&tests, class)))
+        .collect();
+    found.sort_by_key(|duplicates| duplicates.nodes.first().copied());
+    found
+}
+
+/// Joins the duplicated tests of `cfg` (`function`'s body) one `if`
+/// stands for: each set the structure check takes as far as L2 shows
+/// ([`Duplicates::checkable`]) none of whose blocks its tests' targets
+/// reach (a
+/// rotated loop's guard and latch: the loop rules join those, and the
+/// way from the guard into the loop passes the code the compiler put
+/// there alone) gets a block of its own, one `if` naming each of its L1
+/// blocks (crossed for a complement), its condition the first test's
+/// read through that block's temporaries, its two edges the first
+/// test's ways' copies to the tests' two targets; each block of the set
+/// runs its own code and copies of its lifted ones (naming no block),
+/// then goes to it. Blocks no longer reached (passed only on the way
+/// from a test) are emptied. Returns how many sets were joined.
+pub(super) fn join(function: &mut Function, cfg: &mut Cfg) -> usize {
+    let (tests, classes) = classes(function, cfg);
+    if classes.is_empty() {
+        return 0;
+    }
+    let before = reached(cfg);
+    let (successors, _) = cfg.graph();
+    let mut joined = 0;
+    for class in &classes {
+        let chosen = chosen(&tests, class);
+        let set = duplicates(function, cfg, &chosen);
+        if !set.checkable || cyclic(&successors, &set) || chosen.iter().any(|(test, _)| test.passes)
+        {
+            continue;
+        }
+        let Some(lifted) = chosen
+            .iter()
+            .map(|(test, _)| copies(function, &test.lifted))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(node) = chosen
+            .first()
+            .and_then(|&(first, _)| joined_test(function, &set, first))
+        else {
+            continue;
+        };
+        let at = number(cfg.nodes.len());
+        cfg.nodes.push(node);
+        for ((test, _), copies) in chosen.iter().zip(lifted) {
+            if let Some(member) = cfg.nodes.get_mut(test.node as usize) {
+                member.term = Term::Jump(Edge {
+                    copies,
+                    jump: None,
+                    target: To::Node(at),
+                });
+            }
+        }
+        joined += 1;
+    }
+    if joined > 0 {
+        let after = reached(cfg);
+        let was = before.into_iter().chain(core::iter::repeat(true));
+        for (node, (was, is)) in cfg.nodes.iter_mut().zip(was.zip(after)) {
+            if was && !is {
+                *node = Node {
+                    label: None,
+                    code: Vec::new(),
+                    term: Term::Stop,
+                };
+            }
+        }
+    }
+    joined
+}
+
+/// Whether a target of `set`'s tests reaches one of its blocks, in the
+/// graph of `successors`.
+fn cyclic(successors: &[Vec<u32>], set: &Duplicates) -> bool {
+    let mut seen = vec![false; successors.len()];
+    let mut work = set.targets.to_vec();
+    while let Some(node) = work.pop() {
+        if set.nodes.contains(&node) {
+            return true;
+        }
+        if let Some(slot) = seen.get_mut(node as usize)
+            && !*slot
+        {
+            *slot = true;
+            work.extend(successors.get(node as usize).into_iter().flatten());
+        }
+    }
+    false
+}
+
+/// The block of the one `if` standing for `set`, whose first test is
+/// `first` ([`join`]).
+fn joined_test(function: &mut Function, set: &Duplicates, first: &Test) -> Option<Node> {
+    let mut budget = BUDGET;
+    let condition = inline(
+        function,
+        &first.temps,
+        (first.condition, DEPTH),
+        &mut budget,
+    )?;
+    let [then, otherwise] = first.ways.clone();
+    let edge = |function: &mut Function, way: &[StmtId], target: u32| {
+        Some(Arm::Edge(Edge {
+            copies: copy_block(function, way)?,
+            jump: None,
+            target: To::Node(target),
+        }))
+    };
+    let [yes, no] = first.targets;
+    let (then, otherwise) = (edge(function, &then, yes)?, edge(function, &otherwise, no)?);
+    let stmt = function.add_stmt(Stmt::If {
+        condition,
+        then: Vec::new(),
+        otherwise: Vec::new(),
+    });
+    // Its blocks, the first one's first (the decision the check takes
+    // for each), then each test's other origins (its instructions).
+    let mut origins: Vec<Origin> = set
+        .blocks
+        .iter()
+        .flatten()
+        .map(|&b| Origin::Block(b))
+        .collect();
+    for &test in &set.tests {
+        for &origin in function.provenance.stmt(test) {
+            if !matches!(origin, Origin::Block(_)) && !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+    }
+    function.provenance.set_stmt(stmt, &origins);
+    let crossed: Vec<BlockId> = set
+        .blocks
+        .iter()
+        .zip(&set.negated)
+        .filter_map(|(&block, &negated)| block.filter(|_| negated))
+        .collect();
+    function.provenance.set_crossed(stmt, &crossed);
+    let label = function.add_label();
+    let at = function.add_stmt(Stmt::Label(label));
+    Some(Node {
+        label: Some((label, at)),
+        code: Vec::new(),
+        term: Term::Branch {
+            stmt,
+            condition,
+            then,
+            otherwise,
+        },
+    })
+}
+
+/// A copy of condition `root` (of a block whose temporaries are `temps`,
+/// read through at most `depth` deep as [`Compare`] reads them): what the
+/// block tests, wherever what it reads is as at its test. The copy names
+/// no block of its own (the joined `if` names them); at most `budget`
+/// nodes.
+fn inline(
+    function: &mut Function,
+    temps: &BTreeMap<VarId, ExprId>,
+    (root, depth): (ExprId, u8),
+    budget: &mut u32,
+) -> Option<ExprId> {
+    *budget = budget.checked_sub(1)?;
+    let (mut id, mut depth) = (root, depth);
+    while let Some(&Expr::Var(var)) = function.expr(id)
+        && let Some(&value) = temps.get(&var)
+        && let Some(deeper) = depth.checked_sub(1)
+    {
+        id = value;
+        depth = deeper;
+    }
+    let expr = *function.expr(id)?;
+    let mut failed = false;
+    let copy = expr.map_own(&mut |operand| {
+        inline(function, temps, (operand, depth), budget).unwrap_or_else(|| {
+            failed = true;
+            operand
+        })
+    });
+    if failed {
+        return None;
+    }
+    let origins: Vec<Origin> = function
+        .provenance
+        .expr(id)
+        .iter()
+        .copied()
+        .filter(|origin| !matches!(origin, Origin::Block(_)))
+        .collect();
+    let new = function.add_expr(copy);
+    function.provenance.set_expr(new, &origins);
+    Some(new)
+}
+
+/// The tests of `class`, each with whether it is the first one's
+/// complement.
+fn chosen<'t>(tests: &'t [Test], class: &[(usize, bool)]) -> Vec<(&'t Test, bool)> {
+    class
+        .iter()
+        .filter_map(|&(index, negated)| Some((tests.get(index)?, negated)))
+        .collect()
+}
+
+/// The tests of `function`'s body (whose graph is `cfg`), and their
+/// classes of at least two that are the same test: each test's index,
+/// with whether it is the class's first one's complement.
+fn classes(function: &Function, cfg: &Cfg) -> (Vec<Test>, Vec<Vec<(usize, bool)>>) {
     let reads = read_counts(function);
     let (successors, _) = cfg.graph();
     let mut predecessors = vec![0usize; cfg.nodes.len()];
@@ -135,7 +363,9 @@ pub(super) fn find(function: &Function, cfg: &Cfg) -> Vec<Duplicates> {
             continue;
         };
         let route = |edge: &Edge| way(function, cfg, &predecessors, edge);
-        let (Some((then_way, yes)), Some((else_way, no))) = (route(then), route(otherwise)) else {
+        let (Some((then_way, yes, then_passes)), Some((else_way, no, else_passes))) =
+            (route(then), route(otherwise))
+        else {
             continue;
         };
         let temps = temporaries(function, &node.code, &reads);
@@ -151,6 +381,7 @@ pub(super) fn find(function: &Function, cfg: &Cfg) -> Vec<Duplicates> {
             condition: *condition,
             ways,
             lifted,
+            passes: then_passes || else_passes,
             targets: [yes, no],
             temps,
         });
@@ -180,16 +411,9 @@ pub(super) fn find(function: &Function, cfg: &Cfg) -> Vec<Duplicates> {
                 None => classes.push(vec![(index, false)]),
             }
         }
-        for class in classes.into_iter().filter(|class| class.len() > 1) {
-            let chosen: Vec<(&Test, bool)> = class
-                .iter()
-                .filter_map(|&(index, negated)| Some((tests.get(index)?, negated)))
-                .collect();
-            found.push(duplicates(function, cfg, &chosen));
-        }
+        found.extend(classes.into_iter().filter(|class| class.len() > 1));
     }
-    found.sort_by_key(|duplicates| duplicates.nodes.first().copied());
-    found
+    (tests, found)
 }
 
 /// Whether test `b` is the same as test `a` (`Some(false)`) or its
@@ -247,23 +471,15 @@ fn duplicates(function: &Function, cfg: &Cfg, chosen: &[(&Test, bool)]) -> Dupli
                 from == node || !into.contains(&node) || into.len() == 1
             })
         });
-    let lifted: Vec<Vec<StmtId>> = chosen.iter().map(|(test, _)| test.lifted.clone()).collect();
-    let copies = lifted.iter().flatten().all(|&id| {
-        !function
-            .provenance
-            .stmt(id)
-            .iter()
-            .any(|origin| matches!(origin, Origin::Instruction(_)))
-    });
     Duplicates {
         tests: chosen.iter().map(|(test, _)| test.stmt).collect(),
         negated: chosen.iter().map(|&(_, negated)| negated).collect(),
         targets: chosen.first().map_or([0, 0], |(test, _)| test.targets),
-        checkable: named && entered && copies,
+        checkable: named && entered,
+        lifted: chosen.iter().map(|(test, _)| test.lifted.clone()).collect(),
         nodes,
         blocks,
         prefixes,
-        lifted,
     }
 }
 
@@ -288,16 +504,12 @@ fn one_block(origins: &[Origin]) -> Option<BlockId> {
 /// copy), and the block it comes to; past the blocks that only jump
 /// (at most [`THROUGH`]), of no code or of copies a block entered only
 /// from one place (`predecessors` counts each block's) has.
-fn way(
-    function: &Function,
-    cfg: &Cfg,
-    predecessors: &[usize],
-    edge: &Edge,
-) -> Option<(Vec<(StmtId, bool)>, u32)> {
+fn way(function: &Function, cfg: &Cfg, predecessors: &[usize], edge: &Edge) -> Option<Route> {
     let mut statements: Vec<(StmtId, bool)> = edge.copies.iter().map(|&id| (id, false)).collect();
     let To::Node(mut node) = edge.target else {
         return None;
     };
+    let mut passes = false;
     for _ in 0..THROUGH {
         let Some(Node {
             code,
@@ -318,8 +530,9 @@ fn way(
         statements.extend(code.iter().map(|&id| (id, true)));
         statements.extend(next.copies.iter().map(|&id| (id, false)));
         node = after;
+        passes = true;
     }
-    Some((statements, node))
+    Some((statements, node, passes))
 }
 
 /// Whether statement `id` is a copy a way may pass: an assignment to a
@@ -403,6 +616,23 @@ fn lift(
         then.iter().take(lifted).map(|&(id, _)| id).collect(),
         [rest(&then)?, rest(&otherwise)?],
     ))
+}
+
+/// Copies of `statements` (a test's lifted copies) naming no block: they
+/// run as an edge's copies do ([the module](self)).
+fn copies(function: &mut Function, statements: &[StmtId]) -> Option<Vec<StmtId>> {
+    let copied = copy_block(function, statements)?;
+    for &id in &copied {
+        let origins: Vec<Origin> = function
+            .provenance
+            .stmt(id)
+            .iter()
+            .copied()
+            .filter(|origin| !matches!(origin, Origin::Block(_)))
+            .collect();
+        function.provenance.set_stmt(id, &origins);
+    }
+    Some(copied)
 }
 
 /// Whether statements `a` and `b` are the same assignment: of the same

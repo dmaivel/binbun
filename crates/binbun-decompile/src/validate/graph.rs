@@ -206,7 +206,17 @@ pub struct Joined {
     /// Those of them it stands for crossed ([`Graph::crossed`]).
     pub crossed: BTreeSet<BlockId>,
     /// Where it goes if its condition holds, then if not.
-    pub ways: [Successor; 2],
+    pub ways: [Way; 2],
+}
+
+/// Where a way of a joined test goes ([`Joined::ways`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Way {
+    /// A block's code or decision, or out of the function.
+    To(Successor),
+    /// Another joined test (a test duplicated after one): as the one of
+    /// its blocks L1 goes to, which the check says.
+    Joined(NodeId),
 }
 
 impl Flow {
@@ -335,19 +345,19 @@ impl Graph {
             let [then, otherwise] = successors else {
                 return Err(format!("joined test {} has not two ways", node.0));
             };
-            let mut ways = [Successor::Exit; 2];
+            let mut ways = [Way::To(Successor::Exit); 2];
             for (way, &next) in ways.iter_mut().zip([then, otherwise]) {
                 let to = target(next)?;
-                if let Target::Node(id) = to
-                    && (self.joined.contains_key(&id)
-                        || matches!(self.node(id).map(|n| n.kind), Some(Kind::Fork)))
-                {
-                    return Err(format!(
-                        "joined test {} goes to another joined test or a try's dispatch",
-                        node.0
-                    ));
+                if let Target::Node(id) = to {
+                    if self.joined.contains_key(&id) {
+                        *way = Way::Joined(id);
+                        continue;
+                    }
+                    if matches!(self.node(id).map(|n| n.kind), Some(Kind::Fork)) {
+                        return Err(format!("joined test {} goes to a try's dispatch", node.0));
+                    }
                 }
-                *way = self.successor(to)?;
+                *way = Way::To(self.successor(to)?);
             }
             joined.insert(
                 node,

@@ -69,9 +69,16 @@
 //! turn, as the path into it says:
 //!
 //! - Each entry into it from another block's code (or a decision) goes
-//!   to exactly one of its blocks in L1: that one is the block it enters
-//!   (an entry whose block goes to none of them, or to more than one, is
-//!   refused); the code of one of its blocks running into it is that
+//!   to some of its blocks in L1: it enters it as each of them that a
+//!   successor of the entry's block no other node the entry goes to
+//!   stands for reaches, else as each of them a successor reaches (an
+//!   entry whose block goes to none of them is refused). Every block so
+//!   entered goes on as the test does (below), so whichever of them a
+//!   path through the entry is in L1, the test's ways are its. A way of a
+//!   joined test into another (a test the compiler duplicated after
+//!   one) enters it, for each block, as the one block of it that block's
+//!   way goes to in L1 (none or several is refused), and that one is
+//!   checked too. The code of one of its blocks running into it is that
 //!   block's own decision.
 //! - Every block so entered branches, and its ways, contracted as above,
 //!   are the test's ways **in order**: where it goes if its condition
@@ -125,7 +132,7 @@ use binbun_ssa::ir::{BlockId, Definition, Function, InstId, Op, Terminator, Valu
 use binbun_ssa::jump::Switches;
 
 use super::Mismatch;
-use super::graph::{Flow, Graph, Joined, NodeId, Region, Successor};
+use super::graph::{Flow, Graph, Joined, NodeId, Region, Successor, Way};
 use crate::itanium::Exceptions;
 
 /// Checks that `l2`'s control flow is `l1`'s CFG, block by block, through
@@ -217,12 +224,24 @@ pub fn structure(
             });
         }
     }
-    for (node, blocks) in &entered {
-        let Some(joined) = flow.joined.get(node) else {
+    // Each joined test as the blocks it is entered as, again where a way
+    // of another enters it as more.
+    let mut checked: BTreeMap<NodeId, BTreeSet<BlockId>> = BTreeMap::new();
+    let mut work: Vec<NodeId> = entered.keys().copied().collect();
+    while let Some(node) = work.pop() {
+        let (Some(joined), Some(blocks)) = (flow.joined.get(&node), entered.get(&node)) else {
             continue;
         };
-        l1.joined(joined, blocks)?;
+        if checked.get(&node) == Some(blocks) {
+            continue;
+        }
+        checked.insert(node, blocks.clone());
         found.extend(blocks);
+        for (into, block) in l1.joined(&flow.joined, joined, blocks)? {
+            if entered.entry(into).or_default().insert(block) {
+                work.push(into);
+            }
+        }
     }
     if let Some(block) = expected.keys().find(|block| !found.contains(block)) {
         return Err(Mismatch {
@@ -238,6 +257,44 @@ fn describe(successor: Successor) -> String {
         Successor::Block(block) => format!("block {}", block.0),
         Successor::Exit => "the exit".to_string(),
         Successor::Spin => "a loop of no block".to_string(),
+    }
+}
+
+/// Where a joined test's `way` goes.
+fn describe_way(way: Way) -> String {
+    match way {
+        Way::To(successor) => describe(successor),
+        Way::Joined(node) => format!("the joined test {}", node.0),
+    }
+}
+
+/// Whether L1 going to `ways` (one successor's) goes where a joined
+/// test's `way` does; into another joined test (of `tests`), to exactly
+/// one of its blocks, added to `entries` with the test.
+fn reaches(
+    tests: &BTreeMap<NodeId, Joined>,
+    ways: &BTreeSet<Successor>,
+    way: Way,
+    entries: &mut Vec<(NodeId, BlockId)>,
+) -> bool {
+    match way {
+        Way::To(successor) => ways.contains(&successor),
+        Way::Joined(node) => {
+            let Some(into) = tests.get(&node) else {
+                return false;
+            };
+            let mut members = into
+                .blocks
+                .iter()
+                .filter(|&&member| ways.contains(&Successor::Block(member)));
+            match (members.next(), members.next()) {
+                (Some(&member), None) => {
+                    entries.push((node, member));
+                    true
+                }
+                (None, _) | (Some(_), Some(_)) => false,
+            }
+        }
     }
 }
 
@@ -261,30 +318,39 @@ fn enter(
             .joined
             .get(node)
             .map_or(&[][..], |joined| joined.blocks.as_slice());
-        let chosen: Vec<BlockId> = blocks
-            .iter()
-            .copied()
-            .filter(|&block| {
-                own.iter()
-                    .any(|ways| ways.contains(&Successor::Block(block)))
-            })
-            .collect();
-        let [block] = chosen[..] else {
-            let how = if chosen.is_empty() {
-                "none"
-            } else {
-                "more than one"
-            };
+        // The blocks of the test L1's successors (`own`, those of them
+        // no other successor of the region stands for if `open`) go to.
+        let reached = |open: bool| -> Vec<BlockId> {
+            blocks
+                .iter()
+                .copied()
+                .filter(|&block| {
+                    own.iter().any(|ways| {
+                        ways.contains(&Successor::Block(block))
+                            && !(open && ways.iter().any(|way| region.successors.contains(way)))
+                    })
+                })
+                .collect()
+        };
+        let open = reached(true);
+        let chosen = if open.is_empty() {
+            reached(false)
+        } else {
+            open
+        };
+        if chosen.is_empty() {
             return Err(Mismatch {
                 block: Some(region.block),
                 message: format!(
-                    "L2 goes to the test of blocks {} where L1 goes to {how} of them",
+                    "L2 goes to the test of blocks {} where L1 goes to none of them",
                     list(blocks)
                 ),
             });
-        };
-        successors.insert(Successor::Block(block));
-        entered.entry(*node).or_default().insert(block);
+        }
+        for block in chosen {
+            successors.insert(Successor::Block(block));
+            entered.entry(*node).or_default().insert(block);
+        }
     }
     if let Some(node) = region.decision {
         entered.entry(node).or_default().insert(region.block);
@@ -340,14 +406,28 @@ impl L1<'_> {
     /// Checks the blocks a joined test is entered as (`blocks`, of
     /// `joined`'s) against its ways, by the rules of
     /// [the module](self): each branches to them in order, all one way
-    /// round, and the code on each way is the same.
-    fn joined(&self, joined: &Joined, blocks: &BTreeSet<BlockId>) -> Result<(), Mismatch> {
+    /// round, and the code on each way is the same. A way to another
+    /// joined test (of `tests`) goes, for each block, to the one of its
+    /// blocks L1 goes to: returned, each with the test, as an entry into
+    /// it.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "each block's ways, then the code on them, in turn"
+    )]
+    fn joined(
+        &self,
+        tests: &BTreeMap<NodeId, Joined>,
+        joined: &Joined,
+        blocks: &BTreeSet<BlockId>,
+    ) -> Result<Vec<(NodeId, BlockId)>, Mismatch> {
         let [then, otherwise] = joined.ways;
         // Whether the blocks go the test's way round (false) or the other
         // (true), as each allows.
         let mut rounds = BTreeSet::from([false, true]);
-        // Each block's two targets.
+        // Each block's two targets, and the entries into other joined
+        // tests its ways make each way round.
         let mut targets = Vec::new();
+        let mut entries: [Vec<(NodeId, BlockId)>; 2] = [Vec::new(), Vec::new()];
         for &block in blocks {
             let Terminator::Branch {
                 then: yes,
@@ -378,19 +458,25 @@ impl L1<'_> {
             };
             let (holds, fails) = (ways(yes.block)?, ways(no.block)?);
             let mut own = BTreeSet::new();
-            if holds.contains(&then) && fails.contains(&otherwise) {
-                own.insert(false);
-            }
-            if holds.contains(&otherwise) && fails.contains(&then) {
-                own.insert(true);
+            for (round, [first, second]) in [(false, [then, otherwise]), (true, [otherwise, then])]
+            {
+                let mut found = Vec::new();
+                if reaches(tests, &holds, first, &mut found)
+                    && reaches(tests, &fails, second, &mut found)
+                {
+                    own.insert(round);
+                    if let Some(slot) = entries.get_mut(usize::from(round)) {
+                        slot.extend(found);
+                    }
+                }
             }
             if own.is_empty() {
                 return Err(Mismatch {
                     block: Some(block),
                     message: format!(
                         "its joined test goes to {} and {} where L1 goes to {} and {}",
-                        describe(then),
-                        describe(otherwise),
+                        describe_way(then),
+                        describe_way(otherwise),
                         describe_any(&holds),
                         describe_any(&fails)
                     ),
@@ -426,15 +512,16 @@ impl L1<'_> {
                 .find(|(_, code)| Some(code) != model)
                 .map(|(block, code)| (*block, code.clone(), model.cloned()))
         };
-        if rounds
+        if let Some(&round) = rounds
             .iter()
-            .any(|&round| differing(&codes(round)).is_none())
+            .find(|&&round| differing(&codes(round)).is_none())
         {
-            return Ok(());
+            let [straight, other] = entries;
+            return Ok(if round { other } else { straight });
         }
         let round = rounds.first().copied().unwrap_or(false);
         let Some((block, code, Some(model))) = differing(&codes(round)) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let own: BTreeSet<BlockId> = code.iter().flatten().copied().collect();
         let other: BTreeSet<BlockId> = model.iter().flatten().copied().collect();
