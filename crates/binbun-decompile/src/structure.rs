@@ -180,10 +180,10 @@ impl Default for Choices {
 /// The changes to the graph structuring tries ([`Options::rewrites`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rewrites {
-    /// Whether the `goto`s to a small region (at most eight statements
+    /// Whether the `goto`s to a small region (at most sixteen statements
     /// that will remain, calls, loads and stores included, decisions
-    /// counted) become copies of it, within half of the function's
-    /// statements (at least 16).
+    /// counted) become copies of it, within twice the function's
+    /// statements (at least 96).
     pub joins: bool,
 }
 
@@ -672,10 +672,17 @@ enum Trial {
     Free,
     Target(u32),
     Blockers(u32),
+    /// Every join between a block's dominator and it ([`Trial::Blockers`]
+    /// of the nested `if`s a `goto` from inside skips), in small
+    /// functions.
+    Between(u32),
     /// The target of an irreducible edge copied onto its other edges in,
     /// so that the cycle has one entry.
     Split(u32),
 }
+
+/// The blocks a function has at most for [`Trial::Between`].
+const SMALL: usize = 512;
 
 /// How many times [`rewritten`] lays a function out again at most.
 const TRIALS: usize = 64;
@@ -747,6 +754,9 @@ fn rewritten(
                 break;
             };
             tried.insert(target);
+            if graph.nodes.len() <= SMALL {
+                pending.push(Trial::Between(target));
+            }
             pending.push(Trial::Blockers(target));
             Trial::Target(target)
         };
@@ -787,6 +797,35 @@ fn rewritten(
                         .collect(),
                     None => Vec::new(),
                 }
+            }
+            Trial::Between(target) => {
+                let anchor = current.idom(target);
+                let (from, to) = (current.position(anchor), current.position(target));
+                let mut copies = Vec::new();
+                if anchor != analysis::NONE && to != analysis::NONE {
+                    let between = current
+                        .order()
+                        .get(from as usize + 1..to as usize)
+                        .unwrap_or_default();
+                    for &join in between {
+                        if !current.dominates(anchor, join) {
+                            continue;
+                        }
+                        let into = joins::into(&graph, join);
+                        if into.len() < 2 {
+                            continue;
+                        }
+                        // Only those going on to `target` (tails no `goto`
+                        // reaches cost copies and change nothing).
+                        let Some(found) = region(join, &[target])
+                            .filter(|found| found.ends.as_slice() == [target])
+                        else {
+                            continue;
+                        };
+                        copies.extend(into.into_iter().map(|edge| (edge, found.clone())));
+                    }
+                }
+                copies
             }
             Trial::Blockers(target) => {
                 // The joins placed before `target` after the same block,
@@ -852,13 +891,25 @@ fn rewritten(
         if again.irreducible.len() > irreducible {
             continue;
         }
-        let Ok(placing) = plan::Plan::new(&placed, &again, budget, options.choices) else {
+        // Joins copied into a loop's exits leave stubs: placed by count
+        // ([`Choices`]), the loop then has no follow.
+        let choices = if matches!(trial, Trial::Blockers(_) | Trial::Between(_)) {
+            Choices::default()
+        } else {
+            options.choices
+        };
+        let Ok(placing) = plan::Plan::new(&placed, &again, budget, choices) else {
             break;
         };
         let mut laid = lay(&mut with, (&placed, &again), &placing, options);
         let fewer = (laid.gotos(), laid.stats.gotos_after + laid.stats.exits)
             < (best.gotos(), best.stats.gotos_after + best.stats.exits);
-        if fewer && laid.shape.entering <= first.entering && laid.shape.depth <= first.depth + 2 {
+        // Statements two levels deeper only where that leaves no `goto`.
+        let deeper = if laid.gotos() == 0 { 2 } else { 1 };
+        if fewer
+            && laid.shape.entering <= first.entering
+            && laid.shape.depth <= first.depth + deeper
+        {
             laid.copies = best.copies + taken;
             laid.copied = best.copied + statements;
             best = laid;
