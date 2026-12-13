@@ -81,6 +81,16 @@ pub(crate) struct Abi {
     /// address a call pushes (the unwinder restores the stack pointer from
     /// before the push).
     pub(crate) exceptions: Option<(Vec<RegisterId>, i64)>,
+    /// Per register: whether what it holds at calls and exits may matter
+    /// beyond whether it is its value at entry, whatever the function
+    /// and its callees ([`Environment::observed`](binbun_ssa::Environment::observed)):
+    /// the stack pointer, the registers lowering passes arguments in and
+    /// reads return values from, and those a call's effect sets (a known
+    /// value, kept low bits).
+    pub(crate) observed: Vec<bool>,
+    /// The registers lowering reads at a system call: its number and its
+    /// arguments ([`Convention::system_call`]).
+    pub(crate) system_call_inputs: Vec<RegisterId>,
 }
 
 impl Abi {
@@ -92,8 +102,12 @@ impl Abi {
     /// The image's code is not lifted.
     pub(crate) fn of(image: &Image<'_>) -> Result<&'static Self, SsaError> {
         static FORMATS: [Format; 3] = [Format::Elf, Format::Pe, Format::MachO];
-        static X86_64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(x86_64));
-        static A64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(aapcs64));
+        static X86_64: LazyLock<[Abi; 3]> = LazyLock::new(|| {
+            FORMATS.map(|format| x86_64(format).observing(Machine::X86_64, format))
+        });
+        static A64: LazyLock<[Abi; 3]> = LazyLock::new(|| {
+            FORMATS.map(|format| aapcs64(format).observing(Machine::Aarch64, format))
+        });
         let table = match Isa::of(image)? {
             Isa::X86_64 => &X86_64,
             Isa::A64 => &A64,
@@ -105,6 +119,31 @@ impl Abi {
         table
             .get(at)
             .ok_or_else(|| SsaError(format!("{:?} has no convention", image.format)))
+    }
+
+    /// This convention with its [`observed`](Self::observed) registers,
+    /// by the convention lowering takes for `machine` and `format`.
+    fn observing(mut self, machine: Machine, format: Format) -> Self {
+        let lowering = convention_for(machine, format, self.declarations);
+        let mut observed = vec![false; self.declarations.registers.len()];
+        let call = &self.call;
+        let registers = [self.stack_pointer]
+            .into_iter()
+            .chain(lowering.arguments.iter().copied())
+            .chain(lowering.float_arguments.iter().copied())
+            .chain(lowering.results.iter().copied())
+            .chain(lowering.float_results.iter().copied())
+            .chain(call.known.iter().map(|&(register, _)| register))
+            .chain(call.kept_low.iter().map(|&(register, _)| register))
+            .chain(call.stack.map(|(register, _)| register));
+        for register in registers {
+            if let Some(slot) = observed.get_mut(usize::from(register.0)) {
+                *slot = true;
+            }
+        }
+        self.observed = observed;
+        self.system_call_inputs = lowering.system_call;
+        self
     }
 
     /// What an exception unwinding through a call to the landing pad
@@ -230,6 +269,8 @@ fn x86_64(format: Format) -> Abi {
             returns: true,
         },
         exceptions,
+        observed: Vec::new(),
+        system_call_inputs: Vec::new(),
     }
 }
 
@@ -284,6 +325,8 @@ fn aapcs64(format: Format) -> Abi {
             returns: true,
         },
         exceptions: Some((vec![a64::x(0), a64::x(1)], 0)),
+        observed: Vec::new(),
+        system_call_inputs: Vec::new(),
     }
 }
 
@@ -293,6 +336,18 @@ fn aapcs64(format: Format) -> Abi {
 /// PE), in `declarations`' registers.
 pub fn convention(image: &Image<'_>, declarations: &Declarations) -> Convention {
     match (image.machine, image.format) {
+        (Machine::Aarch64, Format::MachO) => Convention::darwin_arm64(declarations),
+        (Machine::Aarch64, Format::Pe) => Convention::windows_arm64(declarations),
+        (Machine::Aarch64, Format::Elf) => Convention::aapcs64(declarations),
+        (_, Format::Pe) => Convention::microsoft_x64(declarations),
+        (_, Format::Elf) => Convention::system_v(declarations),
+        (_, Format::MachO) => Convention::darwin_x86_64(declarations),
+    }
+}
+
+/// [`convention`] for code of `machine` in an image of `format`.
+fn convention_for(machine: Machine, format: Format, declarations: &Declarations) -> Convention {
+    match (machine, format) {
         (Machine::Aarch64, Format::MachO) => Convention::darwin_arm64(declarations),
         (Machine::Aarch64, Format::Pe) => Convention::windows_arm64(declarations),
         (Machine::Aarch64, Format::Elf) => Convention::aapcs64(declarations),

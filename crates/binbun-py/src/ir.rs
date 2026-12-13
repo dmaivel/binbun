@@ -901,6 +901,7 @@ fn unknown(why: Unknown, declarations: Option<&Declarations>) -> String {
             format!("call {address:#x}{}", named(Some(register)))
         }
         Unknown::Landing => "landing".to_owned(),
+        Unknown::Leftover => "leftover".to_owned(),
         Unknown::Entry { register } => format!("entry{}", named(register)),
         Unknown::Unwritten => "unwritten".to_owned(),
         Unknown::Lowering => "lowering".to_owned(),

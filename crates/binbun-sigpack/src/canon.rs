@@ -1171,6 +1171,7 @@ impl<'a, S: Surroundings> Canon<'a, S> {
                     Unknown::Parameter => named(&"parameter"),
                     Unknown::Call { .. } => named(&"call"),
                     Unknown::Landing => named(&"landing"),
+                    Unknown::Leftover => named(&"leftover"),
                     Unknown::Entry { .. } => named(&"entry"),
                     Unknown::Unwritten => named(&"unwritten"),
                     Unknown::Lowering => named(&"lowering"),

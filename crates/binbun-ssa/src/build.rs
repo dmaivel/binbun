@@ -200,6 +200,24 @@ pub trait Environment {
     fn funclets(&self) -> Vec<(u64, Vec<RegisterId>)> {
         Vec::new()
     }
+    /// Whether what `register` holds at calls and exits may matter beyond
+    /// whether it is the register's value at entry: a callee may read it
+    /// as an argument, the function may return a value in it, or an
+    /// effect of a call sets it (a known value, kept low bits, the stack
+    /// pointer's move). A register the function's own code never reads or
+    /// writes and that is not observed is *passive*
+    /// ([`Function::passive`]). Every register by default.
+    fn observed(&self, register: RegisterId) -> bool {
+        let _ = register;
+        true
+    }
+    /// Whether a system call may read `register` as an argument, as
+    /// [`observed`](Self::observed) says of calls, for a function that
+    /// makes system calls. Every register by default.
+    fn system_call_observed(&self, register: RegisterId) -> bool {
+        let _ = register;
+        true
+    }
 }
 
 /// A reason the code cannot be built.
@@ -336,6 +354,13 @@ struct Builder<'a> {
     loops: Vec<Option<BlockId>>,
     atomic: Option<u32>,
     next_atomic: u32,
+    /// Per register: whether it is passive ([`Function::passive`]).
+    passive: Vec<bool>,
+    /// The leftovers made ([`Unknown::Leftover`]), by width.
+    leftovers: BTreeMap<u16, Value>,
+    /// The passive registers each call, system call and landing changes,
+    /// by the instruction, in the order made.
+    clobbers: Vec<(InstId, Vec<RegisterId>)>,
 }
 
 impl<'a> Builder<'a> {
@@ -371,7 +396,14 @@ impl<'a> Builder<'a> {
             loops: Vec::new(),
             atomic: None,
             next_atomic: 0,
+            passive: Vec::new(),
+            leftovers: BTreeMap::new(),
+            clobbers: Vec::new(),
         };
+        let uses = Uses::of(code, declarations);
+        b.passive = uses.passive(environment);
+        b.f.passive = registers_marked(&b.passive);
+        b.f.reads = registers_marked(&uses.reads);
         // The entry block: a parameter per register, then the memory.
         let entry = b.new_block(code.entry);
         for index in 0..declarations.registers.len() {
@@ -975,7 +1007,7 @@ impl<'a> Builder<'a> {
                 self.atomic = outer;
             }
             Stmt::SystemCall => {
-                let effect = self.environment.system_call(self.address);
+                let (effect, clobbered) = self.split(self.environment.system_call(self.address));
                 let memory = self.read_var(Var::Memory);
                 let registers = self.registers();
                 let op = Op::SystemCall {
@@ -983,7 +1015,7 @@ impl<'a> Builder<'a> {
                     registers,
                     changes: effect.changes.clone(),
                 };
-                self.effect(op, &effect);
+                self.effect(op, &effect, &clobbered);
             }
             Stmt::Intrinsic {
                 intrinsic,
@@ -1114,7 +1146,7 @@ impl<'a> Builder<'a> {
         let constant = constant_of(s, target);
         let target = self.expr(s, target)?;
         let return_address = self.expr(s, return_address)?;
-        let effect = self.environment.call(self.address, constant);
+        let (effect, clobbered) = self.split(self.environment.call(self.address, constant));
         let memory = self.read_var(Var::Memory);
         let registers = self.registers();
         let landing = self
@@ -1129,9 +1161,9 @@ impl<'a> Builder<'a> {
             changes: effect.changes.clone(),
         };
         if let Some((landing, unwind)) = landing {
-            self.invoke(op, &effect, landing, &unwind);
+            self.invoke(op, &effect, &clobbered, landing, &unwind);
         } else {
-            self.effect(op, &effect);
+            self.effect(op, &effect, &clobbered);
         }
         if !effect.returns {
             self.terminate(Terminator::Stop);
@@ -1166,6 +1198,7 @@ impl<'a> Builder<'a> {
             memory,
             receives: unwind.receives.clone(),
         };
+        let landing = InstId(u32::try_from(self.f.insts.len()).unwrap_or(u32::MAX));
         let results = self.inst_in(block, op, &types);
         let mut results = results.into_iter();
         if let Some(memory) = results.next() {
@@ -1181,6 +1214,7 @@ impl<'a> Builder<'a> {
             }
         }
         let stack = unwind.stack.map(|(register, _)| register);
+        let mut clobbered = Vec::new();
         for index in 0..self.declarations.registers.len() {
             let register = RegisterId(u16::try_from(index).unwrap_or(u16::MAX));
             if unwind.kept.contains(&register)
@@ -1190,10 +1224,15 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
+            if self.is_passive(register) {
+                clobbered.push(register);
+                continue;
+            }
             let ty = self.var_type(Var::Register(register));
             let value = self.inst(Op::Undefined(Unknown::Landing, Vec::new()), ty);
             self.write_var(Var::Register(register), value);
         }
+        self.clobber(landing, clobbered);
         self.choose(unwind, label);
         self.current = current;
         self.address = address;
@@ -1244,10 +1283,10 @@ impl<'a> Builder<'a> {
     fn resume(&mut self, resume: &Resume) {
         let target = self.constant(64, resume.runtime);
         let return_address = self.constant(64, self.next);
-        let effect = CallEffect {
+        let (effect, clobbered) = self.split(CallEffect {
             returns: false,
             ..self.environment.call(self.address, Some(resume.runtime))
-        };
+        });
         let memory = self.read_var(Var::Memory);
         let registers = self.registers();
         let op = Op::Call {
@@ -1262,9 +1301,9 @@ impl<'a> Builder<'a> {
             .as_deref()
             .and_then(|unwind| Some((self.landing(unwind)?, unwind)));
         if let Some((landing, unwind)) = landing {
-            self.invoke(op, &effect, landing, unwind);
+            self.invoke(op, &effect, &clobbered, landing, unwind);
         } else {
-            self.effect(op, &effect);
+            self.effect(op, &effect, &clobbered);
         }
         self.terminate(Terminator::Stop);
     }
@@ -1321,7 +1360,7 @@ impl<'a> Builder<'a> {
         let Some((funclet, resumed)) = self.environment.funclet_return(self.address) else {
             return false;
         };
-        let effect = self.environment.call(self.address, to);
+        let (effect, clobbered) = self.split(self.environment.call(self.address, to));
         let return_address = self.constant(64, self.next);
         let memory = self.read_var(Var::Memory);
         let registers = self.registers();
@@ -1332,7 +1371,7 @@ impl<'a> Builder<'a> {
             registers,
             changes: effect.changes.clone(),
         };
-        self.effect(op, &effect);
+        self.effect(op, &effect, &clobbered);
         if effect.returns {
             self.funclet_return(funclet, &resumed);
         } else {
@@ -1347,11 +1386,21 @@ impl<'a> Builder<'a> {
     /// unwinder restores (`unwind`). What the effect computes after the
     /// call (the stack pointer's change, known values) is computed before
     /// it, from the values at the call.
-    fn invoke(&mut self, op: Op, effect: &CallEffect, landing: BlockId, unwind: &Unwind) {
+    fn invoke(
+        &mut self,
+        op: Op,
+        effect: &CallEffect,
+        clobbered: &[RegisterId],
+        landing: BlockId,
+        unwind: &Unwind,
+    ) {
         let memory = self.read_var(Var::Memory);
         let low = self.kept_low(effect);
         let mut restored = vec![(Var::Memory, memory)];
         for &register in &unwind.kept {
+            if self.is_passive(register) {
+                continue;
+            }
             restored.push((
                 Var::Register(register),
                 self.read_var(Var::Register(register)),
@@ -1387,6 +1436,7 @@ impl<'a> Builder<'a> {
         let Some(block) = self.current else {
             return;
         };
+        let id = InstId(u32::try_from(self.f.insts.len()).unwrap_or(u32::MAX));
         let results = self.inst_in(block, op, &types);
         let mut results = results.into_iter();
         if let Some(memory) = results.next() {
@@ -1395,6 +1445,7 @@ impl<'a> Builder<'a> {
         for (&register, value) in effect.changes.iter().zip(results) {
             self.write_var(Var::Register(register), value);
         }
+        self.clobber(id, clobbered.to_vec());
         for (register, value) in known.into_iter().chain(stack) {
             self.write_var(Var::Register(register), value);
         }
@@ -1544,8 +1595,78 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// Adds a call or system call `op` and applies `effect`.
-    fn effect(&mut self, op: Op, effect: &CallEffect) {
+    /// `effect` with only the changes of registers that are not passive,
+    /// and the passive registers it changes.
+    fn split(&self, mut effect: CallEffect) -> (CallEffect, Vec<RegisterId>) {
+        let mut clobbered = Vec::new();
+        effect.changes.retain(|&register| {
+            let passive = self.is_passive(register);
+            if passive {
+                clobbered.push(register);
+            }
+            !passive
+        });
+        (effect, clobbered)
+    }
+
+    fn is_passive(&self, register: RegisterId) -> bool {
+        self.passive
+            .get(usize::from(register.0))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Notes that instruction `inst` (a call, system call or landing just
+    /// made) leaves the passive registers `clobbered` as calls do, with
+    /// their leftover ([`Function::passive`]), made now (so recording
+    /// numbers the values as not recording does): recorded as a write of
+    /// it, if recording.
+    fn clobber(&mut self, inst: InstId, clobbered: Vec<RegisterId>) {
+        if clobbered.is_empty() {
+            return;
+        }
+        for &register in &clobbered {
+            let value = self.leftover(register);
+            if self.f.recording.is_some()
+                && let Type::Bits(width) = self.var_type(Var::Register(register))
+            {
+                self.record(register, 0, width, value);
+            }
+        }
+        self.clobbers.push((inst, clobbered));
+    }
+
+    /// The leftover of passive `register` ([`Unknown::Leftover`]), made
+    /// on first use for its width: an undefined value of the entry block.
+    fn leftover(&mut self, register: RegisterId) -> Value {
+        let ty = self.var_type(Var::Register(register));
+        let Type::Bits(width) = ty else {
+            return self
+                .entry_values
+                .get(usize::from(register.0))
+                .copied()
+                .unwrap_or(Value(0));
+        };
+        if let Some(&value) = self.leftovers.get(&width) {
+            return value;
+        }
+        let id = InstId(u32::try_from(self.f.insts.len()).unwrap_or(u32::MAX));
+        let value = self.new_value(ty, Definition::Result { inst: id, index: 0 });
+        self.f.insts.push(Inst {
+            op: Op::Undefined(Unknown::Leftover, Vec::new()),
+            results: vec![value],
+            address: self.f.entry,
+        });
+        if let Some(entry) = self.f.blocks.first_mut() {
+            entry.insts.push(id);
+        }
+        self.leftovers.insert(width, value);
+        value
+    }
+
+    /// Adds a call or system call `op` and applies `effect`, then leaves
+    /// the passive registers `clobbered` as calls leave them.
+    fn effect(&mut self, op: Op, effect: &CallEffect, clobbered: &[RegisterId]) {
         let low = self.kept_low(effect);
         let mut types = vec![Type::Memory];
         types.extend(
@@ -1558,6 +1679,7 @@ impl<'a> Builder<'a> {
             .stack
             .map(|(register, _)| self.read_var(Var::Register(register)));
         let block = self.current.unwrap_or(BlockId(0));
+        let id = InstId(u32::try_from(self.f.insts.len()).unwrap_or(u32::MAX));
         let results = self.inst_in(block, op, &types);
         let mut results = results.into_iter();
         if let Some(memory) = results.next() {
@@ -1566,6 +1688,7 @@ impl<'a> Builder<'a> {
         for (&register, value) in effect.changes.iter().zip(results) {
             self.write_var(Var::Register(register), value);
         }
+        self.clobber(id, clobbered.to_vec());
         self.keep_low(low);
         for (register, bits) in &effect.known {
             let value = self.inst(Op::Const(*bits), Type::Bits(bits.width()));
@@ -1579,12 +1702,17 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Every register's current value, in register order.
+    /// Every register's current value, in register order; a passive
+    /// register's entry value for now, settled once the code is built
+    /// ([`Self::settle_passive`]).
     fn registers(&mut self) -> Vec<Value> {
         (0..self.declarations.registers.len())
             .map(|index| {
                 let register = RegisterId(u16::try_from(index).unwrap_or(u16::MAX));
-                self.read_var(Var::Register(register))
+                match self.passive.get(index) {
+                    Some(true) => self.entry_values.get(index).copied().unwrap_or(Value(0)),
+                    Some(false) | None => self.read_var(Var::Register(register)),
+                }
             })
             .collect()
     }
@@ -1881,8 +2009,177 @@ impl<'a> Builder<'a> {
         self.fill();
         self.remove_trivial_parameters();
         self.record_entries();
+        self.settle_passive();
         self.compact();
         Ok(self.f)
+    }
+
+    /// Gives each passive register its value in every call's, system
+    /// call's and exit's state: its leftover where a call (or a landing)
+    /// that changes it may have run on the way from the entry, else its
+    /// entry value ([`Function::passive`]). A forward data flow over the
+    /// blocks: the passive registers changed on some path to each block's
+    /// start; an invoke's unwind edge passes those before its call (the
+    /// unwinder restores what the call keeps). Recording, each block's
+    /// value of each passive register at its start.
+    fn settle_passive(&mut self) {
+        let recording = self.f.recording.is_some();
+        if self.f.passive.is_empty() || (self.clobbers.is_empty() && !recording) {
+            return;
+        }
+        let words = self.declarations.registers.len().div_ceil(64);
+        let bit = |index: usize| (index / 64, 1u64 << (index % 64));
+        // Each passive register's value where no call changed it, and
+        // where one may have.
+        let passive: Vec<(usize, Value, Value)> = self
+            .f
+            .passive
+            .clone()
+            .into_iter()
+            .map(|register| {
+                let index = usize::from(register.0);
+                let entry = self.entry_values.get(index).copied().unwrap_or(Value(0));
+                let changed = self
+                    .clobbers
+                    .iter()
+                    .any(|(_, list)| list.contains(&register));
+                let leftover = if changed {
+                    self.leftover(register)
+                } else {
+                    entry
+                };
+                (index, entry, leftover)
+            })
+            .collect();
+        let clobbers = &self.clobbers;
+        let clobbered = |inst: InstId| -> &[RegisterId] {
+            clobbers
+                .binary_search_by_key(&inst, |&(at, _)| at)
+                .ok()
+                .and_then(|at| clobbers.get(at))
+                .map_or(&[][..], |(_, list)| list.as_slice())
+        };
+        let start = self.changed_at_starts(words);
+        let value = |current: &[u64], &(index, entry, leftover): &(usize, Value, Value)| {
+            let (word, mask) = bit(index);
+            if current.get(word).is_some_and(|bits| bits & mask != 0) {
+                leftover
+            } else {
+                entry
+            }
+        };
+        let mut current = vec![0u64; words];
+        let mut entries = Vec::new();
+        let Function {
+            blocks: list,
+            insts,
+            ..
+        } = &mut self.f;
+        for (index, block) in list.iter_mut().enumerate() {
+            current.copy_from_slice(start.get(index * words..(index + 1) * words).unwrap_or(&[]));
+            if recording && index != 0 {
+                let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+                entries.extend(passive.iter().map(|held| Entry {
+                    block: id,
+                    register: RegisterId(u16::try_from(held.0).unwrap_or(u16::MAX)),
+                    value: value(&current, held),
+                }));
+            }
+            for &inst in &block.insts {
+                if let Some(Op::Call { registers, .. } | Op::SystemCall { registers, .. }) =
+                    insts.get_mut(inst.0 as usize).map(|i| &mut i.op)
+                {
+                    for held in &passive {
+                        if let Some(slot) = registers.get_mut(held.0) {
+                            *slot = value(&current, held);
+                        }
+                    }
+                }
+                for &register in clobbered(inst) {
+                    let (word, mask) = bit(usize::from(register.0));
+                    if let Some(slot) = current.get_mut(word) {
+                        *slot |= mask;
+                    }
+                }
+            }
+            if let Terminator::Return { state, .. } | Terminator::Leave { state, .. } =
+                &mut block.terminator
+            {
+                for held in &passive {
+                    if let Some(slot) = state.registers.get_mut(held.0) {
+                        *slot = value(&current, held);
+                    }
+                }
+            }
+        }
+        if let Some(recording) = self.f.recording.as_deref_mut() {
+            recording.entries.extend(entries);
+        }
+    }
+
+    /// Per block (`words` words of a bit per register each): the passive
+    /// registers a call or landing may have changed on some path from the
+    /// entry to its start, an invoke's unwind edge passing those changed
+    /// before its call ([`Self::settle_passive`]).
+    fn changed_at_starts(&self, words: usize) -> Vec<u64> {
+        let blocks = self.f.blocks.len();
+        let bit = |index: usize| (index / 64, 1u64 << (index % 64));
+        let clobbers = &self.clobbers;
+        let clobbered = |inst: InstId| -> &[RegisterId] {
+            clobbers
+                .binary_search_by_key(&inst, |&(at, _)| at)
+                .ok()
+                .and_then(|at| clobbers.get(at))
+                .map_or(&[][..], |(_, list)| list.as_slice())
+        };
+        // Per block: what its instructions change, and what all but its
+        // last one change (an invoke's call is its last).
+        let mut changed = vec![0u64; blocks * words];
+        let mut before_last = vec![0u64; blocks * words];
+        for (index, block) in self.f.blocks.iter().enumerate() {
+            let last = block.insts.len().saturating_sub(1);
+            for (position, &inst) in block.insts.iter().enumerate() {
+                for &register in clobbered(inst) {
+                    let (word, mask) = bit(usize::from(register.0));
+                    if let Some(slot) = changed.get_mut(index * words + word) {
+                        *slot |= mask;
+                    }
+                    if position != last
+                        && let Some(slot) = before_last.get_mut(index * words + word)
+                    {
+                        *slot |= mask;
+                    }
+                }
+            }
+        }
+        // What may be changed on the way to each block's start.
+        let mut start = vec![0u64; blocks * words];
+        let mut changing = true;
+        while changing {
+            changing = false;
+            for (index, block) in self.f.blocks.iter().enumerate() {
+                let invoke = matches!(block.terminator, Terminator::Invoke { .. });
+                for (edge, target) in block.terminator.targets().enumerate() {
+                    let out = if invoke && edge == 1 {
+                        &before_last
+                    } else {
+                        &changed
+                    };
+                    let to = target.block.0 as usize;
+                    for word in 0..words {
+                        let bits = start.get(index * words + word).copied().unwrap_or(0)
+                            | out.get(index * words + word).copied().unwrap_or(0);
+                        if let Some(slot) = start.get_mut(to * words + word)
+                            && *slot | bits != *slot
+                        {
+                            *slot |= bits;
+                            changing = true;
+                        }
+                    }
+                }
+            }
+        }
+        start
     }
 
     /// Records each register's value at the start of each block the
@@ -2181,6 +2478,105 @@ fn jump_targets(s: &Semantics, statements: &[Stmt], out: &mut Vec<u64>) {
             | Stmt::Return { .. }
             | Stmt::SystemCall
             | Stmt::Intrinsic { .. } => {}
+        }
+    }
+}
+
+/// The registers `marks` marks (by register), in order.
+fn registers_marked(marks: &[bool]) -> Vec<RegisterId> {
+    marks
+        .iter()
+        .enumerate()
+        .filter(|&(_, &mark)| mark)
+        .map(|(index, _)| RegisterId(u16::try_from(index).unwrap_or(u16::MAX)))
+        .collect()
+}
+
+/// What a function's code does with the registers, by register: which it
+/// reads or writes a view of (`touched`), which it reads (a view of, or
+/// writes a part of, keeping the rest), and whether it makes system calls.
+struct Uses {
+    widths: Vec<u16>,
+    touched: Vec<bool>,
+    reads: Vec<bool>,
+    system_calls: bool,
+}
+
+impl Uses {
+    /// What `code` does with the registers of `declarations`.
+    fn of(code: &Code, declarations: &Declarations) -> Self {
+        let mut uses = Self {
+            widths: declarations
+                .registers
+                .iter()
+                .map(|info| info.width)
+                .collect(),
+            touched: vec![false; declarations.registers.len()],
+            reads: vec![false; declarations.registers.len()],
+            system_calls: false,
+        };
+        for instruction in code.blocks.iter().flatten() {
+            uses.statements(&instruction.semantics.body);
+        }
+        uses
+    }
+
+    /// Per register: whether it is passive ([`Function::passive`]) in the
+    /// code, in `environment`: untouched and not observed (by calls, or by
+    /// system calls where the code makes one). Funclets built in keep
+    /// registers across their code, which the builder reads as variables:
+    /// no register is passive then.
+    fn passive(&self, environment: &dyn Environment) -> Vec<bool> {
+        let funclets = !environment.funclets().is_empty();
+        self.touched
+            .iter()
+            .enumerate()
+            .map(|(index, &touched)| {
+                let register = RegisterId(u16::try_from(index).unwrap_or(u16::MAX));
+                let observed = environment.observed(register)
+                    || (self.system_calls && environment.system_call_observed(register));
+                !(touched || funclets || observed)
+            })
+            .collect()
+    }
+
+    /// Adds what `statements` do.
+    fn statements(&mut self, statements: &[Stmt]) {
+        for statement in statements {
+            match statement {
+                Stmt::Read { view, .. } => self.mark(view.register, true),
+                Stmt::Write { view, .. } => {
+                    let whole = view.offset == 0
+                        && self.widths.get(usize::from(view.register.0)) == Some(&view.width);
+                    self.mark(view.register, !whole);
+                }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    self.statements(then);
+                    self.statements(otherwise);
+                }
+                Stmt::Loop(body) | Stmt::Atomic(body) => self.statements(body),
+                Stmt::SystemCall => self.system_calls = true,
+                Stmt::Load { .. }
+                | Stmt::Store { .. }
+                | Stmt::Break
+                | Stmt::Trap(_)
+                | Stmt::Call { .. }
+                | Stmt::Jump { .. }
+                | Stmt::Return { .. }
+                | Stmt::Intrinsic { .. } => {}
+            }
+        }
+    }
+
+    fn mark(&mut self, register: RegisterId, read: bool) {
+        let index = usize::from(register.0);
+        if let Some(slot) = self.touched.get_mut(index) {
+            *slot = true;
+        }
+        if read && let Some(slot) = self.reads.get_mut(index) {
+            *slot = true;
         }
     }
 }

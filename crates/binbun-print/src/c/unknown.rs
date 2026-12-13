@@ -64,7 +64,9 @@ pub struct Unknowns {
     /// ([`Unknown::Parameter`]) printed on their own (not as the
     /// parameter at its declared width).
     pub parameter: usize,
-    /// A register a call may change ([`Unknown::Call`]), named.
+    /// A register a call may change ([`Unknown::Call`]), or what calls
+    /// left in a register the function never touches
+    /// ([`Unknown::Leftover`]), named.
     pub call: usize,
     /// A register the unwinder does not restore ([`Unknown::Landing`]),
     /// printed as 0.
@@ -85,7 +87,7 @@ impl Unknowns {
         let count = match unknown {
             Unknown::Architecture { .. } => &mut self.architecture,
             Unknown::Parameter => &mut self.parameter,
-            Unknown::Call { .. } => &mut self.call,
+            Unknown::Call { .. } | Unknown::Leftover => &mut self.call,
             Unknown::Landing => &mut self.landing,
             Unknown::Entry { .. } => &mut self.entry,
             Unknown::Unwritten => &mut self.unwritten,
@@ -129,6 +131,7 @@ const fn named(unknown: Unknown) -> bool {
     match unknown {
         Unknown::Architecture { .. }
         | Unknown::Call { .. }
+        | Unknown::Leftover
         | Unknown::Entry { .. }
         | Unknown::Lowering => true,
         Unknown::Parameter | Unknown::Landing | Unknown::Unwritten => false,
@@ -489,6 +492,7 @@ impl Printer<'_> {
         match unknown {
             Unknown::Architecture { register: r, .. } => format!("{}_undefined", register(r)),
             Unknown::Call { register: r, .. } => format!("{}_clobbered", register(Some(r))),
+            Unknown::Leftover => String::from("_clobbered"),
             Unknown::Entry { register: Some(r) } => format!("{}_entry", register(Some(r))),
             Unknown::Entry { register: None } => String::from("_stack_entry"),
             Unknown::Parameter | Unknown::Landing | Unknown::Unwritten | Unknown::Lowering => {
@@ -566,6 +570,9 @@ impl Printer<'_> {
                     .register_name(register)
                     .unwrap_or_else(|| String::from("a stack slot"));
                 format!("{what} at entry: no parameter of the function")
+            }
+            Unknown::Leftover => {
+                String::from("what calls left in a register the function never uses")
             }
             Unknown::Parameter | Unknown::Landing | Unknown::Unwritten | Unknown::Lowering => {
                 String::from("a value binbun has no expression for")

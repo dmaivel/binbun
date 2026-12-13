@@ -28,7 +28,7 @@ use binbun_x86_lift::registers::{X86, names};
 use binbun_x86_lift::{LiftError, lift, lift_opaque, opaque_outputs};
 
 use crate::funclets::Funclets;
-use crate::summary::Summaries;
+use crate::summary::{Inputs, Summaries};
 use crate::target::{Abi, Isa};
 
 /// Why a function cannot be put in SSA form.
@@ -454,6 +454,11 @@ pub struct ImageEnvironment {
     /// where exceptions unwind instead of `landing_pads`.
     funclets: Option<Funclets>,
     convention: &'static Abi,
+    /// Per register: whether what it holds at calls and exits may matter
+    /// beyond whether it is its entry value ([`Environment::observed`]):
+    /// the convention's ([`Abi::observed`]), and what the callees may read
+    /// ([`ImageEnvironment::with_inputs`]).
+    observed: Vec<bool>,
 }
 
 impl ImageEnvironment {
@@ -488,6 +493,7 @@ impl ImageEnvironment {
             landing_pads: BTreeMap::new(),
             funclets: None,
             convention,
+            observed: convention.observed.clone(),
         })
     }
 
@@ -633,10 +639,29 @@ impl ImageEnvironment {
                 | Exit::Limit => None,
             })
             .filter_map(|target| {
-                let summary = summaries.get(&target)?;
+                let summary = summaries.effects.get(&target)?;
                 Some((target, summary.effect(stack_pointer, call)))
             })
             .collect();
+        self
+    }
+
+    /// With the registers the functions that the function at `entry` calls
+    /// or jumps to may read observed ([`Inputs::callees`]): a call's (or
+    /// tail jump's) lowering reads its callee's parameters of the caller's
+    /// state. Where they are not known, every register.
+    #[must_use]
+    pub fn with_inputs(mut self, entry: u64, inputs: Option<&Inputs>) -> Self {
+        match inputs.and_then(|inputs| inputs.callees.get(&entry)) {
+            Some(registers) => {
+                for register in registers {
+                    if let Some(slot) = self.observed.get_mut(usize::from(register.0)) {
+                        *slot = true;
+                    }
+                }
+            }
+            None => self.observed.iter_mut().for_each(|slot| *slot = true),
+        }
         self
     }
 
@@ -681,6 +706,20 @@ impl Environment for ImageEnvironment {
 
     fn system_call(&self, _site: u64) -> CallEffect {
         self.convention.system_call.clone()
+    }
+
+    /// The convention's observed registers and the callees' inputs
+    /// ([`ImageEnvironment::with_inputs`]).
+    fn observed(&self, register: RegisterId) -> bool {
+        self.observed
+            .get(usize::from(register.0))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// The convention's system call registers.
+    fn system_call_observed(&self, register: RegisterId) -> bool {
+        self.convention.system_call_inputs.contains(&register)
     }
 
     /// The targets recovery resolved for the computed jump at `site`.
@@ -762,7 +801,45 @@ pub fn lift_function(
     function: FunctionId,
     summaries: &Summaries,
 ) -> Result<Function, SsaError> {
-    lift_with(image, program, function, summaries, false, false)
+    lift_with(image, program, function, summaries, Lift::default())
+}
+
+/// [`lift_function`] for its effect alone ([`summarize`](binbun_ssa::summary::summarize)):
+/// not to be lowered, so what its callees may read does not matter
+/// ([`ImageEnvironment::with_inputs`]), and the registers its own code
+/// leaves alone are passive unless the convention observes them.
+///
+/// # Errors
+///
+/// As for [`lift_function`].
+pub(crate) fn lift_to_summarize(
+    image: &Image<'_>,
+    program: &Program,
+    function: FunctionId,
+    summaries: &Summaries,
+) -> Result<Function, SsaError> {
+    lift_with(
+        image,
+        program,
+        function,
+        summaries,
+        Lift {
+            unlowered: true,
+            ..Lift::default()
+        },
+    )
+}
+
+/// How [`lift_with`] lifts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lift {
+    /// The computed jumps recovery did not resolve, or resolved to code
+    /// outside the function, leave it.
+    leaving: bool,
+    /// Every register recorded.
+    record: bool,
+    /// The L1 is not lowered: the callees' inputs are not observed.
+    unlowered: bool,
 }
 
 /// [`lift_function`], but every computed jump recovery did not resolve,
@@ -783,7 +860,16 @@ pub fn lift_function_leaving(
     function: FunctionId,
     summaries: &Summaries,
 ) -> Result<Function, SsaError> {
-    lift_with(image, program, function, summaries, true, false)
+    lift_with(
+        image,
+        program,
+        function,
+        summaries,
+        Lift {
+            leaving: true,
+            ..Lift::default()
+        },
+    )
 }
 
 /// [`lift_function`] (where `leaving`, [`lift_function_leaving`]), every
@@ -800,19 +886,26 @@ pub fn lift_function_recorded(
     summaries: &Summaries,
     leaving: bool,
 ) -> Result<Function, SsaError> {
-    lift_with(image, program, function, summaries, leaving, true)
+    lift_with(
+        image,
+        program,
+        function,
+        summaries,
+        Lift {
+            leaving,
+            record: true,
+            unlowered: false,
+        },
+    )
 }
 
-/// [`lift_function`]; where `leaving`, the computed jumps recovery did
-/// not resolve, or resolved to code outside the function, leave it;
-/// where `record`, every register recorded.
+/// [`lift_function`], as `how` says.
 fn lift_with(
     image: &Image<'_>,
     program: &Program,
     function: FunctionId,
     summaries: &Summaries,
-    leaving: bool,
-    record: bool,
+    how: Lift,
 ) -> Result<Function, SsaError> {
     let (entry, mut blocks) = blocks_of(program, function)?;
     let returns = program.functions.get(function).is_none_or(|f| f.returns);
@@ -828,13 +921,16 @@ fn lift_with(
         .with_landing_pads(program, &blocks)
         .with_summaries(summaries, &blocks)
         .with_funclets(funclets);
-    if leaving {
+    if !how.unlowered {
+        environment = environment.with_inputs(entry, summaries.inputs.as_ref());
+    }
+    if how.leaving {
         environment = environment
             .with_unresolved_leaves(program, &blocks)
             .with_slot_leaves(&blocks);
     }
     let declarations = environment.declarations();
-    if record {
+    if how.record {
         build_recorded(&code, declarations, &environment)
     } else {
         build(&code, declarations, &environment)

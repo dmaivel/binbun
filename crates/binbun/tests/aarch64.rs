@@ -148,7 +148,7 @@ fn fixture_functions_build_and_verify() {
     }
     // Every function that returns has a summary: not `_start` (which never
     // returns) nor `tail_sum` (which leaves through a tail call).
-    let mut summarized: Vec<u64> = summaries.keys().copied().collect();
+    let mut summarized: Vec<u64> = summaries.effects.keys().copied().collect();
     summarized.sort_unstable();
     let mut returning =
         ["leaf_sum", "saved_sum", "loop_sum", "table_entry"].map(|name| names[name]);
@@ -233,7 +233,7 @@ fn a_tail_call_leaves_the_function() {
     let image = Image::parse(&data).unwrap();
     let program = analyse(&image, Seeds::ALL, &type_library(&image).unwrap()).unwrap();
     let names = functions(&image);
-    let tail = analysed(&image, &program, names["tail_sum"], &Summaries::new());
+    let tail = analysed(&image, &program, names["tail_sum"], &Summaries::default());
     let leaves: Vec<&Terminator> = tail
         .function
         .blocks
@@ -326,7 +326,7 @@ fn corpus_functions_made_of_the_dozen() {
             "{file}: {} of {} functions are made of the dozen; {} summaries",
             built.len(),
             program.functions.len(),
-            summaries.len()
+            summaries.effects.len()
         );
         for &entry in built.iter().take(shown) {
             let name = image

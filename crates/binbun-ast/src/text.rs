@@ -527,6 +527,7 @@ impl<'a> Printer<'a> {
                 write!(self.out, "call {address:#x} {}", self.register(register))?;
             }
             Unknown::Landing => self.out.write_str("landing")?,
+            Unknown::Leftover => self.out.write_str("leftover")?,
             Unknown::Entry { register } => {
                 self.out.write_str("entry")?;
                 if let Some(register) = register {

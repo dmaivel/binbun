@@ -15,6 +15,18 @@
 //!   the function's entry address. Nothing jumps to it.
 //! - Exits ([`Terminator::Return`], [`Terminator::Leave`]) carry every
 //!   register's final value and the memory.
+//! - A *passive* register ([`Function::passive`]) is one the function's
+//!   code never reads or writes and whose value at calls and exits matters
+//!   only as far as whether it is the register's entry value (no callee
+//!   reads it as an argument, no value is returned in it). Calls that may
+//!   change it give no result for it; in every call's and exit's state it
+//!   is its entry value where no call (nor landing) that changes it may
+//!   have run since the entry, else its *leftover*: one undefined value
+//!   of the entry block ([`Unknown::Leftover`]) for what any such call
+//!   left there, shared by the passive registers of its width. So a call
+//!   costs a value per register its function's code or its callers may
+//!   read, not per register it changes, and the registers no code
+//!   touches make no block parameters.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -101,6 +113,10 @@ pub enum Unknown {
     },
     /// A register the unwinder does not restore at a landing pad.
     Landing,
+    /// What calls (or landings) left in a passive register
+    /// ([`Function::passive`]): one value for all of them, and for every
+    /// passive register of its width, which only states read.
+    Leftover,
     /// The entry value of a register (`None`: a stack slot) the function
     /// takes no parameter in (an unnamed argument register a variadic
     /// function's `va_list` stands for, or one its interface drops).
@@ -248,7 +264,9 @@ pub enum Op {
         inputs: Vec<Value>,
     },
     /// A call that returns here: results are the new memory, then a value
-    /// for each register in `changes`, in that order.
+    /// for each register in `changes`, in that order. The passive
+    /// registers it may change ([`Function::passive`]) are not in
+    /// `changes`: they get their leftover.
     Call {
         /// The callee's address.
         target: Value,
@@ -258,7 +276,7 @@ pub enum Op {
         memory: Value,
         /// Every register's value at the call, in register order.
         registers: Vec<Value>,
-        /// The registers the call may change.
+        /// The registers the call may change, but the passive ones.
         changes: Vec<RegisterId>,
     },
     /// Enters the operating system and returns here: results as for
@@ -268,7 +286,7 @@ pub enum Op {
         memory: Value,
         /// Every register's value at the system call, in register order.
         registers: Vec<Value>,
-        /// The registers the system may change.
+        /// The registers the system may change, but the passive ones.
         changes: Vec<RegisterId>,
     },
     /// Where an exception unwinding through a call of the function enters
@@ -417,6 +435,19 @@ pub struct Function {
     /// (the analysis pays nothing for it). Passes keep it current through
     /// [`Function::replace_values`].
     pub recording: Option<Box<Recording>>,
+    /// The passive registers, in order: those the function's code never
+    /// reads or writes and whose values at calls and exits matter only as
+    /// far as whether they are their entry values
+    /// ([`Environment::observed`](crate::build::Environment::observed)).
+    /// In each call's, system call's and exit's state each is its entry
+    /// value or its leftover ([`Unknown::Leftover`]): the leftover where
+    /// a call or landing that may change it may have run on some path from
+    /// the entry.
+    pub passive: Vec<RegisterId>,
+    /// The registers the function's code reads (a view of, or writes a
+    /// part of, which keeps the rest), in order: whatever it takes of its
+    /// caller's registers is among them, but what it passes on to callees.
+    pub reads: Vec<RegisterId>,
 }
 
 impl Function {

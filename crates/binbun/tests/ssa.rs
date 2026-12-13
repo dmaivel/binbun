@@ -478,7 +478,7 @@ fn differential(path: &str, data: &[u8], states: usize, tally: &mut Tally) {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let mut lifted = BTreeMap::new();
     for (id, function) in &program.functions {
-        let Ok(built) = lift_function(&image, &program, id, &Summaries::new()) else {
+        let Ok(built) = lift_function(&image, &program, id, &Summaries::default()) else {
             continue;
         };
         if !is_leaf(&built) {
@@ -582,7 +582,7 @@ fn libc_summaries_agree_with_the_calling_convention() {
     let saved = ["rbx", "rbp", "r12", "r13", "r14", "r15"].map(|name| X86.find(name).unwrap());
     let mut wrong = Vec::new();
     let mut proven = 0;
-    for (entry, summary) in &summaries {
+    for (entry, summary) in &summaries.effects {
         let kept = saved.map(|register| summary.kept[usize::from(register.0)]);
         if kept.contains(&Kept::No) || summary.stack != 8 {
             wrong.push(format!("{entry:#x}: {kept:?}, stack {}", summary.stack));
@@ -591,9 +591,9 @@ fn libc_summaries_agree_with_the_calling_convention() {
     }
     assert_none(&wrong);
     assert!(
-        proven * 2 > summaries.len() && summaries.len() >= 1000,
+        proven * 2 > summaries.effects.len() && summaries.effects.len() >= 1000,
         "{proven} of {} summaries prove the callee-saved registers kept",
-        summaries.len()
+        summaries.effects.len()
     );
 }
 

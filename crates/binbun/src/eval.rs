@@ -269,7 +269,7 @@ pub fn lifting(image: &Image<'_>, program: &Program, sample: usize) -> Option<Li
     functions.sort_unstable();
     let count = functions.len();
     let tried = count.min(sample);
-    let summaries = Summaries::new();
+    let summaries = Summaries::default();
     for k in 0..tried {
         let Some(&(_, id)) = functions.get(k * count / tried) else {
             continue;

@@ -597,7 +597,7 @@ fn continuations(
     rax: RegisterId,
 ) -> Option<Vec<u64>> {
     let id = program.function_at(funclet)?;
-    let l1 = lift_function(image, program, id, &Summaries::new()).ok()?;
+    let l1 = lift_function(image, program, id, &Summaries::default()).ok()?;
     let mut targets = Vec::new();
     for block in &l1.blocks {
         if let Terminator::Return { state, .. } = &block.terminator {

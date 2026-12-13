@@ -302,7 +302,7 @@ const STUB: u32 = 2;
 /// it with `braa x16, x17`); an adapter that moves an argument does not.
 pub fn pure_thunk(image: &Image<'_>, program: &Program, id: FunctionId) -> bool {
     let (Ok(l1), Ok(handed), Ok(environment)) = (
-        lift_function_leaving(image, program, id, &Summaries::new()),
+        lift_function_leaving(image, program, id, &Summaries::default()),
         handed_on(image),
         ImageEnvironment::new(image, &[]),
     ) else {
@@ -358,7 +358,7 @@ fn driver_entries(image: &Image<'_>, program: &Program) -> BTreeSet<u64> {
     };
     entries.insert(entry);
     let (Ok(l1), Ok(environment)) = (
-        lift_function(image, program, id, &Summaries::new()),
+        lift_function(image, program, id, &Summaries::default()),
         ImageEnvironment::new(image, &[]),
     ) else {
         return entries;

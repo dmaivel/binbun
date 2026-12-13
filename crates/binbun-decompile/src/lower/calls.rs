@@ -902,7 +902,8 @@ impl<'c> Lowering<'_, 'c> {
     /// Whether `value` is, on some path (through block parameters), a
     /// register a call may change and does not return in
     /// ([`Unknown::Call`]: the callee's summary, or the convention's
-    /// registers not preserved across a call). No more than [`STEPS`]
+    /// registers not preserved across a call; [`Unknown::Leftover`]: a
+    /// passive one). No more than [`STEPS`]
     /// values are followed; past that, it is not.
     fn killed(&self, value: Value) -> bool {
         let mut seen = BTreeSet::new();
@@ -915,7 +916,7 @@ impl<'c> Lowering<'_, 'c> {
                 return false;
             }
             match self.kind(value) {
-                Kind::Undefined(_, Unknown::Call { .. }) => return true,
+                Kind::Undefined(_, Unknown::Call { .. } | Unknown::Leftover) => return true,
                 Kind::Phi => {
                     let Some(&ValueInfo {
                         definition: Definition::Parameter { block, index },
