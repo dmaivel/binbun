@@ -17,6 +17,7 @@ cpp_demangle.workspace = true
 gimli = { version = "0.34.0", default-features = false, features = ["read"] }
 msvc-demangler.workspace = true
 object = { version = "0.40", default-features = false, features = ["read", "std"] }
+serde.workspace = true
 
 [lints]
 workspace = true

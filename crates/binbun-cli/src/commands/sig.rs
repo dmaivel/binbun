@@ -450,7 +450,7 @@ fn matching(args: &[String]) -> Result<String, String> {
     }
     let data = read(path)?;
     let image = load(path, &data)?;
-    let db = database(path, &image, Seeds::ALL)?;
+    let db = database(path, &data, &image, Seeds::ALL)?;
     let started = std::time::Instant::now();
     let mut matches = signatures::match_image(&db, &packs, options)?;
     let elapsed = started.elapsed();
@@ -821,7 +821,7 @@ fn eval(args: &[String]) -> Result<String, String> {
         };
         let data = read(&case.stripped)?;
         let image = load(&case.stripped, &data)?;
-        let db = database(&case.stripped, &image, Seeds::ALL)?;
+        let db = database(&case.stripped, &data, &image, Seeds::ALL)?;
         let started = std::time::Instant::now();
         let matches = signatures::match_image(&db, packs, options)?;
         let seconds = started.elapsed().as_secs_f64();

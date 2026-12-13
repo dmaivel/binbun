@@ -39,7 +39,9 @@
 
 /// An IEEE 754 binary floating-point format (as `binbun_semantics`'s
 /// `Format`, which this crate does not depend on).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Format {
     /// binary16.
     Half,
@@ -65,7 +67,9 @@ impl Format {
 
 /// A scalar of a width (see the module's lattice; the derived `Ord` is
 /// only a total order for sorting, not the lattice's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Atom {
     /// Nothing known but the width, in bits: the top of its width.
     Bits(u16),

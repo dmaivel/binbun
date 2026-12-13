@@ -73,7 +73,7 @@ pub struct Prototype {
 /// The parameters whose values give the size in bytes of the object a
 /// function returns (`alloc_size`): one, or a count and a size whose
 /// product it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AllocSize {
     /// The size's parameter, counted from 0.
     pub size: usize,
@@ -96,7 +96,7 @@ pub struct Open {
 /// parameters, or (`list`) those of the `va_list` parameter right after
 /// it (`first` 0, as for `vprintf` and C's other `v` functions, whose
 /// `va_list` follows the format: ISO/IEC 9899:2018 §7.21.6.8–14).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Format {
     /// Its conversions' family.
     pub family: Family,

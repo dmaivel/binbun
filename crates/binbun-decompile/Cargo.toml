@@ -16,6 +16,7 @@ binbun-ast.workspace = true
 binbun-semantics.workspace = true
 binbun-ssa.workspace = true
 binbun-typeinfer.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 # The scopes tests print and compile what they place.

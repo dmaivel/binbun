@@ -7,6 +7,8 @@
 //! ([`thread_pointer`]; its register is the convention's
 //! [`Convention::thread_pointer`]).
 
+use std::sync::LazyLock;
+
 use binbun_aarch64_lift::AARCH64;
 use binbun_aarch64_lift::registers::{self as a64};
 use binbun_decompile::lower::Convention;
@@ -82,16 +84,27 @@ pub(crate) struct Abi {
 }
 
 impl Abi {
-    /// The convention of `image`'s code.
+    /// The convention of `image`'s code, made once per instruction set
+    /// and format.
     ///
     /// # Errors
     ///
     /// The image's code is not lifted.
-    pub(crate) fn of(image: &Image<'_>) -> Result<Self, SsaError> {
-        Ok(match Isa::of(image)? {
-            Isa::X86_64 => x86_64(image.format),
-            Isa::A64 => aapcs64(image.format),
-        })
+    pub(crate) fn of(image: &Image<'_>) -> Result<&'static Self, SsaError> {
+        static FORMATS: [Format; 3] = [Format::Elf, Format::Pe, Format::MachO];
+        static X86_64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(x86_64));
+        static A64: LazyLock<[Abi; 3]> = LazyLock::new(|| FORMATS.map(aapcs64));
+        let table = match Isa::of(image)? {
+            Isa::X86_64 => &X86_64,
+            Isa::A64 => &A64,
+        };
+        let at = FORMATS
+            .iter()
+            .position(|&format| format == image.format)
+            .unwrap_or_default();
+        table
+            .get(at)
+            .ok_or_else(|| SsaError(format!("{:?} has no convention", image.format)))
     }
 
     /// What an exception unwinding through a call to the landing pad
@@ -289,6 +302,40 @@ pub fn convention(image: &Image<'_>, declarations: &Declarations) -> Convention 
     }
 }
 
+/// [`convention`] of `image`'s code in its architecture's registers
+/// ([`Abi::of`]), made once per instruction set and format.
+///
+/// # Errors
+///
+/// The image's code is not lifted.
+pub(crate) fn convention_of(image: &Image<'_>) -> Result<&'static Convention, String> {
+    static FORMATS: [Format; 3] = [Format::Elf, Format::Pe, Format::MachO];
+    static TABLES: LazyLock<[[Convention; 3]; 2]> = LazyLock::new(|| {
+        [(Machine::X86_64, &X86), (Machine::Aarch64, &AARCH64)].map(|(machine, declarations)| {
+            FORMATS.map(|format| match (machine, format) {
+                (Machine::Aarch64, Format::MachO) => Convention::darwin_arm64(declarations),
+                (Machine::Aarch64, Format::Pe) => Convention::windows_arm64(declarations),
+                (Machine::Aarch64, Format::Elf) => Convention::aapcs64(declarations),
+                (_, Format::Pe) => Convention::microsoft_x64(declarations),
+                (_, Format::Elf) => Convention::system_v(declarations),
+                (_, Format::MachO) => Convention::darwin_x86_64(declarations),
+            })
+        })
+    });
+    let [x86_64, a64] = &*TABLES;
+    let table = match Isa::of(image).map_err(|error| error.0)? {
+        Isa::X86_64 => x86_64,
+        Isa::A64 => a64,
+    };
+    let at = FORMATS
+        .iter()
+        .position(|&format| format == image.format)
+        .unwrap_or_default();
+    table
+        .get(at)
+        .ok_or_else(|| format!("{:?} has no convention", image.format))
+}
+
 /// How C spells the thread pointer of `image`'s platform: Windows x64's
 /// TEB (in `gs`) through Microsoft's intrinsics, or the KPCR there for
 /// kernel-mode code ([`Image::kernel`]); Windows ARM64's TEB or KPCR (in
@@ -370,6 +417,6 @@ pub fn setup(image: &Image<'_>, entry: u64) -> Result<Setup<'static>, String> {
         fixed,
         fuel: 10_000,
         frame: 1 << 24,
-        shadow: u64::from(convention(image, declarations).shadow),
+        shadow: u64::from(convention_of(image)?.shadow),
     })
 }

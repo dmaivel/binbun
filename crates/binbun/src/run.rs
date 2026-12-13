@@ -519,7 +519,7 @@ pub(crate) struct Context<'d, 'a> {
     entry: u64,
     setup: Setup<'static>,
     convention: Convention,
-    abi: Abi,
+    abi: &'static Abi,
     stubs: Vec<Stub>,
     /// Steps L2 has taken, callees' included.
     steps: Cell<u64>,

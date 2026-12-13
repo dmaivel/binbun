@@ -1499,11 +1499,10 @@ impl Lowering<'_, '_> {
             if self.width(parameter) == 0 {
                 continue;
             }
-            let incoming = self.incoming(exit, index);
-            let mut values = incoming
-                .iter()
-                .filter(|&&(pred, _)| pred == last || region.contains(&pred))
-                .map(|&(_, argument)| self.canonical(argument));
+            let mut values = self
+                .incoming(exit, index)
+                .filter(|&(pred, _)| pred == last || region.contains(&pred))
+                .map(|(_, argument)| self.canonical(argument));
             let first = values.next();
             if values.any(|value| Some(value) != first) {
                 return None;

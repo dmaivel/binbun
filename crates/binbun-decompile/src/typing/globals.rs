@@ -85,7 +85,7 @@ const MAX_OBJECT: u64 = 1 << 32;
 
 /// What one function's solve shows of one global object (see the
 /// [module](self)).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     /// Its reads and writes of the whole object (of data no object
     /// names: at its address) as one value: the field they make at offset
@@ -113,7 +113,7 @@ pub struct Seen {
 }
 
 /// How a global's type is shaped ([`GlobalType::shape`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     /// The user's or debug information's type
     /// ([`Prototypes::global`]).
@@ -140,7 +140,9 @@ pub enum Shape {
 }
 
 /// Where a global's type comes from, strongest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum GlobalSource {
     /// The user's type.
     User,
@@ -153,7 +155,7 @@ pub enum GlobalSource {
 }
 
 /// One function's evidence about a global ([`GlobalType::clues`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GlobalClue {
     /// The entry of the function that shows it.
     pub function: u64,
@@ -167,7 +169,7 @@ pub struct GlobalClue {
 }
 
 /// The one type of a global object over the program ([`Globals::get`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GlobalType {
     /// The object's first byte.
     pub start: u64,
@@ -265,7 +267,7 @@ pub enum Kind {
 }
 
 /// The program's global types ([module](self)).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Globals {
     /// What each function showed of each global, by the global's first
     /// byte, in the sweep's order.

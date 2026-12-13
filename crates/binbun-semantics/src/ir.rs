@@ -25,7 +25,9 @@ use alloc::vec::Vec;
 use crate::bits::Bits;
 
 /// A register of an architecture's [`Declarations`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct RegisterId(pub u16);
 
 /// One register: its name (lower case, as printed) and width in bits.
@@ -295,7 +297,9 @@ impl LaneOp {
 }
 
 /// An IEEE 754 binary floating-point format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Format {
     /// binary16.
     Half,

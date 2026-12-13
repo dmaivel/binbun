@@ -255,7 +255,7 @@ use crate::target::{convention, setup};
 use crate::user::data_model;
 
 /// What callers read of the functions of a program ([`callers`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Callers {
     /// The entries of the functions whose return value no caller reads.
     pub unread: BTreeSet<u64>,

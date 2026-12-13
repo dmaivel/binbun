@@ -68,7 +68,9 @@ use crate::summary::{Summaries, summarize_all};
 use crate::target::convention;
 
 /// How a reference refers to its target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Kind {
     /// A call to it.
     Call,
@@ -87,7 +89,9 @@ pub enum Kind {
 }
 
 /// How a pointer in data is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Origin {
     /// A relocation stores it.
     Relocation(Relocation),
@@ -96,7 +100,9 @@ pub enum Origin {
 }
 
 /// One reference to an address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Reference {
     /// The address referred to.
     pub target: u64,
@@ -109,7 +115,7 @@ pub struct Reference {
 }
 
 /// Every reference of a program, by target and by function.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct References {
     /// The references, sorted by target (then where they are made, how,
     /// and by which function).

@@ -67,6 +67,8 @@ usage:
   binbun --version
 
   --arch ARCH (any command): the slice of a universal Mach-O FILE to open
+  --no-cache (any command): neither read nor keep what the whole-program analyses
+    find (kept in binbun's cache folder, analyses; BINBUN_NO_CACHE=1 too)
 
 verify exits 0 when all it checked agrees (some functions may be not checkable),
   1 when a function differs (with --compare: between the processors), 2 when it

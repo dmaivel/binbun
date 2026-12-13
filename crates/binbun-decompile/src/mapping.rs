@@ -18,7 +18,7 @@ use binbun_ssa::ir::{InstId, Value};
 use binbun_ssa::locations::Save;
 
 /// `width` bits of a register from bit `offset`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Piece {
     /// The register.
     pub register: RegisterId,
@@ -29,7 +29,7 @@ pub struct Piece {
 }
 
 /// Where a value is in L1's state at a point (the entry, a call).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     /// Bits of a register.
     Register(Piece),

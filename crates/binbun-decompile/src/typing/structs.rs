@@ -126,7 +126,9 @@ use super::globals::Seen;
 
 /// A synthesised struct: the function it is born in (its entry) and its
 /// number there (from 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StructId {
     /// The entry of the function it is born in.
     pub function: u64,
@@ -135,7 +137,9 @@ pub struct StructId {
 }
 
 /// A field's type, portable between functions' type tables.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FieldType {
     /// A scalar (an integer, `char`, a truth value, a float, bits).
     Scalar(Type),
@@ -173,7 +177,7 @@ pub enum FieldType {
 }
 
 /// A field of a synthesised struct.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Field {
     /// Its width in bits (whole bytes).
     pub bits: u16,
@@ -191,7 +195,7 @@ impl Field {
 }
 
 /// A synthesised struct's layout.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Layout {
     /// Its fields, by offset; none overlap.
     pub fields: BTreeMap<u64, Field>,
@@ -572,7 +576,7 @@ pub struct Contribution {
 }
 
 /// The program's synthesised structs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Structs {
     /// Each struct's layout.
     layouts: BTreeMap<StructId, Layout>,

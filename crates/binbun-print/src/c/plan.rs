@@ -166,7 +166,7 @@ enum Mode {
 }
 
 /// The plan a printer makes or follows, as it prints.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Ledger {
     mode: Mode,
     plan: Plan,
@@ -365,8 +365,14 @@ pub struct Planner<'a> {
     /// The body as the walk that made the plan printed it.
     body: Vec<Doc>,
     /// Whether a variable was retyped or a statement planned again
-    /// ([`Self::retype`], [`Self::replan`]).
+    /// ([`Self::retype`], [`Self::replan`]) and not taken back
+    /// ([`Self::restored`]).
     replanned: bool,
+    /// The printer as the walk that made the plan left it, kept before
+    /// the first variable was tried under another type
+    /// ([`Self::keep_printer`]): trying leaves it with more (temporaries
+    /// declared, types interned) even where every variable is taken back.
+    kept: Option<Box<Printer<'a>>>,
 }
 
 impl core::fmt::Debug for Planner<'_> {
@@ -404,7 +410,29 @@ impl<'a> Planner<'a> {
             printer,
             body,
             replanned: false,
+            kept: None,
         })
+    }
+
+    /// Keeps the printer as the walk that made the plan left it, if no
+    /// variable was retyped yet ([`Self::kept`]), before one is tried
+    /// under another type.
+    pub(super) fn keep_printer(&mut self) {
+        if !self.replanned && self.kept.is_none() {
+            self.kept = Some(Box::new(self.printer.clone()));
+        }
+    }
+
+    /// Takes the variables tried under other types back to the types they
+    /// had and their statements planned again under them: the plan is as
+    /// it was when [`Self::replanned`] said `replanned`, which it says
+    /// again (where it said no, the printer kept is printed:
+    /// [`Self::printed`]).
+    pub(super) fn restored(&mut self, replanned: bool) {
+        self.replanned = replanned;
+        if replanned {
+            self.kept = None;
+        }
     }
 
     /// Whether a variable was retyped or a statement planned again since
@@ -423,7 +451,8 @@ impl<'a> Planner<'a> {
     ///
     /// The printer refuses the function.
     pub(super) fn printed(self) -> Result<Printed, PrintError> {
-        self.printer.finish_with(Some(self.body))
+        let printer = self.kept.map_or(self.printer, |kept| *kept);
+        printer.finish_with(Some(self.body))
     }
 
     /// The plan so far.
@@ -462,6 +491,7 @@ impl<'a> Planner<'a> {
     /// type). The statements already planned keep their plans
     /// ([`Self::replan`]).
     pub fn retype(&mut self, var: VarId, ty: Option<Type>) {
+        self.keep_printer();
         self.replanned = true;
         if let Some(ty) = ty {
             let id = self.printer.types.intern(ty.clone());

@@ -201,7 +201,6 @@ impl Lowering<'_, '_> {
                     return Vec::new();
                 };
                 self.incoming(block, index as usize)
-                    .into_iter()
                     .map(|(_, argument)| full(argument))
                     .collect()
             }
@@ -887,7 +886,6 @@ impl Lowering<'_, '_> {
         }
         Some(
             self.incoming_edges(block, index as usize)
-                .into_iter()
                 .filter(|&(pred, edge, _)| !self.edge_tests(pred, edge, key, !zero))
                 .map(|(_, _, argument)| {
                     (
@@ -1358,7 +1356,6 @@ impl Lowering<'_, '_> {
                 }
                 seen.push(v);
                 self.incoming(block, index as usize)
-                    .into_iter()
                     .all(|(_, argument)| self.keeps_controls(argument, status, seen))
             }
             Kind::Pure(inst) => match self.l1.inst(inst).map(|i| &i.op) {

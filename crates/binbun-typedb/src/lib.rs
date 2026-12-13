@@ -256,6 +256,20 @@ impl TypeLibrary {
         Self::default()
     }
 
+    /// What the library holds, without its indexes: equal libraries have
+    /// the same `Debug` text of it (the indexes are hash maps, whose order
+    /// is not), which identifies the library.
+    pub fn contents(&self) -> impl fmt::Debug + '_ {
+        (
+            &self.functions,
+            &self.syscalls,
+            &self.syscall_names,
+            &self.types,
+            &self.macro_enums,
+            &self.target,
+        )
+    }
+
     /// The hand-written facts: the [`overrides`] (`data/overrides.toml`,
     /// [`Origin::Override`]), for every target.
     ///

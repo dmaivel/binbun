@@ -546,10 +546,13 @@ fn signatures_of(signatures: Option<&Bound<'_, PyAny>>) -> PyResult<SignatureOpt
 /// each function). `names`: how the C names variables with no name of
 /// their own (`"numbered"`: `a1`, `v7`; `"registers"`: by where the
 /// machine code kept them, `arg1`, `rax`, `var_58`). The layout (braces,
-/// indentation) is `Database.set_style`'s.
+/// indentation) is `Database.set_style`'s. `cache`: whether what the
+/// whole-program analyses find is read from and kept in binbun's cache
+/// folder (`analyses`; not where `BINBUN_NO_CACHE` is set), so the next
+/// opening of the same binary starts from it.
 #[expect(clippy::too_many_arguments, reason = "open's keyword arguments")]
 #[pyfunction]
-#[pyo3(signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
+#[pyo3(signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None, cache = true))]
 pub(crate) fn open(
     py: Python<'_>,
     path: PathBuf,
@@ -565,6 +568,7 @@ pub(crate) fn open(
     timeout: Option<f64>,
     slice: Option<String>,
     signatures: Option<&Bound<'_, PyAny>>,
+    cache: bool,
 ) -> PyResult<Database> {
     let assume = assume_of(assume, Assumptions::ALL)?;
     let mut options = Options {
@@ -575,6 +579,7 @@ pub(crate) fn open(
         assume,
         arch: slice,
         signatures: signatures_of(signatures)?,
+        cache,
         ..Options::default()
     };
     match project {
@@ -650,7 +655,7 @@ impl Database {
     /// `binbun.open`, also reachable as `Database.open`.
     #[expect(clippy::too_many_arguments, reason = "open's keyword arguments")]
     #[staticmethod]
-    #[pyo3(name = "open", signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None))]
+    #[pyo3(name = "open", signature = (path, *, project = None, debug = None, symbols = "never", assume = None, types = "fixed", declarations = "scoped", names = "numbered", warm = false, wait = Some(2), timeout = None, slice = None, signatures = None, cache = true))]
     fn open_static(
         py: Python<'_>,
         path: PathBuf,
@@ -666,6 +671,7 @@ impl Database {
         timeout: Option<f64>,
         slice: Option<String>,
         signatures: Option<&Bound<'_, PyAny>>,
+        cache: bool,
     ) -> PyResult<Self> {
         open(
             py,
@@ -682,6 +688,7 @@ impl Database {
             timeout,
             slice,
             signatures,
+            cache,
         )
     }
 

@@ -43,7 +43,7 @@ pub fn strings(args: &[String]) -> Result<String, String> {
     };
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let literals = database.strings(min);
     let referred = literals.iter().filter(|s| s.references > 0).count();
     let mut out = format!(
@@ -123,7 +123,7 @@ pub fn xrefs(args: &[String]) -> Result<String, String> {
     };
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let mut out = if from {
         referred_from(&database, wanted)?
     } else {

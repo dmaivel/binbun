@@ -57,6 +57,7 @@
 //!   orthogonal edges for any graph of sized nodes.
 
 pub mod analysis;
+pub mod cache;
 pub mod calls;
 pub mod cfg;
 pub mod classes;

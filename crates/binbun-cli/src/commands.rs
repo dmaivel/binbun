@@ -157,6 +157,13 @@
 //! first ([`binbun_loader::select`]), said on standard error. Other files
 //! are opened whole whatever it says.
 //!
+//! What the whole-program analyses find of a file (the recovered
+//! functions, their summaries and references, what callers read under
+//! each set of assumptions) is kept in binbun's cache folder (`analyses`,
+//! [`binbun::cache`]) and read back by the next command on the same file
+//! and binbun: the output is the same. `--no-cache`, anywhere after the
+//! command, or `BINBUN_NO_CACHE` set, neither reads nor keeps it.
+//!
 //! `--debug PATH` is debug information: a separate ELF debug file, a PDB
 //! (checked against the image's GUID and age), a dSYM bundle or its DWARF
 //! file (checked against the image's UUID), or `FILE` itself (its own
@@ -207,13 +214,16 @@ mod xrefs;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use binbun::analysis::{Seeds, names, x86_mode};
+use binbun::cache::Cache;
 use binbun::cfg::{BlockId, Destination, Exit, Program, Returns};
+use binbun::corrections::Corrections;
 use binbun::debug::DebugInfo;
 use binbun::decompile::{self, Assumption, Assumptions, Output, Stats};
 use binbun::eval::{evaluate, lifting};
@@ -292,6 +302,8 @@ const USAGE: &str = "usage:
   binbun --version
 
   --arch ARCH (any command): the slice of a universal Mach-O FILE to open
+  --no-cache (any command): neither read nor keep what the whole-program analyses
+    find (kept in binbun's cache folder, analyses; BINBUN_NO_CACHE=1 too)
 
 verify exits 0 when all it checked agrees (some functions may be not checkable),
   1 when a function differs (with --compare: between the processors), 2 when it
@@ -416,6 +428,27 @@ fn take_arch(args: &mut Vec<String>) -> Result<Option<String>, String> {
     }
 }
 
+/// `--no-cache`: no command reads or writes the analysis cache.
+static NO_CACHE: AtomicBool = AtomicBool::new(false);
+
+/// Takes every `--no-cache` out of `args`: whether one was there.
+fn take_no_cache(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != "--no-cache");
+    args.len() != before
+}
+
+/// The analysis cache for the image in `data` (that `--arch` opens) read
+/// with the debug information in the file `debug`: binbun's own
+/// ([`Cache::standard`]), unless `--no-cache` or `BINBUN_NO_CACHE` says
+/// none.
+fn cache(data: &[u8], debug: Option<&Path>) -> Option<Cache> {
+    if NO_CACHE.load(Ordering::Relaxed) {
+        return None;
+    }
+    Cache::standard(image_bytes(data), debug)
+}
+
 /// The words that name a command (the first argument): anything else
 /// given alone is a file for the GUI ([`crate::Invocation`]).
 pub(crate) const COMMANDS: [&str; 26] = [
@@ -453,6 +486,9 @@ pub(crate) const COMMANDS: [&str; 26] = [
 /// `--help`.
 pub(crate) fn command(args: &[String], gui: bool) -> ExitCode {
     let mut args = args.to_vec();
+    if take_no_cache(&mut args) {
+        NO_CACHE.store(true, Ordering::Relaxed);
+    }
     match take_arch(&mut args) {
         Ok(arch) => {
             let _ = ARCH.set(arch);
@@ -590,18 +626,52 @@ fn image_bytes(data: &[u8]) -> &[u8] {
     binbun_loader::select(data, arch()).map_or(data, |(bytes, _)| bytes)
 }
 
-fn database<'a>(path: &str, image: &'a Image<'a>, seeds: Seeds) -> Result<Database<'a>, String> {
-    database_with(path, image, seeds, None)
+/// The database of `image` (at `path`, its file's bytes `data`) recovered
+/// from `seeds`, with the analysis cache ([`cache`]).
+fn database<'a>(
+    path: &str,
+    data: &[u8],
+    image: &'a Image<'a>,
+    seeds: Seeds,
+) -> Result<Database<'a>, String> {
+    database_with(path, data, image, seeds, None)
 }
 
-/// [`database`] with debug information `debug` as evidence.
+/// [`database`] with debug information `debug` (read from its file) as
+/// evidence.
 fn database_with<'a>(
+    path: &str,
+    data: &[u8],
+    image: &'a Image<'a>,
+    seeds: Seeds,
+    debug: Option<(DebugModel, PathBuf)>,
+) -> Result<Database<'a>, String> {
+    let (model, file) = debug.unzip();
+    let cache = cache(data, file.as_deref());
+    opened(path, image, seeds, model, Corrections::default(), cache)
+}
+
+/// [`database`] with the user's `corrections` taken by recovery.
+fn database_corrected<'a>(
+    path: &str,
+    data: &[u8],
+    image: &'a Image<'a>,
+    corrections: Corrections,
+) -> Result<Database<'a>, String> {
+    let cache = cache(data, None);
+    opened(path, image, Seeds::ALL, None, corrections, cache)
+}
+
+/// [`Database::with_cache`], its error said for `path`.
+fn opened<'a>(
     path: &str,
     image: &'a Image<'a>,
     seeds: Seeds,
     debug: Option<DebugModel>,
+    corrections: Corrections,
+    cache: Option<Cache>,
 ) -> Result<Database<'a>, String> {
-    Database::with_debug(image, seeds, debug).map_err(|error| match error {
+    Database::with_cache(image, seeds, debug, corrections, cache).map_err(|error| match error {
         Error::Library(_) => error.to_string(),
         Error::Unsupported(_) => format!("{path}: {error}"),
     })
@@ -621,7 +691,7 @@ fn debug_model(debug: &str, path: &str, data: &[u8]) -> Result<DebugModel, Strin
 /// file passed over (another build's). Other formats' debug files are
 /// taken only from `--debug` (their conventional places hold the
 /// system's, which `--debug` names when wanted).
-fn beside(path: &str, data: &[u8], image: &Image<'_>) -> Option<DebugModel> {
+fn beside(path: &str, data: &[u8], image: &Image<'_>) -> Option<(DebugModel, PathBuf)> {
     if image.format != Format::Pe {
         return None;
     }
@@ -631,7 +701,7 @@ fn beside(path: &str, data: &[u8], image: &Image<'_>) -> Option<DebugModel> {
     }
     let found = searched.found?;
     eprintln!("{path}: debug information from {}", found.path.display());
-    Some(found.model)
+    Some((found.model, found.path))
 }
 
 /// `--symbols`: the debug information of the image `data` (at `path`)
@@ -639,7 +709,7 @@ fn beside(path: &str, data: &[u8], image: &Image<'_>) -> Option<DebugModel> {
 /// ([`binbun_debuginfo::symbols::Config::from_environment`]); what happened is said
 /// on standard error, and the image is decompiled without where nothing
 /// is found.
-fn symbols(path: &str, data: &[u8]) -> Option<DebugModel> {
+fn symbols(path: &str, data: &[u8]) -> Option<(DebugModel, PathBuf)> {
     let data = image_bytes(data);
     let Some(identity) = Identity::of(data) else {
         eprintln!("{path}: no symbol server serves this format's debug information");
@@ -667,7 +737,7 @@ fn symbols(path: &str, data: &[u8]) -> Option<DebugModel> {
         .map_err(|error| error.to_string())
         .and_then(|debug| binbun_debuginfo::info::read(&debug, data))
     {
-        Ok(model) => Some(model),
+        Ok(model) => Some((model, file)),
         Err(error) => {
             eprintln!("{}: {error}", file.display());
             None
@@ -682,7 +752,7 @@ fn functions(args: &[String]) -> Result<String, String> {
     let data = read(path)?;
     let image = load(path, &data)?;
     let debug = beside(path, &data, &image);
-    let database = database_with(path, &image, Seeds::ALL, debug)?;
+    let database = database_with(path, &data, &image, Seeds::ALL, debug)?;
     let mut out = String::new();
     for (_, function) in database.functions() {
         let name = database.name(function.entry).unwrap_or("");
@@ -718,7 +788,7 @@ fn cfg(args: &[String]) -> Result<String, String> {
     };
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let program = database.program();
     let id = database.find_function(wanted)?;
     let function = database
@@ -952,7 +1022,8 @@ fn eval(args: &[String]) -> Result<String, String> {
         let image = load(path, &data)?;
         let loaded = started.elapsed();
         let started = Instant::now();
-        let database = database(path, &image, seeds)?;
+        // Recovery measured: not read from the cache.
+        let database = opened(path, &image, seeds, None, Corrections::default(), None)?;
         let recovered = started.elapsed();
         let e = evaluate(&image, database.program());
         let (lifted, l1) = lifting(&image, database.program(), L1_SAMPLE).map_or_else(
@@ -1015,7 +1086,7 @@ fn eval_types(args: &[String]) -> Result<String, String> {
     let image = load(path, &data)?;
     // The decompiler runs without the debug information it is scored
     // against (`score` refuses a database that has some).
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let setup = score::Setup::new(&database);
     let report = score::score(&database, &model, &setup)?;
     Ok(if totals {
@@ -1062,7 +1133,7 @@ fn decompile(args: &[String]) -> Result<String, String> {
     let image = load(path, &data)?;
     let debug = match flags.debug.as_deref() {
         Some("none") => None,
-        Some(debug) => Some(debug_model(debug, path, &data)?),
+        Some(debug) => Some((debug_model(debug, path, &data)?, PathBuf::from(debug))),
         None => beside(path, &data, &image).or_else(|| {
             if flags.symbols {
                 symbols(path, &data)
@@ -1071,7 +1142,7 @@ fn decompile(args: &[String]) -> Result<String, String> {
             }
         }),
     };
-    let database = database_with(path, &image, Seeds::ALL, debug)?;
+    let database = database_with(path, &data, &image, Seeds::ALL, debug)?;
     let options = decompile::Options {
         style: (!flags.l2).then(|| flags.style.clone()),
         disabled: flags.disabled.clone(),

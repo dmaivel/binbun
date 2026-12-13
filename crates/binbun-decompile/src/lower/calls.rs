@@ -2141,11 +2141,9 @@ impl Lowering<'_, '_> {
                     return true;
                 }
                 seen.push(value);
-                self.incoming(block, index as usize)
-                    .into_iter()
-                    .all(|(_, argument)| {
-                        self.vacant_part(argument, (offset, width), register, from, depth, seen)
-                    })
+                self.incoming(block, index as usize).all(|(_, argument)| {
+                    self.vacant_part(argument, (offset, width), register, from, depth, seen)
+                })
             }
             Kind::Pure(_) => {
                 let Some(depth) = depth.checked_sub(1) else {
@@ -3150,7 +3148,6 @@ impl Lowering<'_, '_> {
         let alternatives: Vec<Value> = match self.l1.value(op)?.definition {
             Definition::Parameter { block, index } => self
                 .incoming(block, index as usize)
-                .into_iter()
                 .map(|(_, argument)| argument)
                 .collect(),
             Definition::Result { .. } => {

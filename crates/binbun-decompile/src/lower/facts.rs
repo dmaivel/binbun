@@ -768,11 +768,13 @@ impl<'a, 'c> Lowering<'a, 'c> {
 
     /// The arguments block `block`'s parameter `index` gets, from each
     /// lowered predecessor: (predecessor, argument).
-    pub(super) fn incoming(&self, block: BlockId, index: usize) -> Vec<(BlockId, Value)> {
+    pub(super) fn incoming(
+        &self,
+        block: BlockId,
+        index: usize,
+    ) -> impl Iterator<Item = (BlockId, Value)> {
         self.incoming_edges(block, index)
-            .into_iter()
             .map(|(pred, _, argument)| (pred, argument))
-            .collect()
     }
 
     /// [`Self::incoming`], with each edge's position among its
@@ -781,18 +783,17 @@ impl<'a, 'c> Lowering<'a, 'c> {
         &self,
         block: BlockId,
         index: usize,
-    ) -> Vec<(BlockId, usize, Value)> {
+    ) -> impl Iterator<Item = (BlockId, usize, Value)> {
         let l1 = self.l1;
         self.preds
             .get(block.0 as usize)
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|&&(pred, _)| self.reached(pred))
-            .filter_map(|&(pred, edge)| {
+            .filter_map(move |&(pred, edge)| {
                 let target = l1.block(pred)?.terminator.targets().nth(edge)?;
                 Some((pred, edge, *target.arguments.get(index)?))
             })
-            .collect()
     }
 
     /// Each value's definition, in the blocks lowered.
@@ -988,7 +989,7 @@ impl<'a, 'c> Lowering<'a, 'c> {
                 if self.find(parameter) != parameter {
                     continue;
                 }
-                let incoming = self.incoming(id, index);
+                let incoming: Vec<_> = self.incoming(id, index).collect();
                 let values = incoming
                     .into_iter()
                     .map(|(_, argument)| self.find(argument))

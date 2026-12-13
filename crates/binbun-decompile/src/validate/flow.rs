@@ -712,8 +712,11 @@ impl L1<'_> {
     /// node of elsewhere may have none on this way, as a jump), if they
     /// do.
     fn meet(&self, a: BlockId, b: BlockId, depth: usize) -> Option<BlockId> {
+        // Each chain in place: this runs for every branch the check
+        // passes on.
         let chain = |start: BlockId| {
-            let mut blocks = vec![start];
+            let mut blocks = [start; MEET + 1];
+            let mut length = 1;
             let mut at = start;
             for _ in 0..MEET {
                 let next = match self.function.block(at).map(|block| &block.terminator) {
@@ -726,17 +729,27 @@ impl L1<'_> {
                     Some(_) | None => None,
                 };
                 match next {
-                    Some(next) if !blocks.contains(&next) => {
+                    Some(next) if !blocks.get(..length).unwrap_or(&[]).contains(&next) => {
                         at = next;
-                        blocks.push(at);
+                        if let Some(slot) = blocks.get_mut(length) {
+                            *slot = at;
+                            length += 1;
+                        }
                     }
                     Some(_) | None => break,
                 }
             }
-            blocks
+            (blocks, length)
         };
-        let other = chain(b);
-        chain(a).into_iter().find(|block| other.contains(block))
+        let (other, others) = chain(b);
+        let (blocks, length) = chain(a);
+        let other = other.get(..others).unwrap_or(&[]);
+        blocks
+            .get(..length)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .find(|block| other.contains(block))
     }
 
     /// Whether block `id`'s last call (what follows it computes the

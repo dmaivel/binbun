@@ -37,7 +37,9 @@ pub struct Value(pub u32);
 pub struct BlockId(pub u32);
 
 /// An instruction of a [`Function`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct InstId(pub u32);
 
 /// What a value is.

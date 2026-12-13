@@ -453,7 +453,7 @@ pub struct ImageEnvironment {
     /// The funclets built into the function (Microsoft x64), which say
     /// where exceptions unwind instead of `landing_pads`.
     funclets: Option<Funclets>,
-    convention: Abi,
+    convention: &'static Abi,
 }
 
 impl ImageEnvironment {

@@ -23,7 +23,7 @@ use binbun_session::Edits;
 use binbun_session::project::Project;
 
 use super::xrefs::resolve;
-use super::{USAGE, assume_flag, database, load, read};
+use super::{USAGE, assume_flag, database, database_corrected, load, read};
 
 /// The flags and positional arguments of the three commands.
 struct Arguments<'a> {
@@ -153,10 +153,9 @@ pub fn verify(args: &[String]) -> Result<(String, u8), String> {
     let database = match flags.project {
         Some(dir) => {
             let edits = Edits::load(&Project::new(dir).edits())?;
-            Database::with_corrections(&image, Seeds::ALL, None, edits.corrections().clone())
-                .map_err(|error| format!("{path}: {error}"))?
+            database_corrected(path, &data, &image, edits.corrections().clone())?
         }
-        None => database(path, &image, Seeds::ALL)?,
+        None => database(path, &data, &image, Seeds::ALL)?,
     };
     let profile = flags.profile.map(profile::resolve).transpose()?;
     let options = Options {
@@ -235,7 +234,7 @@ fn compare_command(
     };
     let data = read(path)?;
     let image = load(path, &data)?;
-    let database = database(path, &image, Seeds::ALL)?;
+    let database = database(path, &data, &image, Seeds::ALL)?;
     let mut out = String::new();
     let checkable =
         |verdict: &compare::Verdict| !matches!(verdict, compare::Verdict::NotCheckable(_));
@@ -712,7 +711,7 @@ pub fn why(args: &[String]) -> Result<String, String> {
         }
         let data = read(path)?;
         let image = load(path, &data)?;
-        let database = database_of(path, &image)?;
+        let database = database_of(path, &data, &image)?;
         return why_global(&database, global);
     }
     if rest.len() > 2 || flags.all != rest.is_empty() {
@@ -725,11 +724,8 @@ pub fn why(args: &[String]) -> Result<String, String> {
         .map(|dir| Edits::load(&Project::new(dir).edits()))
         .transpose()?;
     let database = match &edits {
-        Some(edits) => {
-            Database::with_corrections(&image, Seeds::ALL, None, edits.corrections().clone())
-                .map_err(|error| format!("{path}: {error}"))?
-        }
-        None => database_of(path, &image)?,
+        Some(edits) => database_corrected(path, &data, &image, edits.corrections().clone())?,
+        None => database_of(path, &data, &image)?,
     };
     match rest {
         [] => Ok(coverage(&database, path, flags.assume)),
@@ -769,9 +765,10 @@ pub fn why(args: &[String]) -> Result<String, String> {
 
 fn database_of<'a>(
     path: &str,
+    data: &[u8],
     image: &'a binbun_loader::Image<'a>,
 ) -> Result<Database<'a>, String> {
-    database(path, image, Seeds::ALL)
+    database(path, data, image, Seeds::ALL)
 }
 
 /// Where the name of the function at `entry` comes from: the project's
@@ -1050,7 +1047,7 @@ pub fn origin(args: &[String]) -> Result<String, String> {
         (Some(count), [path]) => {
             let data = read(path)?;
             let image = load(path, &data)?;
-            let database = database_of(path, &image)?;
+            let database = database_of(path, &data, &image)?;
             Ok(sample(
                 &database,
                 path,
@@ -1062,7 +1059,7 @@ pub fn origin(args: &[String]) -> Result<String, String> {
         (None, [path, function, name]) => {
             let data = read(path)?;
             let image = load(path, &data)?;
-            let database = database_of(path, &image)?;
+            let database = database_of(path, &data, &image)?;
             let id = database.find_function(function)?;
             let explanation = evidence::explain(&database, id, flags.assume)?;
             let var = explanation

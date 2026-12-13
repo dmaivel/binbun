@@ -27,6 +27,7 @@ use binbun_semantics::Declarations;
 use binbun_typedb::{LibraryError, TypeLibrary};
 
 use crate::analysis::{Seeds, analyse_corrected, names, type_library};
+use crate::cache::{Cache, Hasher, Key};
 use crate::calls::CallGraph;
 use crate::cfg::{Function, FunctionId, Program};
 use crate::corrections::{self, Bounds, Corrections, Item};
@@ -134,6 +135,10 @@ pub struct Database<'a> {
     corrections: Corrections,
     /// The image's facts recovery started from.
     seeds: Seeds,
+    /// Where what the whole-program passes find is kept between runs
+    /// ([`Self::with_cache`]), with the key of the recovered program, on
+    /// which every other entry depends.
+    cache: Option<(Cache, Key)>,
 }
 
 impl<'a> Database<'a> {
@@ -180,9 +185,47 @@ impl<'a> Database<'a> {
         debug: Option<DebugModel>,
         corrections: Corrections,
     ) -> Result<Self, Error> {
+        Self::with_cache(image, seeds, debug, corrections, None)
+    }
+
+    /// [`Self::with_corrections`] keeping what the whole-program passes
+    /// find in `cache` (for the image and debug information given): the
+    /// recovered program, the summaries, the references and what callers
+    /// read ([`Self::callers_under`]) are read from it where it holds them
+    /// and written to it once computed, so a later database of the same
+    /// binary starts from them. The same database, cached or not.
+    ///
+    /// # Errors
+    ///
+    /// The type library cannot be loaded, or binbun cannot decode the
+    /// image's machine code yet.
+    pub fn with_cache(
+        image: &'a Image<'a>,
+        seeds: Seeds,
+        debug: Option<DebugModel>,
+        corrections: Corrections,
+        cache: Option<Cache>,
+    ) -> Result<Self, Error> {
         let library = type_library(image).map_err(Error::Library)?;
-        let program = analyse_corrected(image, seeds, &library, &corrections)
-            .map_err(|error| Error::Unsupported(error.0))?;
+        let cache = cache.map(|cache| {
+            let key = cache.key("program", |hasher| {
+                hasher.number(u64::from(seeds.stated));
+                hasher.number(u64::from(seeds.pointers));
+                hasher.debug(&corrections);
+            });
+            (cache, key)
+        });
+        let kept = cache.as_ref().and_then(|(cache, key)| cache.load(key));
+        let program = if let Some(program) = kept {
+            program
+        } else {
+            let program = analyse_corrected(image, seeds, &library, &corrections)
+                .map_err(|error| Error::Unsupported(error.0))?;
+            if let Some((cache, key)) = &cache {
+                cache.store(key, &program);
+            }
+            program
+        };
         let debug = debug.map(|model| DebugInfo::new(model, image));
         let mut names = names(image);
         if let Some(debug) = &debug {
@@ -244,6 +287,7 @@ impl<'a> Database<'a> {
             user: RwLock::new((0, Arc::new(UserTypes::default()))),
             corrections,
             seeds,
+            cache,
         })
     }
 
@@ -413,8 +457,29 @@ impl<'a> Database<'a> {
     /// ([`summaries`]); computed once (by [`Self::references`], if that
     /// comes first).
     pub fn summaries(&self) -> &Summaries {
-        self.summaries
-            .get_or_init(|| summaries(self.image, &self.program))
+        self.summaries.get_or_init(|| {
+            self.cached("summaries", |_| {}, || summaries(self.image, &self.program))
+        })
+    }
+
+    /// The entry of kind `kind` (keyed by the program and what `more`
+    /// adds) read from the cache, else `compute`d and written there.
+    fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
+        &self,
+        kind: &'static str,
+        more: impl FnOnce(&mut Hasher),
+        compute: impl FnOnce() -> T,
+    ) -> T {
+        let Some((cache, program)) = &self.cache else {
+            return compute();
+        };
+        let key = program.then(kind, more);
+        if let Some(kept) = cache.load(&key) {
+            return kept;
+        }
+        let computed = compute();
+        cache.store(&key, &computed);
+        computed
     }
 
     /// Every reference to an address in the program, from code and data
@@ -423,13 +488,29 @@ impl<'a> Database<'a> {
     /// computes on the way.
     pub fn references(&self) -> &References {
         self.references.get_or_init(|| {
-            let (references, summaries) = References::build(
-                self.image,
-                &self.program,
-                decompile::threads(),
-                &self.progress,
+            let mut found = None;
+            let references = self.cached(
+                "references",
+                |_| {},
+                || {
+                    let (references, summaries) = References::build(
+                        self.image,
+                        &self.program,
+                        decompile::threads(),
+                        &self.progress,
+                    );
+                    found = Some(summaries);
+                    references
+                },
             );
-            self.summaries.get_or_init(|| summaries);
+            if let Some(summaries) = found {
+                self.summaries.get_or_init(|| {
+                    if let Some((cache, program)) = &self.cache {
+                        cache.store(&program.then("summaries", |_| {}), &summaries);
+                    }
+                    summaries
+                });
+            }
             references
         })
     }
@@ -515,8 +596,44 @@ impl<'a> Database<'a> {
         if let Some(callers) = kept() {
             return callers;
         }
+        let user = prototypes.user_types();
+        let found = self.cached(
+            "callers",
+            |hasher| {
+                if user.is_empty() {
+                    hasher.number(0);
+                } else {
+                    hasher.number(1);
+                    hasher.debug(&user.contents());
+                }
+                hasher.number(disabled.len() as u64);
+                for pass in disabled {
+                    hasher.text(pass);
+                }
+                hasher.number(u64::from(assume.bits()));
+            },
+            || self.compute_callers(prototypes, disabled, assume, on),
+        );
+        let found = Arc::new(found);
+        let mut cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+        // What older user types found is never asked for again.
+        cache.retain(|(other, ..), _| *other >= version);
+        cache.insert(key, Arc::clone(&found));
+        found
+    }
+
+    /// What callers read under `assume` with the passes `disabled` and the
+    /// user's types' `prototypes`, computed ([`callers_for`]); `on` a
+    /// pool, keeping each function's L1 where given ([`callers_on`]).
+    fn compute_callers<'s>(
+        &'s self,
+        prototypes: &'s UserPrototypes<'_>,
+        disabled: &'s [String],
+        assume: Assumptions,
+        on: Option<(&Pool<'s>, &'s Lifted)>,
+    ) -> Callers {
         let references = self.references();
-        let found = match on {
+        match on {
             Some((pool, lifted)) => {
                 let lowerer = Lowerer {
                     image: self.image,
@@ -544,13 +661,7 @@ impl<'a> Database<'a> {
                 assume,
                 &self.progress,
             ),
-        };
-        let found = Arc::new(found);
-        let mut cache = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-        // What older user types found is never asked for again.
-        cache.retain(|(other, ..), _| *other >= version);
-        cache.insert(key, Arc::clone(&found));
-        found
+        }
     }
 
     /// The bytes of the data object (a data symbol with a size, an

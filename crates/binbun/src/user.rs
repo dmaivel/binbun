@@ -81,6 +81,21 @@ impl UserTypes {
             && self.records.is_empty()
     }
 
+    /// What the user states, as one `Debug` text equal types give
+    /// ([`TypeLibrary::contents`]): what identifies them.
+    pub fn contents(&self) -> impl std::fmt::Debug + '_ {
+        (
+            self.types.contents(),
+            self.pointer,
+            &self.prototypes,
+            &self.globals,
+            &self.frames,
+            &self.values,
+            &self.structs,
+            &self.records,
+        )
+    }
+
     /// States the prototype of the function at `entry`: `ty`, a function
     /// type.
     pub fn set_prototype(&mut self, entry: u64, ty: LibId) {

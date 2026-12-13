@@ -31,7 +31,7 @@ pub fn graph(args: &[String]) -> Result<String, String> {
     };
     let data = read(path)?;
     let image = load(path, &data)?;
-    let db = database(path, &image, Seeds::ALL)?;
+    let db = database(path, &data, &image, Seeds::ALL)?;
     let id = db.find_function(wanted)?;
     let listing = Listing::build(&db, &Options::default());
     let started = Instant::now();

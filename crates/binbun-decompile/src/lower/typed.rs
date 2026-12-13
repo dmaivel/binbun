@@ -286,7 +286,7 @@ impl Lowering<'_, '_> {
                 self.dominators,
                 &self.canon,
                 self.constants,
-                |block, index| self.incoming(block, index),
+                |block, index| self.incoming(block, index).collect(),
             ),
             variables: (0..self.l1.values.len())
                 .map(|index| {
@@ -441,7 +441,6 @@ impl Lowering<'_, '_> {
             return Vec::new();
         };
         self.incoming(block, index as usize)
-            .into_iter()
             .map(|(_, argument)| argument)
             .collect()
     }
@@ -463,7 +462,7 @@ impl Lowering<'_, '_> {
             else {
                 continue;
             };
-            let edges = self.incoming_edges(block, index as usize);
+            let edges: Vec<_> = self.incoming_edges(block, index as usize).collect();
             for &(_, _, argument) in &edges {
                 let zero = edges
                     .iter()

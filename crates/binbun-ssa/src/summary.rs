@@ -18,7 +18,7 @@ use crate::ir::{BlockId, Definition, Function, Op, Terminator, Type, Value};
 use crate::stack::{Stack, entry_value};
 
 /// What a function does to one register, over all its returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Kept {
     /// Every return gives it back with its value at entry.
     Yes,
@@ -43,7 +43,7 @@ impl Kept {
 }
 
 /// A function's effect on its caller.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     /// Per register, in register order.
     pub kept: Vec<Kept>,

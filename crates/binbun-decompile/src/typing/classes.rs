@@ -31,7 +31,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A C++ class of the program.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CxxClass {
     /// Its name, demangled (`std::exception`).
     pub name: String,
@@ -51,7 +51,7 @@ pub struct CxxClass {
 }
 
 /// The program's C++ classes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Classes {
     /// The classes.
     table: Vec<CxxClass>,

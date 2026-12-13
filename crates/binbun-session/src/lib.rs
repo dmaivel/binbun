@@ -511,6 +511,11 @@ pub struct Options {
     /// recording once per decompilation (`binbun::locations`). Off by
     /// default: a script printing every function pays nothing for it.
     pub locations: bool,
+    /// Whether what the whole-program analyses find is read from and kept
+    /// in binbun's analysis cache ([`binbun::cache::Cache::standard`]: not
+    /// where `BINBUN_NO_CACHE` is set), so the next opening of the same
+    /// binary starts from it. On by default.
+    pub cache: bool,
 }
 
 impl Default for Options {
@@ -533,6 +538,7 @@ impl Default for Options {
             arch: None,
             signatures: signatures::Options::default(),
             locations: false,
+            cache: true,
         }
     }
 }
@@ -677,6 +683,7 @@ impl Session {
                 identity: options.identity.clone(),
                 arch: options.arch.clone(),
                 signatures: options.signatures.clone(),
+                cache: options.cache,
             },
         ));
         if let Some(loaded) = loaded {
