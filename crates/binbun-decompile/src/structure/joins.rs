@@ -655,7 +655,7 @@ pub(super) fn into(cfg: &Cfg, node: u32) -> Vec<(u32, u32)> {
 }
 
 /// The blocks of `cfg` reached from its start.
-fn reached(cfg: &Cfg) -> Vec<bool> {
+pub(super) fn reached(cfg: &Cfg) -> Vec<bool> {
     let mut seen = vec![false; cfg.nodes.len()];
     let mut work = vec![0u32];
     if let Some(slot) = seen.get_mut(0) {
@@ -825,6 +825,8 @@ fn copy_term(function: &mut Function, term: &Term, map: &BTreeMap<u32, u32>) -> 
             });
             let origins = function.provenance.stmt(stmt).to_vec();
             function.provenance.set_stmt(copy, &origins);
+            let crossed = function.provenance.crossed(stmt).to_vec();
+            function.provenance.set_crossed(copy, &crossed);
             let arm = |function: &mut Function, arm: &Arm| -> Option<Arm> {
                 Some(match arm {
                     Arm::Edge(edge) => Arm::Edge(copy_edge(function, edge, map)?),

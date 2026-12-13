@@ -1156,7 +1156,10 @@ fn a_small_join_is_sunk_into_its_switch_so_the_rest_break() {
     // (Nor copies, which would leave none either.)
     let today = Options {
         follow: false,
-        rewrites: Rewrites { joins: false },
+        rewrites: Rewrites {
+            joins: false,
+            ..Rewrites::default()
+        },
         ..Options::default()
     };
     let (after, stats, _, _) = check(&before, &today, &inputs);
@@ -1201,7 +1204,10 @@ fn a_goto_to_a_small_join_becomes_a_copy_of_it() {
     );
     // Without: the `goto` stays.
     let today = Options {
-        rewrites: Rewrites { joins: false },
+        rewrites: Rewrites {
+            joins: false,
+            ..Rewrites::default()
+        },
         ..Options::default()
     };
     let (after, stats, _, _) = check(&before, &today, &inputs);
@@ -1236,7 +1242,10 @@ fn an_irreducible_loop_is_split_at_its_second_entry() {
     assert_eq!(reasons(&before, &Options::default()), BTreeMap::new());
     // Without copies: the retreating edge is a `goto`.
     let plain = Options {
-        rewrites: Rewrites { joins: false },
+        rewrites: Rewrites {
+            joins: false,
+            ..Rewrites::default()
+        },
         ..Options::default()
     };
     let (_, stats, ended, _) = check(&before, &plain, &[[0, 0], [1, 0]]);
@@ -1612,7 +1621,10 @@ fn random_graphs_keep_their_flow_through_copied_exits() {
         let inputs = inputs(&mut random);
         // Structuring's own copies aside: the exits are left to the pass.
         let options = Options {
-            rewrites: Rewrites { joins: false },
+            rewrites: Rewrites {
+                joins: false,
+                ..Rewrites::default()
+            },
             ..Options::default()
         };
         let (mut after, _, _, _) = check(&before, &options, &inputs);

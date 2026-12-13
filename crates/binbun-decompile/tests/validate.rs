@@ -1285,6 +1285,15 @@ enum Duplicate {
     /// instructions check a constant jump target (as the no-assumption C's
     /// canonical-address check does, its trap branch folded): nothing.
     Inert,
+    /// A computed jump to blocks 6, 7 and 8: a successor more than the
+    /// test's two.
+    ExtraSuccessor,
+    /// `c` ? 6 : 6: one of the test's two successors missing.
+    MissingSuccessor,
+    /// The same test, blocks 2 and 3 storing nothing (they only jump).
+    Bare,
+    /// As [`Self::Bare`], `k`'s targets exchanged.
+    BareSwapped,
 }
 
 /// A test GCC duplicated into two predecessors. Blocks: 0 → 1; 1: `a ==
@@ -1292,6 +1301,7 @@ enum Duplicate {
 /// `c` ? 6 : 7; 5 (`k`): `c` ? 6 : 7, or as `duplicate` says; 6 returns
 /// `a`, 7 returns `b`; with an extra copy, 8 stores 9 and goes to 6;
 /// with an inert block, 9 computes values nothing reads and goes to 6.
+#[allow(clippy::too_many_lines, reason = "each duplicate's blocks in turn")]
 fn joined_l1(duplicate: Duplicate) -> Function {
     let (mut l1, parameters) = L1::new();
     let zero = l1.constant(32, 0);
@@ -1325,6 +1335,11 @@ fn joined_l1(duplicate: Duplicate) -> Function {
         (extra, extra_in, 9, holds),
     ] {
         l1.current = block;
+        let bare = matches!(duplicate, Duplicate::Bare | Duplicate::BareSwapped);
+        if bare && block != extra {
+            l1.terminate(Terminator::Jump(target(next, &input)));
+            continue;
+        }
         let address = l1.constant(64, GLOBAL);
         let constant = l1.constant(32, value);
         let memory = l1.inst(
@@ -1360,19 +1375,39 @@ fn joined_l1(duplicate: Duplicate) -> Function {
         | Duplicate::Swapped
         | Duplicate::ExtraCopy
         | Duplicate::Unreached
-        | Duplicate::Inert => second_in[3],
+        | Duplicate::Inert
+        | Duplicate::ExtraSuccessor
+        | Duplicate::MissingSuccessor
+        | Duplicate::Bare
+        | Duplicate::BareSwapped => second_in[3],
     };
     let (then, otherwise) = match duplicate {
-        Duplicate::Same | Duplicate::OtherFlag | Duplicate::Unreached => (holds, fails),
-        Duplicate::Swapped | Duplicate::Complement => (fails, holds),
+        Duplicate::Same
+        | Duplicate::OtherFlag
+        | Duplicate::Unreached
+        | Duplicate::ExtraSuccessor
+        | Duplicate::Bare => (holds, fails),
+        Duplicate::Swapped | Duplicate::Complement | Duplicate::BareSwapped => (fails, holds),
         Duplicate::ExtraCopy => (extra, fails),
         Duplicate::Inert => (inert, fails),
+        Duplicate::MissingSuccessor => (holds, holds),
     };
-    l1.terminate(Terminator::Branch {
-        condition,
-        then: target(then, &second_in),
-        otherwise: target(otherwise, &second_in),
-    });
+    if duplicate == Duplicate::ExtraSuccessor {
+        let address = l1.constant(64, 0x1090);
+        l1.terminate(Terminator::IndirectJump {
+            address,
+            targets: [then, otherwise, extra]
+                .iter()
+                .map(|&block| target(block, &second_in))
+                .collect(),
+        });
+    } else {
+        l1.terminate(Terminator::Branch {
+            condition,
+            then: target(then, &second_in),
+            otherwise: target(otherwise, &second_in),
+        });
+    }
     l1.current = holds;
     let [a6, b6, sp6, c6, memory6] = holds_in;
     l1.ret(sp6, [a6, b6, c6], memory6);
@@ -1413,8 +1448,9 @@ fn constant_target_check(l1: &mut L1, block: BlockId, next: BlockId, input: &[ir
 enum Entry {
     /// From blocks 2 and 3.
     Faithful,
-    /// From block 1's two ways, blocks 2 and 3 left after the end.
-    Direct,
+    /// From block 1's two ways, with nothing of blocks 2 and 3 (for an L1
+    /// where they only jump).
+    Both,
     /// From blocks 2 and 3, block 5 (`k`) recorded as standing for the
     /// test crossed.
     Crossed,
@@ -1460,12 +1496,12 @@ fn joined_l2(entry: Entry) -> Ast {
             let decision = decide(&mut l2, first, vec![one], vec![two]);
             vec![decision, joined]
         }
-        Entry::Direct => {
+        Entry::Both => {
             let label = l2.f.add_label();
             let at = l2.s(Stmt::Label(label));
             let to = [0, 1].map(|_| l2.s(Stmt::Goto(label)));
             let decision = decide(&mut l2, first, vec![to[0]], vec![to[1]]);
-            vec![decision, at, joined, one, two]
+            vec![decision, at, joined]
         }
     };
     l2.f.body = body;
@@ -1490,6 +1526,23 @@ fn structure_catches_duplicates_going_different_ways() {
     assert!(mismatch.message.contains("block 8"), "{mismatch}");
 }
 
+/// A block the test stands for must have exactly its two successors: one
+/// with a third (a computed jump) or with one of them missing (both ways
+/// to block 6) is refused.
+#[test]
+fn structure_catches_a_duplicate_with_a_successor_more_or_less() {
+    let l2 = joined_l2(Entry::Faithful);
+    let mismatch = structure(&joined_l1(Duplicate::ExtraSuccessor), &l2).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(5)), "{mismatch}");
+    assert!(mismatch.message.contains("does not branch"), "{mismatch}");
+    let mismatch = structure(&joined_l1(Duplicate::MissingSuccessor), &l2).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(5)), "{mismatch}");
+    assert!(
+        mismatch.message.contains("block 6 and block 6"),
+        "{mismatch}"
+    );
+}
+
 #[test]
 fn structure_catches_an_entry_into_a_joined_test_from_no_duplicate() {
     // Block 3 goes on past `k`: its code runs into a test of no block it
@@ -1498,13 +1551,157 @@ fn structure_catches_an_entry_into_a_joined_test_from_no_duplicate() {
     let mismatch = structure(&joined_l1(Duplicate::Unreached), &l2).unwrap_err();
     assert_eq!(mismatch.block, Some(BlockId(3)), "{mismatch}");
     assert!(mismatch.message.contains("none of them"), "{mismatch}");
-    // Block 1 goes into the test both ways, its blocks' code left out
-    // (each only jumps on): which of `j` and `k` either way is is not
-    // said.
-    let l2 = joined_l2(Entry::Direct);
-    let mismatch = structure(&joined_l1(Duplicate::Same), &l2).unwrap_err();
-    assert_eq!(mismatch.block, Some(BlockId(1)), "{mismatch}");
-    assert!(mismatch.message.contains("more than one"), "{mismatch}");
+}
+
+/// Block 1 goes into the test both ways, through blocks 2 and 3 that only
+/// jump: it enters it as both `j` and `k`, each checked to go on as the
+/// test does, so either way is a path of L1; `k` going the other way
+/// round is refused.
+#[test]
+fn structure_enters_a_joined_test_as_each_duplicate_an_entry_reaches() {
+    let l2 = joined_l2(Entry::Both);
+    let l1 = joined_l1(Duplicate::Bare);
+    structure(&l1, &l2).unwrap();
+    let report = run(&l1, &l2, &joined_mapping());
+    assert!(report.passed(), "{:?}", report.differences);
+    let mismatch = structure(&joined_l1(Duplicate::BareSwapped), &l2).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(5)), "{mismatch}");
+    assert!(mismatch.message.contains("other way"), "{mismatch}");
+}
+
+/// Two tests duplicated one after the other: as [`joined_l1`]'s `j` and
+/// `k` (blocks 4 and 5, `c` ? 6 : …), where `c` fails `j` going to block
+/// 7 and `k` to block 8, each `c` ? 9 : 10 (block 8 the other way round
+/// where `swapped`); 6 and 9 return `a`, 10 returns `b`.
+fn chained_l1(swapped: bool) -> Function {
+    let (mut l1, parameters) = L1::new();
+    let zero = l1.constant(32, 0);
+    let first = l1.pure(Op::Binary(Binary::Eq, parameters[0], zero), 1);
+    let blocks: Vec<(BlockId, [ir::Value; 5])> =
+        (0..9).map(|n| l1.block(0x1010 + n * 0x10)).collect();
+    let [
+        (one, one_in),
+        (two, two_in),
+        (first_test, first_test_in),
+        (second_test, second_test_in),
+        (six, six_in),
+        (first_next, first_next_in),
+        (second_next, second_next_in),
+        (nine, nine_in),
+        (ten, ten_in),
+    ] = blocks.try_into().unwrap();
+    l1.terminate(Terminator::Branch {
+        condition: first,
+        then: target(one, &parameters),
+        otherwise: target(two, &parameters),
+    });
+    for (block, input, value, next) in [(one, one_in, 1, first_test), (two, two_in, 2, second_test)]
+    {
+        l1.current = block;
+        let address = l1.constant(64, GLOBAL);
+        let constant = l1.constant(32, value);
+        let memory = l1.inst(
+            Op::Store {
+                memory: input[4],
+                address,
+                value: constant,
+                atomic: None,
+            },
+            &[Type::Memory],
+        )[0];
+        let mut arguments = input;
+        arguments[4] = memory;
+        l1.terminate(Terminator::Jump(target(next, &arguments)));
+    }
+    for (block, input, then, otherwise) in [
+        (first_test, first_test_in, six, first_next),
+        (second_test, second_test_in, six, second_next),
+        (first_next, first_next_in, nine, ten),
+        if swapped {
+            (second_next, second_next_in, ten, nine)
+        } else {
+            (second_next, second_next_in, nine, ten)
+        },
+    ] {
+        l1.terminate_in(
+            block,
+            Terminator::Branch {
+                condition: input[3],
+                then: target(then, &input),
+                otherwise: target(otherwise, &input),
+            },
+        );
+    }
+    for (block, input, second) in [
+        (six, six_in, false),
+        (nine, nine_in, false),
+        (ten, ten_in, true),
+    ] {
+        l1.current = block;
+        let [first_value, second_value, sp, flag, memory] = input;
+        l1.ret(
+            sp,
+            [
+                if second { second_value } else { first_value },
+                second_value,
+                flag,
+            ],
+            memory,
+        );
+    }
+    l1.f
+}
+
+/// `if (a == 0) { store 1 } else { store 2 } if (c) return a; else if (c)
+/// return a; else return b;`, the first test standing for blocks 4 and 5,
+/// the second for blocks 7 and 8: the first's `else` way goes straight
+/// into the second.
+fn chained_l2() -> Ast {
+    let mut l2 = L2::new();
+    let int32 = l2.int32;
+    let flag = l2.f.types.intern(AstType::Bool(1));
+    let [a, b] = [0, 1].map(|_| l2.var(VarKind::Parameter, int32));
+    let c = l2.var(VarKind::Parameter, flag);
+    let x = l2.read(a);
+    let zero = l2.c(32, 0);
+    let first = l2.bin(Binary::Eq, x, zero);
+    let [one, two] = [(1, 2), (2, 3)].map(|(value, block)| {
+        let constant = l2.c(32, value);
+        let stmt = l2.store(GLOBAL, int32, constant);
+        tag(&mut l2, stmt, block)
+    });
+    let [six, nine, ten] = [(a, 6), (a, 9), (b, 10)].map(|(var, block)| {
+        let value = l2.read(var);
+        let stmt = l2.s(Stmt::Return(Some(value)));
+        tag(&mut l2, stmt, block)
+    });
+    let joined = |l2: &mut L2, then: StmtId, otherwise: StmtId, blocks: [u32; 2]| {
+        let condition = l2.read(c);
+        let stmt = l2.s(Stmt::If {
+            condition,
+            then: vec![then],
+            otherwise: vec![otherwise],
+        });
+        l2.f.provenance
+            .set_stmt(stmt, &blocks.map(|block| Origin::Block(BlockId(block))));
+        stmt
+    };
+    let second = joined(&mut l2, nine, ten, [7, 8]);
+    let first_test = joined(&mut l2, six, second, [4, 5]);
+    let decision = decide(&mut l2, first, vec![one], vec![two]);
+    l2.f.body = vec![decision, first_test];
+    l2.verified()
+}
+
+/// A way of a joined test into another enters it as the one block each
+/// block's way goes to in L1 (`j`'s to block 7, `k`'s to block 8), each
+/// checked in turn: one going the other way round is refused.
+#[test]
+fn structure_follows_a_joined_test_into_the_next() {
+    structure(&chained_l1(false), &chained_l2()).unwrap();
+    let mismatch = structure(&chained_l1(true), &chained_l2()).unwrap_err();
+    assert_eq!(mismatch.block, Some(BlockId(8)), "{mismatch}");
+    assert!(mismatch.message.contains("other way"), "{mismatch}");
 }
 
 /// `k` testing another flag than `j` has the same targets: the structure
