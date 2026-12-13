@@ -86,7 +86,7 @@ fn the_cached_database_decompiles_as_the_computed_one() {
             &database(&image, Some(Cache::new(&dir, &data, None))),
             assume,
         );
-        assert!(!computed.is_empty());
+        assert!(computed.contains("loop_sum("), "{computed}");
         assert_eq!(first, computed, "{assume}: written");
         assert_eq!(again, computed, "{assume}: read back");
     }

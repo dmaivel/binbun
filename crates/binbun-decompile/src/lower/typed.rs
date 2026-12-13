@@ -441,7 +441,6 @@ impl Lowering<'_, '_> {
             return Vec::new();
         };
         self.incoming(block, index as usize)
-            .into_iter()
             .map(|(_, argument)| argument)
             .collect()
     }

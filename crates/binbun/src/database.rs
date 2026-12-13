@@ -216,16 +216,15 @@ impl<'a> Database<'a> {
             (cache, key)
         });
         let kept = cache.as_ref().and_then(|(cache, key)| cache.load(key));
-        let program = match kept {
-            Some(program) => program,
-            None => {
-                let program = analyse_corrected(image, seeds, &library, &corrections)
-                    .map_err(|error| Error::Unsupported(error.0))?;
-                if let Some((cache, key)) = &cache {
-                    cache.store(key, &program);
-                }
-                program
+        let program = if let Some(program) = kept {
+            program
+        } else {
+            let program = analyse_corrected(image, seeds, &library, &corrections)
+                .map_err(|error| Error::Unsupported(error.0))?;
+            if let Some((cache, key)) = &cache {
+                cache.store(key, &program);
             }
+            program
         };
         let debug = debug.map(|model| DebugInfo::new(model, image));
         let mut names = names(image);

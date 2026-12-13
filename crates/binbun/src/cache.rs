@@ -17,7 +17,7 @@
 //! is ignored and written again. The folder is bounded: past its limit,
 //! the entries read longest ago are removed first.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -199,7 +199,8 @@ impl Cache {
         name.push_str(key.kind);
         name.push('-');
         for byte in key.hash {
-            name.push_str(&format!("{byte:02x}"));
+            // Writing to a string does not fail.
+            let _ = write!(name, "{byte:02x}");
         }
         self.dir.join(name)
     }
@@ -227,6 +228,7 @@ impl Cache {
     /// (never the one just written).
     /// A cache that cannot be written is left as it is.
     pub(crate) fn store<T: Serialize>(&self, key: &Key, value: &T) {
+        static WRITTEN: AtomicU64 = AtomicU64::new(0);
         let Ok(encoded) = postcard::to_stdvec(value) else {
             return;
         };
@@ -243,7 +245,6 @@ impl Cache {
         }
         let _ = binbun_paths::tag_cache(&self.dir);
         // Written aside and renamed: a reader never sees half an entry.
-        static WRITTEN: AtomicU64 = AtomicU64::new(0);
         let temporary = self.dir.join(format!(
             ".writing-{}-{}",
             std::process::id(),
