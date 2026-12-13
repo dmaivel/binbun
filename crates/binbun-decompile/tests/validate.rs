@@ -23,15 +23,20 @@ use binbun_decompile::validate::{
 use binbun_semantics::bits::Bits;
 use binbun_semantics::ir::{Binary, RegisterId, Unary};
 use binbun_semantics::{Declarations, RegisterInfo};
+use binbun_ssa::constant::{NoMemory, propagate};
 use binbun_ssa::ir::{
     self, Block, BlockId, Definition, Function, Inst, InstId, Op, State, Target, Terminator, Type,
     Unknown, ValueInfo,
 };
 use binbun_ssa::jump::Switches;
+use binbun_ssa::stack::Stack;
 
-/// The structure check where no exceptions and no switches are known.
+/// The structure check where no exceptions and no switches are known,
+/// the stack as `l1`'s own code says.
 fn structure(l1: &Function, l2: &Ast) -> Result<(), Mismatch> {
-    check(l1, l2, &NONE, &Switches::default())
+    let constants = propagate(l1, &NoMemory);
+    let stack = Stack::new(l1, &DECLARATIONS, &constants, SP, &[]);
+    check(l1, l2, &NONE, &Switches::default(), &stack)
 }
 
 /// `a`, `b` (32 bits), the stack pointer `sp`, and a flag `c`.
@@ -1766,6 +1771,210 @@ fn structure_sees_through_a_passed_block_that_does_nothing() {
     structure(&joined_l1(Duplicate::Inert), &l2).unwrap();
     let mismatch = structure(&joined_l1(Duplicate::ExtraCopy), &l2).unwrap_err();
     assert!(mismatch.message.contains("block 8"), "{mismatch}");
+}
+
+/// What the ways of [`spilled_l1`]'s tests where `c` holds store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spill {
+    /// Each stores `a` 8 bytes below the entry stack pointer.
+    Same,
+    /// So does each, `k`'s then storing back what block 5 loaded from 16
+    /// below: what the slot holds.
+    StoredBack,
+    /// `k`'s stores `a` 16 below.
+    OtherSlot,
+    /// `k`'s stores `b`.
+    OtherValue,
+    /// `k`'s stores `b`, `j`'s handing block 6 its `a` as `b` too (what
+    /// `j` stores is in both places, `b` in one).
+    Aliased,
+    /// `k`'s calls a function before it stores.
+    Call,
+    /// As [`Self::StoredBack`], block 5 storing at an address not of the
+    /// stack between its load and the store back.
+    Clobbered,
+}
+
+/// [`joined_l1`]'s blocks as [`Duplicate::Same`] has them, but `j` and
+/// `k` (blocks 4 and 5) going where `c` holds to blocks 8 and 9 of their
+/// own, each spilling as `spill` says, then to block 6.
+#[allow(clippy::too_many_lines, reason = "each spill's blocks in turn")]
+fn spilled_l1(spill: Spill) -> Function {
+    let (mut l1, parameters) = L1::new();
+    let zero = l1.constant(32, 0);
+    let first = l1.pure(Op::Binary(Binary::Eq, parameters[0], zero), 1);
+    let blocks: Vec<(BlockId, [ir::Value; 5])> =
+        (0..8).map(|n| l1.block(0x1010 + n * 0x10)).collect();
+    let [
+        (one, one_in),
+        (two, two_in),
+        (first_test, first_in),
+        (second_test, second_in),
+        (holds, holds_in),
+        (fails, fails_in),
+        (first_spill, first_spill_in),
+        (second_spill, second_spill_in),
+    ] = blocks.try_into().unwrap();
+    l1.terminate(Terminator::Branch {
+        condition: first,
+        then: target(one, &parameters),
+        otherwise: target(two, &parameters),
+    });
+    for (block, input, value, next) in [(one, one_in, 1, first_test), (two, two_in, 2, second_test)]
+    {
+        l1.current = block;
+        let address = l1.constant(64, GLOBAL);
+        let constant = l1.constant(32, value);
+        let memory = l1.inst(
+            Op::Store {
+                memory: input[4],
+                address,
+                value: constant,
+                atomic: None,
+            },
+            &[Type::Memory],
+        )[0];
+        let mut arguments = input;
+        arguments[4] = memory;
+        l1.terminate(Terminator::Jump(target(next, &arguments)));
+    }
+    // `sp` minus `below` in the current block.
+    let slot = |l1: &mut L1, sp: ir::Value, below: u64| {
+        let offset = l1.constant(64, below);
+        l1.pure(Op::Binary(Binary::Sub, sp, offset), 64)
+    };
+    let store = |l1: &mut L1, memory: ir::Value, address: ir::Value, value: ir::Value| {
+        l1.inst(
+            Op::Store {
+                memory,
+                address,
+                value,
+                atomic: None,
+            },
+            &[Type::Memory],
+        )[0]
+    };
+    // Block 5 reads the slot 16 below, and for `Clobbered` stores at `a`.
+    l1.current = second_test;
+    let reloads = matches!(spill, Spill::StoredBack | Spill::Clobbered);
+    let mut second_out = second_in;
+    let reloaded = reloads.then(|| {
+        let address = slot(&mut l1, second_in[2], 16);
+        let value = l1.pure(
+            Op::Load {
+                memory: second_in[4],
+                address,
+                bytes: 4,
+                atomic: None,
+            },
+            32,
+        );
+        if spill == Spill::Clobbered {
+            let pointer = l1.pure(
+                Op::Extend {
+                    signed: false,
+                    value: second_in[0],
+                    width: 64,
+                },
+                64,
+            );
+            second_out[4] = store(&mut l1, second_in[4], pointer, zero);
+        }
+        value
+    });
+    for (block, input, out, spilled) in [
+        (first_test, first_in, first_in, first_spill),
+        (second_test, second_in, second_out, second_spill),
+    ] {
+        l1.terminate_in(
+            block,
+            Terminator::Branch {
+                condition: input[3],
+                then: target(spilled, &out),
+                otherwise: target(fails, &out),
+            },
+        );
+    }
+    for (block, input, second) in [
+        (first_spill, first_spill_in, false),
+        (second_spill, second_spill_in, true),
+    ] {
+        l1.current = block;
+        let [a, b, sp, c, mut memory] = input;
+        if second && spill == Spill::Call {
+            let callee = l1.constant(64, CALLEE);
+            let back = l1.constant(64, 0x1200);
+            memory = l1.inst(
+                Op::Call {
+                    target: callee,
+                    return_address: back,
+                    memory,
+                    registers: vec![a, b, sp, c],
+                    changes: Vec::new(),
+                },
+                &[Type::Memory],
+            )[0];
+        }
+        let below = if second && spill == Spill::OtherSlot {
+            16
+        } else {
+            8
+        };
+        let address = slot(&mut l1, sp, below);
+        let other = matches!(spill, Spill::OtherValue | Spill::Aliased);
+        let value = if second && other { b } else { a };
+        memory = store(&mut l1, memory, address, value);
+        if second && let Some(reloaded) = reloaded {
+            let address = slot(&mut l1, sp, 16);
+            memory = store(&mut l1, memory, address, reloaded);
+        }
+        let handed = if !second && spill == Spill::Aliased {
+            a
+        } else {
+            b
+        };
+        l1.terminate(Terminator::Jump(target(holds, &[a, handed, sp, c, memory])));
+    }
+    l1.current = holds;
+    let [a6, b6, sp6, c6, memory6] = holds_in;
+    l1.ret(sp6, [a6, b6, c6], memory6);
+    l1.current = fails;
+    let [_, b7, sp7, c7, memory7] = fails_in;
+    l1.ret(sp7, [b7, b7, c7], memory7);
+    l1.f
+}
+
+/// Ways of a joined test's blocks passing blocks of their own (L2 has no
+/// node of the spills a dead slot made) are the same where they store
+/// one value from the same place into one slot of the stack, a store
+/// back of what the slot holds changing nothing: the check proves it
+/// alone.
+#[test]
+fn structure_takes_duplicates_spilling_alike_on_their_ways() {
+    let l2 = joined_l2(Entry::Faithful);
+    for spill in [Spill::Same, Spill::StoredBack] {
+        structure(&spilled_l1(spill), &l2).unwrap();
+    }
+}
+
+/// A spill into another slot, of another value (or of one the ways hand
+/// on in other places), after a call, or a store back past a store at
+/// an address not of the stack (which may have changed the slot) is
+/// refused, whatever the differential reaches.
+#[test]
+fn structure_refuses_duplicates_spilling_otherwise_on_their_ways() {
+    let l2 = joined_l2(Entry::Faithful);
+    for spill in [
+        Spill::OtherSlot,
+        Spill::OtherValue,
+        Spill::Aliased,
+        Spill::Call,
+        Spill::Clobbered,
+    ] {
+        let mismatch = structure(&spilled_l1(spill), &l2).unwrap_err();
+        assert_eq!(mismatch.block, Some(BlockId(5)), "{mismatch}");
+        assert!(mismatch.message.contains("block 8, 9"), "{mismatch}");
+    }
 }
 
 /// A pointer register `p` and the stack pointer, 64 bits each.

@@ -395,7 +395,13 @@ pub fn check_cancellable(
     cancel: &AtomicBool,
 ) -> Option<Verdict> {
     let l1 = &prepared.l1;
-    if let Err(mismatch) = structure(l1, l2, checks.exceptions, &prepared.facts.switches) {
+    if let Err(mismatch) = structure(
+        l1,
+        l2,
+        checks.exceptions,
+        &prepared.facts.switches,
+        &prepared.facts.stack,
+    ) {
         return Some(Verdict::Differs(Difference::Structure(mismatch)));
     }
     let mut states = random_states(checks.setup, checks.states, checks.seed);

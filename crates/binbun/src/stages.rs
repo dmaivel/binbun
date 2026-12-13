@@ -526,7 +526,7 @@ impl Maker<'_, '_> {
             exceptions: database.exceptions(),
             feeds: Some(&feeds),
         };
-        let mut passed = l2_passes_recorded(&mut l2, &env, disabled, true)?;
+        let mut passed = l2_passes_recorded(&mut l2, &env, disabled, &prepared, true)?;
         let mut lowering = l2_stage("lowering", &lowered, l1, declarations);
         floors_l2(&mut lowering, &passed);
         raw.push(lowering);

@@ -111,7 +111,7 @@ fn checked(
 ) -> (Ast, Mapping, Counts) {
     let facts = facts(l1, convention);
     let (l2, mapping, counts) = lower_counted(l1, &facts, context).unwrap();
-    structure(l1, &l2, &NONE, &facts.switches).unwrap();
+    structure(l1, &l2, &NONE, &facts.switches, &facts.stack).unwrap();
     let setup = Setup {
         declarations: &DECLARATIONS,
         stack_pointer: SP,

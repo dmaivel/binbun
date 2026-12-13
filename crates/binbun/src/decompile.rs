@@ -39,10 +39,10 @@ use binbun_decompile::simplify::rules::Rewrite;
 use binbun_decompile::simplify::signs::Signs;
 use binbun_decompile::simplify::sink::Sink;
 use binbun_decompile::structure::{
-    ArrayLoops, CommonArms, Conditions, Exits, Forward, GotoReason, LoopHeads, Loops, Rotated,
-    ShortCircuit, Structure, Switches,
+    ArrayLoops, CommonArms, Conditions, Exits, Forward, GotoReason, LoopHeads, Loops,
+    Options as StructureOptions, Rewrites, Rotated, ShortCircuit, Structure, Switches,
 };
-use binbun_decompile::validate::{self, Link};
+use binbun_decompile::validate::{self, Link, Mismatch};
 use binbun_loader::{CallSite, Catch, Clause, HandlerTable, Image, ScopeAction, TypeInfo};
 use binbun_print::c::{Image as Printing, Mode, Opaque, Unknowns};
 use binbun_print::layout;
@@ -585,6 +585,14 @@ impl<F> Recorded<F> {
 /// ([`decompile`]) and the corpus test both run this, so what is checked
 /// is what is printed.
 ///
+/// Then the structure check against `prepared`, the L1 `l2` was lowered
+/// from ([`validate::structure`], [`Passed::structure`]). Where it refuses
+/// a function structuring joined duplicated tests in whose ways pass
+/// blocks of their own ([`Rewrites::passing`]: L1 blocks the check
+/// compares by what they do), the passes run again on the function as
+/// lowered without such joins: what is printed of duplicated tests is
+/// what the check proves.
+///
 /// Returns the manager (its counts), why catch dispatch left each
 /// landing pad's `Try`s on the goto floor ([`CatchDispatch::floors`]),
 /// why structuring wrote each `goto` ([`Structure::into_reasons`]),
@@ -598,13 +606,14 @@ pub fn l2_passes<'e>(
     l2: &mut Ast,
     env: &L2Env<'e>,
     disabled: &[String],
+    prepared: &Prepared,
 ) -> Result<Passed<'e>, String> {
-    l2_passes_recorded(l2, env, disabled, false)
+    l2_passes_recorded(l2, env, disabled, prepared, false)
 }
 
 /// [`l2_passes`], the manager recording ([`Manager::record`]: the
 /// function after each pass that changed it, [`Passed::manager`]) if
-/// `record`.
+/// `record` (that of the passes' last run).
 ///
 /// # Errors
 ///
@@ -613,7 +622,31 @@ pub(crate) fn l2_passes_recorded<'e>(
     l2: &mut Ast,
     env: &L2Env<'e>,
     disabled: &[String],
+    prepared: &Prepared,
     record: bool,
+) -> Result<Passed<'e>, String> {
+    let lowered = l2.clone();
+    let passed = l2_passes_under(l2, env, (disabled, prepared), record, Rewrites::default())?;
+    if passed.structure.is_ok() || passed.passing == 0 {
+        return Ok(passed);
+    }
+    *l2 = lowered;
+    let strict = Rewrites {
+        passing: false,
+        ..Rewrites::default()
+    };
+    l2_passes_under(l2, env, (disabled, prepared), record, strict)
+}
+
+/// The passes of [`l2_passes`] but those `disabled`, structuring under
+/// `rewrites`, the manager recording if `record`; then the structure
+/// check against `prepared`.
+fn l2_passes_under<'e>(
+    l2: &mut Ast,
+    env: &L2Env<'e>,
+    (disabled, prepared): (&[String], &Prepared),
+    record: bool,
+    rewrites: Rewrites,
 ) -> Result<Passed<'e>, String> {
     let mut manager = verified(
         Manager::new(Fuel::new(L2_FUEL.saturating_mul(l2::size(l2)))),
@@ -629,7 +662,10 @@ pub(crate) fn l2_passes_recorded<'e>(
     let mut dispatch = CatchDispatch::default();
     manager.run(&mut dispatch, l2, env).map_err(fails)?;
     manager.run(&mut ExceptionCodes, l2, env).map_err(fails)?;
-    let mut structure = Structure::default();
+    let mut structure = Structure::new(StructureOptions {
+        rewrites,
+        ..StructureOptions::default()
+    });
     manager.run(&mut structure, l2, env).map_err(fails)?;
     manager.run(&mut TryRegions, l2, env).map_err(fails)?;
     let (mut rewrite, mut short) = (Rewrite::default(), ShortCircuit::default());
@@ -682,17 +718,24 @@ pub(crate) fn l2_passes_recorded<'e>(
     manager.run(&mut Scopes, l2, env).map_err(fails)?;
     manager.run(&mut Indices, l2, env).map_err(fails)?;
     manager.check(l2, env).map_err(fails)?;
+    let stats = structure.stats();
     Ok(Passed {
         manager,
         floors: dispatch.floors,
-        join_copies: structure
-            .stats()
-            .map_or((0, 0), |stats| (stats.copies, stats.copied)),
+        join_copies: stats.map_or((0, 0), |stats| (stats.copies, stats.copied)),
+        passing: stats.map_or(0, |stats| stats.passing),
         goto_reasons: structure.into_reasons(),
         array_loops: arrays.rewritten(),
         rotated: loops.rotated().clone(),
         outcomes: loops.outcomes().clone(),
         rules: loops.applied().clone(),
+        structure: validate::structure(
+            &prepared.l1,
+            l2,
+            env.exceptions,
+            &prepared.facts.switches,
+            &prepared.facts.stack,
+        ),
     })
 }
 
@@ -710,6 +753,9 @@ pub struct Passed<'e> {
     /// How many `goto`s structuring replaced by a copy of the small join
     /// they went to, and the statements copied.
     pub join_copies: (usize, usize),
+    /// How many sets of duplicated tests structuring joined a way of
+    /// which passes blocks of its own ([`Rewrites::passing`]).
+    pub passing: usize,
     /// How many pointer loops became array loops.
     pub array_loops: usize,
     /// What became of the `do`-`while`s.
@@ -720,6 +766,9 @@ pub struct Passed<'e> {
     /// The loop rules applied to each loop, by the statement that is the
     /// loop now ([`Loops::applied`]).
     pub rules: BTreeMap<StmtId, BTreeSet<u8>>,
+    /// What the structure check finds of the function the passes leave
+    /// ([`validate::structure`]).
+    pub structure: Result<(), Mismatch>,
 }
 
 /// One function decompiled, or why it is not.
@@ -1295,12 +1344,11 @@ pub fn decompile(
         join_copies,
         array_loops,
         rotated,
+        structure,
         ..
-    } = l2_passes(&mut l2, &env, &options.disabled)?;
+    } = l2_passes(&mut l2, &env, &options.disabled, &prepared)?;
     names::name(&mut l2, prototypes);
-    let structure = validate::structure(&prepared.l1, &l2, exceptions, &prepared.facts.switches)
-        .err()
-        .map(|mismatch| mismatch.to_string());
+    let structure = structure.err().map(|mismatch| mismatch.to_string());
     let stats = Stats {
         counts: count(&l2),
         gotos: gotos(&l2, &goto_reasons),

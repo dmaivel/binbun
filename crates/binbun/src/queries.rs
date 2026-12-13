@@ -109,7 +109,7 @@ pub fn lower_prepared(
         exceptions: database.exceptions(),
         feeds: Some(&feeds),
     };
-    l2_passes(&mut l2, &env, disabled)?;
+    l2_passes(&mut l2, &env, disabled, &prepared)?;
     names::name(&mut l2, &prototypes);
     Ok(Lowered {
         entry,

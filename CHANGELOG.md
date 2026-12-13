@@ -89,7 +89,10 @@ always read by later versions.
   first as a guard clause (`if (!p) return -1;`), so code nests less.
 - A test the compiler copied into each path to it (`if (flags & 2)`
   after both arms of the `if` before) is one `if` in the C again, where
-  that leaves fewer `goto`s.
+  that leaves fewer `goto`s, also where each copy's path passes code of
+  its own that does the same (a spill to the same stack slot): a run of
+  flag tests reads as a run of `if`s, not a ladder of `goto`s between
+  their copies.
 - Decompiled C is shorter: under the default `kr` style a body of one
   statement stays on its `if`, `else` or loop line where it fits
   (`if (n < 0) return -1;`); a call's arguments, a function's
