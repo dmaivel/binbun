@@ -65,7 +65,7 @@ use crate::funclets::catch_all;
 use crate::lift::{ImageEnvironment, lift_function, lift_function_leaving, lift_function_recorded};
 use crate::memory::ImageMemory;
 use crate::summary::Summaries;
-use crate::target::{convention, setup};
+use crate::target::{convention_of, setup};
 
 pub use binbun_decompile::typing::Outcome;
 pub use callers::{Callers, callers, callers_for};
@@ -1919,7 +1919,7 @@ impl<'a> L1Setting<'a> {
             Link::Stack { .. } => (Some(0), None),
             Link::Register(register) => (None, Some(register)),
         };
-        let convention = convention(image, declarations);
+        let convention = convention_of(image)?;
         Ok(Self {
             memory: ImageMemory::new(image),
             declarations,
@@ -1927,7 +1927,7 @@ impl<'a> L1Setting<'a> {
             arguments: environment.arguments(),
             return_slot,
             link,
-            kept: convention.callee_saved,
+            kept: convention.callee_saved.clone(),
             thread_pointer: convention.thread_pointer,
             float_control: convention
                 .float_control
@@ -2027,7 +2027,7 @@ pub(crate) fn with_context_reading<T>(
     f: impl FnOnce(&Context<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let setup = setup(image, entry)?;
-    let convention = convention(image, setup.declarations);
+    let convention = convention_of(image)?;
     let assume = interfaces.callers.assume;
     let unread = interfaces.callers.result_unread(entry)
         || (assume.assumes_l1()
@@ -2054,7 +2054,7 @@ pub(crate) fn with_context_reading<T>(
             setup.declarations,
             setup.stack_pointer,
             setup.link,
-            &convention,
+            convention,
         )
     };
     f(&context)
