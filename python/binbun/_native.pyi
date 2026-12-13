@@ -200,6 +200,7 @@ def open(
     timeout: float | None = ...,
     slice: str | None = ...,
     signatures: bool | Literal["exact"] | None = ...,
+    cache: bool = ...,
 ) -> Database: ...
 @final
 class Revision:
@@ -228,6 +229,7 @@ class Database:
         timeout: float | None = ...,
         slice: str | None = ...,
         signatures: bool | Literal["exact"] | None = ...,
+        cache: bool = ...,
     ) -> Database: ...
     def set_style(
         self,
