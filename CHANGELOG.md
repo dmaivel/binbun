@@ -116,12 +116,14 @@ always read by later versions.
   library declarations and your renames still win; edits and the Python
   API still find globals by address.
 - Decompiling (`binbun decompile FILE`, `binbun verify`, the Python API
-  and the app) takes about half the CPU it did on large binaries (bash,
-  glibc): each function is lifted once, the interface pass keeps every
-  CPU busy instead of waiting on call chains, and the per-function
-  analyses do less work. Whole-file runs use a few hundred MB more
-  memory. Release builds check the IR once per stage rather than after
-  every pass; `BINBUN_VERIFY_PASSES=1` checks after every pass again.
+  and the app) takes about a third of the CPU it did on large binaries:
+  a whole bash takes 2.2 s instead of 9 s on 16 CPUs, glibc 5.2 s
+  instead of 16.5 s. Each function is lifted once and kept packed
+  between passes, the interface pass keeps every CPU busy instead of
+  waiting on call chains, and the per-function analyses do less work.
+  A whole bash peaks at about 580 MB, glibc at about 820 MB. Release
+  builds check the IR once per stage rather than after every pass;
+  `BINBUN_VERIFY_PASSES=1` checks after every pass again.
 
 ### Fixed
 
