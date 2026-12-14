@@ -37,100 +37,29 @@ always read by later versions.
 
 ### Added
 
-- Opening a binary again is fast: what the whole-program analyses find
-  (its functions, their summaries and references, what callers read
-  under each set of assumptions) is kept in binbun's cache folder
-  (`analyses`, shown by `binbun paths cache`; at most 1 GB, the entries
-  read longest ago dropped first) and read back by the CLI, the Python
-  package and the app; decompiling one function of bash the second time
-  takes about 0.1 s instead of 2. The C is the same. `--no-cache` (any
-  command), `BINBUN_NO_CACHE=1` or `binbun.open(path, cache=False)` turn
-  it off.
+- Opening a binary again is fast: what the whole-program analyses find (its functions, their summaries and references, what callers read under each set of assumptions) is kept in binbun's cache folder (`analyses`, shown by `binbun paths cache`; at most 1 GB, the entries read longest ago dropped first) and read back by the CLI, the Python package and the app; decompiling one function of bash the second time takes about 0.1 s instead of 2. The C is the same. `--no-cache` (any command), `BINBUN_NO_CACHE=1` or `binbun.open(path, cache=False)` turn it off.
 
 ### Changed
 
-- **Breaking:** the exact and reading views are replaced by one C whose
-  assumptions each switch on and off. Every assumption is on by default
-  (what the reading view was); `binbun --help` names and states each
-  (`canonical`, `stack-alignment`, `stack-protector`, `futex`, ...).
-  - CLI: `--view exact` is now `--assume none`; `--view reading` is the
-    default (`--assume all`). `--assume canonical,stack-alignment` takes
-    only those, `--no-assume stack-protector` takes one away. This holds
-    for `decompile`, `run`, `why`, `origin`, `stages` and `verify`.
-  - `binbun verify` now checks the C under the same assumptions as
-    `decompile` (every one by default); `--assume none` is the strict
-    check `verify` used to make by default.
-  - The C's first comments read `/* Assumptions: all 11 ... */` and, per
-    function, `/* Assumed: 3 stack-protector checks. */` (were
-    `/* Reading view: ... */`).
-  - Python: `view=` is now `assume=` on `open`, `decompile`,
-    `decompile_all`, `l2`, `verify`, `why`, `run`, `stages` and the rest
-    (`assume="none"` for `view="exact"`; also names, `"canonical,futex"`,
-    a `binbun.Assumption` or an iterable of them); `binbun.View` is
-    replaced by `binbun.Assumption`, and documents, lines, variables,
-    verifications and `binbun.ir.L2` have `.assume` (a frozenset of
-    `Assumption`s) instead of `.view`. `binbun.API_VERSION` is (0, 2).
-  - `binbun.connect` and `db.serve()` speak protocol version 2 (a
-    document's `assume` instead of its `view`); version 1 clients are
-    refused.
-  - The app: a C pane's view menu has an **Assumptions** submenu, a
-    checkbox for each, with **Every one** and **None**, where **C** and
-    **Exact C** were; the **Default assumptions** setting (`c.assume`,
-    `all` or `none`) replaces **Default view** (`c.view`); the command
-    **Reading View** is **Every Assumption** (`view.assumptions`, still
-    `Ctrl+K R`).
-  - Projects, layouts and debugger files from earlier versions still
-    read: a thread or breakpoint on the reading view's C is on the C
-    under every assumption, one on exact C under none.
-- Decompiler output has about half the `goto`s: short shared code
-  (returns, error paths, small `if`s with calls) is repeated where it is
-  reached instead of jumped to, a `goto` that only passes empty jumps is
-  a `break` or falls through, and an arm that leaves the function comes
-  first as a guard clause (`if (!p) return -1;`), so code nests less.
-- A test the compiler copied into each path to it (`if (flags & 2)`
-  after both arms of the `if` before) is one `if` in the C again, where
-  that leaves fewer `goto`s, also where each copy's path passes code of
-  its own that does the same (a spill to the same stack slot): a run of
-  flag tests reads as a run of `if`s, not a ladder of `goto`s between
-  their copies.
-- Decompiled C is shorter: under the default `kr` style a body of one
-  statement stays on its `if`, `else` or loop line where it fits
-  (`if (n < 0) return -1;`); a call's arguments, a function's
-  parameters and a chain of one operator are packed onto as few lines as
-  they fit, the closing parenthesis after the last; a void function no
-  longer ends in `return;`; a label before a declaration reads `out:;`.
-- A parameter the machine code copied to another register to keep it
-  across calls reads as the parameter (no more `int32_t v5 = a3;`), and
-  `result = -1; return result;` reads `return -1;`.
-- Under every assumption the C prints a function's stack slots as
-  ordinary locals named by their offset (`uint8_t var_69;
-  zreadc(fd, &var_69);`) and buffers as arrays (`uint8_t
-  buf_418[1024]`), where a `struct frame_*` held them all; a frame
-  struct is left only for slots the function's own code reaches across.
-  It assumes a stack address passed on reaches only its own object
-  (`frame-reach` in `binbun --help`).
-- Names binbun makes up for globals and struct fields say their type, in
-  IDA's words: `qword_136450`, `off_` for a pointer, `stru_` for a
-  struct, `unk_` where nothing is known; fields `dword_18`, `ptr_20`,
-  `stru_30` (were `g_136450`, `field_18`). Symbols, debug information,
-  library declarations and your renames still win; edits and the Python
-  API still find globals by address.
-- Decompiling (`binbun decompile FILE`, `binbun verify`, the Python API
-  and the app) takes about a third of the CPU it did on large binaries:
-  a whole bash takes 2.2 s instead of 9 s on 16 CPUs, glibc 5.2 s
-  instead of 16.5 s. Each function is lifted once and kept packed
-  between passes, the interface pass keeps every CPU busy instead of
-  waiting on call chains, and the per-function analyses do less work.
-  A whole bash peaks at about 580 MB, glibc at about 820 MB. Release
-  builds check the IR once per stage rather than after every pass;
-  `BINBUN_VERIFY_PASSES=1` checks after every pass again.
+- **Breaking:** the exact and reading views are replaced by one C whose assumptions each switch on and off. Every assumption is on by default (what the reading view was); `binbun --help` names and states each (`canonical`, `stack-alignment`, `stack-protector`, `futex`, ...).
+  - CLI: `--view exact` is now `--assume none`; `--view reading` is the default (`--assume all`). `--assume canonical,stack-alignment` takes only those, `--no-assume stack-protector` takes one away. This holds for `decompile`, `run`, `why`, `origin`, `stages` and `verify`.
+  - `binbun verify` now checks the C under the same assumptions as `decompile` (every one by default); `--assume none` is the strict check `verify` used to make by default.
+  - The C's first comments read `/* Assumptions: all 11 ... */` and, per function, `/* Assumed: 3 stack-protector checks. */` (were `/* Reading view: ... */`).
+  - Python: `view=` is now `assume=` on `open`, `decompile`, `decompile_all`, `l2`, `verify`, `why`, `run`, `stages` and the rest (`assume="none"` for `view="exact"`; also names, `"canonical,futex"`, a `binbun.Assumption` or an iterable of them); `binbun.View` is replaced by `binbun.Assumption`, and documents, lines, variables, verifications and `binbun.ir.L2` have `.assume` (a frozenset of `Assumption`s) instead of `.view`. `binbun.API_VERSION` is (0, 2).
+  - `binbun.connect` and `db.serve()` speak protocol version 2 (a document's `assume` instead of its `view`); version 1 clients are refused.
+  - The app: a C pane's view menu has an **Assumptions** submenu, a checkbox for each, with **Every one** and **None**, where **C** and **Exact C** were; the **Default assumptions** setting (`c.assume`, `all` or `none`) replaces **Default view** (`c.view`); the command **Reading View** is **Every Assumption** (`view.assumptions`, still `Ctrl+K R`).
+  - Projects, layouts and debugger files from earlier versions still read: a thread or breakpoint on the reading view's C is on the C under every assumption, one on exact C under none.
+- Decompiler output has about half the `goto`s: short shared code (returns, error paths, small `if`s with calls) is repeated where it is reached instead of jumped to, a `goto` that only passes empty jumps is a `break` or falls through, and an arm that leaves the function comes first as a guard clause (`if (!p) return -1;`), so code nests less.
+- A test the compiler copied into each path to it (`if (flags & 2)` after both arms of the `if` before) is one `if` in the C again, where that leaves fewer `goto`s, also where each copy's path passes code of its own that does the same (a spill to the same stack slot): a run of flag tests reads as a run of `if`s, not a ladder of `goto`s between their copies.
+- Decompiled C is shorter: under the default `kr` style a body of one statement stays on its `if`, `else` or loop line where it fits (`if (n < 0) return -1;`); a call's arguments, a function's parameters and a chain of one operator are packed onto as few lines as they fit, the closing parenthesis after the last; a void function no longer ends in `return;`; a label before a declaration reads `out:;`.
+- A parameter the machine code copied to another register to keep it across calls reads as the parameter (no more `int32_t v5 = a3;`), and `result = -1; return result;` reads `return -1;`.
+- Under every assumption the C prints a function's stack slots as ordinary locals named by their offset (`uint8_t var_69; zreadc(fd, &var_69);`) and buffers as arrays (`uint8_t buf_418[1024]`), where a `struct frame_*` held them all; a frame struct is left only for slots the function's own code reaches across. It assumes a stack address passed on reaches only its own object (`frame-reach` in `binbun --help`).
+- Names binbun makes up for globals and struct fields say their type: `qword_136450`, `off_` for a pointer, `stru_` for a struct, `unk_` where nothing is known; fields `dword_18`, `ptr_20`, `stru_30` (were `g_136450`, `field_18`). Symbols, debug information, library declarations and your renames still win; edits and the Python API still find globals by address.
+- Decompiling (`binbun decompile FILE`, `binbun verify`, the Python API and the app) takes about a third of the CPU it did on large binaries: a whole bash takes 2.2 s instead of 9 s on 16 CPUs, glibc 5.2 s instead of 16.5 s. Each function is lifted once and kept packed between passes, the interface pass keeps every CPU busy instead of waiting on call chains, and the per-function analyses do less work. A whole bash peaks at about 580 MB, glibc at about 820 MB. Release builds check the IR once per stage rather than after every pass; `BINBUN_VERIFY_PASSES=1` checks after every pass again.
 
 ### Fixed
 
-- AArch64: functions no longer take the return address (`x30`) as a
-  trailing parameter, and calls no longer pass it (`xmalloc(n)`, not
-  `xmalloc(n, 0xffea4)`). Under `--assume none` the C reads it with
-  `binbun_return_address()` where pointer authentication checks it.
+- AArch64: functions no longer take the return address (`x30`) as a trailing parameter, and calls no longer pass it (`xmalloc(n)`, not `xmalloc(n, 0xffea4)`). Under `--assume none` the C reads it with `binbun_return_address()` where pointer authentication checks it.
 
 ## v0.2.0 (2026-12-10)
 
