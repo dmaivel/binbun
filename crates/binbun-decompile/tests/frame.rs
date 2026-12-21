@@ -670,6 +670,60 @@ fn a_bounded_index_keeps_every_slot_it_reaches_in_one_object() {
     assert_eq!(frame_slots(&l2), ["at_m58", "at_m48"]);
 }
 
+/// `*(sp − 0x58 + at) = b` (`bytes` wide) for each of `stores`, then
+/// `unknown(sp − 0x58)`: the L2 under the assumptions, where the object
+/// at the address takes the slots above it that only the callee reads.
+fn filled(stores: &[(u64, u16)]) -> Ast {
+    let mut l1 = L1::new();
+    let [_, b, _, _, mut memory] = l1.entry;
+    for &(at, bytes) in stores {
+        let address = l1.below(0x58 - at);
+        let value = if bytes == 8 {
+            b
+        } else {
+            let width = bytes * 8;
+            l1.inst(
+                Op::Extract {
+                    value: b,
+                    offset: 0,
+                    width,
+                },
+                &[L1Type::Bits(width)],
+            )[0]
+        };
+        memory = l1.store(memory, address, value);
+    }
+    let object = l1.below(0x58);
+    let memory = l1.call(memory, UNKNOWN, object);
+    lowered_assuming(&l1.finish(memory, b), true)
+}
+
+#[test]
+fn fields_only_a_callee_reads_are_a_struct() {
+    let l2 = filled(&[(0, 8), (8, 4), (16, 8)]);
+    assert_eq!(frame_slots(&l2), ["at_m58", "at_m50", "at_m48"]);
+}
+
+#[test]
+fn a_string_only_a_callee_reads_is_bytes() {
+    // Its NUL after bytes nothing here writes; pieces of its text at no
+    // multiple of their size.
+    for stores in [&[(0, 8), (15, 1)][..], &[(0, 8), (13, 2), (15, 1)]] {
+        let l2 = filled(stores);
+        assert_eq!(l2.frames, [], "{stores:?}");
+        let object = l2
+            .variables
+            .iter()
+            .find(|variable| variable.kind == VarKind::Frame(-0x58))
+            .expect("the object's variable");
+        assert_eq!(l2.types.width(object.ty), Some(128), "{stores:?}");
+        assert!(
+            matches!(l2.types.get(object.ty), Some(Type::Array { .. })),
+            "{stores:?}"
+        );
+    }
+}
+
 #[test]
 fn a_slot_written_whole_and_read_in_part_is_a_local() {
     // *(sp − 0x30) = b; four(a, b, c, (int32_t)*(sp − 0x30)): a slot

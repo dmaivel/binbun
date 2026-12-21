@@ -58,6 +58,7 @@ always read by later versions.
 - Decompiling (`binbun decompile FILE`, `binbun verify`, the Python API and the app) takes about a third of the CPU it did on large binaries: a whole bash takes 2.2 s instead of 9 s on 16 CPUs, glibc 5.2 s instead of 16.5 s. Each function is lifted once and kept packed between passes, the interface pass keeps every CPU busy instead of waiting on call chains, and the per-function analyses do less work. A whole bash peaks at about 580 MB, glibc at about 820 MB. Release builds check the IR once per stage rather than after every pass; `BINBUN_VERIFY_PASSES=1` checks after every pass again.
 - Decompiled C has fewer casts: a local used as an address is a pointer to what is read through it (`v60[1]`, not `*(uint8_t *)(v60 + 1)`), and one only computed with is an integer (`v4 & 0xfe0`, not `(uint64_t)v4 & 0xfe0`). Types that debug information, a library or you declare stay.
 - Decompiled C repeats less code: code several paths reach is copied to avoid a `goto` only where the copies are short for each `goto` they save. Functions are shorter (a whole bash by about 8,000 lines), with a few more `goto`s to code that is there once.
+- A struct on the stack that a function fills in and passes by address prints as one, `frame.at_m58 = size;`, not as bytes (`*(int32_t *)(buf_60 + 8) = size;`). Text and cleared buffers stay bytes.
 
 ### Fixed
 

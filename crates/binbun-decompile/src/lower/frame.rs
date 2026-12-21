@@ -12,6 +12,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use binbun_ast::types::{Type, TypeId};
 use binbun_semantics::ir::{Binary, RegisterId};
@@ -578,6 +579,31 @@ fn root(parent: &mut [usize], mut index: usize) -> usize {
         }
         index = grand;
     }
+}
+
+/// Whether those of `slots` (by offset) in the object `bytes` read as a
+/// struct's fields, not as pieces of an array or a string the function
+/// writes: each at a multiple of its size (of 8 bytes, a wider one), none
+/// with an address of `taken` past its first byte, one at least no wider
+/// than 8 bytes (a `sigset_t` is cleared 16 at a time), and the last no
+/// single byte after bytes no slot holds (a string's NUL).
+fn fields(slots: &[&Slot], bytes: Range<i64>, mut taken: impl Iterator<Item = i64>) -> bool {
+    let inside: Vec<&&Slot> = slots
+        .iter()
+        .filter(|slot| slot.offset >= bytes.start && slot.end <= bytes.end)
+        .collect();
+    let aligned = |slot: &Slot| {
+        let size = slot.bytes().min(8);
+        size.is_power_of_two() && slot.offset.unsigned_abs().is_multiple_of(size)
+    };
+    let ends_string = match inside.as_slice() {
+        [.., before, last] => last.bytes() == 1 && before.end < last.offset,
+        [_] | [] => false,
+    };
+    inside.iter().all(|slot| aligned(slot))
+        && inside.iter().any(|slot| slot.bytes() <= 8)
+        && !ends_string
+        && !taken.any(|at| inside.iter().any(|slot| slot.offset < at && at < slot.end))
 }
 
 /// The first byte of the lowest of `slots` (by offset) below `anchor`
@@ -2540,7 +2566,7 @@ impl Frame {
     /// or address (or `end`); those that overlap one object, by first
     /// byte. With each, the size of its elements where it is an array of
     /// scalars the function indexes from its first byte, a whole number
-    /// of them, every slot in it one ([`Region::element`]). The bytes of
+    /// of them, every slot in it one, or bytes ([`Region::element`]). The bytes of
     /// none are no variable's.
     fn objects(&self, start: i64, end: i64, objects: &Objects) -> Vec<(i64, i64, Option<u64>)> {
         let slots: Vec<&Slot> = self
@@ -2565,7 +2591,8 @@ impl Frame {
             .collect();
         let mut items: Vec<(i64, i64)> = slots.iter().map(|slot| (slot.offset, slot.end)).collect();
         // The anchors whose objects take slots only written above them:
-        // bytes, no struct.
+        // a struct where those read as its fields ([`fields`]) and it is
+        // no buffer, else bytes.
         let mut written_only = BTreeSet::new();
         for &anchor in objects.anchors.range(start..end) {
             let slot = slots.iter().find(|slot| slot.offset == anchor);
@@ -2644,7 +2671,13 @@ impl Frame {
                                 .filter(|slot| slot.offset >= first && slot.end <= past)
                                 .all(|slot| slot.shape && slot.bytes() == size)
                     })
-                    .or_else(|| written_only.range(first..past).next().map(|_| 1));
+                    .or_else(|| {
+                        let taken = objects.anchors.range(first..past).copied();
+                        (written_only.range(first..past).next().is_some()
+                            && (objects.buffers.range(first..past).next().is_some()
+                                || !fields(&slots, first..past, taken)))
+                        .then_some(1)
+                    });
                 (first, past, element)
             })
             .collect()
