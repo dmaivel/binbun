@@ -1,7 +1,7 @@
 //! Presentation chosen on the conversion plan, where L2 leaves it free:
-//! each local integer's signedness ([`Planner::choose_signs`]) and what a
-//! local byte or `void` pointer points to ([`Planner::choose_pointees`]),
-//! as fewer casts are then needed. The printer makes every read what its
+//! each local integer's signedness ([`Planner::choose_signs`]), and what a
+//! local pointer to a scalar or to `void` points to, or whether an
+//! address is a pointer or an integer ([`Planner::choose_pointees`]),
 //! use needs whatever the type (pointer arithmetic stays in bytes,
 //! through a byte pointer where the pointee is wider), so a choice changes
 //! only the casts and conversions printed, never a value; and it is
@@ -14,7 +14,7 @@
 //! planning again the statements that read or write the locals, exactly
 //! as they would print.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -32,6 +32,9 @@ const ROUNDS: usize = 4;
 /// The most pointee types tried for one pointer from its uses, besides a
 /// byte and `void`.
 const ASKED: usize = 4;
+
+/// The width of an address.
+const ADDRESS: u16 = 64;
 
 /// Locals that take one of several spellings together (one, or several
 /// compared with each other), each spelling a type for each, and the
@@ -62,13 +65,18 @@ impl Planner<'_> {
         self.choose_all(&choices)
     }
 
-    /// Each local byte or `void` pointer whose type nothing declared
-    /// ([`Uses::loose_pointer`]) given the pointee that costs fewer casts,
+    /// Each local whose type nothing declared that is a pointer to a
+    /// scalar or to `void`, or an integer used as an address
+    /// ([`Uses::loose_pointer`]), given the type that costs fewer casts,
     /// then fewer conversions, in the statements that read or write it
-    /// ([`Cost`]): of the types its uses ask for (what is loaded or stored
-    /// through it, what it is cast to, what parameter it is passed as,
-    /// the pointer it is copied to or from; the [`ASKED`] most asked), a
-    /// byte, and `void`; in the order of the locals, a tie keeping the
+    /// ([`Cost`]): a pointer to one of the types its uses ask for (what is
+    /// loaded or stored through it, what it is cast to, what parameter it
+    /// is passed as, the pointer it is copied to or from; the [`ASKED`]
+    /// most asked), to a byte or to `void`, or an unsigned or signed
+    /// integer. Fewer casts are not worth what a pointer says: one to more
+    /// than a byte does not come to point to a byte or to `void` (its
+    /// arithmetic would be in bytes), and one loaded or stored through
+    /// stays a pointer. In the order of the locals, a tie keeping the
     /// spelling, over and again while one changes, at most [`ROUNDS`]
     /// times.
     ///
@@ -194,6 +202,8 @@ struct Uses {
     /// By local: the pointee types its uses ask for (`None`: `void`), and
     /// how often.
     asked: BTreeMap<VarId, BTreeMap<Option<TypeId>, u32>>,
+    /// The locals loaded or stored through, themselves or at an offset.
+    through: BTreeSet<VarId>,
 }
 
 impl Uses {
@@ -203,6 +213,7 @@ impl Uses {
             statements: BTreeMap::new(),
             links: Vec::new(),
             asked: BTreeMap::new(),
+            through: BTreeSet::new(),
         };
         let mut seen = vec![u32::MAX; function.exprs.len()];
         for (at, owner) in held(function, plan) {
@@ -277,6 +288,7 @@ impl Uses {
                 Some(_) | None => break,
             }
         }
+        self.through.extend(local(function, at));
         self.ask(function, at, ty);
     }
 
@@ -413,20 +425,50 @@ impl Uses {
         }
     }
 
-    /// The statements of local `var`, if its pointee is free
-    /// ([`Self::free`]): a pointer to a byte (`char` or an 8-bit integer)
-    /// or to `void`.
+    /// The statements of local `var`, if what it points to, and whether it
+    /// is a pointer at all, is free ([`Self::free`]): a pointer to a scalar
+    /// or to `void`, or an integer or untyped bits as wide as a pointer
+    /// that a use asks a pointee of.
     fn loose_pointer(&self, function: &Function, var: VarId) -> Option<Vec<StmtId>> {
         let (statements, ty) = self.free(function, var)?;
-        let &Type::Pointer(target) = function.types.get(ty)? else {
-            return None;
-        };
-        match target.and_then(|target| function.types.get(target)) {
-            None | Some(Type::Char { .. } | Type::UInt(8) | Type::Int(8) | Type::Bits(8)) => {
-                Some(statements)
+        let loose = match *function.types.get(ty)? {
+            Type::Pointer(target) => match target.and_then(|target| function.types.get(target)) {
+                Some(
+                    Type::Struct(_)
+                    | Type::Union(_)
+                    | Type::Array { .. }
+                    | Type::Vector { .. }
+                    | Type::Enum(_)
+                    | Type::Code(_),
+                ) => false,
+                Some(
+                    Type::Bits(_)
+                    | Type::Int(_)
+                    | Type::UInt(_)
+                    | Type::Char { .. }
+                    | Type::Bool(_)
+                    | Type::Float(_)
+                    | Type::Pointer(_),
+                )
+                | None => true,
+            },
+            Type::Bits(ADDRESS) | Type::Int(ADDRESS) | Type::UInt(ADDRESS) => {
+                self.asked.contains_key(&var)
             }
-            Some(_) => None,
-        }
+            Type::Bits(_)
+            | Type::Int(_)
+            | Type::UInt(_)
+            | Type::Char { .. }
+            | Type::Bool(_)
+            | Type::Float(_)
+            | Type::Code(_)
+            | Type::Struct(_)
+            | Type::Union(_)
+            | Type::Array { .. }
+            | Type::Vector { .. }
+            | Type::Enum(_) => false,
+        };
+        loose.then_some(statements)
     }
 }
 
@@ -494,9 +536,11 @@ fn sign_choices(function: &Function, uses: &Uses) -> Vec<Choice> {
     out
 }
 
-/// The pointee choices of `function`'s locals ([`Uses::loose_pointer`]),
-/// in the order of the locals: the [`ASKED`] pointees their uses ask for
-/// most, a byte, and `void`.
+/// The pointer choices of `function`'s locals ([`Uses::loose_pointer`]),
+/// in the order of the locals: pointers to the [`ASKED`] pointees their
+/// uses ask for most, to a byte and to `void` (neither for a pointer to
+/// more than a byte), then integers (for one not loaded or stored
+/// through).
 fn pointee_choices(function: &Function, uses: &Uses) -> Vec<Choice> {
     let byte = function
         .types
@@ -513,6 +557,9 @@ fn pointee_choices(function: &Function, uses: &Uses) -> Vec<Choice> {
         .keys()
         .filter_map(|&var| {
             let statements = uses.loose_pointer(function, var)?;
+            let ty = function.var(var)?.ty;
+            let wide = matches!(function.types.get(ty), Some(&Type::Pointer(target))
+                if !byte_or_void(function, target));
             let mut asked: Vec<(u32, Option<TypeId>)> = uses
                 .asked
                 .get(&var)
@@ -527,24 +574,45 @@ fn pointee_choices(function: &Function, uses: &Uses) -> Vec<Choice> {
             let mut targets: Vec<Option<TypeId>> = asked
                 .into_iter()
                 .map(|(_, target)| target)
-                .filter(|&target| pointee(function, target))
+                .filter(|&target| {
+                    pointee(function, target) && !(wide && byte_or_void(function, target))
+                })
                 .take(ASKED)
                 .collect();
-            for extra in [byte.map(Some), Some(None)].into_iter().flatten() {
-                if !targets.contains(&extra) {
-                    targets.push(extra);
+            if !wide {
+                for extra in [byte.map(Some), Some(None)].into_iter().flatten() {
+                    if !targets.contains(&extra) {
+                        targets.push(extra);
+                    }
                 }
             }
+            let integers = [Type::UInt(ADDRESS), Type::Int(ADDRESS)];
+            let integers = integers
+                .into_iter()
+                .filter(|_| !uses.through.contains(&var));
             Some(Choice {
                 vars: vec![var],
                 options: targets
                     .into_iter()
-                    .map(|target| vec![Type::Pointer(target)])
+                    .map(Type::Pointer)
+                    .chain(integers)
+                    .map(|ty| vec![ty])
                     .collect(),
                 statements,
             })
         })
         .collect()
+}
+
+/// Whether a pointer to `target` counts in bytes: `void`, `char` or an
+/// 8-bit integer.
+fn byte_or_void(function: &Function, target: Option<TypeId>) -> bool {
+    target.is_none_or(|target| {
+        matches!(
+            function.types.get(target),
+            Some(Type::Char { .. } | Type::UInt(8) | Type::Int(8) | Type::Bits(8))
+        )
+    })
 }
 
 /// Whether a pointer may be printed as pointing to `target`: `void`, or a

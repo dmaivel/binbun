@@ -88,8 +88,9 @@
 //! ([`Planner`]: the printer's own walk, noting each conversion C's rules
 //! decide and each statement's casts), so that a choice of presentation
 //! can be costed in casts first (each local's signedness, where L2 leaves
-//! it free: [`Planner::choose_signs`]; what a local byte or `void` pointer
-//! points to: [`Planner::choose_pointees`]); printing follows the plan
+//! it free: [`Planner::choose_signs`]; what a local pointer
+//! points to, and whether an address is a pointer or an integer:
+//! [`Planner::choose_pointees`]); printing follows the plan
 //! ([`planned`]),
 //! still deciding each conversion by the rules, and counts any the plan
 //! lacks ([`Counts::unplanned`]).
@@ -392,8 +393,8 @@ impl Image for Unnamed {
 /// `image`, as `mode` says. Its
 /// conversions are planned first ([`Planner`]), each local's signedness
 /// chosen on the plan where L2 leaves it free
-/// ([`Planner::choose_signs`]) and each local byte or `void` pointer's
-/// pointee ([`Planner::choose_pointees`]), then printed as planned
+/// ([`Planner::choose_signs`]) and each local address's
+/// type ([`Planner::choose_pointees`]), then printed as planned
 /// ([`planned`]; as the planning printed it where the choices changed
 /// nothing: `Planner::printed`).
 ///
