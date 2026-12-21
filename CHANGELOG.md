@@ -60,6 +60,7 @@ always read by later versions.
 ### Fixed
 
 - AArch64: functions no longer take the return address (`x30`) as a trailing parameter, and calls no longer pass it (`xmalloc(n)`, not `xmalloc(n, 0xffea4)`). Under `--assume none` the C reads it with `binbun_return_address()` where pointer authentication checks it.
+- Functions of long AVX2 and AVX-512 code (AES-GCM, ChaCha20) no longer take minutes to decompile, print tens of thousands of repeated lines, or fail with "expressions too large to print": a 256- or 512-bit value read more than once stays in a variable (`u64x4 v7 = …;`). A whole libcrypto takes 11 s on 32 threads; it did not finish in four minutes.
 
 ## v0.2.0 (2026-12-10)
 

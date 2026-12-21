@@ -23,9 +23,9 @@ use crate::pass::{Feeds, L2Env, size};
 /// available there ([`Facts::available`]): every reader for a constant
 /// (or a cast of one),
 /// an address, a copy of a variable not in memory, or a value wider than
-/// C's integers (over 128 bits: a vector, such as the lanes of an
-/// instruction without semantics concatenated) that neither loads, calls
-/// nor has an undefined part, which no C variable could hold; every
+/// C's integers (over 128 bits: a vector) that neither loads, calls nor
+/// has an undefined part and is a few lanes put together ([`packed`]) or
+/// as wide as no C type; every
 /// reader for an index scaled by an element's size where each adds it
 /// to a pointer ([`scaled_index`]: `jobs[i]`, not `(uint8_t *)jobs + v`
 /// with `v = i << 3`); the one
@@ -368,10 +368,44 @@ fn var_reads(function: &Function, root: ExprId, var: VarId) -> usize {
     count
 }
 
+/// The nodes of a [`packed`] value at most, a shared one counted at each
+/// use: four lanes, each part of a variable, are eleven.
+const PACKED: usize = 16;
+
+/// Whether `value` is only lanes put together or taken apart (variables,
+/// constants and addresses extracted, extended and concatenated), of at
+/// most [`PACKED`] nodes: its readers mostly take lanes back out of it.
+/// The bound is on the tree C would spell, so values each made of the one
+/// before do not grow without end as they move into each other.
+fn packed(function: &Function, value: ExprId) -> bool {
+    let mut work = vec![value];
+    let mut nodes = 0;
+    while let Some(id) = work.pop() {
+        nodes += 1;
+        if nodes > PACKED {
+            return false;
+        }
+        match function.expr(id) {
+            Some(
+                expr @ (Expr::Const(_)
+                | Expr::Var(_)
+                | Expr::AddressOf(_)
+                | Expr::Extract { .. }
+                | Expr::Concat { .. }
+                | Expr::Extend { .. }
+                | Expr::Cast { .. }),
+            ) => work.extend(expr.operands(function)),
+            Some(_) | None => return false,
+        }
+    }
+    true
+}
+
 /// Whether `value` moves into every reader ([`Propagate`]): a constant
 /// (or a cast of one), an address, a copy of a variable not in memory, or
 /// a value wider than C's integers that neither loads, calls nor has an
-/// undefined part.
+/// undefined part, where it is [`packed`] or no C variable could hold it
+/// (C's vectors are of 256 or 512 bits).
 fn copied(function: &Function, info: &Info, value: ExprId) -> bool {
     match function.expr(value) {
         Some(Expr::Const(_) | Expr::AddressOf(_)) => return true,
@@ -383,8 +417,9 @@ fn copied(function: &Function, info: &Info, value: ExprId) -> bool {
         }
         Some(_) | None => {}
     }
-    info.width(value).is_some_and(|width| width > 128)
-        && !info.faults(value)
+    info.width(value).is_some_and(|width| {
+        width > 128 && (!matches!(width, 256 | 512) || packed(function, value))
+    }) && !info.faults(value)
         && !info.calls(value)
         && !info.undefined(value)
 }

@@ -7,6 +7,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -352,11 +353,22 @@ impl Printer<'_> {
         self.type_width(ty)
     }
 
+    /// What the listing says of statement `id`, an instruction without
+    /// semantics ([`listed`]), read from the image once: planning prints
+    /// the instructions a statement holds again each time it prints it.
+    fn listing(&mut self, id: StmtId) -> Rc<Unlifted> {
+        let listing = self
+            .listings
+            .entry(id)
+            .or_insert_with(|| Rc::new(listed(self.f, self.image, id)));
+        Rc::clone(listing)
+    }
+
     /// The text of statement `id`, an instruction without semantics, as a
     /// string literal token.
-    fn unlifted_literal(&self, id: StmtId) -> Doc {
-        let text = listed(self.f, self.image, id).text;
-        Doc::string(string_literal(text.as_bytes()), self.node)
+    fn unlifted_literal(&mut self, id: StmtId) -> Doc {
+        let listing = self.listing(id);
+        Doc::string(string_literal(listing.text.as_bytes()), self.node)
     }
 
     /// [`Opaque::Calls`]: the instruction without semantics being printed
@@ -417,7 +429,7 @@ impl Printer<'_> {
         let mut after = Vec::new();
         for &id in run {
             self.node = Some(Node::Stmt(id));
-            let listing = listed(self.f, self.image, id);
+            let listing = self.listing(id);
             lines.push(Doc::Group(self.asm_tokens(&listing.text)));
             self.counts.unlifted += 1;
             let Some(Stmt::Intrinsic { results, .. }) = self.f.stmt(id).cloned() else {

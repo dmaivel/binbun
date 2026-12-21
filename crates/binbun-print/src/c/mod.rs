@@ -939,6 +939,8 @@ struct Printer<'a> {
     budget: usize,
     /// Expression pieces copied so far ([`expr::COPY_BUDGET`]).
     copied: Cell<usize>,
+    /// The listing of each instruction without semantics printed so far.
+    listings: BTreeMap<StmtId, Rc<Unlifted>>,
     /// How deep the block being printed is.
     nesting: usize,
     /// The conversion plan made or followed ([`plan`]).
@@ -1050,6 +1052,7 @@ impl<'a> Printer<'a> {
             node: None,
             budget: expr::BUDGET,
             copied: Cell::new(0),
+            listings: BTreeMap::new(),
             nesting: 0,
             ledger: plan::Ledger::making(Plan::default()),
             var_types: BTreeMap::new(),
