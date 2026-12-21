@@ -583,9 +583,9 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     }
 
     /// The struct of the frame's bytes `region`: a field per slot in
-    /// memory inside it, at its offset in the region, named by its offset
-    /// from the entry stack pointer (`at_m28`: entry−0x28; `at_p8`:
-    /// entry+8); of the solved type of its accesses of the whole slot
+    /// memory inside it, at its offset in the region, named by its type and
+    /// its offset from the entry stack pointer ([`Self::slot_name`]); of
+    /// the solved type of its accesses of the whole slot
     /// where it has any and that C type is exactly that wide, else of its
     /// width in bits where that is a C integer's, else bytes; the bytes no
     /// slot holds are
@@ -596,8 +596,8 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     /// is its bytes (taking a packed member's address warns; the slots'
     /// fields are scalars).
     /// An array the function indexes ([`Self::frame_arrays`]) is a field
-    /// of its own, `at_<offset>` of its elements, in place of the bytes
-    /// and the slots it covers.
+    /// of its own, named by its elements, in place of the bytes and the
+    /// slots it covers.
     fn frame_struct(&mut self, region: Region) -> TypeId {
         let lw = self.lw;
         let end = region.end();
@@ -658,7 +658,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
                             element,
                             length: Some(count),
                         });
-                        (format!("at_{}", entry_offset(offset)), ty)
+                        (self.slot_name(ty, offset), ty)
                     }
                 };
                 fields.push(Field {
@@ -682,7 +682,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
             fields.push(Field {
                 offset: slot.offset.abs_diff(region.offset),
                 ty,
-                name: Some(format!("at_{}", entry_offset(slot.offset))),
+                name: Some(self.slot_name(ty, slot.offset)),
             });
             at = slot.end;
         }
@@ -935,6 +935,21 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
         }
     }
 
+    /// The name of a frame struct's field of type `ty` at `offset` from the
+    /// entry stack pointer: the word for its type, as a global's or another
+    /// struct's field's ([`Types::vocabulary`]; a slot's views
+    /// ([`Self::views`]) by their width), then where it is
+    /// (`dword_m28`: entry−0x28; `ptr_p8`: entry+8).
+    fn slot_name(&mut self, ty: TypeId, offset: i64) -> String {
+        let types = &self.ast.types;
+        let named = match (types.get(ty), types.width(ty).map(u16::try_from)) {
+            (Some(Type::Union(_)), Some(Ok(width))) => self.bits(width),
+            _ => ty,
+        };
+        let word = self.ast.types.vocabulary(named, "ptr");
+        format!("{word}_{}", entry_offset(offset))
+    }
+
     /// The type of slot `index`'s field in the frame struct of `region`
     /// ([`Self::frame_struct`]): the solved type of a slot of one shape;
     /// of a slot of at most 8 bytes accessed in several widths all at its
@@ -1015,7 +1030,7 @@ impl<'e, 'a, 'c> Emit<'e, 'a, 'c> {
     /// argument), as a union: a member `w<bits>` per width, of the solved
     /// type most of that width's accesses have where one does and is a
     /// scalar ([`Self::field_scalar`]), else bits. The members are the
-    /// same bytes, so each access names its own (`frame.at_m28.w32`)
+    /// same bytes, so each access names its own (`frame.qword_m28.w32`)
     /// instead of a cast of the slot's address.
     fn views(&mut self, index: usize) -> Option<TypeId> {
         let lw = self.lw;

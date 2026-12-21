@@ -395,9 +395,9 @@ fn the_frame_is_a_struct_of_its_slots_named_by_offset() {
         fields,
         [
             (0, Some(64), "unknown_m28"),
-            (8, Some(64), "at_m20"),
+            (8, Some(64), "qword_m20"),
             (16, Some(32), "unknown_m18"),
-            (20, Some(32), "at_m14"),
+            (20, Some(32), "dword_m14"),
             (24, Some(128), "unknown_m10"),
         ]
     );
@@ -443,10 +443,10 @@ fn arithmetic_from_an_address_below_keeps_the_bytes_in_the_frame() {
         .fields
         .iter()
         .filter_map(|field| field.name.as_deref())
-        .filter(|name| name.starts_with("at_"))
+        .filter(|name| !name.starts_with("unknown_"))
         .collect();
-    assert_eq!(names, ["at_m30", "at_m20", "at_m18"]);
-    let Type::Array { element, length } = frame_field(&l2, "at_m30") else {
+    assert_eq!(names, ["qword_m30", "qword_m20", "qword_m18"]);
+    let Type::Array { element, length } = frame_field(&l2, "qword_m30") else {
         panic!("not an array");
     };
     assert_eq!(length, Some(2));
@@ -509,13 +509,13 @@ fn a_slot_also_accessed_in_parts_is_a_field_of_its_whole_accesses() {
         let value = if whole { l1.load(memory, buffer) } else { b };
         lowered(&l1.finish(memory, value))
     };
-    let field = frame_field(&build(true), "at_m20");
+    let field = frame_field(&build(true), "qword_m20");
     assert!(
         matches!(field, Type::Bits(64) | Type::Int(64) | Type::UInt(64)),
         "{field:?}"
     );
     // Only the byte: a field of its width.
-    let field = frame_field(&build(false), "at_m1f");
+    let field = frame_field(&build(false), "byte_m1f");
     assert!(
         matches!(
             field,
@@ -560,7 +560,7 @@ fn a_field_accessed_in_two_widths_at_its_start_is_a_union_of_them() {
     let memory = l1.call(memory, UNKNOWN, buffer);
     let value = l1.load(memory, buffer);
     let l2 = lowered(&l1.finish(memory, value));
-    assert_eq!(views(&l2, &frame_field(&l2, "at_m20")), [8, 64]);
+    assert_eq!(views(&l2, &frame_field(&l2, "qword_m20")), [8, 64]);
 }
 
 /// The names of the slots' fields (`at_…`) of the one frame struct of
@@ -577,7 +577,7 @@ fn frame_slots(l2: &Ast) -> Vec<String> {
         .fields
         .iter()
         .filter_map(|field| field.name.clone())
-        .filter(|name| name.starts_with("at_"))
+        .filter(|name| !name.starts_with("unknown_"))
         .collect()
 }
 
@@ -598,7 +598,7 @@ fn assuming_no_step_back_keeps_the_slots_below_an_address_passed_out_of_memory()
     let l1 = l1.finish(memory, value);
     // The callee may step back from its address (`container_of`) to the
     // slot below: both are the frame struct's.
-    assert_eq!(frame_slots(&lowered(&l1)), ["at_m30", "at_m20"]);
+    assert_eq!(frame_slots(&lowered(&l1)), ["qword_m30", "qword_m20"]);
     // Assumed not to (nor to reach past the slot there): the slot below
     // is a local, the slot passed a `Frame` variable of its own, no
     // frame struct.
@@ -635,7 +635,7 @@ fn the_functions_own_step_back_keeps_the_slots_below_in_memory() {
     let back = l1.pure(Op::Binary(Binary::Sub, buffer, c));
     let value = l1.load(memory, back);
     let l2 = lowered_assuming(&l1.finish(memory, value), true);
-    assert_eq!(frame_slots(&l2), ["at_m30", "at_m20"]);
+    assert_eq!(frame_slots(&l2), ["qword_m30", "qword_m20"]);
 }
 
 #[test]
@@ -667,7 +667,7 @@ fn a_bounded_index_keeps_every_slot_it_reaches_in_one_object() {
     let second = l1.load(memory, high);
     let value = l1.pure(Op::Binary(Binary::Add, first, second));
     let l2 = lowered_assuming(&l1.finish(memory, value), true);
-    assert_eq!(frame_slots(&l2), ["at_m58", "at_m48"]);
+    assert_eq!(frame_slots(&l2), ["qword_m58", "qword_m48"]);
 }
 
 /// `*(sp − 0x58 + at) = b` (`bytes` wide) for each of `stores`, then
@@ -701,7 +701,7 @@ fn filled(stores: &[(u64, u16)]) -> Ast {
 #[test]
 fn fields_only_a_callee_reads_are_a_struct() {
     let l2 = filled(&[(0, 8), (8, 4), (16, 8)]);
-    assert_eq!(frame_slots(&l2), ["at_m58", "at_m50", "at_m48"]);
+    assert_eq!(frame_slots(&l2), ["qword_m58", "dword_m50", "qword_m48"]);
 }
 
 #[test]

@@ -739,18 +739,18 @@ fn a_field_accessed_as_another_scalar_of_its_width_is_the_field() {
     }
 }
 
-/// A frame struct (`Function::frames`) of `fields` (entry offset, type)
-/// from entry offset `start`, `size` bytes, named as lowering names them.
-fn frame_struct(b: &mut Builder, start: i64, size: u64, fields: &[(i64, TypeId)]) -> TypeId {
+/// A frame struct (`Function::frames`) of `fields` (entry offset, type,
+/// name) from entry offset `start`, `size` bytes.
+fn frame_struct(b: &mut Builder, start: i64, size: u64, fields: &[(i64, TypeId, &str)]) -> TypeId {
     b.ty(Type::Struct(Aggregate {
         name: None,
         size,
         fields: fields
             .iter()
-            .map(|&(at, ty)| Field {
+            .map(|&(at, ty, name)| Field {
                 offset: at.abs_diff(start),
                 ty,
-                name: Some(format!("at_m{:x}", at.unsigned_abs())),
+                name: Some(name.to_owned()),
             })
             .collect(),
     }))
@@ -760,8 +760,8 @@ fn frame_struct(b: &mut Builder, start: i64, size: u64, fields: &[(i64, TypeId)]
 fn a_union_field_is_accessed_through_the_member_of_each_width() {
     // A frame struct whose field at entry−0x18 is a union of an `int32_t`
     // `w32` and an `int64_t` `w64` (one slot written in two widths): a
-    // 4-byte store and an 8-byte load there are `frame.at_m18.w32` and
-    // `frame.at_m18.w64`, no cast of the field's address.
+    // 4-byte store and an 8-byte load there are `frame.qword_m18.w32` and
+    // `frame.qword_m18.w64`, no cast of the field's address.
     let mut b = Builder::new(0x9400, "views");
     let (int32, int64) = (b.int(32), b.int(64));
     let views = b.ty(Type::Union(Aggregate {
@@ -776,7 +776,12 @@ fn a_union_field_is_accessed_through_the_member_of_each_width() {
             })
             .collect(),
     }));
-    let layout = frame_struct(&mut b, -0x18, 16, &[(-0x18, views), (-0x10, int64)]);
+    let layout = frame_struct(
+        &mut b,
+        -0x18,
+        16,
+        &[(-0x18, views, "qword_m18"), (-0x10, int64, "qword_m10")],
+    );
     b.f.returns = Some(int64);
     let frame = b.var(VarKind::Frame(-0x18), layout, None);
     b.f.frames.push(frame);
@@ -790,8 +795,8 @@ fn a_union_field_is_accessed_through_the_member_of_each_width() {
     let ret = b.ret(whole);
     let f = b.done(vec![set, ret]);
     let (text, printed) = print_with(&f, &Style::kr(), &symbols);
-    assert!(text.contains("frame.at_m18.w32 = 7;"), "{text}");
-    assert!(text.contains("return frame.at_m18.w64;"), "{text}");
+    assert!(text.contains("frame.qword_m18.w32 = 7;"), "{text}");
+    assert!(text.contains("return frame.qword_m18.w64;"), "{text}");
     assert_eq!(printed.casts, 0, "{text}");
     let scratch = Scratch::new("views");
     scratch.write("out.c", &text);
@@ -887,13 +892,18 @@ fn the_frame_struct_and_promoted_objects_are_spelled_as_objects() {
     // A frame struct of 12 bytes (an `int64_t` at entry−0x18, an
     // `int32_t` at entry−0x10): `struct frame_<function> frame`, not packed
     // though 12 is no multiple of 8 (C's tail padding is no frame byte);
-    // its fields `frame.at_m10`, their addresses `&frame.at_m10`. A
+    // its fields `frame.dword_m10`, their addresses `&frame.dword_m10`. A
     // promoted `struct natural` at entry−0x30: a local's name, its frame
     // offset in a comment, its field `v1.field_8`.
     let mut b = Builder::new(0x9400, "frames");
     let (int32, int64) = (b.int(32), b.int(64));
     let ints = b.ty(Type::Pointer(Some(int32)));
-    let layout = frame_struct(&mut b, -0x18, 12, &[(-0x18, int64), (-0x10, int32)]);
+    let layout = frame_struct(
+        &mut b,
+        -0x18,
+        12,
+        &[(-0x18, int64, "qword_m18"), (-0x10, int32, "dword_m10")],
+    );
     let natural = aggregate(&mut b, "natural", 16, &[(0, int64), (8, int32)]);
     b.f.returns = Some(int32);
     let frame = b.var(VarKind::Frame(-0x18), layout, None);
@@ -923,7 +933,7 @@ fn the_frame_struct_and_promoted_objects_are_spelled_as_objects() {
     let f = b.done(vec![take, clear, set, ret]);
     let (text, _) = print_with(&f, &Style::kr(), &symbols);
     assert!(text.contains("struct frame_frames frame;"), "{text}");
-    assert!(text.contains("= &frame.at_m10;"), "{text}");
+    assert!(text.contains("= &frame.dword_m10;"), "{text}");
     assert!(
         text.contains("struct natural v1; /* [entry-0x30] */"),
         "{text}"
@@ -932,7 +942,7 @@ fn the_frame_struct_and_promoted_objects_are_spelled_as_objects() {
     assert!(text.contains("return v1.field_8;"), "{text}");
     // The frame's struct is the function's own object, laid out as C
     // lays it out; the other is a type pointers may reach.
-    assert!(text.contains("    int32_t at_m10;\n};"), "{text}");
+    assert!(text.contains("    int32_t dword_m10;\n};"), "{text}");
     assert_eq!(text.matches("__attribute__((packed))").count(), 1, "{text}");
     let scratch = Scratch::new("frames");
     scratch.write("out.c", &text);

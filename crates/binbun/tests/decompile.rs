@@ -2156,7 +2156,7 @@ fn a_spilled_pointer_and_a_null_return_keep_their_objects() {
 fn stack_arrays_and_fields_of_strings_are_indexed() {
     let x64 = fixture("arrays-x86_64.elf");
     let exact = bare_c_in(&x64, "local_array", Assumptions::NONE);
-    for expected in ["int64_tat_m118[32];", "int64_tat_m10;"] {
+    for expected in ["int64_tqword_m118[32];", "int64_tqword_m10;"] {
         assert!(exact.contains(expected), "{expected}: {exact}");
     }
     let c = bare_c_in(&x64, "local_array", Assumptions::ALL);
@@ -2190,7 +2190,7 @@ fn every_assumption_assumes_the_stack_protector_check_passes() {
     let exact = bare_c_in(&x64, "local_array", Assumptions::NONE);
     for expected in [
         "__stack_chk_fail()",
-        "frame.at_m10=binbun_tcb()->stack_guard;",
+        "frame.qword_m10=binbun_tcb()->stack_guard;",
         "structtcbhead_t{",
     ] {
         assert!(exact.contains(expected), "{expected}: {exact}");
@@ -2201,7 +2201,7 @@ fn every_assumption_assumes_the_stack_protector_check_passes() {
         "stack_guard",
         "binbun_tcb",
         "tcbhead_t",
-        "at_m10",
+        "qword_m10",
     ] {
         assert!(!reading.contains(gone), "{gone}: {reading}");
     }
@@ -2223,8 +2223,8 @@ fn every_assumption_assumes_msvc_security_cookie_checks_pass() {
     for function in ["0x140001070", "0x140001000"] {
         let exact = bare_c_in(&exe, function, Assumptions::NONE);
         for expected in [
-            "frame.at_m18=qword_140004040^(uint64_t)&frame;",
-            "sub_1400013f0(frame.at_m18^(uint64_t)&frame);",
+            "frame.qword_m18=qword_140004040^(uint64_t)&frame;",
+            "sub_1400013f0(frame.qword_m18^(uint64_t)&frame);",
         ] {
             assert!(exact.contains(expected), "{function} {expected}: {exact}");
         }
@@ -2233,7 +2233,7 @@ fn every_assumption_assumes_msvc_security_cookie_checks_pass() {
             "sub_1400013f0(",
             "^(uint64_t)&frame",
             "qword_140004040",
-            "at_m18",
+            "qword_m18",
         ] {
             assert!(!reading.contains(gone), "{function} {gone}: {reading}");
         }

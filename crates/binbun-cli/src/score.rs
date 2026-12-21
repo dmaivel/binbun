@@ -1184,7 +1184,7 @@ fn score_stack(
                 let named = field
                     .name
                     .as_deref()
-                    .is_some_and(|name| name.starts_with("at_"));
+                    .is_some_and(|name| !name.starts_with("unknown_"));
                 let at = i64::try_from(field.offset)
                     .ok()
                     .map(|at| offset.saturating_add(at));
