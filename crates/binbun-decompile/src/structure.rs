@@ -73,7 +73,8 @@
 //! Before the schemas lay a function out for good, they may lay it out
 //! again with its graph changed ([`Options::rewrites`]), each change
 //! kept only where C will have fewer `goto`s (those to an exit
-//! [`Exits`] copies aside), none more into a block, statements at most
+//! [`Exits`] copies aside), each for few statements more ([`PRICE`]),
+//! none more into a block, statements at most
 //! two levels deeper and the graph no more irreducible: the `goto`s
 //! (and `break`s of an outer statement) to a small acyclic region
 //! become copies of it, or the joins placed before their target are
@@ -769,6 +770,16 @@ enum Trial {
 /// The blocks a function has at most for [`Trial::Between`].
 const SMALL: usize = 512;
 
+/// The statements a function may grow by for each `goto` a trial saves:
+/// more repeat more code than the `goto` hides. Over gzip, tar, make,
+/// bash, liblua and libc, copies at any price take 20 statements for each
+/// `goto` they save beyond those this allows; those between 8 and this,
+/// about 10.
+const PRICE: usize = 12;
+
+/// [`PRICE`] for a trial that leaves the function no `goto`.
+const LAST: usize = 24;
+
 /// How many times [`rewritten`] lays a function out again at most.
 const TRIALS: usize = 256;
 
@@ -779,7 +790,9 @@ const TRIALS: usize = 256;
 /// then each trial copies the regions of one set of
 /// `goto`s onto them, places the graph again and lays it out on a
 /// scratch copy, kept if C will have fewer `goto`s ([`Laid::gotos`], then
-/// all of them), no more into a block nor statements more than two levels
+/// all of them), each for at most [`PRICE`] statements more in the whole
+/// function ([`joins::Costs::total`]: code whose every way in took a copy
+/// is gone), no more into a block nor statements more than two levels
 /// deeper than without copies, and the graph no more irreducible edges.
 /// The trials: the `goto`s whose copy's way on would be free (it only
 /// leaves the function, or goes where control after the `goto` goes),
@@ -814,7 +827,8 @@ fn rewritten(
     }
     let mut current = analysis.clone();
     let mut costs = joins::Costs::new(&base, &graph);
-    let cap = joins::cap(costs.total(&base, &graph));
+    let mut size = costs.total(&base, &graph);
+    let cap = joins::cap(size);
     let mut simple = joins::simple(&base, &graph, analysis);
     // The edges to each block, once a trial needs them.
     let mut incoming = None;
@@ -1008,14 +1022,28 @@ fn rewritten(
             < (best.gotos(), best.stats.gotos_after + best.stats.exits);
         // Statements two levels deeper only where that leaves no `goto`.
         let deeper = if laid.gotos() == 0 { 2 } else { 1 };
-        if fewer
+        if !(fewer
             && laid.shape.entering <= first.entering
-            && laid.shape.depth <= first.depth + deeper
+            && laid.shape.depth <= first.depth + deeper)
         {
+            continue;
+        }
+        let weighed = joins::Costs::new(&with, &placed);
+        let grown = weighed.total(&with, &placed);
+        let saved = match best.gotos() - laid.gotos() {
+            0 => {
+                (best.stats.gotos_after + best.stats.exits)
+                    - (laid.stats.gotos_after + laid.stats.exits)
+            }
+            saved => saved,
+        };
+        let price = if laid.gotos() == 0 { LAST } else { PRICE };
+        if grown <= size + price * saved {
+            size = grown;
             laid.copies = best.copies + taken;
             laid.copied = best.copied + statements;
             best = laid;
-            costs = joins::Costs::new(&with, &placed);
+            costs = weighed;
             simple = joins::simple(&with, &placed, &again);
             incoming = None;
             current = again;
