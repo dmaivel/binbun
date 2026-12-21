@@ -217,17 +217,20 @@
 //! calls to a function of the program passes at each parameter
 //! ([`Found::arguments`]: the class its argument rounds to alone, a
 //! constant zero, another integer constant). The rule: **a parameter of a
-//! function whose callers we all see, other than one its body only passes
+//! function, other than one its body only passes
 //! on in the same register ([`Found::padding`]: callers leave anything
-//! there), takes the class every call to it passes there** (zero
-//! agreeing with any class, other integer constants with any integer; a
-//! caller whose solve gave nothing blocks it), as a lower bound in the
+//! there), takes the class the calls to it we see pass there, where they
+//! agree** (zero agreeing with any class, other integer constants with any
+//! integer, pointers to different types on a pointer to anything; a value
+//! without a class agreeing with a pointer, not with an integer; callers unseen, an exported function's,
+//! are taken to pass what the seen ones do), as a lower bound in the
 //! function's own solve at Related strength, below its body's flags and
 //! operations ([`Callers::specialised`]). Once: the classes are the
 //! bottom-up sweep's, not solved again with the specialisation; return
 //! values are not specialised. Types change no value, so soundness is
 //! not at stake.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -274,7 +277,7 @@ pub struct Callers {
     /// parameters are by where they are, so a dropped one is just not
     /// passed).
     pub schemes: Arc<Schemes>,
-    /// For each function whose callers all agree on the class of some of
+    /// For each function whose callers we see agree on the class of some of
     /// its parameters (the top-down specialisation), those parameters
     /// with the class, by entry.
     pub specialised: BTreeMap<u64, Vec<(Source, Class)>>,
@@ -302,8 +305,8 @@ impl Callers {
         self.dropped.get(&entry).map_or(&[], Vec::as_slice)
     }
 
-    /// The parameters of the function at `entry` every caller passes one
-    /// class at, with the class.
+    /// The parameters of the function at `entry` the callers we see agree
+    /// on the class of, with the class.
     pub fn specialised(&self, entry: u64) -> &[(Source, Class)] {
         self.specialised.get(&entry).map_or(&[], Vec::as_slice)
     }
@@ -430,7 +433,7 @@ pub(crate) fn callers_on<'s>(
     let convention = setup(image, image.entry.unwrap_or_default())
         .map(|setup| convention(image, setup.declarations));
     let assumed = assumed_found(&found);
-    let specialised = specialised(&whole, &found);
+    let specialised = specialised(&found);
     let unread = unread(program, whole.clone(), &found);
     let basis = assumed.as_ref().unwrap_or(&found);
     let dropped = convention
@@ -1802,27 +1805,27 @@ fn preferred(program: &Program, found: &BTreeMap<u64, Found>) -> BTreeMap<u64, R
 }
 
 /// The top-down specialisation of the functions `found` (each function's
-/// [`Found`], by entry): for each one not `whole`, the parameters other
-/// than padding ([`Found::padding`]) every call to it passes one class at
-/// ([`Found::arguments`], joined by
-/// [`Argument::join`]), with the class. A caller whose calls to it give
-/// no arguments (its solve refused, or a call typed otherwise than by
-/// the callee's interface) blocks every parameter.
-fn specialised(
-    whole: &BTreeSet<u64>,
-    found: &BTreeMap<u64, Found>,
-) -> BTreeMap<u64, Vec<(Source, Class)>> {
-    let mut joined: BTreeMap<u64, Option<Vec<(Source, Argument)>>> = BTreeMap::new();
+/// [`Found`], by entry): for each, the parameters other than padding
+/// ([`Found::padding`]) the calls to it we see agree on the class of
+/// ([`Found::arguments`], joined by [`Argument::join`]), with the class. A
+/// caller whose calls to it give no arguments (its solve refused, or a
+/// call typed otherwise than by the callee's interface) passes values
+/// without a class ([`Argument::Untyped`]).
+fn specialised(found: &BTreeMap<u64, Found>) -> BTreeMap<u64, Vec<(Source, Class)>> {
+    let mut joined: BTreeMap<u64, Vec<(Source, Argument)>> = BTreeMap::new();
+    let mut silent: BTreeSet<u64> = BTreeSet::new();
     for function in found.values() {
         for &callee in function.passes.keys() {
-            if whole.contains(&callee) {
+            let Some(passed) = function.arguments.get(&callee) else {
+                silent.insert(callee);
                 continue;
-            }
-            let passed = function.arguments.get(&callee);
-            let slot = joined.entry(callee).or_insert_with(|| passed.cloned());
-            let (Some(known), Some(passed)) = (slot.as_mut(), passed) else {
-                *slot = None;
-                continue;
+            };
+            let known = match joined.entry(callee) {
+                Entry::Vacant(entry) => {
+                    entry.insert(passed.clone());
+                    continue;
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
             };
             for (source, argument) in known.iter_mut() {
                 *argument = passed
@@ -1837,13 +1840,20 @@ fn specialised(
         .filter_map(|(callee, arguments)| {
             // A padding parameter takes what callers leave there.
             let padding = found.get(&callee)?.padding();
-            let classes: Vec<(Source, Class)> = arguments?
+            let classes: Vec<(Source, Class)> = arguments
                 .into_iter()
                 .filter(|(source, _)| match source {
                     Source::Register(piece) => !padding.contains(&piece.register),
                     Source::Stack { .. } => true,
                 })
-                .filter_map(|(source, argument)| Some((source, argument.class()?)))
+                .filter_map(|(source, argument)| {
+                    let argument = if silent.contains(&callee) {
+                        argument.join(Argument::Untyped)
+                    } else {
+                        argument
+                    };
+                    Some((source, argument.class()?))
+                })
                 .collect();
             (!classes.is_empty()).then_some((callee, classes))
         })
@@ -2634,6 +2644,7 @@ mod tests {
     use binbun_decompile::lower::{Interface, Passed};
     use binbun_decompile::mapping::Piece;
     use binbun_decompile::prototype::Format;
+    use binbun_typeinfer::Atom;
 
     use super::*;
 
@@ -2660,11 +2671,9 @@ mod tests {
     }
 
     /// The specialisation of [`CALLEE`] (its one parameter [`FIRST`],
-    /// which its body reads or, `padding`, only passes on) with `callers`,
-    /// `whole` or not.
+    /// which its body reads or, `padding`, only passes on) with `callers`.
     fn specialise_with(
         callers: Vec<Option<Argument>>,
-        whole: bool,
         padding: bool,
     ) -> Option<Vec<(Source, Class)>> {
         let mut found: BTreeMap<u64, Found> = (0x1000..)
@@ -2682,13 +2691,12 @@ mod tests {
             callee.reads.insert(RegisterId(7));
         }
         found.insert(CALLEE, callee);
-        let whole: BTreeSet<u64> = whole.then_some(CALLEE).into_iter().collect();
-        specialised(&whole, &found).remove(&CALLEE)
+        specialised(&found).remove(&CALLEE)
     }
 
     /// [`specialise_with`] a callee that reads its parameter.
-    fn specialise(callers: Vec<Option<Argument>>, whole: bool) -> Option<Vec<(Source, Class)>> {
-        specialise_with(callers, whole, false)
+    fn specialise(callers: Vec<Option<Argument>>) -> Option<Vec<(Source, Class)>> {
+        specialise_with(callers, false)
     }
 
     #[test]
@@ -2696,34 +2704,58 @@ mod tests {
         let pointer = Argument::Class(Class::Pointer(None));
         let callers = vec![Some(pointer), Some(Argument::Zero), Some(pointer)];
         assert_eq!(
-            specialise(callers, false),
+            specialise(callers),
             Some(vec![(FIRST, Class::Pointer(None))])
         );
     }
 
     #[test]
-    fn one_disagreeing_or_unsolved_caller_blocks_it() {
+    fn one_disagreeing_caller_blocks_it() {
         let pointer = Some(Argument::Class(Class::Pointer(None)));
         let code = Some(Argument::Class(Class::Code));
-        assert_eq!(specialise(vec![pointer, code, pointer], false), None);
+        // Whatever the order, and whatever agrees after it.
+        assert_eq!(specialise(vec![pointer, code, pointer]), None);
+        assert_eq!(specialise(vec![code, pointer, pointer]), None);
         // A non-zero integer constant is no pointer.
-        assert_eq!(
-            specialise(vec![pointer, Some(Argument::Integer)], false),
-            None
-        );
-        assert_eq!(specialise(vec![pointer, None], false), None);
+        assert_eq!(specialise(vec![pointer, Some(Argument::Integer)]), None);
     }
 
     #[test]
-    fn a_callee_with_callers_we_cannot_see_is_not_specialised() {
+    fn a_caller_that_says_nothing_does_not_block_a_pointer() {
         let pointer = Some(Argument::Class(Class::Pointer(None)));
-        assert_eq!(specialise(vec![pointer, pointer], true), None);
+        let expected = Some(vec![(FIRST, Class::Pointer(None))]);
+        for silent in [None, Some(Argument::Untyped)] {
+            assert_eq!(specialise(vec![pointer, silent]), expected);
+            assert_eq!(specialise(vec![silent, pointer]), expected);
+        }
+        assert_eq!(specialise(vec![Some(Argument::Untyped)]), None);
+        // But of an integer's signedness they say too little.
+        let integer = Some(Argument::Class(Class::Scalar(Atom::Unsigned(32))));
+        assert!(specialise(vec![integer, integer]).is_some());
+        for silent in [None, Some(Argument::Untyped)] {
+            assert_eq!(specialise(vec![integer, silent]), None);
+            assert_eq!(specialise(vec![silent, integer]), None);
+        }
+    }
+
+    #[test]
+    fn pointers_to_different_types_are_a_pointer_to_anything() {
+        let to = |atom| Some(Argument::Class(Class::Pointer(Some(atom))));
+        let (text, words) = (Atom::Char { signed: true }, Atom::Signed(32));
+        assert_eq!(
+            specialise(vec![to(text), to(words)]),
+            Some(vec![(FIRST, Class::Pointer(None))])
+        );
+        assert_eq!(
+            specialise(vec![to(text), to(text)]),
+            Some(vec![(FIRST, Class::Pointer(Some(text)))])
+        );
     }
 
     #[test]
     fn a_padding_parameter_is_not_specialised() {
         let pointer = Some(Argument::Class(Class::Pointer(None)));
-        assert_eq!(specialise_with(vec![pointer, pointer], false, true), None);
+        assert_eq!(specialise_with(vec![pointer, pointer], true), None);
     }
 
     /// System V's integer argument registers in [`convention`]: `rdi`,

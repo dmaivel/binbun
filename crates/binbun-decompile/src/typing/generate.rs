@@ -288,6 +288,22 @@ impl View<'_> {
         true
     }
 
+    /// What constant `v` (of value `address`) points to where it is an
+    /// address of the image's: code at a function's entry, else data. Only
+    /// a computed one in a relocatable image is told from an integer.
+    pub(crate) fn address_class(&self, v: Value, address: u64) -> Option<Class> {
+        if self.width(v) != self.types.pointer_width()
+            || !self.data.relocatable()
+            || self.immediate(v)
+        {
+            return None;
+        }
+        if self.functions.contains(&address) {
+            return Some(Class::Code);
+        }
+        self.data.data(address, 1).map(|_| Class::Pointer(None))
+    }
+
     /// Whether constant `v` (of value `address`) may be the image's
     /// address of text in read-only data: computed, where the image is
     /// relocatable (an immediate is never one of its addresses), and

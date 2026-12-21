@@ -491,14 +491,21 @@ pub(crate) fn own_signature(
 
 impl Rounder<'_, '_> {
     /// What argument `value` is, for [`arguments`]: the address of text
-    /// in read-only data ([`View::text_at`]) a pointer to `char`.
+    /// in read-only data ([`View::text_at`]) a pointer to `char`, another
+    /// of the image's a pointer or, a function's, code
+    /// ([`View::address_class`]).
     fn argument(&mut self, value: Value) -> Argument {
         match self.view.constant(value) {
             Some(0) => return Argument::Zero,
             Some(address) if self.view.text_at(value, address.cast_unsigned()) => {
                 return Argument::Class(Class::Pointer(Some(Atom::Char { signed: true })));
             }
-            Some(_) => return Argument::Integer,
+            Some(address) => {
+                return self
+                    .view
+                    .address_class(value, address.cast_unsigned())
+                    .map_or(Argument::Integer, Argument::Class);
+            }
             None => {}
         }
         let width = self.view.width(value);
@@ -507,7 +514,7 @@ impl Rounder<'_, '_> {
             .var(value)
             .and_then(|var| self.of(var, width))
             .and_then(|(ty, _)| self.class(ty));
-        class.map_or(Argument::Unknown, Argument::Class)
+        class.map_or(Argument::Untyped, Argument::Class)
     }
 
     /// The [`Class`] of type `ty`, if it has one.

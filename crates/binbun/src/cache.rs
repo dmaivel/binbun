@@ -30,7 +30,7 @@ use serde::de::DeserializeOwned;
 
 /// The format of the entries: raise it whenever what an entry holds or
 /// how it is encoded changes without binbun's version changing.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// The first bytes of every entry.
 const MAGIC: &[u8; 8] = b"binbunAC";

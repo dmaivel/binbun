@@ -90,8 +90,8 @@
 //!      lower bound at Access for a parameter, at Prior for the return
 //!      value); a stack address of a slot is a pointer to it
 //!      (`ptr(o, o)` with `o` the record of the slot's variable).
-//!    - the top-down specialisation: the [`Class`] every caller passes at
-//!      an undeclared parameter ([`Context::specialised`](crate::lower::Context::specialised),
+//!    - the top-down specialisation: the [`Class`] the callers we see
+//!      agree on at an undeclared parameter ([`Context::specialised`](crate::lower::Context::specialised),
 //!      from the program's [`Arguments`]) a lower bound on its values as
 //!      wide as the class, at Related strength (1: callers' agreement says
 //!      less than the body's own flags and operations); a pointer's
@@ -474,14 +474,20 @@ pub enum Argument {
     /// Values of this class (and integer constants where it is an
     /// integer, zero).
     Class(Class),
-    /// Something else: no class, or classes that disagree.
+    /// Values nothing gives a class: no evidence either way.
+    Untyped,
+    /// Classes that disagree, or nothing passed there by some call.
     Unknown,
 }
 
 impl Argument {
     /// What `self` and `other` passed at the same parameter make: agreed
-    /// classes stay, zero takes the other's, a non-zero integer constant
-    /// only an integer's; anything else is [`Argument::Unknown`].
+    /// classes stay, pointers to different types are one to anything,
+    /// zero takes the other's, a value without a class a pointer's only
+    /// (an address may be passed on by code that shows nothing of it;
+    /// callers' integers say little of a signedness unless all do), a
+    /// non-zero integer constant only an integer's; anything else is
+    /// [`Argument::Unknown`].
     #[must_use]
     pub fn join(self, other: Self) -> Self {
         let integer = |class: Class| match class {
@@ -492,6 +498,14 @@ impl Argument {
             Class::Pointer(_) | Class::Code => false,
         };
         match (self, other) {
+            (Self::Untyped, Self::Untyped | Self::Zero) | (Self::Zero, Self::Untyped) => {
+                Self::Untyped
+            }
+            (Self::Untyped, Self::Class(class)) | (Self::Class(class), Self::Untyped)
+                if !matches!(class, Class::Scalar(_)) =>
+            {
+                Self::Class(class)
+            }
             (Self::Zero, other) | (other, Self::Zero) => other,
             (Self::Integer, Self::Integer) => Self::Integer,
             (Self::Integer, Self::Class(class)) | (Self::Class(class), Self::Integer)
@@ -500,7 +514,10 @@ impl Argument {
                 Self::Class(class)
             }
             (Self::Class(a), Self::Class(b)) if a == b => Self::Class(a),
-            (Self::Integer | Self::Class(_) | Self::Unknown, _) => Self::Unknown,
+            (Self::Class(Class::Pointer(_)), Self::Class(Class::Pointer(_))) => {
+                Self::Class(Class::Pointer(None))
+            }
+            (Self::Untyped | Self::Integer | Self::Class(_) | Self::Unknown, _) => Self::Unknown,
         }
     }
 
@@ -508,7 +525,7 @@ impl Argument {
     pub fn class(self) -> Option<Class> {
         match self {
             Self::Class(class) => Some(class),
-            Self::Zero | Self::Integer | Self::Unknown => None,
+            Self::Zero | Self::Integer | Self::Untyped | Self::Unknown => None,
         }
     }
 }
