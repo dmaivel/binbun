@@ -633,6 +633,13 @@ impl Schemes {
         &self.globals
     }
 
+    /// Unites the structs the parameters of the functions of each of
+    /// `columns` point to ([`Structs::unite_columns`]): after the sweep,
+    /// before [`Self::settle_globals`].
+    pub fn unite_columns(&mut self, columns: &[Vec<u64>]) {
+        self.structs.unite_columns(columns);
+    }
+
     /// Unites the structs that are partial views of one other
     /// ([`Structs::unite_partial_views`]), then joins what the sweep's
     /// functions showed of each global into one

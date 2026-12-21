@@ -84,6 +84,7 @@ pub mod signatures;
 pub mod stages;
 pub mod strings;
 pub mod summary;
+mod tables;
 pub mod target;
 pub mod user;
 

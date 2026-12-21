@@ -60,6 +60,7 @@ always read by later versions.
 - Decompiled C repeats less code: code several paths reach is copied to avoid a `goto` only where the copies are short for each `goto` they save. Functions are shorter (a whole bash by about 8,000 lines), with a few more `goto`s to code that is there once.
 - A struct on the stack that a function fills in and passes by address prints as one, `frame.dword_m58 = size;`, not as bytes (`*(int32_t *)(buf_60 + 8) = size;`). Text and cleared buffers stay bytes.
 - A parameter a function only passes on is a pointer where the calls to it pass pointers: `luaL_argerror(a1, a2, "value expected")` with a `char *`, not `(uint64_t)"value expected"` with an `int64_t`. Exported functions' parameters too, from the calls seen; pointers to different types make a `void *`.
+- Functions a program only calls through a table (a shell's builtins, a library's registered functions) share the structs their parameters point to, so one struct has one name in all of them.
 
 ### Fixed
 

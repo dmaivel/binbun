@@ -254,6 +254,7 @@ use crate::classes::classes;
 use crate::progress::Progress;
 use crate::references::{Kind, References};
 use crate::summary::{Summaries, callees_first};
+use crate::tables::columns;
 use crate::target::{convention, setup};
 use crate::user::data_model;
 
@@ -457,7 +458,13 @@ pub(crate) fn callers_on<'s>(
     let found = Arc::new(found);
     settle(lowerer, pool, &order, &found, &mut known);
     let pointer = u16::from(data_model(image).pointer) * 8;
-    typed(known, own_signatures(&found), prototypes, data, pointer)
+    typed(
+        known,
+        own_signatures(&found),
+        prototypes,
+        data,
+        (pointer, &columns(image)),
+    )
 }
 
 /// Each function's signature as the sweep's solve rounds it, of those
@@ -547,8 +554,9 @@ fn less(
         .collect()
 }
 
-/// What callers read with the interfaces `known` settled: one type per
-/// global, joined from every function's evidence and the final
+/// What callers read with the interfaces `known` settled: one struct at
+/// each parameter of the functions in one column of a table (`columns`,
+/// [`columns`]), one type per global, joined from every function's evidence and the final
 /// interfaces of the functions stored in them (finding interfaces solves
 /// no types, so it reads neither; pointers `pointer` bits), then one
 /// signature per function from each one's own (`signatures`, as the
@@ -560,9 +568,10 @@ fn typed(
     signatures: BTreeMap<u64, FunctionTypes>,
     prototypes: &dyn Prototypes,
     data: &dyn Data,
-    pointer: u16,
+    (pointer, columns): (u16, &[Vec<u64>]),
 ) -> Callers {
     let schemes = Arc::make_mut(&mut known.callers.schemes);
+    schemes.unite_columns(columns);
     schemes.settle_globals(data, prototypes, &known.interfaces, pointer);
     schemes.settle_signatures(signatures, &known.callers.specialised, pointer);
     if let Some((types, stated)) = prototypes.user_structs() {

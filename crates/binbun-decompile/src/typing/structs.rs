@@ -1092,6 +1092,37 @@ impl Structs {
         }
     }
 
+    /// Unites, for the functions of each of `columns` (stored in one field
+    /// of a table's records, so of one type), the structs each parameter
+    /// points to the start of, as one type ([`Self::unite_one_type`]: each
+    /// function shows as much of it as it reads).
+    pub(crate) fn unite_columns(&mut self, columns: &[Vec<u64>]) {
+        for column in columns {
+            let functions: BTreeSet<u64> = column.iter().copied().collect();
+            let mut at: Vec<(Root, BTreeSet<StructId>)> = Vec::new();
+            for function in functions {
+                for &(root, _, _) in self.roots.get(&function).into_iter().flatten() {
+                    if !matches!(root, Root::Parameter(..)) {
+                        continue;
+                    }
+                    let Some((id, 0)) = self.root(function, root) else {
+                        continue;
+                    };
+                    match at.iter_mut().find(|(known, _)| *known == root) {
+                        Some((_, ids)) => {
+                            ids.insert(id);
+                        }
+                        None => at.push((root, BTreeSet::from([id]))),
+                    }
+                }
+            }
+            for (_, ids) in at {
+                let ids: Vec<StructId> = ids.into_iter().collect();
+                self.unite_one_type(&ids);
+            }
+        }
+    }
+
     /// Unites each struct that is a partial view of one other (after the
     /// sweep): one that [`Self::unite`] refused to unite only for its
     /// size ([`Self::refused`]) with one struct and no other, smaller than
@@ -1954,8 +1985,10 @@ pub(crate) fn uniform(family: &Family, origin: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapping::{Piece, Source};
     use crate::typing::family::{Access, Builder};
     use alloc::vec;
+    use binbun_semantics::ir::RegisterId;
 
     fn vars(count: u32) -> Vec<Var> {
         let mut system = binbun_typeinfer::System::default();
@@ -2398,6 +2431,45 @@ mod tests {
         assert_eq!(structs.find(b), structs.find(a));
         assert_eq!(structs.find(c), structs.find(a));
         assert_ne!(structs.find(list), structs.find(a));
+    }
+
+    /// Functions in one column of a table take one struct at a parameter,
+    /// however much of it each reads; one whose fields are another's, and
+    /// what they take at another parameter, stay apart.
+    #[test]
+    fn functions_of_one_column_take_one_struct() {
+        let parameter = |register| {
+            let piece = Piece {
+                register: RegisterId(register),
+                offset: 0,
+                width: 64,
+            };
+            Root::Parameter(Source::Register(piece), 64)
+        };
+        let mut structs = Structs::new();
+        let mut add = |function: u64, k: u32, register: u16, fields: &[(u64, u16)]| {
+            let id = StructId { function, k };
+            let mut layout = Layout::default();
+            for &(at, bits) in fields {
+                layout.add(at, field(bits, Type::Int(bits), 3));
+            }
+            let contribution = Contribution {
+                roots: vec![(parameter(register), id, 0)],
+                ..born(id, layout, Vec::new())
+            };
+            structs.add(function, None, contribution);
+            id
+        };
+        let a = add(0x10, 1, 7, &[(0, 64), (8, 32)]);
+        let b = add(0x20, 1, 7, &[(0, 64), (24, 64)]);
+        let other = add(0x30, 1, 7, &[(4, 64), (12, 64)]);
+        let second = add(0x40, 1, 6, &[(0, 64), (8, 32)]);
+        let outside = add(0x50, 1, 7, &[(0, 64), (8, 32)]);
+        structs.unite_columns(&[vec![0x10, 0x20, 0x30, 0x40]]);
+        assert_eq!(structs.find(a), structs.find(b));
+        for apart in [other, second, outside] {
+            assert_ne!(structs.find(apart), structs.find(a));
+        }
     }
 
     /// Two views of one struct of different sizes, one reading a field
